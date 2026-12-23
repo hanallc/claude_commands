@@ -97,7 +97,7 @@ class PlacementConstraintBuilder(Protocol):
                  kind: placement.CommandKind,
                  command: tuple[str, ...], session: placement.SubmittingSession,
                  source_key: execution_identity.SourceIdentity, routing: target_config.Routing,
-                 selection: step_selection.TargetSelection, *, writes_tree: bool, merge_test: bool,
+                 selection: step_selection.TargetSelection, *, writes_tree: bool,
                  gpu_test_targets: tuple[str, ...] = ()) -> placement.PlacementConstraints: ...
 
 
@@ -2166,11 +2166,15 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
-            excluded = placement.all_targets_excluded(reply.eligibility, name_full_cloud_slots=True)
-            line = f"queue: {excluded.text()}" if excluded else ""
-            if line and line != self.exclusion_line:
-                self.status(line)
-            self.exclusion_line = line
+            # The spending check ends in seconds, so the line before it stays the reason.
+            if not any(isinstance(candidate.eligibility, placement.TemporaryExclusion)
+                       and candidate.eligibility.reason == placement.AWS_SPENDING_CHECK_WAIT
+                       for candidate in reply.eligibility):
+                excluded = placement.all_targets_excluded(reply.eligibility, name_full_cloud_slots=True)
+                line = f"queue: {excluded.text()}" if excluded else ""
+                if line and line != self.exclusion_line:
+                    self.status(line)
+                self.exclusion_line = line
         elif (isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted)) and reply.hana_image_stale
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
@@ -2804,8 +2808,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             cast(placement.CommandKind, kind), placement_argv, session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
-            writes_tree=args.writes_tree, gpu_test_targets=gpu_test_targets,
-            merge_test=identity.run_kind == placement.MERGE_TEST_RUN)
+            writes_tree=args.writes_tree, gpu_test_targets=gpu_test_targets)
         if gpu_test_targets and not constraints.candidates:
             raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)

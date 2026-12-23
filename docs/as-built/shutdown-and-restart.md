@@ -645,20 +645,36 @@ Cleanup continues when it proves that the saved shell is gone.
 If shell identity is uncertain, the journal stays for retry.
 A confirmed close removes the saved pane launch record.
 
-Retirement removes build folders only for a test unit with a recorded output assignment.
-The journal saves the verified output path before checkout removal.
-If retirement cannot verify the assignment, it reports the reason and keeps the output.
-Retirement keeps any folder that another unit uses.
-If retirement keeps no work, it checks the path again and removes the empty output folder, then the empty unit folder.
-Retirement reports a nonempty folder and keeps it and its parent.
-Retirement clears the staff receipt before it removes the build folders.
-If folder removal fails, the journal stays.
+After staff removes the unit and clears the cleanup receipt, the worktree host saves proof before it removes the journal.
+A forwarding host also saves proof after the worktree host confirms completion.
+Each host writes `retired_units/<staff-id>.json` beside the `retire-worktrees` folder under `SHUTDOWN_STATE_DIR` (default `~/.local/state/shutdown`).
+The file records the staff ID, unit name, former names and retirement time in nanoseconds since the Unix epoch.
+A write failure leaves the journal for retry.
+A retry keeps the record unless it adds a name for the same staff ID.
+If it adds a name, the host records the current name, all other known names and the new retirement time.
+The record proves retirement even when the unit kept work. It cannot prove that a name remains free.
+Test units, showrunners, workers, pauses, exits, restarts and renames produce no record.
+
+Retirement removes folders only for a test unit when it keeps no work.
+The journal saves the verified build output path before checkout removal.
+After retirement clears the staff receipt, it checks the path again.
+It removes the empty output folder and then its empty parent.
+If retirement cannot verify the output, it reports the reason and keeps the output.
+
+Retirement also checks the checkout parent, even without a verified output.
+It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
+If retirement cannot read the repository name, it reports the reason and keeps the folder.
+Retirement keeps and reports folders with files, active staff homes, or unresolved publications or unit moves.
+If removal fails, the journal stays.
 Run `agents retire STAFF_ID` again to finish the removal.
-A live unit keeps its build output.
+Live units keep their build and workspace folders.
 
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
+Before removal, the command saves the retired unit's current and former names in its retirement record.
+The staff row and the copy cleanup receipt protect the names during removal.
+An old journal alone contains no unit names. If no proof exists, the command reports this and keeps the build folders.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
 The staff authority checks checkout absence and compares the origin tip immediately before it publishes the staff change.
 These checks share half the staff operation lock wait limit.
@@ -871,7 +887,7 @@ The command reports the staff id, account and tab.
 
 `agents rename OLD NEW` renames the staff row and retains the staff id.
 It updates the session label and tab title.
-When the document folder has the old name, the command moves it to the new name and updates the staff document path.
+When the document folder has the old name, the command moves it to the new name, updates the staff document path, and changes the full old path in the vault.
 Rename and retire refuse while the producer has a pending admission.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
@@ -1183,14 +1199,20 @@ A refused row lock preserves the entry.
 A partial liveness read prints an anomaly and prunes nothing.
 Recorded stopped rows remain pending.
 Each stop holder saves its selected rows while it holds their row locks.
-A refused stop removes its provisional entry before the row lock releases.
+After a refused stop, `agents stop` removes the provisional entry for a non-worker before it releases the row lock.
 No command clears the whole record.
 It starts nothing.
 `stop --all --only ID[,ID...]` and `stop --all --account ACCOUNT` merge selected rows into the record.
 These scoped stops preserve other saved rows.
 A live session without a staff row prints one anomaly line. Stop does not save it.
 `agents restart --all` uses the same selection and stop loop, then resumes the selected rows.
-It keeps only the row IDs whose starts failed.
+Restart keeps the saved entry after a failed or unconfirmed stop.
+If restart ends before the start step, a later `agents restart` can resume the session.
+After worker recovery, restart checks the original stop target again before it removes the entry.
+Without a stop target, restart uses the existing live conversation check.
+For a worker selected by ID, the current conversation must also run in the target process.
+If either check fails, restart keeps the entry. Each restored worker leaves the list independently.
+An earlier worker entry stays on the list until worker recovery resolves it.
 Before it stops a worker, restart checks the settings for that worker's assigned role.
 If the settings are invalid or unreadable, restart reports the role error and leaves the worker running.
 Restart checks the worker's current role under its row lock. If the role changed, restart leaves the worker running.
@@ -1205,13 +1227,53 @@ A hosted Codex thread uses its daemon's account home.
 Selected rows restart on ACCOUNT.
 Each worker matches its own account.
 Filtered restarts leave unselected owners and workers unchanged.
-A live worker without account evidence prints `NAME: left alone; account unknown` once.
+Without `--only`, the count omits sessions that do not match ACCOUNT.
+A live worker without account evidence then prints `NAME: left alone; account unknown` once.
 Without `--all`, ACCOUNT filters saved rows by their last session's account.
 An unknown ACCOUNT prints one error and returns status 2 before any stop.
-`--dry-run` lists only selected rows and changes nothing.
+`--dry-run` lists selected rows and reports missing targets. It changes nothing.
 Without ACCOUNT, the existing selection and role accounts apply.
 
-`--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+`--only ID[,ID...]` also limits `--all`. A live session must match both ACCOUNT and `--only`.
+`--all --only` accepts staff IDs and current session IDs. A name does not select a session.
+The count includes unknown IDs, names and stopped sessions. Each gets one line with the reason, even in a dry run.
+The report gives `agents restart --only ID` for a stopped local session with a launch folder and no hold.
+If the worktree no longer exists, the report gives the reason and omits the command.
+For an exit hold or a pause hold, the report names the hold.
+For a remote session, it names the computer. For an unreadable state, it gives the reason.
+The parent resolves session IDs to staff IDs before it waits for upkeep.
+If upkeep changes the session ID, the command still selects the same staff row.
+The child uses the selected IDs and the reasons from the parent.
+The child does not stop sessions that ACCOUNT excludes.
+With `--only`, the count includes each requested session that ACCOUNT excludes, including workers.
+The report and the dry run say if the session uses another account or if the account is unknown.
+The restart returns 1 for these exclusions.
+
+For every `--all` restart, a stop without a target sends no signal. Restart checks the conversation.
+If Claude or Codex still runs with a process ID, the report keeps the refusal reason.
+The session does not count as back. Plain `--all` restores the stopped workers of a live director unless the director is paused.
+If the stop selected a target, restart first checks its PID and start time.
+If the process still runs, the report keeps the stop reason. The session does not count as back.
+If the director runs without a pause hold, its selected workers can restart even when the command cannot read the launch details.
+After the target exits, restart checks the conversation.
+After the target exits, a live Claude director with a process counts as back.
+If the stop state of an active director is unreadable, plain `--all` retries the check once.
+It checks the original target first if one exists.
+If either check proves the conversation stopped, restart starts the director and restores its workers.
+If the start fails, the report gives the start error. The entry stays pending.
+A worker that stops with its director stays pending if restart cannot confirm the worker stopped.
+A new Codex client cannot prove that the thread stopped.
+The named report says `Could not confirm the restart` if a Codex thread still runs after the target exits or if evidence is missing.
+The named restart keeps the saved entry and returns a nonzero status in these cases.
+Without `--only`, an unreadable state still uses the normal error and retry rules.
+A failed stop alone does not change the exit status of plain `--all`.
+`--only` without `--all` starts a stopped session and restarts no live one.
+For a session that already ran at the start, except a worker, the report says that the command did not restart it.
+The report then gives the `--all --only` command and does not count that session as back.
+A stopped session that starts before or during the retry counts as back.
+The retry checks the session under the staff row lock before it removes the saved entry.
+A named restart returns 0 when all selected sessions return without a start error.
+It returns a nonzero status for an incomplete named restart. A dry run can return 0 with missing IDs.
 An `--only` run observes only the requested rows as restart candidates.
 It judges workers only for selected worker rows and their parents.
 It retains incomplete evidence and anomaly lines for a selected worker.
@@ -1219,7 +1281,8 @@ It skips the scan for live sessions without staff rows.
 The shared pane read still supplies complete identity evidence.
 A run without `--only` keeps the existing observations.
 If a stop includes the caller, restart continues in a detached process before the first stop.
-The caller prints the restart log path and returns.
+The caller prints the restart log path and returns 0 when the child claims the log.
+The child writes the final report and returns the restart status.
 Other restarts run in the caller's process.
 A stop checks the current conversation before it sends a signal.
 A failed row does not stop other rows.
@@ -1229,7 +1292,11 @@ A successful retry prints only `<name>: down; started`.
 If the row becomes live before the retry launches it, the retry prints only `<name>: unchanged`.
 A second failure prints `<name>: down: <reason>` on stdout and keeps the row pending.
 An error without text uses its type name as the reason.
-A live or unknown conversation keeps the existing anomaly line and gets no retry.
+A live or unknown conversation gets no retry.
+When `--only` confirms that a stopped session now runs, the report counts it as back.
+The same line includes start errors after launch, including unconfirmed readiness on either attempt.
+The command returns 1 if a readiness error remains, even when the session runs.
+If another process started the session, the report omits placement and `AgentNotStarted` errors from before launch.
 Trust-write failures and row-lock refusals keep their existing behavior without a retry.
 An unreadable native identity in a retained pane excludes that pane from placement candidates.
 It does not abort another row's launch.
@@ -1260,7 +1327,8 @@ If log setup fails, the first line gives the path and the rest of the report sti
 If the command needs to detach, the report gives the repair for the log error.
 For an unknown log error, Nate sends the error to the top-level showrunner.
 The report counts confirmed sessions out of the total, including workers.
-Restart counts sessions that resumed and sessions that already run.
+Restart counts resumed sessions as back.
+A restart without `--only` also counts sessions that already run as back.
 Dry runs show the count and list sessions without making changes.
 Each unresolved session gets one line with its name, the reason, and who does the next step.
 A worker line also names its owner.
@@ -1459,7 +1527,9 @@ The command shares pane replies until it sends the stop signal.
 A full shell scan uses the Herdr socket and reads each missing reply through the command line.
 The command reads the source pane again for each idle check.
 It checks the process, conversation, idle state, and empty composer again before the signal.
-After the signal, it reads fresh pane data.
+At the signal, the command discards the shared replies.
+When the new agent’s composer is ready, the command starts a new snapshot for the other panes.
+It reads the source pane and the pane and agent lists again for each check.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.

@@ -556,6 +556,7 @@ class Deployment:
         self.mode = mode
         self.image_removal = teardown.ImageRemovalList(image_removal)
         self.gate_failure = ''
+        self.initial_gate_source = ''
         self.admin: admin_secrets.AdminSecretSession = admin_secrets.AdminSecretSession(settings_path)
 
     def _deployment_id(self) -> str:
@@ -2090,14 +2091,41 @@ class Deployment:
         if not self.gate_failure:
             self.gate_failure = cause
 
+    def gate_source_action(self) -> str:
+        try:
+            record = remote.read_record(self.directory / 'gate-deployment.json')
+        except FileNotFoundError:
+            record = {}
+        if isinstance(gate_source.deployment_source(record), gate_source.CurrentFilesSource):
+            return 'use the packed files.'
+        return 'clone the repository.'
+
+    def report_gate_source(self, *, passed: bool) -> None:
+        if not self.initial_gate_source:
+            return
+        try:
+            current = self.gate_source_action()
+        except (OSError, ValueError):
+            print('aws_deploy: cannot read the final gate source.', file=sys.stderr)
+            return
+        if current == self.initial_gate_source:
+            result = 'passed' if passed else 'failed'
+            print(f'Gates still {current.removesuffix(".")}: the deploy {result}.', flush=True)
+        else:
+            print(f'Gates now {current}', flush=True)
+
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Deploy the gate resources and report CPU image coverage."""
         from scripts.aws_target import aws_trial, cloud_gate
 
         self.gate_failure = ''
+        self.initial_gate_source = ''
         self._require_resource_approval(approve_resources)
         with self._require_account_stack('up --workload gates'):
             self._check_credentials()
+            _ = self.admin.get()
+            self.initial_gate_source = self.gate_source_action()
+            print(f'Gates {self.initial_gate_source}', flush=True)
             values = cloud_gate.settings()
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
@@ -2185,7 +2213,7 @@ class Deployment:
             'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
             'security_group': outputs['GateSecurityGroup']}
         manifest: dict[str, object] = {
-            'deployment_id': deployment_id, 'revision': revision, 'source_tool_paths': list(tools),
+            'deployment_id': deployment_id, 'revision': revision,
             'instance_types': cpu_types,
             'gpu_instance_types': gpu_types,
             'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
@@ -2245,7 +2273,10 @@ class Deployment:
         scaler_arn = f"arn:{partition}:iam::{account}:user/{outputs['ScalerUserName']}"
         probe_passed = self._probe_gate_gpu(settings, values, manifest, gpu_caps, admin_api=api,
                                            scaler_arn=scaler_arn, partition=partition, account_id=account)
-        return not self.gate_failure and probe_passed
+        if self.gate_failure or not probe_passed:
+            return False
+        cloud_gate.save(manifest_path, {**manifest, 'source_tool_paths': list(tools)})
+        return True
 
     def _retain_cpu_gate_images(self, api: AwsCli, previous: tuple[dict[str, object], ...],
                                 regions: tuple[str, ...], registered: dict[str, object],
@@ -2850,6 +2881,7 @@ def _deployment(args: DeploymentArguments) -> Deployment:
 
 def _gate_command(args: DeploymentArguments) -> int:
     deploy: Deployment | None = None
+    code = 1
     try:
         deploy = _deployment(args)
         os.environ['AWS_SHARED_CREDENTIALS_FILE'] = str(admin_secrets.credentials_file())
@@ -2860,22 +2892,27 @@ def _gate_command(args: DeploymentArguments) -> int:
             passed = deploy.gate_up(approve_resources=args.approve_resources)
             if args.approve_resources:
                 _refresh_image_page(args)
-        if passed:
-            print('Deploy passed.', flush=True)
-            return 0
+        code = 0 if passed else 1
         cause = deploy.gate_failure
     except KeyboardInterrupt:
-        print('Deploy failed: interrupted. Exit code 130.', flush=True)
-        return 130
+        code = 130
+        cause = 'interrupted'
     except Exception as error:
         message = str(error) or type(error).__name__
         diagnostic = deploy.admin.redact(message) if deploy else admin_secrets.redact(message)
         print('aws_deploy: ' + diagnostic, file=sys.stderr)
         cause = (deploy.gate_failure if deploy else '') or diagnostic
+        code = 1
+    finally:
+        if deploy and not args.trial_instance_types_only:
+            deploy.report_gate_source(passed=code == 0)
+    if code == 0:
+        print('Deploy passed.', flush=True)
+        return 0
     reason = admin_secrets.redact(cause).strip().splitlines()
     first = reason[0].rstrip('. ') if reason else 'gate setup failed'
-    print(f'Deploy failed: {first}. Exit code 1.', flush=True)
-    return 1
+    print(f'Deploy failed: {first}. Exit code {code}.', flush=True)
+    return code
 
 
 def main() -> int:

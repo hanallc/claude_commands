@@ -480,6 +480,7 @@ class ColdQuestionSource:
     path: Path
     revision: record_store.FileStamp
     unowned: bool
+    origin: new_item_dialog.SubmissionOrigin
 
 
 @dataclass(frozen=True)
@@ -651,8 +652,10 @@ def source_path(item: ReviewItem) -> Path:
 
 
 def submission_origin(item: ReviewItem) -> new_item_dialog.SubmissionOrigin:
-    """Read the origin from the retained native record."""
+    """Read the submission origin without loading a cold question."""
     source = item.source
+    if isinstance(source, ColdQuestionSource):
+        return source.origin
     if isinstance(source, (QuestionSource, UnownedQuestionSource, ProposalSource, InvestigationSource)):
         return review_submissions.native_origin(source.record)
     return new_item_dialog.NoReviewSubmission()
@@ -661,7 +664,7 @@ def submission_origin(item: ReviewItem) -> new_item_dialog.SubmissionOrigin:
 def track_reply_proof(sources: ReviewSourceStamps, origin: new_item_dialog.SubmissionOrigin, number: str) -> None:
     """Track the exact proof path before reading it."""
     if isinstance(origin, new_item_dialog.ReviewSubmission):
-        sources.append(reply_proofs.path_for(origin.proof_identity(number)))
+        sources.append(record_store.view_store_path(reply_proofs.path_for(origin.proof_identity(number))))
 
 
 @dataclass(frozen=True)
@@ -1353,7 +1356,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 continue
             index_owner(owner.id, doc)
         if include_unowned:
-            with guard_source(state_root() / "review-folders", sources, stage='question stores'):
+            with guard_source(record_store.list_root() / "review-folders", sources, stage='question stores'):
                 registered = record_store.store_owners(record_store.RecordKind.QUESTION, members,
                                                        strict=sources is not None, sources=sources)
                 for identity, member in registered.items():
@@ -1423,9 +1426,12 @@ def _cold_question(item: ReviewItem, stamps: Mapping[Path, record_store.FileStam
     if (item.state is ReviewState.DONE and isinstance(source, (QuestionSource, UnownedQuestionSource))
             and not question_moved(item) and (revision := stamps.get(source.record.path)) is not None
             and revision != record_store.MISSING_STAMP):
+        details = source.record.item.get("review_submission")
+        origin = new_item_dialog.read_submission(details) if details else new_item_dialog.NoReviewSubmission()
         return replace(item, title='', text='', log=(), response=None, followup_log_copies=(),
                        body_answer_events=frozenset(),
-                       source=ColdQuestionSource(source.record.path, revision, isinstance(source, UnownedQuestionSource)))
+                       source=ColdQuestionSource(source.record.path, revision,
+                                                 isinstance(source, UnownedQuestionSource), origin))
     return item
 
 
@@ -1454,9 +1460,10 @@ class QuestionQueueProjection:
     zone: ZoneInfo
     records: tuple[ReviewItem, ...]
     sources: QuestionQueueSources
+    view: record_store.ListView = field(default_factory=record_store.list_view)
 
     def applies(self, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
-        return self.members == members and self.zone == zone and not self.sources.notices
+        return self.view == record_store.list_view() and self.members == members and self.zone == zone and not self.sources.notices
 
     def current(self, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
         if not self.applies(members, zone):
@@ -1560,7 +1567,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         linked_ids: Mapping[staff.StaffId, set[str]] | None = None
                         ) -> list[ReviewItem]:
     zone = zone or user_zone()
-    root = investigation.state_root()
+    root = record_store.list_root()
     selected = owners
     with guard_source(root, sources, stage='investigation root'):
         if isinstance(selection, ExactReviewRecord):
@@ -1570,7 +1577,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                                               strict=sources is not None, sources=sources)))
     found: list[ReviewItem] = []
     for identity in selected:
-        folder = investigation.folder(identity)
+        folder = record_store.view_store_path(investigation.folder(identity))
         with guard_source(folder, sources, stage='investigation folder'):
             if isinstance(selection, ExactReviewRecord):
                 paths = (selection.path,)
@@ -1617,7 +1624,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                         and (encoded := header.get('review_submission')) is not None):
                                     proof = new_item_dialog.saved_submission_proof_identity(encoded.text, number)
                                     if proof is not None:
-                                        sources.append(reply_proofs.path_for(proof))
+                                        sources.append(record_store.view_store_path(reply_proofs.path_for(proof)))
                                 content = record_store.RecordText(fields, issue_store.read_numbered_body(stream))
                             except (ValueError, KeyError) as error:
                                 raise list_destination.InvestigationError(f'{path}: {error}') from error
@@ -1834,7 +1841,7 @@ investigation_record_key = investigation.investigation_record_key
 
 
 def proposal_record_key(path: Path) -> str:
-    return f"proposal/{path}"
+    return f"proposal/{record_store.live_list_folder(path)}"
 
 
 def submission_review_key(saved: review_submissions.SavedSubmission) -> str:
@@ -1941,7 +1948,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             if member is not None and (local_doc := record_store.local_document(member)) is not None:
                 scopes[local_doc] = member.id
     if include_registered:
-        with guard_source(state_root() / "review-folders", sources, stage='proposal folders'):
+        with guard_source(record_store.list_root() / "review-folders", sources, stage='proposal folders'):
             if exact:
                 registered: dict[staff.StaffId, staff.StaffRow | None] = {row.id: row for row in members.rows}
                 _ = registered.setdefault(selection.owner, None)
@@ -1961,7 +1968,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
         folders: dict[Path, list[Path | staff.StaffId]] = {}
         for scope, owner in scopes.items():
             if exact:
-                if selection.key == 'proposal/'+str(selection.path):
+                if selection.key == proposal_record_key(selection.path):
                     paths_by_scope.setdefault(selection.path, []).append(scope)
                 continue
             member = members.by_id(owner)
@@ -2041,7 +2048,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 source_loaded(sources, issue.path)
                 if item.state in states:
                     found[item.key] = item
-        if not isinstance(scope, Path) or exact and (owner != selection.owner or selection.key == 'proposal/'+str(selection.path)):
+        if not isinstance(scope, Path) or exact and (owner != selection.owner or selection.key == proposal_record_key(selection.path)):
             continue
         ledgers: list[Path] = []
         with guard_source(scope, sources, stage='proposal scope'):
@@ -2241,10 +2248,33 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     """Resolve a reply key without reading unrelated record bodies or queue state."""
     zone = user_zone()
     kind, _, value = key.partition('/')
-    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QI][1-9][0-9]*)', key)
+    if key.startswith("submission/question/"):
+        try:
+            if key.count("/") == 2:
+                request = new_item_dialog.read_request_id(key.rsplit("/", 1)[1])
+                question = new_item_dialog.SubmissionKind.QUESTION
+                recipient = new_item_dialog.request_recipient(question, request)
+                address = review_submissions.SubmissionAddress(question, recipient, request)
+                with review_submissions.submission_for_delivery(address) as native:
+                    if isinstance(native, review_submissions.LocatedSubmission):
+                        return submission_item(native.saved(), members)
+            else:
+                scoped = new_item_dialog.read_submission_key(key)
+                with review_submissions.scoped_submission(scoped, members=members) as located:
+                    return submission_item(located.saved(), members)
+        except record_store.SubmissionError as error:
+            raise ReviewRecordMissing(str(error)) from error
+        raise ReviewRecordMissing("The sent question does not exist.")
+    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QIL][1-9][0-9]*)', key)
     if shown_id is not None:
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
+        if number.startswith('L'):
+            for path in update_registration.list_question_paths(owner_id):
+                if path.stem == number and update_registration.question_number_at(path) == number:
+                    question = update_registration.read_question_record(path, owner_id)
+                    return question_item(question, members, zone=zone)
+            raise ReviewRecordMissing('The Review item does not exist.')
         kind = 'question' if number.startswith('Q') else 'investigation'
         value = f'{owner_id}/{number}'
     selected: list[ReviewItem] = []
@@ -2557,10 +2587,11 @@ def with_later(items: list[ReviewItem], sources: list[Path] | None = None, *,
             raise error
 
     times: dict[str, datetime] = {}
-    with guard_source(review_later.path(), sources, reports_load=True):
+    later = record_store.view_store_path(review_later.path())
+    with guard_source(later, sources, reports_load=True):
         times = review_later.times(sources, zone=zone, skipped=skip_time if sources is not None else None)
         for key in times:
-            source_loaded(sources, review_later.path(), key)
+            source_loaded(sources, later, key)
     return [replace(item, times=replace(item.times, later=times.get(item.key, item.times.later)))
             if item.state != ReviewState.VALIDATING and item.key in times else item
             for item in items if item.key not in invalid or item.state == ReviewState.VALIDATING]

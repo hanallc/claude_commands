@@ -20,6 +20,7 @@ import os
 import sys
 import tomllib
 from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -104,15 +105,28 @@ def built_rules(remote: str) -> str:
     return built
 
 
-def refresh(running: set[str], reload: Callable[[str], bool]) -> bool:
+@dataclass(frozen=True)
+class KeptOverride:
+    """The rejected download and the local rules that remain available."""
+
+    download_hash: str
+    reason: str
+    has_override: bool
+
+    def __bool__(self) -> bool:
+        # A false result means that refresh wrote no override.
+        return False
+
+
+def refresh(running: set[str], reload: Callable[[str], bool]) -> bool | KeptOverride:
     """Build the override and reload sessions that have not confirmed its current version.
 
-    Return True when the override was written. The callback returns True only
+    Return True when refresh writes the override. The callback returns True only
     for a confirmed reload. Failed sessions retry on the next pass; an
     interruption before the receipt is written retries the whole running set.
 
-    With no downloaded rules there is nothing to build on. A rules change that the edits no longer
-    fit keeps the old override, which still holds the fix, and names the change on stderr.
+    Without a download, refresh does nothing. If the edits no longer fit,
+    refresh keeps any existing override and reports the reason on stderr.
     """
     try:
         remote = remote_path().read_text(encoding="utf-8")
@@ -121,8 +135,10 @@ def refresh(running: set[str], reload: Callable[[str], bool]) -> bool:
     try:
         built = built_rules(remote)
     except RulesChanged as error:
-        print(f"herdr detection rules: kept the old override: {error}", file=sys.stderr)
-        return False
+        has_override = override_path().is_file()
+        status = "kept the old override" if has_override else "no local override"
+        print(f"herdr detection rules: {status}: {error}", file=sys.stderr)
+        return KeptOverride(sha256(remote.encode("utf-8")).hexdigest(), str(error), has_override)
     target = override_path()
     written = True
     try:

@@ -1,6 +1,6 @@
 """HTTP behavior on localhost and retention in disposable snapshot folders."""
 from __future__ import annotations
-from scripts.production import list_records, change_review, change_routing, record_store, staff, the_list
+from scripts.production import list_records, list_settings, change_review, change_routing, record_store, staff, the_list
 from scripts.lint.memory_test_support import write_config_fixture
 import contextlib
 import errno
@@ -50,8 +50,8 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    console_tune, page_frame, review_link, studio_cache, accounts_page, change_page, console, image_store, images,
-    list_page, refusal_answer_index, review_page, send_hold, serve, settings_page, studio_page,
+    console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    list_page, refusal_answer_index, review_actions, review_page, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -65,6 +65,85 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def test_old_review_reads_after_the_question_move(self) -> None:
+        from scripts.for_you.action import review_place
+        from scripts.production import family_move, update_registration
+
+        case, key, row = self.filed_studio_team_question()
+        record = update_registration.read_question_record(case.question_path(key))
+        update_registration.write_question_record(replace(record, item={**record.item, "review_id": "Q1"}))
+        plan = family_move.make_plan(list_settings.Family.QUESTIONS)
+        for record in family_move.missing_words(plan).values():
+            record.save()
+        list_settings.write_routes(list_records.folder(row.keeper), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = self.enterContext(patch.object(self.server, "review_cache", cache))
+        snapshot = cache.get()
+        target = studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, row.item.number)
+        self.assertEqual(change_page.questions_url(), studio_page.PAGE_PATH + "#type=question")
+        self.assertEqual(change_page.page_url(), "/console/changes.html")
+        for link in (review_place(key), review_page.PAGE_PATH + "?" + urlencode({"item": key}),
+                     review_page.PAGE_PATH + "?" + urlencode({"jump": key})):
+            with self.subTest(link=link):
+                reply = self.request(link + "&_review_fragment=1",
+                                     headers={"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"})
+                self.assertEqual((reply.status, reply.headers.get("location")), (303, target))
+        for field in ("index", "version"):
+            with self.subTest(field=field):
+                reply = self.request(review_page.PAGE_PATH + "?" + field + "=1")
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(json.loads(reply.body)["version"], snapshot.version)
+        filed = self.request(review_page.PAGE_PATH + "?" + urlencode({"filed": key}))
+        self.assertEqual(json.loads(filed.body), {"url": target})
+        inline = urlencode({"body": key, "item": row.key})
+        old = self.request(review_page.PAGE_PATH + "?" + inline + "&view=studio-inline")
+        current = self.request(list_page.STUDIO_CARD_PATH + "?" + inline)
+        self.assertEqual((old.status, current.status), (200, 200))
+        self.assertIn(b"Both layouts fit the list.", old.body)
+        self.assertEqual(old.body, current.body)
+
+    def test_old_change_links_distinguish_full_keys_and_ambiguous_numbers(self) -> None:
+        _, _, row = self.filed_studio_team_question(changes=2)
+        records = self.server.review_cache.get().records
+        cards = records.cards if isinstance(records, review_page.ReviewCardRecords) else records
+        first, second = sorted((item for item in cards.values() if item.id.endswith(("/C1", "/C2"))),
+                               key=lambda item: item.id)
+        other = replace(second, key="other/C1", id="other/C1", owner=row.keeper)
+        cards[other.key] = other
+        list_settings.write_routes(list_records.folder(row.keeper), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        headers = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        self.assertEqual(change_page.page_url(), studio_page.PAGE_PATH)
+        self.assertEqual(change_page.questions_url(), "/console/changes.html?type=questions")
+        for address in (
+            "/console/review.html?item=page-owner/C1&item-kind=id",
+            "/console/review.html#jump=" + first.key,
+            "/console/review.html?item=page-owner/C1&key=page-owner/C1&key=other/C1#show=all",
+        ):
+            with self.subTest(address=address):
+                match, = list_page.item_url_matches(address)
+                self.assertEqual(list_page.studio_review_href(match), address)
+        bookmark = "/console/review.html?item=C1"
+        fragment = self.request(bookmark, headers=headers)
+        self.assertEqual(fragment.status, 200)
+        self.assertIn(b"location.replace", fragment.body)
+        scoped, = list_page.item_url_matches(bookmark + "#showrunner=page-owner")
+        self.assertEqual(list_page.studio_review_href(scoped), scoped.text)
+        selected = self.request(bookmark + "&" + urlencode({"_review_fragment": "showrunner=page-owner"}), headers=headers)
+        self.assertEqual((selected.status, selected.headers.get("location")), (303, review_actions.studio_card_url(first.key)))
+        link = review_page.PAGE_PATH + "?" + urlencode({"jump": first.key})
+        reply = self.request(link + "&_review_fragment=1", headers=headers)
+        self.assertEqual((reply.status, reply.headers.get("location")), (303, review_actions.studio_card_url(first.key)))
+        card = self.request(review_actions.studio_card_url(first.key))
+        self.assertEqual(card.status, 200)
+        self.assertIn(first.title.encode(), card.body)
+        for number, reason in (("C1", b"More than one record"), ("C999", b"could not find")):
+            with self.subTest(number=number):
+                reply = self.request("/console/changes.html?row=" + number + "&_review_fragment=1", headers=headers)
+                self.assertEqual(reply.status, 404)
+                self.assertIn(reason, reply.body)
+                self.assertIn(studio_page.PAGE_PATH.encode(), reply.body)
 
     def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
         from scripts.buildlog import filesystem
@@ -2038,7 +2117,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, body = self.post(kill_action.PATH, urlencode(form), origin=origin)
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"result": result})
-            stop.assert_called_once_with(reference, handle, form["words"], 0)
+            stop.assert_called_once_with(reference, handle, form["words"], 0, stored=False)
             response = self.request(kill_action.PATH)
             self.assertEqual(response.status, 200)
             self.assertEqual(json.loads(response.body), finished_options)
@@ -2095,7 +2174,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             operator.return_value = False
             status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
-            stop.assert_called_once_with(reference, handle, "Use the next slot.", 0)
+            stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
             replay = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REPLAY_HEADER: "1",
                       send_hold.REPLAY_PROOF_HEADER: f"{fields['hold']}.wrong"}
@@ -2911,6 +2990,38 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(accounts_page, "render_with_facts", return_value=first)):
             recovered = cache.get()
         self.assertNotIn(b'data-read-error', recovered)
+
+    def test_two_initial_accounts_requests_share_one_prepared_program(self) -> None:
+        entered = threading.Event()
+        joined = threading.Event()
+
+        class RequestCondition(threading.Condition):
+            @override
+            def __enter__(self) -> bool:
+                acquired = super().__enter__()
+                if entered.is_set():
+                    joined.set()
+                return acquired
+
+        program = accounts_ready.ReadyProgram(accounts_page.CHILD)
+
+        def render(_deadline: float) -> subprocess.CompletedProcess[bytes]:
+            entered.set()
+            if not joined.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The second request did not enter the cache.")
+            return subprocess.CompletedProcess((), 0, b"shared page", b"")
+
+        self.server.accounts_cache.render_page = lambda: accounts_page.render_with_facts(program)
+        self.server.reset_accounts_cache()
+        cache = self.server.accounts_cache
+        cache.condition = RequestCondition()
+        with (patch.object(program, "run", side_effect=render) as run, ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(cache.get)
+            self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            second = pool.submit(cache.get)
+            self.assertEqual(first.result(TEST_HANG_GUARD_SECS), b"shared page")
+            self.assertEqual(second.result(TEST_HANG_GUARD_SECS), b"shared page")
+            run.assert_called_once()
 
     def test_accounts_first_request_waits_for_its_render(self) -> None:
         cache = serve.AccountsPageCache()
@@ -4249,6 +4360,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.next_code_check = 400.0
         server.bound_address = "127.0.0.1"
         server.root = Path("unused")
+        server.store_folder = root
         with (patch.object(server, "_stopping", threading.Event(), create=True),
               patch.object(time, "monotonic", return_value=100.0) as elapsed,
               patch.object(conf, "read", wraps=conf.read) as read,

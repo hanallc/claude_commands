@@ -11,11 +11,11 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import NamedTuple
 
-from scripts.for_you.action import REVIEW_PATH, ActionListItem
+from scripts.for_you.action import ActionListItem
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
-from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, page_frame, staff_names
+from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, staff_names, unapplied_saves
 from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
@@ -224,11 +224,14 @@ def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_na
 
 
 def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
-             waits: str, stops: str, outcome_label: str, outcome: str) -> str:
+             waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False) -> str:
     """Place the question and controls beside the facts. The reason, controls, number, requester and waits contain HTML."""
+    heading = html.escape(title)
+    if title_button:
+        heading = f'<button type="button" data-wait-title>{heading}</button>'
     blocked = f'<dt>Stops</dt><dd>{html.escape(stops)}</dd>' if stops and stops != "Not recorded" else ''
     return ('<div class="stop-main"><div class="stop-heading">'
-            + f'<h2>{html.escape(title)}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
+            + f'<h2>{heading}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
             + reason + controls + '</div><dl class="stop-facts">'
             + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
             + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd></dl>')
@@ -314,6 +317,8 @@ def card(row: ForYouRow, *,
         controls = f'<div class="stop-controls">{group}{tools}</div>{parts.detail}{status}'
     elif go_fields:
         reason = f'<p>{html.escape(row.reason)}</p>' if row.reason else ''
+        if (target := row.question_target) is not None:
+            reason += unapplied_saves.note_html(target.keeper, f"L{target.number}")
         controls = go_controls(row, go_fields)
     elif row.is_question_card:
         legacy = _refusal_body(row.reason)
@@ -410,7 +415,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
 def stops_section() -> str:
     """Place the empty group of rows that stop work now. The Studio script reads the rows from PAGE_PATH."""
     return (f'<section class="stops-now" data-stops-now data-stops-path="{PAGE_PATH}" data-clear-path="{CLEAR_PATH}" '
-            + f'data-review-path="{REVIEW_PATH}" aria-labelledby="stops-now-heading" hidden>'
+            + f'data-card-path="{new_item_dialog.STUDIO_CARD_PATH}" aria-labelledby="stops-now-heading" hidden>'
             + '<h2 class="stops-group" id="stops-now-heading">Stops work now · <span data-stops-count>0</span> · oldest first</h2>'
             + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
             + '<p data-for-you-answer-sent role="status" hidden>Answer sent.</p>'
@@ -478,8 +483,12 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-heading,.stop-controls{display:flex;align-items:center;flex-wrap:wrap}
 .stop-heading{gap:6px 12px;justify-content:space-between;align-items:flex-start}
 .stop-heading h2{flex:1 1 9em;margin:0;font-size:17px;line-height:24px}
+.stop-heading button{display:block;max-width:100%;height:auto;min-height:0;margin:0;padding:0;border:0;background:none;
+ color:inherit;font:inherit;text-align:left;overflow-wrap:anywhere;white-space:normal;cursor:pointer}
+.stop-row :is(button,a):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .stop-main p,.stop-main .for-you-question{margin:7px 0 0;color:var(--ink-2)}
 .stop-main .for-you-notice{color:var(--error)}
+.stop-main .unapplied-save{color:var(--ink-2);font-size:14px;line-height:21px}
 .stop-pill{border-radius:6px;padding:2px 9px;font-size:12px;line-height:19px;font-weight:700;
  background:color-mix(in srgb,currentColor 16%,transparent)}
 .stop-go,.stop-row a{color:var(--accent)}
@@ -491,7 +500,8 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-facts dt{color:var(--ink-3)}
 .stop-facts dd{margin:0}
 .stop-facts .staff-name{white-space:normal}
-.stop-number a{font-weight:600}
+.stop-row .stop-number a{font-size:inherit;font-weight:600}
+.stop-row .stop-controls a{font:inherit}
 .stop-chain{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
 .stop-controls{gap:8px 16px;margin-top:14px}
 .stop-controls form{margin:0}
@@ -534,7 +544,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
  hide();
  let response,result;
  try{
-  response=await fetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'}});
+  response=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'},
+   repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
@@ -559,13 +570,13 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
  const partial=unavailable.querySelector('[data-for-you-partial]');
  const sources=unavailable.querySelector('[data-for-you-sources]');
  const countLabel=section.querySelector('[data-stops-count]');
- const path=section.dataset.stopsPath,reviewPath=section.dataset.reviewPath;
+ const path=section.dataset.stopsPath,cardPath=section.dataset.cardPath;
  const pending=new Set(),cleared=new Set(),loadingFailures=new WeakSet();
  let count=0,reading=null,applied=0;
  function drawUnavailable(){
   unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
  }
- // A row leaves at the press. It comes back only when its action fails.
+ // Hide the row during the save. Keep it open if the action did not apply.
  function held(card){
   const id=card.dataset.clearId;
   return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
@@ -672,6 +683,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
     const reply=await response.json().catch(()=>null);
     throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
+   if(closing) showMovedItem(await response.json());
    cleared.add(id);
    void refresh();
   }catch(error){
@@ -693,14 +705,14 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   if(pending.has(key) || pending.has(card.dataset.clearId)) return;
   const link=card.querySelector('[data-refusal-control]');
   const item=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
-  const query=new URLSearchParams({body:key,view:'studio-inline',item});
+  const query=new URLSearchParams({body:key,item});
   pending.add(key);
   sent.hidden=true;
   buttons.forEach(choice=>choice.disabled=true);
   drawCards();
   let saved=false;
   try{
-   const response=await fetch(reviewPath+'?'+query,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
+   const response=await fetch(cardPath+'?'+query,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
    if(!response.ok) throw new Error('This question is no longer available.');
    const template=document.createElement('template');
    template.innerHTML=await response.text();
@@ -711,12 +723,13 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(reviewPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
+   const answer=await heldFetch(cardPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
     requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
+   showMovedItem(result);
    card.setAttribute('data-refusal-delivery','sending');
   }catch(error){
    status.textContent=error.message || 'The answer failed.';status.hidden=false;
@@ -769,7 +782,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    report(failure,'Not sent: '+reason);
   },message=>report(notice,message));
   pending.delete(key);
-  if(result){
+  if(result && result.applied!==false){
    cleared.add(key);
    if(card.dataset.listKey) savedGo(card.dataset.listKey,result);
   }

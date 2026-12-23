@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_destination
+from scripts.production import list_destination, list_settings
 from scripts.review_links import console_paths
 from scripts.console_text import check as console_text
 
@@ -339,6 +339,7 @@ QuestionOutcome = Literal["answer", "followup", "skip", "question", "feedback"]
 
 class StoredUserAnswer(TypedDict):
     saved: bool
+    saved_at: NotRequired[float]
     source: str
     production: str
     owner: str
@@ -354,6 +355,8 @@ class StoredUserAnswer(TypedDict):
     studio_delivery: NotRequired[Literal[True]]
     studio_delivery_row: NotRequired[str]
     review_ask: NotRequired[str]
+    # The send that made this save. An older save has none, so no later send can claim it.
+    request: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -460,6 +463,13 @@ class ReviewMessagePage(ReviewPage):
 
 class QuestionAnswerRefused(question_record.AnswerRefused):
     """The browser can show this refusal to the user."""
+
+
+class QuestionClosed(QuestionAnswerRefused):
+    """The question accepts no answer. A repeat of the send that closed it gets the receipt."""
+
+    def __init__(self) -> None:
+        super().__init__("this question is no longer open; refresh the page")
 
 
 class ChangeHandoffRefused(QuestionAnswerRefused):
@@ -602,7 +612,8 @@ def list_question_target(path: Path, item: str, number: int, title: str,
                          alert_owner: staff.StaffId | None = None) -> QuestionDeliveryTarget:
     # The command names the record's folder, so a recipient never answers a same-number record in its own folder.
     command = _LIST_ANSWER_PREFIX + f"{{item}} --keeper {shlex.quote(keeper)}" + _LIST_ANSWER_SUFFIX
-    return QuestionDeliveryTarget(path, item, recipient, f"List item {number}", title, command, alert_owner, keeper=keeper)
+    return QuestionDeliveryTarget(record_store.live_list_folder(path), item, recipient, f"List item {number}",
+                                  title, command, alert_owner, keeper=keeper)
 
 
 def image_question_target(path: Path, image: image_store.ImageRecord) -> QuestionDeliveryTarget:
@@ -1045,23 +1056,44 @@ def _open_list_question(listing: record_store.NumberedRecords,
     return fields, question
 
 
+def _question_back_item(listing: record_store.NumberedRecords, fields: dict[str, str], question_id: str):
+    from scripts.production import list_records, the_list
+
+    if "agent_questions" in fields:
+        item = list_records.load(listing.owner, fields["id"])
+        if any(receipt.question_id == question_id for receipt in the_list.open_questions_back(item)):
+            return item
+    return None
+
+
 @contextmanager
-def _lock_open_question_source(status: DeliveryStatus, record: QuestionAttempt) -> Generator[None, None, None]:
+def _lock_open_question_source(status: DeliveryStatus, delivery: VerifiedQuestionAttempt
+                               ) -> Generator[VerifiedQuestionAttempt, None, None]:
     """Check the saved question before the sender can start."""
+    record = delivery.record
     source = record.source
     if source.row.startswith(IMAGE_QUESTION_ROW_PREFIX) and Path(source.path).name == image_store.RECORD:
         with status.locked():
             image = _read_image_question_source(status, record)
             _ = _verify_open_question(record, tuple(question_record.read(question) for question in image.get("questions", [])))
-            yield
+            yield delivery
         return
-    if not record.source.row.startswith("List item "):
-        yield
+    if not source.row.startswith("List item "):
+        yield delivery
         return
     listing = _list_question_store(record)
     with listing.locked():
-        _ = _open_list_question(listing, record)
-        yield
+        fields, question = _open_list_question(listing, record)
+        if fields.get("owner") != record.recipient_id and not record.earlier_unconfirmed:
+            item = _question_back_item(listing, fields, question.question_id)
+            if item is not None:
+                from scripts.production import the_list
+
+                _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
+                owner = the_list.move_question_back(listing, item, question.question_id)
+                delivery = VerifiedQuestionAttempt(replace(record, recipient_id=owner),
+                                                   replace(delivery.saved, recipient=owner, alert_owner=owner))
+        yield delivery
 
 
 def _verify_open_question(record: QuestionAttempt, questions: tuple[question_record.Question, ...]) -> question_record.Question:
@@ -1136,9 +1168,12 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
         source = sending.source
         try:
             with exclusive(question_record.lock_path(Path(source.path), source.question_id)):
-                with status.locked(), _lock_open_question_source(status, job.record):
+                with status.locked(), _lock_open_question_source(status, job.delivery) as current:
+                    if current != job.delivery:
+                        sending = replace(sending, recipient_id=current.saved.recipient)
+                        delivery = question_envelope(current.saved.page(), sending, job)
                     advance_question_attempt(path, job.record, sending)
-                result = _send_result(replace(job.delivery, record=sending))
+                result = _send_result(replace(current, record=sending))
         except StaleQuestionAttempt:
             return DeliveryUnconfirmed()
         except Exception as error:
@@ -1150,7 +1185,7 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
         reason = result.error
         if failed:
             reason = _alert_question_failure(status, delivery, [DeliveryFailure(result.recipient_id, reason)],
-                                             studio=studio, owner=job.delivery.saved.alert_owner)
+                                             studio=studio, owner=current.saved.alert_owner)
         try:
             with status.locked():
                 advance_question_attempt(path, sending, result)
@@ -1314,6 +1349,9 @@ def _unsent_question_source(status: DeliveryStatus, record: QuestionAttempt,
         listing = _list_question_store(record)
         with status.locked(), listing.locked():
             fields, question = _open_list_question(listing, record)
+            # List recovery claims these questions after the server releases the recovery locks.
+            if _question_back_item(listing, fields, question.question_id) is not None:
+                return None
             number = int(fields["number"])
             alert_owner = staff.StaffId(fields["owner"])
             if isinstance(source.keeper, NoSavedListKeeper):
@@ -1808,7 +1846,7 @@ class DeliveryStatus:
                         self.write_closeout(path, fields)
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
             retry = retry or isinstance(error, OSError)
             print(f"review-links delivery alert {path.name}: {error}", file=sys.stderr)
         finally:
@@ -4258,7 +4296,7 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
                 print(f"review-links {line}", file=sys.stderr)
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, change_review.ChangeReviewError) as error:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, change_review.ChangeReviewError) as error:
             print(f"review-links recovery {intent.name}: {error}", file=sys.stderr)
     return unready
 
@@ -4392,7 +4430,7 @@ def recover_pending(status: DeliveryStatus, *,
                     show_delivery_result = intent.kind == "verdict" and test_delivery_recipient(routing.record, recipients)
                     deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
                                             show_delivery_result=show_delivery_result), status)
-            except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError) as error:
+            except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError) as error:
                 print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             finally:
                 status.release_owned_claims(recovered_attempts)
@@ -4417,9 +4455,40 @@ def recover_deferred_studio_notices(status: DeliveryStatus, *, stopping: Callabl
             status.defer_studio_notice(path, delivery)
 
 
-def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bool] = lambda: False) -> None:
-    """Restore Review messages through the existing claims, retries and alerts."""
+def action_words_pending(status: DeliveryStatus, path: Path) -> bool:
+    """Return whether the recipient still waits for the saved words of a Review action."""
+    try:
+        fields = cast(StoredDeliverySlots, stored_record(path))
+        saved = fields.get("review_message")
+        if saved is None or "action_feedback" not in saved:
+            return False
+        source = Path(saved["source"])
+        page = ReviewMessagePage(source, source.parent, (saved.get("row", source.stem),), "", saved)
+        intent = decode_change_delivery(fields).verdict
+        if page.delivery_confirmed() or not isinstance(intent, DeliveryIntent):
+            return False
+        return status.review_save_state(page, page.rows[0], intent) is not ReviewMessageSaveState.UNKNOWN
+    except FileNotFoundError:
+        return False
+
+
+def pending_action_words(status: DeliveryStatus) -> set[Path]:
+    """Find the words that the server must send again without a restart. Keep an unreadable file for the next read."""
+    pending: set[Path] = set()
     for path in status.read_view().paths:
+        try:
+            if action_words_pending(status, path):
+                pending.add(path)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
+            pending.add(path)
+    return pending
+
+
+def recover_review_messages(status: DeliveryStatus, *, paths: Iterable[Path] | None = None,
+                            stopping: Callable[[], bool] = lambda: False) -> None:
+    """Restore Review messages through the existing claims, retries and alerts."""
+    for path in status.read_view().paths if paths is None else paths:
         if stopping():
             return
         claimed: tuple[str,...] = ()
@@ -4467,7 +4536,7 @@ def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bo
                     return
                 deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
                                         (staff.StaffId(saved['owner']),)), status)
-        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             print(f'review-links recovery {path.name}: {error}',file=sys.stderr)
         finally:
             status.release_owned_claims(claimed)
@@ -4533,7 +4602,7 @@ def recover_question_answers(status: DeliveryStatus, *, stopping: Callable[[], b
                         raise
                     _question_error(row, error)
                     status.defer_studio_notice(path, delivery)
-        except (OSError, ValueError, KeyError, TypeError, RecursionError, update_registration.RegistrationFailure,
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, update_registration.RegistrationFailure,
                 update_registration.InputError) as error:
             print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
         finally:
@@ -4566,14 +4635,19 @@ def console_url() -> str:
 
 
 def page_url() -> str:
-    """Return the fixed Changes page path under the review root."""
+    """Open Studio after the changes move."""
     _ = console_folder(review_link.review_root().resolve())
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return page_frame.STUDIO_PAGE_PATH
     return f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 
 
 def questions_url() -> str:
-    """Return the Questions page: the same browser, limited to questions."""
-    return page_url() + "?type=questions"
+    """Use the question route even when changes have a different route."""
+    _ = console_folder(review_link.review_root().resolve())
+    if list_settings.is_moved(list_settings.Family.QUESTIONS):
+        return page_frame.STUDIO_PAGE_PATH + "#type=question"
+    return f"/{CONSOLE_FOLDER}/{PAGE_NAME}?type=questions"
 
 
 def rebuilds_url() -> str:

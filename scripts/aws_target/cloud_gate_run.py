@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
+import gzip
 from hashlib import sha256
 import json
 import os
@@ -25,6 +26,7 @@ from threading import Lock
 import time
 from typing import BinaryIO, Literal, TextIO, cast, get_args, override
 from uuid import uuid4
+import zlib
 
 from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger, style_tools
 from scripts.aws_target.aws_cli import AwsUnavailable
@@ -86,6 +88,9 @@ class CloudCompleted:
     run: gate.GateRun
 
 
+type ClaimResultLocation = Path | Literal['inline']
+
+
 @dataclass
 class AssignedCloudGate:
     """The queue has granted this gate a cloud slot."""
@@ -95,6 +100,7 @@ class AssignedCloudGate:
     item: admission_records.ItemRecord = admission_records.MISSING_ITEM
     # The aws-gate-request file this dispatch claimed; None until claim_aws_gate_request saves it.
     request: Path | None = None
+    result_location: ClaimResultLocation = 'inline'
 
     @property
     def journal(self) -> gate_dispatch.GateDispatchJournal:
@@ -230,7 +236,7 @@ def _import_already_appended(marker: Path, handle: BinaryIO, destination: Path, 
     return False
 
 
-def import_record(folder: Path, row: dict[str, object]) -> None:
+def import_record(folder: Path, row: dict[str, object]) -> ClaimResultLocation:
     record = ledger.mapping(row['record'])
     host = ledger.text(record, 'host')
     if not host or Path(host).name != host or host in ('.', '..'):
@@ -251,17 +257,21 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
             store.append_locked(handle, gate_record.row_with_kept_read_sets(record, destination.parent))
     from scripts.buildlog.record import keep_result
     imported: dict[str, object] = {'id': record_id}
+    location: ClaimResultLocation = 'inline'
     try:
         # The result leaves the checkout: a gate copy is a reused slot.
-        imported['result'] = keep_result(json.dumps(row).encode(), store.CLOUD_GATE_PLACE, at, record_id)
+        relative = keep_result(json.dumps(row).encode(), store.CLOUD_GATE_PLACE, at, record_id)
+        imported['result'] = relative
+        location = (store.root() / relative).absolute()
     except OSError as error:
         gate_record.report_not_written(error)
     cloud_gate.save(folder / 'imported.json', imported)
-    if 'result' in imported:
+    if isinstance(location, Path):
         try:
             (folder / cloud_gate.RESULT_FILE).unlink(missing_ok=True)
         except OSError as error:
             gate_record.report_not_written(error)
+    return location
 
 
 @dataclass(frozen=True)
@@ -909,6 +919,12 @@ def _saved_aws_gate_result(path: Path | None) -> SavedAwsGateResult | None:
     with suppress(FileNotFoundError):
         saved = gate_availability.read(path)
         result = saved.get('result')
+        if 'result_file' in saved:
+            try:
+                with gzip.open(ledger.text(saved, 'result_file'), 'rb') as stream:
+                    result = ledger.mapping(cast(object, json.load(stream)))['gate']
+            except (EOFError, zlib.error) as error:
+                raise ValueError(f'The kept AWS gate result is damaged. {error}') from error
         if result is not None:
             return SavedAwsGateResult(ledger.text(saved, 'attempt'), gate_box.decode_run(result))
     return None
@@ -988,7 +1004,14 @@ def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, obje
 def save_aws_gate_result(current: Path, dispatch: AssignedCloudGate) -> None:
     # The caller may have a verified result even if the buildlog import fails.
     if isinstance(dispatch.outcome, CloudCompleted):
-        cloud_gate.save(current, {**gate_availability.read(current), 'result': gate_box.encode_run(dispatch.outcome.run)})
+        claim = gate_availability.read(current)
+        if isinstance(dispatch.result_location, Path):
+            _ = claim.pop('result', None)
+            claim['result_file'] = str(dispatch.result_location)
+        else:
+            _ = claim.pop('result_file', None)
+            claim['result'] = gate_box.encode_run(dispatch.outcome.run)
+        cloud_gate.save(current, claim)
 
 
 def release_aws_gate_request(dispatch: AssignedCloudGate) -> None:
@@ -1156,8 +1179,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     same_request = all(previous.get(key) == value for key, value in identity.items())
     book = ledger.CostLedger(directory)
     folder = root / ledger.text(previous, 'attempt') if same_request else root / uuid4().hex
-    if same_request:
-        finish_resumed_controller(folder)
+    launch_inputs: LaunchInputAction = finish_resumed_controller(folder) if same_request else 'keep'
     result_path = folder / 'outcome.json'
     try:
         saved_result = gate_availability.read(result_path) if result_path.exists() else {}
@@ -1211,7 +1233,8 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
             attempt.identifier = folder.name
             attempt.gate_job = cloud_gate.saved_gate_job(previous)
             with cloud_attempt_slot(repo, folder / 'reservation.cgroup', attempt, command_job) as reservation:
-                outcome = _complete_outcome(repo, folder, request, row, book, dispatch=dispatch)
+                outcome = _complete_outcome(repo, folder, request, row, book, dispatch=dispatch,
+                                            launch_inputs=launch_inputs)
                 reservation.status = int(isinstance(outcome, CloudCompleted) and not outcome.run.passed)
             if not isinstance(outcome, CloudMachineFailure):
                 return outcome
@@ -1459,11 +1482,17 @@ def wait_in_shell(controller: process_stop.GateController, command: Sequence[str
                     [sys.executable, *sys.orig_argv[1:]], environment)
 
 
-def finish_resumed_controller(folder: Path) -> None:
-    """Finish the submission of folder when this gate is the resume of a wait in wait.sh."""
+type LaunchInputAction = Literal['keep', 'remove']
+
+
+def finish_resumed_controller(folder: Path) -> LaunchInputAction:
+    """Finish the submission of folder when this gate is the resume of a wait in wait.sh.
+
+    Only that gate submitted the run itself, so only that gate can remove the launch inputs.
+    """
     record = os.environ.get(waits.WAIT_RESUME_ENV, '')
     if not record or Path(record).parent != folder.resolve():
-        return
+        return 'keep'
     end = os.environ.pop(waits.WAIT_END_ENV, '')
     del os.environ[waits.WAIT_RESUME_ENV]
     try:
@@ -1473,6 +1502,7 @@ def finish_resumed_controller(folder: Path) -> None:
     status = waits.stop_status(end)
     if status is not None:
         raise SystemExit(status)
+    return 'remove'
 
 
 def saved_booking(book: ledger.CostLedger, attempt: str) -> ledger.GateReservation | None:
@@ -1547,7 +1577,7 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
         row = outcome_result(folder, outcome)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return retry_missing_verdict(folder, book, str(error))
-    return _complete_outcome(repo, folder, request, row, book, dispatch=dispatch)
+    return _complete_outcome(repo, folder, request, row, book, dispatch=dispatch, launch_inputs='remove')
 
 
 def _validated_completion(request: dict[str, object], row: dict[str, object]) -> tuple[
@@ -1567,15 +1597,19 @@ def _validated_completion(request: dict[str, object], row: dict[str, object]) ->
 
 
 def _import_completion(folder: Path, row: dict[str, object],
-                       run: gate.GateRun, record: dict[str, object] | None) -> None:
+                       run: gate.GateRun, record: dict[str, object] | None) -> ClaimResultLocation:
     if record is None:
         cloud_gate.save(folder / 'imported.json', {'id': 'gate-' + folder.name})
-    else:
-        import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(run)})
+        return 'inline'
+    return import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(run)})
+
+
+GATE_LAUNCH_INPUTS = ('source.bundle', 'guest.py', 'module_seconds.json')
 
 
 def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
                       row: dict[str, object], book: ledger.CostLedger, *,
+                      launch_inputs: LaunchInputAction = 'keep',
                       dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate = cloud_gate.UNASSIGNED_CLOUD_GATE) -> cloud_gate.CloudDeclined | CloudCompleted:
     try:
         run, record, guest_error = _validated_completion(request, row)
@@ -1589,7 +1623,15 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         if request.get('placement_claim') != dispatch.binding.claim.claim_id:
             return cloud_gate.CloudDeclined('The verdict names a different AWS claim')
         dispatch.outcome = completed
-    _import_completion(folder, row, run, record)
+    location = _import_completion(folder, row, run, record)
+    if isinstance(dispatch, AssignedCloudGate):
+        dispatch.result_location = location
+    if launch_inputs == 'remove' and isinstance(location, Path):
+        for name in GATE_LAUNCH_INPUTS:
+            try:
+                (folder / name).unlink(missing_ok=True)
+            except OSError as error:
+                gate_record.report_not_written(error)
     if record is None:
         print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
     else:
@@ -1759,7 +1801,7 @@ def import_saved(folder: Path, *, dry_run: bool) -> None:
         commit = ledger.text(request, 'commit')[:12]
         print(f'would import {folder.name} {mode} {verdict} {commit}')
         return
-    _import_completion(folder, row, run, record)
+    _ = _import_completion(folder, row, run, record)
     print(f'imported {folder.name}')
 
 

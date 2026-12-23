@@ -19,6 +19,9 @@ import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+LOAD_STARTED_NS = time.time_ns()
+
+from scripts.review_links import accounts_ready
 from scripts.accounts import account_colors
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
@@ -1183,6 +1186,12 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 scheduled_targets.append(target)
         name = _account_name(row, cells["label"])
         fable_cell = _cell(fable_text, "right fable-positive" if fable is not None and fable > 0 else "right")
+        if isinstance(row.weekly_left_percent, accounts.WeeklyNotReadSince):
+            dot = html.escape(accounts.weekly_unread_text(row, row.weekly_left_percent, reading.zone, now,
+                                                          account_config=settings))
+            left = f'<span class="weekly-unread">{dot}</span>'
+            fable_cell = _cell("", "right")
+            rate_text = rate_title = empty_text = ""
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
@@ -2211,7 +2220,8 @@ def _move_default_seconds() -> int:
     return account_config.whole("move.start_default_seconds")
 
 
-def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float | None:
+def _group_move_budget_seconds(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float:
+    """Use the full duration of the last complete selection, or the configured default."""
     selection = move.selection_id or move.batch_id
     previous = [past for past in history
                 if past.group == move.group and past.machine == move.machine and past.cause == move.cause
@@ -2220,19 +2230,17 @@ def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -
                 and past.ended_at is not None and past.ended_at <= move.started
                 and not any(row.retry_batch for row in past.members)]
     if not previous:
-        return None
+        return _move_default_seconds()
     latest = max(previous, key=_move_ended_at)
     key = latest.selection_id or latest.batch_id
-    gaps: list[float] = []
-    for past in previous:
-        if (past.selection_id or past.batch_id) != key:
-            continue
-        ends = [row.state.ended for row in past.members if row.kind is not moves.MoveMemberKind.REQUEST
-                and (isinstance(row.state, moves.MemberAlreadyOnTarget)
-                     or isinstance(row.state, moves.MemberMoved) and not row.state.later)]
-        if len(ends) >= 2 and (span := max(ends) - min(ends)) > timedelta():
-            gaps.append(span.total_seconds() / (len(ends) - 1))
-    return sum(gaps) / len(gaps) if gaps else None
+    batches = [past for past in previous if (past.selection_id or past.batch_id) == key]
+    started = min(batch.started for batch in batches)
+    ends = (row.state.ended for batch in batches for row in batch.members
+            if row.kind is not moves.MoveMemberKind.REQUEST
+            and (isinstance(row.state, moves.MemberAlreadyOnTarget)
+                 or isinstance(row.state, moves.MemberMoved) and not row.state.later))
+    duration = (max(ends, default=started) - started).total_seconds()
+    return duration if duration > 0 else _move_default_seconds()
 
 
 def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
@@ -2244,8 +2252,7 @@ def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
     if not unfinished:
         return ""
     if total > 1 and not move.retry_of and not any(row.retry_batch for row in move.members):
-        gap = _move_gap(move, history)
-        budget = total * gap if gap is not None else _move_default_seconds()
+        budget = _group_move_budget_seconds(move, history)
         age = (now - move.started).total_seconds()
         seconds = ceil(min(unfinished * budget / total, budget - age))
         if seconds <= 0:
@@ -2691,12 +2698,19 @@ def render() -> bytes:
     return render_with_facts().content
 
 
-def render_with_facts() -> AccountsRender:
+class RenderMode(StrEnum):
+    ON_DEMAND = "start a fresh process"
+
+
+def render_with_facts(program: accounts_ready.ReadyProgram | RenderMode = RenderMode.ON_DEMAND) -> AccountsRender:
     """Measure the child process and keep its finish time."""
     seconds = conf.read("review_links").number("accounts_page_seconds")
     started = time.perf_counter()
     try:
-        done = subprocess.run(CHILD, capture_output=True, timeout=seconds, check=False)
+        if isinstance(program, accounts_ready.ReadyProgram):
+            done = program.run(started + seconds)
+        else:
+            done = subprocess.run(CHILD, capture_output=True, timeout=seconds, check=False)
     except subprocess.TimeoutExpired as error:
         raise OSError(f"the page took longer than {seconds:g} s") from error
     elapsed = time.perf_counter() - started
@@ -2708,6 +2722,8 @@ def render_with_facts() -> AccountsRender:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--ready"] and not accounts_ready.accept_request(LOAD_STARTED_NS):
+        return 0
     _ = sys.stdout.buffer.write(page())
     return 0
 
@@ -2872,6 +2888,9 @@ tbody tr:hover td{background:var(--hover)}
 --reset-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),
 color-mix(in srgb,var(--room) 75%,var(--ink)));
 --reset-orange:light-dark(color-mix(in srgb,var(--warning) 94%,var(--ink)),var(--warning))}
+/* Reserve space in the three empty columns even when all readings are missing. */
+.accounts-table:has(.weekly-unread) th:is(:nth-child(5),:nth-child(6),:nth-child(7)){min-width:7.5em}
+.weekly-unread{display:block;width:0;position:relative;text-align:left;white-space:nowrap;color:var(--ink)}
 .weekly-reset-ready{color:var(--reset-green)}
 .weekly-reset-exhausted{color:color-mix(in srgb,var(--reset-green),var(--reset-orange) var(--reset-orange-weight))}
 .inactive{color:var(--ink-3)}

@@ -50,6 +50,9 @@ class HanaEvidenceRequest(Protocol):
 GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 GPU_COMMAND_REQUIRED = 'This target requires a Hana verify command'
 GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
+GPU_PIN_REQUIRED = "This target requires a producer's hana-gpu permission"
+# A Hana step with no hana-gpu pin can take an AWS place for this kind only (List 132).
+ROUTED_GPU_KIND = 'check'
 GPU_CARGO_KINDS = {'check': 'check', 'build': 'build', 'doc': 'doc', 'lint': 'clippy', 'example': 'clippy',
                    'test': 'nextest'}
 # The verify.sh doc command starts with this prefix; the guest sets the same RUSTDOCFLAGS.
@@ -75,6 +78,11 @@ def gpu_local_lint(kind: str, command: tuple[str, ...]) -> GpuLocalLint | None:
         if '--fix' in options:
             return GpuLocalLint(command[7:])
     return None
+
+
+def routed_gpu_refusal(kind: str) -> str:
+    """Give the reason that a step with no hana-gpu pin stays off the box, or '' for a check (List 132)."""
+    return '' if kind == ROUTED_GPU_KIND else GPU_PIN_REQUIRED
 
 
 @dataclass(frozen=True)
@@ -426,7 +434,7 @@ class HanaGpuLaneEvidence(placement.HanaGpuHostEvidence):
 
 
 def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
-                      request: HanaEvidenceRequest, *, merge_test: bool = False, configuration: conf.ConfigRead | None = None
+                      request: HanaEvidenceRequest, *, configuration: conf.ConfigRead | None = None
                       ) -> placement.FreshHostEvidence:
     """Publish exact adopted claims and retain any unconfirmed GPU cleanup."""
     import time
@@ -441,16 +449,19 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
     if isinstance(transport, CargoNextestTransport):
         from scripts.aws_target.cargo_placement import cargo_policy
 
-        policy = cargo_policy(repo, key.command_kind if isinstance(key.command_kind, str) else '', key.command,
-                              merge_test=merge_test)
+        policy = cargo_policy(repo, key.command_kind if isinstance(key.command_kind, str) else '', key.command)
     else:
+        kind = key.command_kind if isinstance(key.command_kind, str) else ''
         policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',
-                          key.package, key.command_kind if isinstance(key.command_kind, str) else '', key.command, configuration=configuration)
+                          key.package, kind, key.command, configuration=configuration)
         if not key.command:
             policy = placement.FixedExclusion(GPU_COMMAND_REQUIRED)
-        if (not isinstance(request.constraints.selection, placement.PinnedHost)
-                or request.constraints.selection.target != destination.target):
-            policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
+        selection = request.constraints.selection
+        if not isinstance(selection, placement.PinnedHost):
+            if reason := routed_gpu_refusal(kind):
+                policy = placement.FixedExclusion(reason)
+        elif selection.target != destination.target:
+            policy = placement.FixedExclusion(GPU_PIN_REQUIRED)
     generation = gpu_command_generation(key.command)
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
@@ -481,7 +492,14 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
     for trial in reconcile_trials:
         request_box_cleanup(destination.target, trial)
     if isinstance(policy, placement.AllowedHost):
-        if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session), mac_test.NoMacBlock):
+        from scripts.lib import process_lineage
+        from scripts.lib.process_stat import PROC_ROOT
+
+        owner = key.local_hold_owner
+        lineage = (process_lineage.read_caller_lineage(PROC_ROOT, owner.pid, owner.start_time)
+                   if isinstance(owner, placement.SubmittingOwner) and owner.host == store.host_name()
+                   else process_lineage.UnavailableCallerLineage("the caller identity is unavailable"))
+        if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session, lineage), mac_test.NoMacBlock):
             policy = placement.TemporaryExclusion('blocked')
         elif isinstance(transport, HanaGpuNextestTransport) and any(
                 held.record.get('cleanup_pending') and not held.record.get('gpu_region') for held in claims):
@@ -528,7 +546,6 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     """Compile under the claim holder's reservation and keep the local hold checks."""
     import os
     import shlex
-    import signal
     from scripts.build_queue.placement import CargoFolder
     from scripts.build_queue.queue_place import QueuePlaceRefused, queue_place
     from scripts.lib import build_folders, cargo_target_config
@@ -560,29 +577,21 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
         folder = (target.base / target.value).resolve()
     environment['CARGO_TARGET_DIR'] = str(folder)
     hold = BuildHoldWait()
-    handlers = {sig: signal.getsignal(sig) for sig in cancellation.CANCELLATION_SIGNALS}
-
-    def stop(signum: int, _frame: object) -> None:
-        cancellation.stop(SystemExit(128 + signum))
 
     def before_admission() -> None:
         hold.wait_until_free()
         check()
 
     try:
-        for sig in handlers:
-            _ = signal.signal(sig, stop)
-        with queue_place(lint.argv, worktree, before_check=before_admission,
-                         cargo_folder=CargoFolder(folder)) as place:
+        with (cancellation.exit_on_signal(),
+              queue_place(lint.argv, worktree, before_check=before_admission,
+                          cargo_folder=CargoFolder(folder)) as place):
             before_admission()
             print(f'+ {shlex.join(lint.argv)}', flush=True)
             status = place.popen(lint.argv, cwd=worktree, env=environment).wait()
             return status if status >= 0 else 128 - status
     except QueuePlaceRefused as error:
         raise GateRefused(str(error)) from error
-    finally:
-        for sig, handler in handlers.items():
-            _ = signal.signal(sig, handler)
 
 
 def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, package: str,
@@ -652,13 +661,12 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
 
     def check_step() -> tuple[str, ...]:
         if isinstance(transport, CargoNextestTransport):
-            policy = cargo_placement.cargo_policy(identity, kind, command,
-                merge_test=os.environ.get(placement.MERGE_TEST_RUN_ENV) == '1')
+            policy = cargo_placement.cargo_policy(identity, kind, command)
             if isinstance(policy, placement.FixedExclusion):
                 raise ValueError(policy.reason)
             if pin != NO_PIN or daily_limit != COUNTED_IN_DAILY_LIMIT:
                 raise ValueError('Cargo requires the normal price and daily limit')
-            if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
+            if not isinstance(mac_test.blocking_claim_block(paths, assignment.session, claim_state.local_lineage(pid)), mac_test.NoMacBlock):
                 raise ValueError('The Cargo target is held')
             return ()
         settings = conf.read(transport.settings)
@@ -669,7 +677,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             raise ValueError(setup.reason)
         if reason := _gpu_lane_refusal(gpu_tests=gpu_tests):
             raise ValueError(reason)
-        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
+        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session, claim_state.local_lineage(pid)), mac_test.NoMacBlock):
             raise ValueError(f'The {label} target is held')
         return setup
 

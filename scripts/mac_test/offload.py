@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
@@ -29,11 +29,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
 from types import FrameType
-from typing import TYPE_CHECKING, BinaryIO, Callable, Literal, Protocol, TextIO, TypedDict, assert_never, cast, final, override
+from typing import IO, TYPE_CHECKING, BinaryIO, Callable, Literal, Protocol, TextIO, TypedDict, assert_never, cast, final, override
 from urllib.parse import quote
 
 
@@ -1128,6 +1129,7 @@ class OffloadRequest:
     kind: str = ""
     placement: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
     run_id: str = ""
+    start_folder: Path = Path(".")
 
     @property
     def source_root(self) -> Path:
@@ -2358,6 +2360,27 @@ def reports_held_build_folder(line: bytes) -> bool:
     return isinstance(reason, str) and bool(reason.strip())
 
 
+@contextmanager
+def caller_signs_of_life(order_stream: IO[bytes]) -> Generator[None]:
+    """Tell the folder holder that this caller lives until the block ends."""
+    ended = threading.Event()
+
+    def send() -> None:
+        with suppress(OSError), cancellation.deferred_stops():
+            while not ended.wait(eligibility.SERVER_ALIVE_INTERVAL_SECONDS):
+                cancellation.check()
+                _ = order_stream.write(folder_record.CALLER_ALIVE)
+                order_stream.flush()
+
+    sender = threading.Thread(target=send, name="folder-holder-signs", daemon=True)
+    cancellation.start_masked_thread(sender)
+    try:
+        yield
+    finally:
+        ended.set()
+        sender.join()
+
+
 class MacFolderReceiptUnavailable(OSError):
     """The holder sent no complete folder receipt before transport loss or timeout."""
 
@@ -2373,7 +2396,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         raise ValueError("a fixed build folder needs an exact claim")
     target = request.target or "mac"
     state = fixed_folder_record(identity, target, controller.claim_scope_key)
-    command = ("~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
+    command = (f"{folder_record.CALLER_WAIT_ENVIRONMENT}={config.unreachable_wait_s} "
+               + "~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
                + shlex.join(["hold-offload-folder", target, repository.policy_name, request.owner, str(state.path)]))
     with (
         ExitStack() as inventory,
@@ -2435,13 +2459,18 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 _ = holder.stdin.write(b"+")
                 holder.stdin.flush()
                 _, confirmation = next(replies, (RunStream.RUNNER, b""))
-                if confirmation != b"build_folder_confirmed\n":
+                if confirmation not in (folder_record.FOLDER_CONFIRMED,
+                                        folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT):
                     raise ValueError("the remote host did not confirm the build folder lease")
+                # An old holder reads each byte as an order.
+                signs = (caller_signs_of_life(holder.stdin)
+                         if confirmation == folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT else nullcontext())
                 copies.record_remote_holder(folder)
                 _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
                 token = offload_fixed_folder.set(HeldOffloadFolder(path))
                 try:
-                    yield folder
+                    with signs:
+                        yield folder
                 finally:
                     offload_fixed_folder.reset(token)
                     if (controller.fixed_clearance in (FixedOffloadClearance.PERMITTED,
@@ -3490,11 +3519,18 @@ def remote_test_command(
         cleanup_command = "echo mac_cleanup=kept"
     else:
         cleanup_command = remote_cleanup_command(config, request, repository)
-    abandoned_sessions = ""
+    preparation = [f"cd {shlex.quote(folder)}"]
     if not custom_target:
-        abandoned_sessions = removal_script(target, config.abandoned_session_minutes) + " && "
+        # The cleanup ignores its own errors. Keep a failed cd visible.
+        preparation.append(f"{{ {removal_script(target, config.abandoned_session_minutes)}; }}")
     forced_config = "LINT_CONFIG_FORCE=1 " if request.verb == "doc" else ""
-    clear_fetch = ""
+    if fixed and custom_target:
+        program = ("import sys; from pathlib import Path; from scripts.lib.build_folders import fixed_cargo_folder; "
+                   "print(fixed_cargo_folder(Path(sys.argv[1]), Path(sys.argv[2])))")
+        output = request.start_folder / build_folders.cargo_target_argument(words)
+        arguments = shlex.join([program, folder, str(output)])
+        preparation.append(f'fixed_target=$("$HOME/.claude/scripts/lib/py" -c {arguments})')
+        target = '"$fixed_target"'
     if isinstance(request.fetch, FetchFolder) and not fetch_prepared_by_mirror:
         program = "\n".join((
             "import sys",
@@ -3504,7 +3540,7 @@ def remote_test_command(
             "except (CopyError, OSError, ValueError) as error:",
             '    sys.exit(f"mac_test: {error}")',
         ))
-        clear_fetch = f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([program, request.fetch.value])} && '
+        preparation.append(f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([program, request.fetch.value])}')
     environment = "".join(f"{name}={shlex.quote(value)} " for name, value in request.environment)
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
@@ -3518,30 +3554,33 @@ def remote_test_command(
             item_environment = (f"BUILDLOG_ITEM={shlex.quote(item.item or 'MISSING')} "
                                 f"BUILDLOG_ITEM_SOURCE={shlex.quote(item.source)} ")
     capture = ""
+    setup_failure = (f"echo {MAC_NEXTTEST_SETUP_FAILURE}" if native_verdict is None
+                     else f"{native_verdict.reporter()} setup")
     if request.verb == "nextest":
+        report_status = f" || {setup_failure}"
         limits = nextest_log.output_limits(config.settings)
         if native_verdict is None:
             capture = nextest_log.capture_function(limits) + " && "
-            report_status = f" || echo {MAC_NEXTTEST_SETUP_FAILURE}"
         else:
             reporter = native_verdict.reporter()
             capture = (f'run_nextest_logged() {{ {reporter} nextest '
                        + f'{limits.tail_bytes} {limits.summary_bytes} "$@"; }} && ')
-            report_status = f" || {reporter} setup"
     else:
         report_status = "; echo mac_exit=$?" if native_verdict is None else f'; {native_verdict.reporter()} "$?"'
     runner = "run_nextest_logged " if capture else ""
-    target_check = ""
-    if fixed and custom_target:
-        program = ("import sys; from pathlib import Path; from scripts.lib.build_folders import fixed_cargo_folder; "
-                   "print(fixed_cargo_folder(Path(sys.argv[1]), Path(sys.argv[2])))")
-        arguments = shlex.join([program, folder, build_folders.cargo_target_argument(words)])
-        target_check = f'fixed_target=$("$HOME/.claude/scripts/lib/py" -c {arguments}) && '
-        target = '"$fixed_target"'
     cargo_output = f"CARGO_TARGET_DIR={target} CARGO_BUILD_BUILD_DIR={target} " if fixed else ""
+    # Prepare the whole mirror before Cargo searches for the nearest manifest.
+    if request.start_folder != Path("."):
+        preparation.append(f"cd {shlex.quote(f'./{request.start_folder}')}")
+    prepare = " && ".join(preparation)
+    if request.verb == "nextest":
+        prepare += " && "
+    else:
+        # Only a command that started can report a Cargo exit status.
+        prepare = f"if {prepare}; then "
+        report_status += f"; else {setup_failure}; fi"
     return (
-        f"cd {shlex.quote(folder)} && {target_check}"
-        f"{abandoned_sessions}{clear_fetch}{clear_environment}{run_export}{capture}{environment}"
+        f"{prepare}{clear_environment}{run_export}{capture}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:{token_path}$HOME/.cargo/bin:$PATH" '
         f"{mac_placement}{item_environment}{run_id}{cargo_output}"
         "BUILDLOG_CALLER=verify-mac "
@@ -3800,7 +3839,7 @@ def return_fix(
             return changes
         if not changes.changed and not changes.removed:
             return fix_return.FixNone()
-        with tempfile.TemporaryDirectory(prefix="mac-fix-") as staging:
+        with tempfile.TemporaryDirectory(prefix="mac-fix-", ignore_cleanup_errors=True) as staging:
             if changes.changed:
                 with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="mac-fix-files-") as names:
                     _ = names.write("".join(f"{path}\n" for path in changes.changed))
@@ -3825,6 +3864,8 @@ def report_fix(result: FixResult) -> None:
               if result.withheld else f"mac_test: the Mac fix pass passed; wrote {files} into the worktree")
     elif isinstance(result, fix_return.FixNone):
         print("mac_test: the Mac fix pass passed and changed no file")
+    elif isinstance(result, fix_return.FixStopped):
+        print(f"mac_test: the Mac fix pass passed, but the write {result.report()}")
     elif isinstance(result, (fix_return.FixRefused, fix_return.FixFailed)):
         print(f"mac_test: the Mac fix pass passed, but no file was written: {result.reason}; natedev repairs the tree")
     for line in fix_return.withheld_lines(result, "mac_test: "):
@@ -4982,7 +5023,8 @@ def run_offload(
             and request.placement.assignment.destination.provider == "mac"
             and request.placement.assignment.destination.target == (request.target or "mac")):
         switch_check = target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
-    decision = eligibility.mac_step_eligibility(config, request.repo_root, request.package, request.verb,
+    start = request.source_root / request.start_folder
+    decision = eligibility.mac_step_eligibility(config, start, request.package, request.verb,
         request.target, kind=request.kind, mac_repository=policy_repository, switch_check=switch_check)
     if isinstance(decision, IneligibleMacStep):
         return declined(decision.reason, started)
@@ -5345,9 +5387,12 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
     elif not arguments.target:
         # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
         arguments.target = target_config.MAC_TARGET
+    root = claim_worktree_path(arguments.repo_root)
+    cwd = Path.cwd()
     return OffloadRequest(
         placement=assigned,
-        repo_root=claim_worktree_path(arguments.repo_root),
+        repo_root=root,
+        start_folder=cwd.relative_to(root) if cwd.is_relative_to(root) else Path("."),
         source=StagedDocSnapshot(Path(arguments.source_root).resolve()) if arguments.source_root else RepositoryWorkingTree(),
         owner=copies.source_owner(Path(arguments.repo_root)),
         holder_session=holder_session(),

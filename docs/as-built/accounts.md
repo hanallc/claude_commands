@@ -173,7 +173,19 @@ The move check uses expiry evidence only for a move already blocked by a missing
 It compares the login end from the live sign-in check with the usage store and uses the later date.
 It leaves the probe record unchanged.
 If the probe was refused and the stored login end has passed, the page still shows the login step.
-For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
+Before the weekly reset, a refused probe with no known login expiry keeps the reading current.
+Status omits the problem line and the `*` in this case.
+After the reset, the dot stays red and `read_ok` stays false until a new weekly reading arrives.
+Status marks a failed read with `*`.
+Status and the Accounts page show the last read time and the reason in the reading's time zone.
+For an expired or missing Claude token, they show the next renewal time.
+Renewal is due immediately after a reset that follows the last attempt, or if no attempt exists.
+Otherwise, the next attempt uses `login_renewal_interval_minutes` from the last attempt.
+A confirmed expiry takes priority and shows `login expired`.
+Otherwise, a reset after the last attempt changes `login failed` to `login renewal due`.
+A failure or refusal after the reset shows `login failed` again.
+The **left** message extends across three empty cells. The dot label repeats the message.
+Account pickers show a dash for the missing percentage.
 An observation removes a reported date when the same account has a different known end date.
 A missing date keeps the reported date.
 The natedev Accounts page uses the timer's next request selector with local dates.
@@ -418,9 +430,20 @@ Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
 Each attempt has its own move ID and cause.
-If Claude misses the registration deadline, the mover saves the restart message with the session and move IDs.
+The mover allows `start_seconds` (20 seconds) for Claude to register after the start command returns.
+At that limit, the mover checks the foreground of the pane again.
+Only proof of an empty shell causes the mover to report `never started` and record the start limit.
+If a program runs or the pane gives no proof, the Moves card continues to show `starting`.
+The member thread checks registration at half-second intervals.
+It reads the pane every `resume_check_interval_seconds` (5 seconds).
+An empty shell ends the wait immediately.
+When Claude registers, the mover continues the move and sends the resume message itself.
+The wait ends `resume_check_seconds` (180 seconds) after the start command returns or at the earlier operation deadline.
+If registration remains unconfirmed, the mover tells the showrunner what the pane showed and gives the command to read it.
+The mover does not request watchdog recovery for this timeout.
+For an empty shell or a registration timeout, the mover saves the resume message with the session and move IDs.
 When the session appears on the target, recovery changes the failed journal outcome to confirmed.
-The local completion pass claims the message under the progress lock and sends it once through the relay.
+The periodic completion pass skips active batches. It claims the message under the progress lock and sends it once through the relay.
 Page and status reads never send the message.
 A session proved live on the target writes no request or outcome to the journal.
 The batch progress record in `~/.local/state/accounts/move-progress/` starts with the selected members in queue order.
@@ -466,26 +489,34 @@ Repeated preparation steps add their times.
 | `admission_to_stop` | Batch admission until the stop thread starts work for this member |
 | `delivery_lock_wait` | Acquisition of the director message lock before the stop |
 | `exit_to_submit` | Confirmed exit until the client calls Herdr with `pane run` |
-| `director_release` | Release of pending director messages |
+| `exit_to_submit_gap` | Seconds between exit and submission that no step measures |
+| `director_release` | Release of pending director messages and the delivery lock |
+| `prompt_retire` | Retirement of the previous prompt |
+| `resume_setup` | Selection of the resume policy and checks of the group owner and restart method |
+| `shutdown_config_read` | Read and check the time limits for the resume and launch |
 | `progress_lock_wait`, `progress_file_lock_wait` | Acquisition of the batch lock and the file lock for the stop report |
 | `progress_publish` | Publication of the stop report, excluding both lock waits |
 | `resume_claim_lock_wait`, `resume_reserve` | Acquisition of the group claim lock and the work inside it |
 | `reboot_lock_wait`, `resume_row_lock_wait` | Acquisition of the Herdr reboot lock and the staff row lock |
-| `pane_read` | Check for a copied conversation and read the saved pane |
+| `pane_read` | Find the pane, check for a copied conversation and read the saved pane |
+| `pane_open` | Open and find a replacement tab when the saved pane is absent |
 | `pane_lock_wait` | Acquisition of the explicit pane lock for a resume in the same pane |
 | `pane_write` | Write the pane record before launch |
-| `registry_read` | Check live sessions and unit ownership before launch |
+| `registry_read` | Check Codex conversation release, live sessions and unit ownership before launch |
 | `conversation_place` | Find and place the conversation |
-| `launch_selection` | Read staff, models and account settings for the launch |
+| `launch_selection` | Read staff, models and account settings and prepare the launch folder and environment |
 | `retitle` | Change the pane and tab titles, including the Herdr layout lock |
 | `worker_recovery`, `opening_build` | Recover worker state and build the opening message |
+| `command_build` | Build the pane command and environment, excluding Code Mode |
 | `code_mode` | Select Code Mode and apply its settings |
 | `transcript_offsets` | Find the end of existing transcript turns |
+| `pane_proof` | Check the shell and prepare the Herdr call before submission |
 | `pane_restore` | Complete publication of the saved pane after launch |
 
 Pane reads, writes and restores include the locks that the shared publication functions take internally.
 The `exit_to_submit` interval includes shell proof and excludes command execution and work after launch.
-The member also records source exit, prompt retirement, shell proof, command submission and native start.
+The gap subtracts only the time that the steps accumulate during this interval. Its minimum is zero.
+The member also records source exit, command submission and native start.
 The `native_proof` time measures the interval from command submission until the registry confirms the live process.
 The count time starts when the batch begins its member work.
 It ends when the member thread records the successful move.
@@ -531,13 +562,19 @@ A later notes pass starts an unfinished move again; workers already on the targe
 The detached process confirms registered requests for its final target, with the target home.
 It fails registered requests for other targets with `superseded by <label>`.
 Replay consumes the queued entry after either completion result.
-Each worker row records its own move result.
+The runner reports one result for each worker, including workers with nothing to move.
 Worker refusals do not keep the group request open.
 The next assign moves a refused or stopped worker to the selected account, so a lasting anomaly cannot cause endless group retries.
 One `accounts-workers-move` unit serves every target.
-The runner reads the role before each worker and repeats after a changed final role.
-A run lock serializes worker moves, including the fallback without systemd.
-Direct Codex worker moves use this runner and read the selected role before each worker.
+The move and preview read the staff record, run folders and panes once per selection.
+They skip closed workers with no open task or detached run.
+They retain workers with uncertain evidence or a held lock.
+The runner starts busy workers with open tasks first, then other workers with open tasks, then the remaining workers.
+The setting `restart.start_parallel` in `config/shutdown.conf` limits concurrent worker moves.
+A run lock permits one group move at a time, including the fallback without systemd.
+The runner reads the selected Codex role before each move.
+Before completion, it checks the role and selects workers again.
+It moves newly eligible workers and repeats moves that used a different target.
 A Codex worker move skips a target that may not spend credits and whose stored reading has no included usage left. The worker stays, its row records the reason, and the group request fails with the same reason.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.
@@ -918,7 +955,7 @@ Closing the idle pane writes no move journal row.
 The next assign resumes it on the group account.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A closed worker without an active dispatch has nothing to move.
+A closed worker has nothing to move if it has no active dispatch and no live detached run.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
@@ -956,6 +993,13 @@ The real refusal leaves the source running.
 Source release preserves each stop reason and gives the next action.
 The [family handoff](long-lived-workers.md#family-handoff-and-retry) defines its named results and native source evidence.
 A session move's opening message selects only its [own worker children](shutdown-and-restart.md#worker-resume-results).
+
+Each move batch shares one reader. A background task reads recorder files and plain transcripts while the units run.
+It skips units that already stopped. No unit waits for the task.
+After exit, the unit checks the device, inode, modification time in nanoseconds and size of each file.
+It reads changed files again. It reuses a transcript receipt only for the same path and pass.
+It checks legacy launchers, compressed transcripts and recorded events after exit.
+Only work after exit counts toward `worker_recovery`. The batch discards the reader when it ends.
 
 ### Move test world
 
@@ -1030,18 +1074,25 @@ The render does not inspect credentials, account identity files, process environ
 The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
 If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
+For a resumed Codex session without a reported ID, the reader checks the pane from the process environment.
+The foreground session ID, process ID and process start must match before the reader uses that pane.
 `Herdr.footer()` reads the lines below the composer on that screen.
 `scripts/lib/session_footer.py` parses the footer.
 `set_model` and `clone_session` use the same parser.
+If a Codex footer shows no model, `codex_pane_models` uses the pair from the rollout of the live process (List 6051).
+The conversation, process ID, process start and Codex home must match before and after the read.
+Account moves, model changes, clones and family switches use this function.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-Herdr upkeep saves confirmed model and effort pairs for workers and other Claude sessions in `worker_models.json` under the Accounts state folder.
+Herdr upkeep saves confirmed model and effort pairs in `worker_models.json` under the Accounts state folder.
 Upkeep reads complete transcript records from the end of the file.
 For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
 When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
 For Claude, the account folder, session ID, process ID and process start must match the saved pair.
-Only workers use the launch arguments if upkeep has no matching pair.
+If a Codex footer shows multiple models, the reader reports `unknown`.
+If the footer shows no model, Codex producers and test directors use the pair from a verified rollout for that process.
+Workers, Codex producers and Codex test directors use the launch arguments if upkeep has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
@@ -1665,12 +1716,9 @@ A later success replaces the failed count and line. An older session read cannot
 For a group, the card uses the previous completed selection with the same cause, group and machine.
 It excludes the current selection, retries, stopped batches and batches whose writer died.
 Only batches that ended by the start of this move qualify.
-Each batch needs two or more successful results at distinct times.
+The time budget is the full time of that selection, from the start of its first batch to its last successful result.
 The card counts members already on the target and excludes later recoveries.
-It divides the span from the first success to the last by the number of gaps.
-It averages those values with equal weight for each batch.
-
-Each member adds one average gap to the time budget.
+The number of members does not change the budget, because members move at the same time.
 Without a sample, the whole group gets `move.start_default_seconds` from `config/accounts.conf`.
 The card divides this budget equally among the members.
 It shows the smaller of the unfinished members’ share and the budget minus the time since the first batch started.

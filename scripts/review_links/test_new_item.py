@@ -30,6 +30,7 @@ from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
+from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, real_review_question
 from scripts.lib import conf, file_lock, main_publish, prompt_ledger, transcripts
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -37,7 +38,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.notify.test_review import FakeReviewer, question_batch, question_request, verdict
 from scripts.notify.user_action import NoActionRequired
-from scripts.production import investigation, record_store, staff, the_list
+from scripts.production import investigation, record_store, staff, the_list, workflow
 from scripts.production.staff_test_support import fixture_member
 from scripts.production.test_prompt_record import absorbed_row, queued_row, typed_row
 from scripts.review_links import (
@@ -1410,10 +1411,13 @@ class NewItemServerTests(unittest.TestCase):
             before = {item.id for item in the_list.records(keeper.id)}
             errors = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(errors):
-                refused = new_item.main(["task", bob.name, "Check the layout ".ljust(201, "x") + body])
+                refused = new_item.main(["task", bob.name, "Check the layout ".ljust(201, "x") + body + " Read /tmp/proof.txt."])
             self.assertEqual(refused, new_item.Outcome.FAILED, errors.getvalue())
             self.assertIn("The limit is 200.", errors.getvalue())
             self.assertIn("Name the screenshot.", errors.getvalue())
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors.getvalue())
+            self.assertIn("Keep the length limits: --title 200 characters.", errors.getvalue())
+            self.assertEqual(errors.getvalue().count(console_text.FIXED_RULES), 1)
             self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
             errors = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(errors):
@@ -2387,7 +2391,8 @@ function storedRecipient(id) {
                     names = staff_names.StaffNames(staff.snapshot())
                     names.colors["role.showrunner"] = "#86aacc"
                     self.assertIn("<span", names.html(builds.id))
-                    self.assertEqual(label, list_page.field_html("requested_by", item.requested_by, datetime.now(UTC), names))
+                    self.assertEqual(label, list_page.field_html("requested_by", item.requested_by, datetime.now(UTC), names,
+                                                                   definition=workflow.FIXED))
                     assert isinstance(item.report, list_records.ListReport)
                     expected = (f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
                                 if requester is list_records.RequestedBy.NATE else words)

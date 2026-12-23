@@ -836,6 +836,17 @@ class LifecycleTests(LifecycleFixture):
                 "this showrunner has no admission receipt. New productions require Merge checkout."), result.stdout)
         self.assertFalse(receipt.exists())
 
+    def test_open_reports_an_outside_plan_without_committing_it(self) -> None:
+        _ = self.git("switch", "-c", "production")
+        plan = self.root / "outside.md"
+        self.write(plan, "# Outside plan\n")
+        self.write(self.alpha / ".unit.toml", f'plan = "{plan}"\nresponsibilities = []\n')
+        result = self.run_lifecycle("open")
+        self.assert_step(result, "ok")
+        self.assertEqual(sum(str(plan) in line for line in result.stdout.splitlines()), 1, result.stdout)
+        self.assertEqual(self.git("show", "--pretty=format:", "--name-only", "HEAD"),
+                         "docs/plans/example-production.md")
+
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:
         _ = self.git("rm", "--cached", "docs/plans/alpha.md")
         _ = self.git("rm", "docs/plans/beta.md")
@@ -1535,8 +1546,13 @@ esac
         self.running()
         alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
         ref = "refs/heads/alpha-branch"
-        advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
-        _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+        writer = self.promotion_checkout("main-writer")
+        _ = self.git("switch", "alpha-branch", cwd=writer)
+        self.write(writer / "extra.txt", "Only the unit has this work.\n")
+        _ = self.git("add", "extra.txt", cwd=writer)
+        _ = self.git("commit", "-m", "Unmerged origin work", cwd=writer)
+        advanced = self.git("rev-parse", "HEAD", cwd=writer)
+        _ = self.git("push", "origin", ref, cwd=writer)
         _ = self.git("tag", "new-origin-tag", advanced, cwd=self.origin)
         _ = self.git("tag", "local-tag", alpha)
         _ = self.git("update-ref", "refs/remotes/origin/old-unit", alpha)
@@ -1561,6 +1577,47 @@ esac
                                  "--no-prune-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
                                  "--no-auto-gc", "-q", "--", str(self.origin), advanced, settings=settings)
         self.assertEqual(self.git("cat-file", "-t", advanced), "commit")
+        integration = self.git("rev-parse", "production")
+        proof = production_lifecycle.WrapBranchProof(integration)
+        held = production_lifecycle.retirement_branch_state(unit, settings, protect_origin=True, wrap_proof=proof)
+        self.assertIs(held.state, production_lifecycle.BranchMergeState.UNMERGED)
+        self.assertEqual(held.reason, f"alpha-branch: work has not reached production (origin): {advanced}")
+        self.assertTrue(self.alpha.is_dir())
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), advanced)
+        published = self.git("commit-tree", f"{advanced}^{{tree}}", "-p", advanced, "-m", "Publish alpha", cwd=self.origin)
+        _ = self.git("update-ref", "refs/heads/main", published, cwd=self.origin)
+        for check in (proof, None):
+            with self.subTest(wrap_proof=check):
+                state = production_lifecycle.retirement_branch_state(unit, settings, protect_origin=True, wrap_proof=check)
+                self.assertIs(state.state, production_lifecycle.BranchMergeState.MERGED, state.reason)
+        main_unit = replace(unit, production=replace(production, merge_branch="main"))
+        with self.subTest(target="local main behind origin"):
+            local_main = production_lifecycle.WrapBranchProof(self.git("rev-parse", "refs/heads/main"))
+            state = production_lifecycle.retirement_branch_state(main_unit, settings, wrap_proof=local_main)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.MERGED, state.reason)
+        _ = self.git("switch", "--detach", alpha, cwd=writer)
+        _ = self.git("cherry-pick", "-x", advanced, cwd=writer)
+        picked = self.git("rev-parse", "HEAD", cwd=writer)
+        with self.subTest(target="main is the merge branch and changed the file after the cherry-pick"):
+            self.write(writer / "extra.txt", "Later work on main.\n")
+            _ = self.git("commit", "-am", "Update the published file", cwd=writer)
+            _ = self.git("push", "--force", str(self.origin), "HEAD:refs/heads/main", cwd=writer)
+            state = production_lifecycle.retirement_branch_state(main_unit, settings)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.MERGED, state.reason)
+        with self.subTest(target="main reverted the cherry-pick"):
+            _ = self.git("switch", "--detach", picked, cwd=writer)
+            _ = self.git("revert", "--no-edit", "HEAD", cwd=writer)
+            _ = self.git("push", "--force", str(self.origin), "HEAD:refs/heads/main", cwd=writer)
+            state = production_lifecycle.retirement_branch_state(unit, settings)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.UNMERGED, state.reason)
+        with self.subTest(target="unreadable main"):
+            _ = self.git("tag", "-a", "not-main", "-m", "Invalid head", alpha, cwd=self.origin)
+            tag = self.git("rev-parse", "refs/tags/not-main", cwd=self.origin)
+            self.write(self.origin / "refs/heads/main", tag + "\n")
+            state = production_lifecycle.retirement_branch_state(unit, settings)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.UNMERGED, state.reason)
+            self.assertIn("unmerged commits on alpha-branch", state.reason)
+            self.assertIn(f"{tag} is not a readable commit", state.reason)
         self.assertEqual(self.git("show-ref"), refs)
         self.assertEqual(fetch_head.read_bytes(), original)
 

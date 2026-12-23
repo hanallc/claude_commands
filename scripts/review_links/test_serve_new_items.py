@@ -3,7 +3,7 @@ from __future__ import annotations
 from scripts.review_links import review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
+    list_destination, list_records, list_settings, list_exchange, change_review, change_routing, investigation, record_store,
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration, waiting_why,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -31,7 +31,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
@@ -55,7 +55,7 @@ from scripts.review_links import (
     console_tune, for_you_page, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
     list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
-    serve, settings_page, studio_page,
+    serve, settings_page, studio_page, workflow_page,
 )
 from scripts.lib import atomic_file, conf, live_settings, user_zone, zone
 from scripts.lib.process_group import run_process_group
@@ -1104,6 +1104,7 @@ addEventListener('DOMContentLoaded', async () => {
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
+        _ = write_config_fixture(conf.path("workflow"))
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
@@ -1136,6 +1137,7 @@ addEventListener('DOMContentLoaded', async () => {
             "review": review_page.PAGE_PATH,
             "settings": settings_page.PAGE_PATH,
             "studio": studio_page.PAGE_PATH,
+            "workflow": workflow_page.PAGE_PATH,
         }
         probe = b"""<script>
 (async ()=>{
@@ -1348,6 +1350,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
+        _ = write_config_fixture(conf.path("workflow"))
         shared = set(page_frame.OWNER_PAGES)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         member = fixture_member("test_producer", name=f"{prefix}-before")
@@ -2556,6 +2559,67 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once()
         self.assertEqual(len(investigation.records(other.id)), 1)
 
+    def test_changed_words_keep_distinct_action_receipts(self) -> None:
+        case, question, row = self.filed_studio_team_question()
+        other = fixture_member("producer", name="another-recipient")
+        request_item = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, other.id),
+                               page="review", request_id="r6-" + uuid4().hex,
+                               page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        body = self.new_item_body(request_item)
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+        _ = the_list.park(row.keeper, row.item.id, until, source=list_records.PAGE_SOURCE)
+        cache = self.server.review_cache
+        shown = cache.get().body(question, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        revision = shown.split(b'name="revision" value="', 1)[1].split(b'"', 1)[0].decode()
+        later = urlencode({"revision": revision, "later": until.isoformat(), "request": send_hold.new_hold_id()})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        item = the_list.add(row.keeper, "Two requests", owner=other.id, source="nate", changes={})
+        request, token = list_page.signed_item_request(list_page.ListRecord(row.keeper, item), list_page.form_secret(self.root))
+        fields = {"keeper": row.keeper, "id": item.id, "request": request, "token": token, "action": "tell", "until": ""}
+        draft = cast(dict[str, object], json.loads(body))
+        with capture_sender("send_message"), capture_sender("send_to_staff"):
+            for path, bodies in (
+                (review_page.NEW_ITEM_PATH, [body, json.dumps({**draft, "words": "Investigate the second layout."}).encode()]),
+                (studio_page.PAGE_PATH, [urlencode({**fields, "words": text}).encode() for text in ("First.", "Second.")]),
+                (review_page.PAGE_PATH, [(case.body(question, "later", text) + "&" + later).encode() for text in ("One.", "Two.")]),
+            ):
+                key = send_hold.new_hold_id()
+                headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key}
+                if path != review_page.NEW_ITEM_PATH:
+                    headers["Content-Type"] = "application/x-www-form-urlencoded"
+                if path == review_page.PAGE_PATH:
+                    headers[review_page.SAVE_ATTEMPT_HEADER] = uuid4().hex
+                keys: list[str] = []
+                for words in bodies * 2:
+                    status, _, answer = self.held_http("POST", path, words, headers=headers)
+                    self.assertEqual(status, 202, answer)
+                    keys.append(cast(str, answer["hold"]))
+                self.assertEqual(keys[0], key)
+                self.assertNotEqual(keys[0], keys[1])
+                self.assertEqual(keys[:2], keys[2:])
+                for hold in keys[:2]:
+                    endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                    if path == review_page.PAGE_PATH:
+                        saved = self.server.store_folder / send_hold.HOLD_FOLDER / f"{hold}.json"
+                        pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
+                        attempt = parse_qs(base64.b64decode(pending["body"]).decode())["failure_attempt"][0]
+                        self.assertEqual(self.server.review_attempts.outcome(attempt, self.server.delivery_status),
+                                         serve.ReviewSaveAttemptState.PENDING)
+                    self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                    status, _, reply = self.held_http("GET", endpoint)
+                    self.assertEqual(status, 200, reply)
+                    if path == review_page.PAGE_PATH:
+                        self.assertEqual(reply["words_saved"], True)
+                        self.assertTrue(self.review_posts.wait_until_none_run())
+                        repeated = self.held_http("POST", path, bodies[keys.index(hold)], headers=headers)
+                        self.assertEqual((repeated[0], repeated[2].get("hold")), (200, hold), repeated)
+                        self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+        parked = the_list.feedback_requests(list_records.load(row.keeper, row.item.id))
+        self.assertCountEqual([notice.form_words for notice in parked.values()], ["One.", "Two."])
+        self.assertEqual(len(investigation.records(other.id)), 2)
+        notices = the_list.feedback_requests(list_records.load(row.keeper, item.id))
+        self.assertCountEqual([notice.words for notice in notices.values()], ["First.", "Second."])
+
     def test_a_retried_hold_reports_the_remaining_undo_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
@@ -2732,8 +2796,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotEqual(change_browser.browser_manifest(folder)[0], before)
 
         status, hold, result = self.held_http("POST", studio_page.PAGE_PATH,
-            urlencode({**fields, "words": "Different words"}).encode(),
-            headers={**headers, send_hold.REQUEST_HEADER: hold_id})
+            urlencode(fields).encode(), headers={**headers, send_hold.REQUEST_HEADER: hold_id})
         self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
 
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
@@ -2775,8 +2838,8 @@ addEventListener('DOMContentLoaded', async () => {
              b"The send has no valid size.", ""),
             ("too large", [f"Content-Length: {oversized}"], b"", b"400", b"The send is empty or too large.", ""),
             ("short body", ["Content-Length: 100"], b"words", b"400", b"The send is incomplete.", ""),
-            ("unusable limits", ["Content-Length: 100"], b"", b"503", b"Send limits are unavailable. Send again.",
-             "new_item.max_images=0\n"),
+            ("unusable limits", ["Content-Length: 100"], b"", b"400", b"The send is incomplete.",
+             "undo_seconds=60\nnew_item.max_images=0\n"),
         ):
             with self.subTest(case=case):
                 if override:
@@ -2785,6 +2848,25 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(answer.split(b" ", 2)[1:2], [status], answer[:300])
                 self.assertIn(reason, answer)
         self.assertEqual(list((self.root / send_hold.HOLD_FOLDER).glob("*.json")), [])
+        answer = self.raw_held_post(["Content-Length: 5"], b"words")
+        self.assertEqual(answer.split(b" ", 2)[1:2], [b"202"], answer[:300])
+        stored, = (self.root / send_hold.HOLD_FOLDER).glob("*.json")
+        pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
+        self.assertEqual(base64.b64decode(pending["body"]), b"words")
+
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, _, request = self.page_bug_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nnew_item.max_images=0\n")
+        picture = new_item_dialog.PastedImage("image/png", PNG)
+        large = self.new_item_body(replace(request, images=(picture,))) + b" " * the_list.LIST_POST_MAX_BYTES
+        code, marker, result = self.held_http("POST", review_page.NEW_ITEM_PATH, large,
+                                               headers={send_hold.HOLD_HEADER: "1"})
+        self.assertEqual((code, marker), (202, "held"), result)
+        key = result["hold"]
+        stored = self.root / send_hold.HOLD_FOLDER / f"{key}.json"
+        pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
+        self.assertEqual(base64.b64decode(pending["body"]), large)
 
     def test_a_held_review_answer_leaves_after_the_undo_time_with_its_normal_answer(self) -> None:
         case = self.review_fixture(changes=1)
@@ -4820,6 +4902,34 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(cache.get().records), 1)
             deliver.assert_called_once()
 
+    def test_changed_draft_words_keep_the_bound_screenshot(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, cache, request = self.page_bug_fixture(screenshot=True)
+        draft = "r6-" + uuid4().hex
+        key = draft + uuid4().hex
+        image = base64.b64decode(PNG)
+        captures = self.server.page_captures
+        self.assertEqual(captures.reserve(key, serve.PageCapturePending(live_capture()), limit=FIXTURE_CAPTURE_LIMIT),
+                         serve.CaptureReservation.STARTED)
+        self.assertIsNone(captures.complete(key, new_item_dialog.PageScreenshot(
+            image, new_item_dialog.PageViewport(876, 640, True))))
+        headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+        with patch.object(change_page, "send_to_staff"):
+            for words in ("The menu overlaps.", "The header overlaps."):
+                fields = {**asdict(request), "token": self.server.new_item_token, "request_id": draft,
+                          "capture_key": key, "words": words}
+                status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, json.dumps(fields).encode(),
+                                                  headers=headers)
+                self.assertEqual(status, 200, reply)
+                attachment = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode(
+                    {"key": reply["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
+                self.assertEqual(attachment, HttpReply(200, "image/png", image))
+        self.assertEqual(len(cache.get().records), 2)
+        self.assertCountEqual([record.question for record in investigation.records(request.recipient_id)],
+                              [f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
+                               for words in ("The menu overlaps.", "The header overlaps.")])
+
     def test_send_binds_the_capture_before_the_browser_leaves(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
@@ -6385,10 +6495,33 @@ addEventListener('DOMContentLoaded', async () => {
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
-        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+        session = browser.session
+        proof = os.environ.get("LIST_SCHEDULE_PROOF")
+
+        def width(pixels: int) -> None:
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": pixels, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+
+        def evaluate(expression: str) -> None:
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "userGesture": True,
+                                     "returnByValue": True, "expression": expression}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+        def picture(name: str) -> None:
+            if proof:
+                evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))")
+                result = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = (Path(proof) / (name + ".png")).write_bytes(base64.b64decode(result["data"]))
+
+        width(1440)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+        with (patch.dict(os.environ, USER_ZONE="Asia/Bangkok"),
+              patch.object(the_list, "now", return_value=datetime(2026, 12, 22, 8, tzinfo=timezone.utc)),
+              patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
             browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
-            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True, "expression": r"""
+            evaluate(r"""
 (async () => {
  const until = async (test, message) => {
   for (const end = performance.now() + __GUARD_MS__; performance.now() < end;) {
@@ -6424,6 +6557,7 @@ addEventListener('DOMContentLoaded', async () => {
   observer.observe(recipients, {childList:true});
  });
  producer().click();
+ dialog.ownerDocument.defaultView.Date.now=()=>Date.parse('2026-12-22T08:00:00Z');
  dialog.querySelector('[name="kind"][value="scheduled"]').click();
  const words = dialog.querySelector('[name="words"]');
  const send = dialog.querySelector('[type="submit"]');
@@ -6434,12 +6568,138 @@ addEventListener('DOMContentLoaded', async () => {
   send.click();
   if (dialog.open) throw new Error('Send did not close the dialog.');
  }
- const past = 'Check the Scheduled item. Start 2000-11-30T09:00Z.';
- submit(past);
- await until(() => dialog.open || document.querySelector('[data-send-undo]'), 'No response to the past start.');
- if (!dialog.open || words.value !== past || dialog.querySelector('.new-item-error').textContent !== 'The start must be in the future.')
-  throw new Error('The past start needs an immediate refusal with the original words.');
- submit('Check the Scheduled item. Start 2099-11-30T09:00Z.');
+ const find = selector => dialog.querySelector(selector);
+ const date = find('[data-schedule-date]'), time = find('[data-later-time]'), repeat = find('[data-repeat]');
+ const check = (ok,message) => {if (!ok) throw new Error(message);};
+ const choose = value => {repeat.value=value;repeat.dispatchEvent(new Event('change'));};
+ const day = n => {date.click();find('[data-date="2026-12-'+n+'"]').click();};
+ check(date.textContent==='Dec 23, 2026' && time.value==='09:00' && find('[data-schedule-zone]').textContent==='GMT+07',
+       'The first start must use tomorrow morning in the server zone.');
+ check([time,repeat].every(control=>getComputedStyle(control).fontSize===getComputedStyle(date).fontSize),
+       'The New item date, time and repeat controls use the same font size.');
+ words.value='Check the disk space of the build machine and tell me the result.';
+ words.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ day(22);
+ check(send.disabled && find('[data-schedule-status]').textContent==='Select a time in the future.',
+       'The form must refuse a past time.');
+ day(24);
+ time.value='1';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ check(send.disabled && find('[data-schedule-status]').textContent==='Type a 24-hour time, for example 09:00.',
+       'An incomplete time must say which time to type.');
+ time.value='09:00';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ check(!send.disabled,'The new start must enable Send.');
+ const done=async()=>{
+  const editor=find('[data-custom-repeat]');
+  const closed=new Promise(resolve=>editor.addEventListener('close',resolve,{once:true}));
+  editor.querySelector('[data-done]').click();
+  await closed;
+ };
+ const savedRule=()=>JSON.parse(sessionStorage.getItem('console.new-item.edit.page:studio')).schedule.repeat;
+ window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,reviewDocument,draft,savedRule};
+})();
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__QUESTION__", json.dumps(question)).replace(
+                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
+            picture("scheduled")
+            width(390)
+            evaluate("""{
+ const {dialog,check,repeat}=scheduleProof;
+ const box=repeat.getBoundingClientRect();
+ check(box.left>=0 && box.right<=390 && dialog.scrollWidth<=dialog.clientWidth,'The controls must fit the phone.');
+}""")
+            picture("phone")
+            width(1440)
+            evaluate("scheduleProof.date.click()")
+            picture("calendar")
+            evaluate("""{
+ const {find,check}=scheduleProof;
+ const last=find('[data-date="2026-12-31"]');
+ last.focus();
+ last.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+ const calendar=find('[data-calendar]').getBoundingClientRect();
+ check(find('[data-date="2027-01-01"]').matches(':focus') && calendar.top>=0 &&
+       calendar.bottom<=last.ownerDocument.defaultView.innerHeight,'January must fit after ArrowRight.');
+}""")
+            picture("january")
+            evaluate("""{
+ const {find,time,check}=scheduleProof;
+ find('[data-later-month-step="-1"]').click();
+ check(find('[data-date="2026-12-21"]').disabled,'Earlier dates must stay disabled.');
+ find('[data-date="2026-12-24"]').click();
+ time.focus();time.click();
+}""")
+            picture("time")
+            evaluate("""{
+ const {find,time,check}=scheduleProof;
+ find('[data-later-times] [aria-selected=true]').nextElementSibling.click();
+ check(time.value==='09:15','Select the next time.');
+ time.value='0900';time.dispatchEvent(new Event('input',{bubbles:true}));time.blur();
+ check(time.value==='09:00','Use the typed time.');
+}""")
+            if proof:
+                evaluate("scheduleProof.repeat.showPicker()")
+                picture("repeat")
+                for event in ("keyDown", "keyUp"):
+                    _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Escape",
+                                        "code": "Escape", "windowsVirtualKeyCode": 27}, session)
+            evaluate("""{
+ const {choose,day,repeat,check,find}=scheduleProof;
+ for(const [key,label] of [['daily','Daily'],['weekly','Weekly on Friday'],
+  ['monthly','Monthly on the last Friday'],['yearly','Annually on December 25'],
+  ['weekdays','Every weekday (Monday to Friday)']]){
+  choose(key);day(25);
+  check(repeat.selectedOptions[0].textContent===label,'The date must give '+label);
+  day(24);
+ }
+ choose('none');choose('custom');
+ const every=find('[data-repeat-interval]');
+ every.value='2';every.dispatchEvent(new Event('input',{bubbles:true}));
+ find('[data-weekday=MO]').click();
+ check(find('[data-repeat-end-date]').value==='2027-03-25' && find('[data-repeat-end-date]').disabled &&
+  find('[data-repeat-count]').disabled,'An open series shows the end choices.');
+}""")
+            picture("weeks")
+            evaluate("""(async()=>{
+ const {choose,day,repeat,check,find,send,done}=scheduleProof;
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH','Keep both weekdays in the draft.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 weeks on Monday and Thursday','Show the saved days.');
+ day(25);check(send.disabled,'A custom rule must keep its days.');day(24);
+ choose('custom');
+ check(find('[data-repeat-interval]').value==='2' && find('[data-weekday=MO]').ariaPressed==='true','Restore Custom.');
+ const unit=find('[data-repeat-frequency]');
+ unit.value='MONTHLY';unit.dispatchEvent(new Event('change',{bubbles:true}));
+})();""")
+            picture("months")
+            evaluate(r"""
+(async()=>{
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ find('[data-custom-repeat] [value=count]').click();
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 months on day 24 for 13 occurrences','Show the day and count.');
+ choose('custom');
+ find('[data-repeat-month-day]').value='weekday';
+ find('[data-custom-repeat] [value=date][type=radio]').click();
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYDAY=4TH;UNTIL=20270325T165959Z',
+       'Keep the fourth Thursday and the end of the local day.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 months on the fourth Thursday until Mar 25, 2027',
+       'Show the monthly day and end date.');
+ choose('custom');
+ find('[data-custom-repeat] [value=count]').click();
+ find('[data-repeat-count]').value='731';
+ await done();
+ const instruction='Check the long series.';
+ submit(instruction);
+ // The dialog reads the user zone again before it enables Send.
+ await until(()=>dialog.open && find('.new-item-error').textContent && !send.disabled,'The server did not explain the refusal.');
+ check(find('.new-item-error').textContent.includes('The repeat exceeds the series limit of 730 runs.') &&
+       find('[name=words]').value===instruction && scheduleProof.date.textContent==='Dec 24, 2026' &&
+       scheduleProof.time.value==='09:00' &&
+       repeat.selectedOptions[0].textContent==='Every 2 months on the fourth Thursday for 731 occurrences',
+       'Restore the instruction and schedule after the server refuses the series.');
+ choose('none');
+ submit('Check the Scheduled item.');
  await until(() => document.querySelector('[data-send-undo] button'), 'The Undo button did not appear.');
  const toast = await until(() => document.querySelector('[data-report-receipt]'), 'The receipt did not appear.');
  if (dialog.open || toast.querySelector('button') || !toast.textContent.includes('List item 1.\nStarts: ') ||
@@ -6451,11 +6711,46 @@ addEventListener('DOMContentLoaded', async () => {
      draft.value !== 'Keep this unsent Review draft.')
   throw new Error('The receipt lost the Review draft.');
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1")).replace(
-                "__QUESTION__", json.dumps(question)).replace(
-                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000))}, browser.session)
+""".replace("__ITEM__", json.dumps(f"{keeper.id}/L1")))
+            evaluate("""
+(async()=>{
+ const {frame,until,check}=scheduleProof;
+ const studio=frame('studio');
+ const reload=async()=>{
+  const loaded=new Promise(resolve=>studio.addEventListener('load',resolve,{once:true}));
+  studio.contentWindow.location.reload();
+  await loaded;
+  return until(()=>studio.contentDocument.querySelector('dialog[open] [data-schedule]:not([hidden])')
+   ?.closest('dialog'),'The draft did not open.');
+ };
+ studio.contentDocument.querySelector('[data-owner-new]').click();
+ const dialog=await until(()=>studio.contentDocument.querySelector('dialog[open] [data-kind=scheduled] input:enabled')
+   ?.closest('dialog'),'The next draft did not open.');
+ dialog.querySelector('[data-kind=scheduled] input').click();
+ const type=(field,text)=>{field.value=text;field.dispatchEvent(new Event('input',{bubbles:true}));};
+ type(dialog.querySelector('[name=words]'),'Keep the unfinished start.');
+ dialog.querySelector('[data-schedule-date]').click();
+ for(let i=0;i<2;i++) dialog.querySelector('[data-later-month-step="1"]').click();
+ dialog.querySelector('[data-date="2027-02-15"]').click();
+ const time=dialog.querySelector('[data-later-time]');
+ type(time,'16:00');type(time,'1');
+ const resumed=await reload();
+ check(resumed.querySelector('[data-schedule-date]').textContent==='Feb 15, 2027' &&
+       resumed.querySelector('[data-later-time]').value==='1' && resumed.querySelector('[type=submit]').disabled,
+       'Reload must keep the date and incomplete time.');
+ resumed.querySelector('[data-cancel]').click();
+ const words='Check the old item. Start 2000-11-30T09:00Z.';
+ sessionStorage.setItem('console.new-item.submitted',JSON.stringify({payload:{
+  request_id:'s1-'+crypto.randomUUID().replaceAll('-',''),page:'studio',page_recipient:'producer',
+  recipient_id:__PRODUCER__,kind:'scheduled',words}}));
+ const refused=await reload();
+ await until(()=>refused.querySelector('.new-item-error').textContent.includes('future'),'The old start needs a refusal.');
+ check(refused.querySelector('[name=words]').value===words && !refused.querySelector('[data-schedule-date]').textContent &&
+       !refused.querySelector('[data-later-time]').value && refused.querySelector('[type=submit]').disabled,
+       'The old instruction needs a new date and time.');
+})();
+""".replace("__PRODUCER__", json.dumps(producer.id)))
             self.finish_new_item_posts()
-        self.assertNotIn("exceptionDetails", result, result)
         item, = the_list.records(keeper.id)
         self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
         self.assertIsNotNone(item.schedule)
@@ -6471,14 +6766,28 @@ addEventListener('DOMContentLoaded', async () => {
         request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                    "page_recipient": "producer", "recipient_id": keeper.id, "request_id": "s1-" + uuid4().hex}
         headers = {send_hold.HOLD_HEADER: "1"}
+        stale = json.dumps({**request, "token": "expired", "words": "Check. Start 2099-01-01T12:00Z."}).encode()
+        status, _, error = self.held_http("POST", review_page.NEW_ITEM_PATH, stale, headers=headers)
+        self.assertEqual((status, error.get("code")), (403, "stale_token"))
+        self.assertEqual(self.hold_states(), [])
         for words in ("Check. Start 2000-01-01T12:00Z.", "Check. Start 2099-01-01T12:00Z. Repeat hourly."):
             body = json.dumps({**request, "words": words}).encode()
             direct = self.new_item_http(body, finished=True)
             self.assertEqual(direct.status, 400, direct.body)
             for path in (review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH):
                 status, _, fields = self.held_http("POST", path, body, headers=headers)
-                self.assertEqual((status, fields), (400, {"reason": json.loads(direct.body)["error"]}))
-        self.assertEqual(self.hold_states(), [])
+                self.assertEqual(status, 202, fields)
+                endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+                saved = self.server.store_folder / send_hold.HOLD_FOLDER / f"{fields['hold']}.json"
+                pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
+                self.assertEqual(base64.b64decode(pending["body"]), body)
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                status, _, result = self.held_http("GET", endpoint)
+                self.assertEqual((status, result), (400, json.loads(direct.body)))
+                for confirmation in range(2):
+                    self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200, confirmation)
+                self.assertEqual(self.held_http("GET", endpoint)[0], 404)
+        self.assertCountEqual(self.hold_states(), ["released", "released"] + ["confirmed"] * 4)
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
@@ -6490,6 +6799,73 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, replay = self.held_http("GET", hold)
             self.assertEqual((status, replay), (200, json.loads(saved.body)))
         self.assertEqual(len(the_list.records(keeper.id)), 1)
+
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        instruction = "Start Monday and read the Repeat report."
+        selected = {**request, "words": instruction, "zone": "Asia/Bangkok", "start": "2099-11-30T09:00", "repeat": ""}
+        self.enterContext(patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
+        old_zone = json.dumps({**selected, "zone": "UTC", "request_id": "s1-" + uuid4().hex}).encode()
+        reply = self.new_item_http(old_zone, finished=True)
+        self.assertEqual((reply.status, json.loads(reply.body)),
+                         (400, {"error": "The time zone is now Asia/Bangkok. Check the start time. Then select Send."}))
+        for change in ({"zone": "Unknown/Here"}, {"repeat": "FREQ=BAD"}, {"start": "2000-01-01T09:00"},
+                       {"start": "2099-02-30T09:00"}, {"repeat": "FREQ=DAILY;COUNT=731"},
+                       {"repeat": "FREQ=MONTHLY;BYMONTHDAY=1"}):
+            with self.subTest(change=change):
+                body = json.dumps({**selected, **change, "request_id": "s1-" + uuid4().hex}).encode()
+                reply = self.new_item_http(body, finished=True)
+                self.assertEqual(reply.status, 400, reply.body)
+        for rule in ("", "FREQ=DAILY;COUNT=13"):
+            with self.subTest(rule=rule):
+                fields = {**selected, "repeat": rule, "request_id": "s1-" + uuid4().hex}
+                body = json.dumps(fields).encode()
+                saved = self.new_item_http(body, finished=True)
+                self.assertEqual(saved.status, 200, saved.body)
+                retry = self.new_item_http(body, finished=True)
+                self.assertEqual((retry.status, json.loads(retry.body)), (200, json.loads(saved.body)))
+                item = list_records.load(keeper.id, cast(dict[str, str], json.loads(saved.body))["id"])
+                self.assertEqual(item.title, instruction)
+                self.assertIsInstance(item.schedule, list_records.ScheduledSeries if rule else list_records.ScheduledRun)
+                start = item.schedule.first if isinstance(item.schedule, list_records.ScheduledSeries) else item.schedule
+                assert isinstance(start, list_records.ScheduledRun)
+                self.assertEqual(start.start.isoformat(), "2099-11-30T09:00:00+07:00")
+                for change in ({"zone": "UTC"}, {"start": "2099-12-01T09:00"}, {"repeat": "FREQ=YEARLY"}):
+                    conflict = self.new_item_http(json.dumps({**fields, **change}).encode(), finished=True)
+                    self.assertEqual(conflict.status, 409, conflict.body)
+        self.assertEqual(len(the_list.records(keeper.id)), 3)
+
+    def test_task_and_scheduled_choices_by_model(self) -> None:
+        case = self.review_fixture()
+        producer = fixture_member("producer", name="dwight")
+        morty = fixture_member("producer", name="morty")
+        unit = case.fixture.unit
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        for model, task_state, scheduled_type in ((list_settings.Model.OLD, "New", "Task"),
+                                                  (list_settings.Model.NEW, "Working", "Scheduled")):
+            list_settings.write_model(list_records.folder(morty.id), model)
+            with (self.subTest(model=model), patch.object(self.server, "review_cache", cache),
+                  patch.object(self.server, "delivery_status", case.status), capture_sender("send_message"),
+                  patch.object(unrouted_alert, "message_outcome", return_value=(sent, ""))):
+                task = new_item_dialog.NewItemRequest(
+                    "r6-" + uuid4().hex, "task", producer.id, "Read the page.", new_item_dialog.NoEvidence(), page="list",
+                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(unit.id))
+                reply = self.new_item_http(self.new_item_body(task), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                row = list_records.load(morty.id, f"L{json.loads(reply.body)['list_number']}")
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), ("Task", task_state, unit.id))
+                request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
+                           "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
+                           "recipient_id": producer.id, "assignee_id": unit.id,
+                           "words": "Check the page. Start 2099-11-30T09:00Z."}
+                reply = self.new_item_http(json.dumps(request).encode(), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                saved = cast(dict[str, str], json.loads(reply.body))
+                row = list_records.load(morty.id, saved["id"])
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), (scheduled_type, "Scheduled", unit.id))
 
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()
@@ -7008,13 +7384,15 @@ addEventListener('DOMContentLoaded', async () => {
                                           requested_by: list_records.ListRequester,
                                           new_item_draft_id: review_submissions.ListDraftOrigin,
                                           assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy,
+                                          assignment_notices: the_list.AssignmentNotices,
                                           before_save: Callable[[int], None] | None) -> list_records.ListItem:
                 if not intervening:
                     other = add(keeper, "Intervening item", owner=owner, source=source, changes={})
                     intervening.append(other.id)
                 return add(keeper, title, owner=owner, source=source, changes=changes,
                            requested_by=requested_by,
-                           new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
+                           new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy,
+                           assignment_notices=assignment_notices, before_save=before_save)
 
             with self.subTest(allocation="intervening item"):
                 draft = "s1-" + uuid4().hex

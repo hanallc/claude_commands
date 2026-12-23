@@ -125,7 +125,7 @@ Codex rows:
 ### Domain types (`roster.py`)
 
 - `RosterEntry` (frozen): `machine`, `kind` (`claude` | `codex`), `role` (`showrunner` | `unit director` | `worker` | `producer` | `session` | `freestanding` | a test kind), `name`, `status`, `reach`, `cwd`, `showrunner`, `director`, `assignment`, `thread`, `session`, `account` (`AccountLabel`, `AccountUnread`, or `AccountAttributionUnavailable`).
-- `reach: Messageable(address) | CannotReceiveMessages(reason)`.
+- `reach: Messageable(address) | WaitingForCodexClient(address) | CannotReceiveMessages(reason)`.
   - Claude: `session:<id>` with a messaging socket, else `CannotReceiveMessages("no messaging socket")`.
   - Codex worker: `worker:<parent>/<worker name>` uses the current native session and pane evidence.
   - Use `codex:<thread id>` for a proved pane thread or a loaded daemon thread.
@@ -275,7 +275,10 @@ That refusal exits 2. It creates no relay or queue.
 Explicit `uds:`, `session:`, `codex:`, and `worker:` addresses also select a matching staff row's `current_session`.
 Worker lookup uses the native ID from the local or peer roster. The roster and registry supply transport for the current session.
 A staff member's old live socket cannot override its current session.
-Explicit non-staff addresses keep their transport, peer lookup, and queue behavior.
+The release worker checks queued `session:` and `codex:` addresses without a staff match. It skips routing if neither roster has a match.
+The worker shares these rosters only for absence checks in one release cycle.
+A possible match requires a fresh lookup before delivery.
+The next cycle reads both rosters again, even after an error.
 `uds:` stays on this machine. `--machine HOST` forwards the selected address.
 
 The SendMessage-miss hook uses the same resolver and snapshot. It reports the matching transport and a send command.
@@ -480,7 +483,8 @@ The client writes `outbox/.<id>.json.tmp` and publishes `outbox/<id>.json` with 
 A keyed send stores one postmaster stage record under the registered recipient's session ID.
 Different addresses for that session use the same record.
 The record contains the entry ID, owner PID, process start time, and stage.
-The key file replacement syncs its content and directory before the next step starts.
+Send syncs the changed records in `keys.changes` or the replacement `keys.json` before the next step starts.
+Send also syncs the directory when it creates or replaces a file.
 
 | Stage | Meaning and recovery |
 |---|---|
@@ -785,7 +789,50 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   A pane row has no daemon owner.
 - `loaded_sessions(socket_path) -> list[DaemonSession] | DaemonUnreadable`: an HTTP upgrade to a WebSocket on the Unix socket, JSON-RPC `initialize`, the `initialized` notification, `thread/loaded/list` (paged by `cursor` / `nextCursor`), then `thread/read {threadId, includeTurns: false}` per id. `DaemonSession(thread_id, name, cwd, status)`; name falls back to the id, status to `unknown`. One 5 s deadline covers the whole exchange (`_OperationDeadline`, `_clock = time.monotonic`). No socket file → `[]`; a repeated `nextCursor` or any failure → `DaemonUnreadable(reason)`, which the roster reports as a problem.
 - `read_daemons(environment) -> list[DaemonRead]`: reads all account sockets concurrently under one shared 5 s deadline, within the peer roster's 20 s timeout. Each result carries its owner and either loaded sessions or its own failure; results stay in account-list order, so a stalled account does not hide a healthy account's rows. Standalone `loaded_sessions` calls start their own deadline; this reader passes the shared deadline through the same socket exchange.
-- `queue(daemon, thread_id, text, timeout=QUEUE_TIMEOUT_SECONDS) -> Queued | QueueFailed | QueueTimedOut` uses `_queue_socket` for JSON-RPC `thread/queue/add` through the recipient's owning daemon. `send.py` prints `SENT:` only after the daemon answers; an unloaded thread or queue failure prints `FAILED:` and writes no offline queue. One thread loaded in two daemons has two rows and is refused as ambiguous.
+- The roster checks daemon threads after it selects workers and foreground panes.
+  The roster and Send compare the resolved account folders.
+  Only a complete scan with no Codex client in the account gives a thread `WaitingForCodexClient` reach.
+  Its `codex:<thread>` address stays valid. Send keeps the message in the queue.
+  The scan cannot detect a client that the local process list omits.
+  If the account has no other visible client, the scan reports absence.
+  A client warning does not make the roster incomplete. Send refuses an unknown address when the roster confirms absence.
+- A client that starts with `codex resume <id>` claims that thread.
+  Send treats the thread as attached even if the window later shows another thread after `/new`, `/resume` or `/fork`.
+  If the account has a client without a claim for the target thread, Send allows delivery and warns the sender.
+  An incomplete scan or an account folder that does not resolve also permits delivery with a warning for unclaimed threads.
+  The last check before submission determines the arrival state. The saved daemon attempt retains that state for a later receipt.
+  The peer reports the state on a separate `CODEX_ARRIVAL` line. A missing report means the peer gave no proof.
+  Send shows client warnings only for the selected daemon recipient.
+  The `SENT` line confirms acceptance and explains why arrival is uncertain. The sender must not send the message again.
+  Broadcast shows this warning for each affected recipient.
+  For a later delivery, Send queues one arrival warning per message for the sender or designated owner.
+  The director gets the warning for a detached result. Send skips messages without a sender address or owner.
+  An arrival warning cannot cause another arrival warning. Other notices follow the usual delivery rules.
+- Arrival warnings have three limits.
+  1. An interruption after acceptance can remove a kept message before Send saves its warning.
+  2. The separate `once-receipt` query confirms acceptance but gives no arrival state.
+  3. On macOS, a new command that mentions a Codex executable can cause an uncertain result without an interactive client.
+- Send checks the client again after daemon initialization, before the queue write.
+  The check takes at most two seconds and reserves at least half the remaining time for transport.
+- The `SessionStart` and `PostToolUse` hooks give the conversation its messages without a client check or an arrival warning.
+  Codex 0.179.0 does not schedule another `SessionStart` when the client returns to a thread that the daemon still has loaded.
+  The next successful tool can trigger `PostToolUse` first. This event has no fixed delay.
+  If the daemon reloads a thread from history, Codex schedules `SessionStart` for the next turn.
+  The first eligible hook or the next scheduled delivery retry gives the conversation its saved messages.
+  A retry also handles a message that Send saves after the hook or that another delivery holds during the hook.
+  The usual retry intervals are 60 seconds, 120 seconds and then 240 seconds.
+  Each interval also has a limit of `session_batch_minutes` minutes.
+  Send issues a late notice after 15 minutes by default.
+  A group retries every 30 seconds by default.
+  If Send cannot save a sender notice after acceptance, it retries only the notice.
+  The receipt prevents a second delivery of the group.
+  Send logs the failure and stops at the notice deadline or the delivery copy limit.
+- Codex 0.179.0 source for resume and hooks
+  1. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4257-L4278
+  2. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/session/session.rs#L2389-L2426
+  3. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/hook_runtime.rs#L143-L207
+  4. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/hook_runtime.rs#L373
+- Send uses `thread/queue/add` on the selected daemon. It reports `SENT` after the daemon accepts the message.
 
 ### Messages to the user
 
@@ -940,7 +987,9 @@ Release recalculates the priority of a kept decision.
 - A director notice leaves the worker copy in the queue. A resume checks the staff ID, run ID and pass ID before delivery.
 - When the pass ends or changes, cleanup requires director acceptance. A failed handoff or unknown ownership keeps the result.
 - After a resume, the timer retries the retained result for one more period. Cancellation before submission does not confirm delivery.
-- At the deadline, the sender retries the handoff with the same receipt unless the director already accepted the result.
+- Before a retry, the sender checks the director transcript for the earlier handoff. A matching receipt confirms delivery.
+- The director queue owns the retry while it holds the result. Director acceptance cancels a pending duty notice.
+- A new Codex handoff uses the director staff queue. The sender also checks older thread queues for the same source and director.
 - At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.
@@ -966,7 +1015,8 @@ Release recalculates the priority of a kept decision.
 **Codex daemon**
 - An ephemeral daemon thread refuses `thread/queue/add` (-32600) and cannot be archived; live checks start threads with `ephemeral: false`.
 - `thread/read` does not show a queued message; `thread/turns/list` does once the turn starts.
-- `thread/list` returns every saved thread, finished workers' included, as `notLoaded`; only `thread/loaded/list` shows which threads the daemon hosts.
+- `thread/list` includes saved threads, including those of finished workers, with status `notLoaded`.
+  `thread/loaded/list` shows the threads that the daemon hosts. A thread can stay loaded after its client exits.
   The roster checks Herdr separately for Codex panes.
 
 **Session liveness**
@@ -1018,6 +1068,9 @@ Release recalculates the priority of a kept decision.
   For a pane with a proved thread, `send.py` sends a prompt to the pane with the thread ID as the target.
   If a daemon also lists that thread, the roster omits the duplicate daemon route.
   For a daemon thread without a pane or worker route, `send.py` uses the control socket of the owning daemon.
+  `--agents` counts loaded sessions.
+  `send.py` keeps messages for a known unloaded thread until it loads.
+  If the account has no client, Send keeps the messages until a client returns.
 
 - **Both machines by default.** Units run on both machines, so `roster.py` and `broadcast.py` cover both; `--here` limits them. A machine that does not answer is one line, and the rest still prints.
 

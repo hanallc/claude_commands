@@ -169,7 +169,7 @@ class TicketWorkTests(StylePlanFixture):
         ticket = self.approved_reference_ticket()
         with self.ledger() as ledger:
             ledger.ticket_assign(ticket, "main")
-        worker = f"style-ticket-{ticket}"
+        worker = "impl2"
         destination = "crates/alpha/src/extra.rs"
         for source in style_config.ReaderSource:
             with (self.subTest(source=source), redirect_stdout(io.StringIO()),
@@ -181,7 +181,7 @@ class TicketWorkTests(StylePlanFixture):
                     style_plan.widen_live_dispatch(run, ticket, (destination,))
                     planner.assert_not_called()
                 self.assertFalse(list(phase.iterdir()))
-                state = {"pass": {worker: {"status": "active", "phase": {"id": "17"}}}}
+                state = {"pass": {worker: {"status": "active", "kind": "impl", "phase": {"id": "17", "title": ticket}}}}
                 _ = (run / "progress_history_state.json").write_text(json.dumps(state))
                 with self.assertRaisesRegex(style_ledger.LedgerError, "no path manifest"):
                     style_plan.widen_live_dispatch(run, ticket, (destination,))

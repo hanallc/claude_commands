@@ -23,6 +23,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import threading
@@ -46,7 +47,9 @@ from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
-from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve, studio_cache
+from scripts.review_links import (
+    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, serve, studio_cache,
+)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
     assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
@@ -401,20 +404,22 @@ class MovesBoardTests(unittest.TestCase):
                        selection_id="d" * 32, initiator=moves.MoveInitiator.AUTOMATIC)
         end = start - timedelta(days=1)
 
-        def batch(key: str, gap: float, count: int) -> moves.MoveProgress:
+        def batch(key: str, started: datetime, finished: datetime, gap: float, count: int) -> moves.MoveProgress:
             rows = tuple(moves.MoveMemberProgress(moves.MoveMember(str(i), str(i)), moves.MemberMoved(
-                end - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
-            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=end - timedelta(minutes=5),
-                           ended_at=end, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
-                               end - timedelta(seconds=count * gap), timedelta(), "claude1"))))
+                finished - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
+            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=started,
+                           ended_at=finished, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
+                               finished - timedelta(seconds=count * gap), timedelta(), "claude1"))))
 
-        first = batch("a", 5.1134, 46)
-        second = batch("b", 3.0013, 11)
-        other = replace(batch("c", 30, 2), ended_at=start - timedelta(seconds=1), selection_id="c" * 32)
+        first = batch("a", end - timedelta(minutes=5), end - timedelta(seconds=50), 5.1134, 46)
+        second = batch("b", end - timedelta(seconds=90), end, 3.0013, 11)
+        other_end = start - timedelta(seconds=1)
+        other = replace(batch("c", other_end - timedelta(seconds=90), other_end, 30, 2), selection_id="c" * 32)
         manual = replace(other, cause="by hand", initiator=moves.MoveInitiator.HAND,
-                         members=(replace(move.members[0], state=moves.MemberMoved(end, timedelta(seconds=393))),))
+                         started=other_end - timedelta(seconds=393),
+                         members=(replace(move.members[0], state=moves.MemberMoved(other_end, timedelta(seconds=393))),))
         for clock, queued, starting, failed, expected in (
-            ("05:58:30", 28, 7, 0, "2 min 13 s"), ("05:59:30", 6, 16, 0, "73 s"), ("06:00:15", 0, 1, 1, "5 s"),
+            ("05:58:30", 28, 7, 0, "3 min 44 s"), ("05:59:30", 6, 16, 0, "2 min 21 s"), ("06:00:15", 0, 1, 1, "7 s"),
         ):
             now = datetime.fromisoformat(f"2026-12-20T{clock}+07:00")
             moving = replace(move.members[2], state=moves.MemberMoving(now, "claude1", stopped=True))
@@ -423,10 +428,30 @@ class MovesBoardTests(unittest.TestCase):
             for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
                              replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
                              replace(other, writer_dead=True), replace(other, ended_at=now),
-                             replace(other, stopped=moves.StoppedGroupMove("claude2", end, True))):
+                             replace(other, stopped=moves.StoppedGroupMove("claude2", other_end, True))):
                 with self.subTest(clock=clock, excluded=excluded.batch_id):
                     card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
                     self.assertIn(f"about {expected} left", card)
+
+    def test_parallel_group_estimate_includes_time_before_the_first_success(self) -> None:
+        move = move_progress_fixture()
+        started = AT - timedelta(minutes=5)
+        members = tuple(moves.MoveMember(str(i), f"unit-{i}") for i in range(49))
+        active = replace(move, members=tuple(moves.MoveMemberProgress(member, moves.MoveQueued()) for member in members))
+        successes = tuple(moves.MoveMemberProgress(member, moves.MemberMoved(
+            started + timedelta(seconds=100 + 50 * i / 48), timedelta(seconds=10), target="claude1"))
+            for i, member in enumerate(members))
+        later = replace(move.members[0], state=moves.MemberMoved(
+            started + timedelta(seconds=200), timedelta(seconds=10), target="claude1", later=True))
+        past = replace(move, batch_id="a" * 32, started=started, ended_at=started + timedelta(seconds=155),
+                       members=successes)
+        for sample in (successes, (successes[-1],), (successes[-1], later)):
+            for age, expected in ((10, "2 min 20 s"), (40, "1 min 50 s")):
+                with self.subTest(members=len(sample), age=age):
+                    card = accounts_page.moves_board((active,), AT + timedelta(seconds=age), timezone.utc,
+                                                     saved=(replace(past, members=sample),))
+                    self.assertIn(f"about {expected} left", card)
+                    self.assertNotIn("Taking longer than expected", card)
 
     def test_group_starts_do_not_reset_the_default_budget(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.start_default_seconds=73\n")
@@ -1246,6 +1271,103 @@ MOVE_DIALOG_PROBE = '''<script>
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
+
+class ReadyProgramTests(unittest.TestCase):
+    def program(self) -> tuple[accounts_ready.ReadyProgram, accounts_ready.Child, Path]:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home)})))
+        source = home / "fixture.py"
+        _ = source.write_text("first")
+        os.utime(source, (1, 1))
+        module = home / "scripts/review_links/accounts_ready.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        os.utime(module, (1, 1))
+        script = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.review_links import accounts_ready as ready
+home = Path.home()
+if '--ready' in sys.argv:
+    ready.__file__ = str(home / 'scripts/review_links/accounts_ready.py')
+    __file__ = str(home / 'fixture.py')
+    sys.stderr.write('x' * 200000)
+    if ready.accept_request(time.time_ns()):
+        print((home / 'data').read_text(), end='')
+else:
+    print('fresh', end='')
+"""
+        program = accounts_ready.ReadyProgram((sys.executable, "-c", script, str(Path(__file__).resolve().parents[2])))
+        self.addCleanup(program.close)
+        program.prepare()
+        child = program.idle
+        assert isinstance(child, accounts_ready.Child)
+        self.assertIs(child.state(TEST_HANG_GUARD_SECS), accounts_ready.ProgramState.READY)
+        return program, child, source
+
+    def test_ready_child_reads_data_after_the_request_and_exits(self) -> None:
+        program, child, source = self.program()
+        _ = (source.parent / "data").write_text("page")
+        result = program.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.stdout, b"page")
+        self.assertEqual(child.process.returncode, 0)
+        self.assertIsInstance(program.idle, accounts_ready.Child)
+        self.assertIsNot(program.idle, child)
+
+    def test_timeout_kills_and_reaps_the_child(self) -> None:
+        program, child, _ = self.program()
+        timeout = subprocess.TimeoutExpired(program.command, 1)
+        with patch.object(child.process, "communicate", side_effect=timeout), self.assertRaises(subprocess.TimeoutExpired):
+            _ = program.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+        self.assertIsNotNone(child.process.returncode)
+
+    def test_gone_child_uses_a_fresh_program(self) -> None:
+        program, child, _ = self.program()
+        child.process.kill()
+        _ = child.process.wait(timeout=TEST_HANG_GUARD_SECS)
+        program.reap()
+        self.assertIs(program.idle, accounts_ready.ProgramState.GONE)
+        self.assertEqual(program.run(time.perf_counter() + TEST_HANG_GUARD_SECS).stdout, b"fresh")
+
+        with self.subTest(exit_during_load=True):
+            script = """
+import sys
+if '--ready' in sys.argv:
+    sys.stdin.buffer.readline()
+    sys.exit(1)
+print('fresh', end='')
+"""
+            loading = accounts_ready.ReadyProgram((sys.executable, "-c", script))
+            self.addCleanup(loading.close)
+            loading.prepare()
+            failed = loading.idle
+            assert isinstance(failed, accounts_ready.Child)
+            self.assertIs(failed.state(), accounts_ready.ProgramState.LOADING)
+            result = loading.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+            self.assertEqual(failed.process.returncode, 1)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"fresh")
+
+    def test_changed_or_missing_code_requires_a_fresh_program(self) -> None:
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                program, child, source = self.program()
+                if removed:
+                    source.unlink()
+                else:
+                    _ = source.write_text("changed code")
+                result = program.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+                self.assertEqual(child.process.returncode, accounts_ready.CHANGED)
+                self.assertEqual(result.stdout, b"fresh")
+                program.close()
+
+    def test_end_of_input_exits_without_a_page(self) -> None:
+        _, child, _ = self.program()
+        output, _ = child.process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(child.process.returncode, 0)
+        self.assertEqual(output, accounts_ready.READY)
+
 
 class AccountsPageTests(unittest.TestCase):
     review_root: Path = Path()
@@ -4710,6 +4832,28 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertNotIn(">37.7%</td>", markup)
         self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
 
+    def test_unread_weekly_usage_explains_the_red_dot_across_four_cells(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "login_renewal_interval_minutes=60\n")
+        read = AT.replace(hour=11, minute=6)
+        reset = AT.replace(hour=12)
+        now = reset + timedelta(minutes=5)
+        row = replace(status_row("claude1"), roles=("units", "workers"), read_at=read,
+                      weekly_left_percent=accounts.WeeklyNotReadSince(read, agent_accounts.StaleTokenSkip()),
+                      stored_weekly_reset=reset, resets_at=accounts.StatusUnavailable(), fable_left_percent=45,
+                      read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
+        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginProbeRefused("refused"))
+        with patch.object(accounts, "login_renewal_attempts", return_value={row.label: attempt}):
+            markup = accounts_page.board(reading)
+        first, second = [part.split("</tr>", 1)[0] for part in markup.split('data-account-row="claude1"')[1:]]
+        message = "not read since 11:06: login failed, next try 13:01"
+        self.assertIn(f'title="{message}" aria-label="{message}"><span class="error">●</span>', first)
+        self.assertIn(f'<span class="weekly-unread">{message}</span></td>' + '<td class="right"></td>' * 3, first)
+        self.assertNotIn(message, second)
+        for line in (first, second):
+            self.assertEqual(line.count("<td"), 15)
+            self.assertNotIn("colspan", line)
+
     def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
         line = self._rate_after_units_move(partial=True)
         self.assertIn('title="Partial data: 10 min of readings since Sun 11-15 09:50 EST, '
@@ -5210,7 +5354,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         reader = accounts.SessionModelReader()
         model = "gpt-6.2-sol"
         arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
-        with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
+        with (patch.object(reader, "_footer", side_effect=[(f"{model} high | fixture",), ()]),
               patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
             launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
@@ -6295,9 +6439,13 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
         class AccountsPostServer(ThreadingHTTPServer):
             studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
+            root: Path = home
             bound_address: str = "127.0.0.1"
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
+
+            def reset_accounts_cache(self) -> None:
+                self.accounts_cache = serve.AccountsPageCache(render_page=self.accounts_cache.render_page)
 
             def request_tailscale_address(self) -> str:
                 return self.bound_address

@@ -60,6 +60,7 @@ LEDGER_WRITER_PROTOCOL = 3
 _GATE_START_VERSION = 3
 _GATE_START_TARGET_BYTES = 32 * 1024
 GATE_BOOKING_HISTORY_NAME = 'cost-ledger-history.sqlite'
+CPU_JOURNAL = "cpu-gate-trial-launches.jsonl"
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
@@ -3846,9 +3847,6 @@ def _encode_gate_account(state: LedgerEvidence) -> dict[str, object]:
     return document
 
 
-_BOX_HOURS_END = "coalesce(json_extract(reservation, '$.termination_observed_at'), usage_end)"
-
-
 @dataclass
 class _SpendingHistory:
     """Keep one account revision and the last selection of ended bookings."""
@@ -3935,6 +3933,43 @@ def _report_digest(*values: object) -> str:
     return sha256(repr(values).encode()).hexdigest()
 
 
+# Keep the JSON spelling of each value. SQLite converts large numbers if we use json_each.value.
+PACKED_ACCOUNT_SCHEMA = (
+    """CREATE TABLE account_parts (
+        id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL)""",
+    """CREATE INDEX account_field ON account_parts(epoch, name, octet_length(value))""",
+    """CREATE TABLE account_revision_ids (
+        id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, revision TEXT NOT NULL, UNIQUE(epoch, revision))""",
+    """CREATE TABLE account_revision_parts (
+        revision_id INTEGER NOT NULL, position INTEGER NOT NULL, part_id INTEGER NOT NULL,
+        PRIMARY KEY(revision_id, position)) WITHOUT ROWID""",
+    """CREATE VIEW account_revisions AS
+        SELECT r.epoch, r.revision, (SELECT '{' || coalesce(group_concat(
+            p.name || ':' || p.value, ',' ORDER BY m.position), '') || '}'
+            FROM account_revision_parts m JOIN account_parts p ON p.id = m.part_id
+            WHERE m.revision_id = r.id) AS evidence
+        FROM account_revision_ids r""",
+    """CREATE TRIGGER account_revision_insert INSTEAD OF INSERT ON account_revisions BEGIN
+        INSERT INTO account_revision_ids(epoch, revision) VALUES (new.epoch, new.revision);
+        INSERT INTO account_parts(epoch, name, value)
+            SELECT new.epoch, f.name, f.value FROM (
+                SELECT CASE WHEN substr(fullkey, 3, 1) = '"' THEN substr(fullkey, 3) ELSE json_quote(key) END AS name,
+                       new.evidence -> fullkey AS value FROM json_each(new.evidence)
+            ) f WHERE NOT EXISTS (
+                SELECT 1 FROM account_parts p WHERE p.epoch = new.epoch AND p.name = f.name
+                AND octet_length(p.value) = octet_length(f.value) AND p.value = f.value);
+        INSERT INTO account_revision_parts
+            SELECT r.id, e.id, p.id FROM json_each(new.evidence) e
+            JOIN account_revision_ids r ON r.epoch = new.epoch AND r.revision = new.revision
+            -- Read each JSON field once before looking for its stored value.
+            CROSS JOIN account_parts p ON p.epoch = new.epoch
+                AND p.name = CASE WHEN substr(e.fullkey, 3, 1) = '"' THEN substr(e.fullkey, 3) ELSE json_quote(e.key) END
+                AND octet_length(p.value) = octet_length(new.evidence -> e.fullkey)
+                AND p.value = new.evidence -> e.fullkey;
+    END""",
+)
+
+
 class _GateBookingHistory:
     def __init__(self, directory: Path) -> None:
         self.path: Path = directory / GATE_BOOKING_HISTORY_NAME
@@ -3977,7 +4012,6 @@ class _GateBookingHistory:
                 )''').close()
                 db.execute('CREATE INDEX IF NOT EXISTS booking_claim ON bookings (epoch, placement_claim)').close()
                 db.execute('CREATE INDEX IF NOT EXISTS booking_usage_end ON bookings (epoch, usage_end)').close()
-                self._index_box_hours(db)
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_trial ON bookings
                     (epoch, json_extract(reservation, '$.trial.trial_id'), booking_number)''').close()
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_mode ON bookings
@@ -4000,11 +4034,6 @@ class _GateBookingHistory:
             sync_folder(self.path.parent)
         except (OSError, sqlite3.Error) as error:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
-
-    @staticmethod
-    def _index_box_hours(db: sqlite3.Connection) -> None:
-        db.execute(f'CREATE INDEX IF NOT EXISTS booking_box_hours_end ON bookings (epoch, {_BOX_HOURS_END}) '
-                   + "WHERE outcome = 'terminated'").close()
 
     @contextmanager
     def _reader(self) -> Generator[sqlite3.Connection]:
@@ -4110,11 +4139,10 @@ class _GateBookingHistory:
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=rw', uri=True)) as db, db:
                 db.execute('PRAGMA synchronous=FULL').close()
-                self._index_box_hours(db)
-                db.execute('''CREATE TABLE IF NOT EXISTS account_revisions (
-                    epoch TEXT NOT NULL, revision TEXT NOT NULL, evidence TEXT NOT NULL,
-                    PRIMARY KEY (epoch, revision)
-                )''').close()
+                db.execute('BEGIN IMMEDIATE').close()
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name='account_revisions'").fetchone() is None:
+                    for statement in PACKED_ACCOUNT_SCHEMA:
+                        db.execute(statement).close()
                 db.execute('INSERT INTO account_revisions VALUES (?, ?, ?)',
                            (epoch, revision, json.dumps(document, separators=(',', ':')))).close()
         except (OSError, sqlite3.Error) as error:
@@ -4247,10 +4275,7 @@ class _GateBookingHistory:
         found = {} if report is None or page is None else page.ended.copy()
         with self._reader() as db:
             found.update(self._spending_bookings(db, record, open_numbers,
-                f"outcome = 'terminated' AND {_BOX_HOURS_END} > ? AND "
-                + "CASE WHEN json_extract(reservation, '$.termination_observed_at') IS NULL THEN usage_start "
-                + "ELSE coalesce(json_extract(reservation, '$.running_started_at'), "
-                + "json_extract(reservation, '$.guest_boot_at')) END < ?"
+                "outcome = 'terminated' AND usage_end > ? AND usage_start < ?"
                 + ('' if report is None else ' AND usage_end < ?'),
                 (since, before) if report is None else (since, before, report)))
         return tuple(found.values())
@@ -5764,32 +5789,43 @@ class CostLedger:
             return tuple(_journal_row(line) for line in stream)
 
     def report_launch_rows(self, since: float) -> tuple[dict[str, object], ...]:
-        """Read the journal rows that a cost report uses, one line at a time, with only the fields it reads.
+        """Read each journal once and keep only the fields that the cost report uses.
 
-        The result has the first timed launch and the last timed finish of each attempt, and each row with a
-        reason that is newer than since. A row that cannot be read fails the read, as in launches().
+        Keep the first timed launch and the last timed finish for each attempt.
+        Also keep the last timed fallback with a unit name for each attempt.
+        Keep each gate reason newer than since. An unreadable row stops the read, as in launches().
         """
-        path = self.launch_history_path
-        if not path.exists():
-            return ()
+        def events() -> Iterator[tuple[bool, dict[str, object]]]:
+            for path, gate_history in ((self.launch_history_path, True), (self.directory / CPU_JOURNAL, False)):
+                try:
+                    stream = path.open('rb')
+                except FileNotFoundError:
+                    continue
+                with stream:
+                    for line in stream:
+                        yield gate_history, _journal_row(line)
+
         launched: dict[str, dict[str, object]] = {}
         finished: dict[str, dict[str, object]] = {}
+        fallbacks: dict[str, dict[str, object]] = {}
         reasons: list[dict[str, object]] = []
-        with path.open('rb') as stream:
-            for line in stream:
-                row = _journal_row(line)
-                at = _report_row_time(row)
-                if at is None:
-                    continue
-                attempt, result = row.get('attempt'), row.get('result')
-                if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
-                    if result == 'launched' and attempt not in launched:
-                        launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
-                    elif result == 'finished':
-                        finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
-                if 'reason' in row and at > since:
-                    reasons.append({'time': row['time'], 'reason': row['reason']})
-        return (*launched.values(), *finished.values(), *reasons)
+        for gate_history, row in events():
+            at = _report_row_time(row)
+            if at is None:
+                continue
+            attempt, result = row.get('attempt'), row.get('result')
+            if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
+                if result == 'launched' and attempt not in launched:
+                    launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
+                elif result == 'finished':
+                    finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
+                elif result == 'fallback' and isinstance(job := row.get('gate_job'), dict):
+                    unit = cast(dict[str, object], job).get('unit')
+                    if isinstance(unit, str) and unit:
+                        fallbacks[attempt] = {key: row[key] for key in ('attempt', 'result', 'time', 'gate_job')}
+            if gate_history and 'reason' in row and at > since:
+                reasons.append({'time': row['time'], 'reason': row['reason']})
+        return (*launched.values(), *finished.values(), *fallbacks.values(), *reasons)
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
@@ -6396,13 +6432,13 @@ class CostLedger:
         return GateReserved(state.gate_reservations[-1])
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation, *,
-                             record_notice: bool = True) -> str:
-        """Project the booking and report a limit refusal."""
+                             record_notice: bool = True, daemon: bool = True) -> str:
+        """Project the booking and report a limit refusal; a process that ends soon sends the notice with daemon=False."""
         settings = read_settings(settings_path)
         _ = self.reconcile_gpu_closure_copies(snapshot, request.at)
         breach = _book_gate(self, snapshot, settings, request)
         if record_notice and isinstance(breach, LimitBreach) and self.save_limit_breach(snapshot, settings, request.at, breach):
-            self.start_limit_notice_delivery(settings_path, request.at)
+            self.start_limit_notice_delivery(settings_path, request.at, daemon=daemon)
         return breach_reason(breach)
 
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:
@@ -8899,10 +8935,17 @@ class _AvailabilityKey:
 
 @dataclass(frozen=True)
 class _SpendingCheckKey:
-    """The inputs of saved spending check totals: the availability inputs and the bookings that the check adds."""
+    """The inputs of saved spending check totals: the availability inputs and the bookings that the check adds.
+
+    The times of the added bookings are relative to the request, so they move with it.
+    """
 
     inputs: _AvailabilityKey
     added: tuple[GateReservation, ...]
+
+    @classmethod
+    def at_request(cls, inputs: _AvailabilityKey, added: Iterable[GateReservation], request: GateReservation) -> _SpendingCheckKey:
+        return cls(inputs, tuple(replace(row, at=row.at - request.at, expires=row.expires - request.at) for row in added))
 
 
 def _heartbeat_free_digest(document: Mapping[str, object]) -> str:
@@ -8937,10 +8980,12 @@ class _AvailabilityTotals:
 
 
 def _availability_totals_until(state: LedgerEvidence, settings: SpendingSettings, now: int, request: GateReservation,
-                               bills: Mapping[str, ChargeRead], readings: Sequence[ChargeRead]) -> int:
-    """Find the next time that can change the same preview's spending totals."""
-    duration = request.expires - request.at
-    if request.at != now or duration <= 0 or not bills or not isinstance(request.state, GateLaunchPending):
+                               added: Sequence[GateReservation], bills: Mapping[str, ChargeRead],
+                               readings: Sequence[ChargeRead]) -> int:
+    """Find the next time that can change the same preview's spending totals. The added bookings move with the request."""
+    moving = (request, *added)
+    duration = max(row.expires - row.at for row in moving)
+    if not bills or any(row.at != now or row.expires <= now or not isinstance(row.state, GateLaunchPending) for row in moving):
         return request.at + 1
 
     # A retired builder and closed exposures have no costs that grow as the clock advances.
@@ -9003,7 +9048,8 @@ class GateSpendingReader:
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
         self._availability_totals: tuple[_AvailabilityKey, _AvailabilityTotals] | None = None
-        self._spending_totals: tuple[_SpendingCheckKey, _AvailabilityTotals] | None = None
+        # The queue checks both daily limit scopes in turn, so each scope keeps its own totals.
+        self._spending_totals: dict[type[DailyLimitScope], tuple[_SpendingCheckKey, _AvailabilityTotals]] = {}
         self._ledger_content: tuple[_SpendingFileVersion, str] | None = None
 
     @contextmanager
@@ -9272,16 +9318,17 @@ class GateSpendingReader:
         inputs = self._book.gate_start_inputs(settings_path)
         history_version = _GateHistoryVersion.read(self._book.directory / GATE_BOOKING_HISTORY_NAME)
         if history_version is None or inputs.ledger != snapshot.version:
-            self._spending_totals = None
+            self._spending_totals.clear()
             return self._project_booking(snapshot, settings_path, request, save=False, ledger_locked=True).reason
-        key = _SpendingCheckKey(
-            _AvailabilityKey(self._ledger_content_digest(inputs.ledger), inputs.without_ledger(), history_version), added)
-        saved = self._spending_totals
+        key = _SpendingCheckKey.at_request(
+            _AvailabilityKey(self._ledger_content_digest(inputs.ledger), inputs.without_ledger(), history_version), added, request)
+        scope = type(request.daily_limit)
+        saved = self._spending_totals.pop(scope, None)
         if (saved is not None and saved[0] == key and saved[1].matches(request)
                 and saved[1].price_settings == saved[1].price_settings.current()):
+            self._spending_totals[scope] = saved
             return saved[1].reason()
-        self._spending_totals = None
-        projection = self._project_booking(snapshot, settings_path, request, save=False, availability_inputs=inputs)
+        projection = self._project_booking(snapshot, settings_path, request, save=False, availability_inputs=inputs, added=added)
         # The preview path skips the input checks of a full check, so a writer without the locks gives no answer.
         if inputs != self._book.gate_start_inputs(settings_path) or history_version != _GateHistoryVersion.read(
                 self._book.directory / GATE_BOOKING_HISTORY_NAME):
@@ -9289,7 +9336,7 @@ class GateSpendingReader:
         totals = projection.availability_totals
         if (totals is not None and totals.price_settings == totals.price_settings.current()
                 and isinstance(history_version.wal, _SpendingFileMissing)):
-            self._spending_totals = key, totals
+            self._spending_totals[scope] = key, totals
         return projection.reason
 
     def availability_booking_refusal(self, settings_path: Path, request: GateReservation) -> str:
@@ -9357,7 +9404,7 @@ class GateSpendingReader:
 
     def _project_booking(self, snapshot: GateSpendingSnapshot, settings_path: Path, request: GateReservation, *,
                          save: bool, checked_at: int | None = None, ledger_locked: bool = False,
-                         availability_inputs: _GateStartInputs | None = None,
+                         availability_inputs: _GateStartInputs | None = None, added: tuple[GateReservation, ...] = (),
                          ) -> _GateBookingProjection:
         state = snapshot.evidence
         now = request.at if checked_at is None else checked_at
@@ -9378,10 +9425,9 @@ class GateSpendingReader:
                 active.add(request.trial.trial_id)
             state, ended = _gate_spending_cache.spending_rows(history, record, snapshot.version, shared, settings,
                                                                now, readings, active)
-            if not compact_preview:
-                ended_attempts = {row.reservation.attempt for row in ended}
-                for attempt in self._pricing.closed.keys() - ended_attempts:
-                    del self._pricing.closed[attempt]
+            ended_attempts = {row.reservation.attempt for row in ended}
+            for attempt in self._pricing.closed.keys() - ended_attempts:
+                del self._pricing.closed[attempt]
             numbers.update((row.reservation.attempt, row.number) for row in ended)
             state.gate_reservations = sorted((*pending, *(row.reservation for row in ended)),
                                              key=lambda row: numbers.get(row.attempt, record.last_booking_number + 1))
@@ -9439,13 +9485,14 @@ class GateSpendingReader:
 
         launches = index.rows.select(row.attempt for row in state.gate_reservations) if cache_totals else None
         price_settings = _gate_price_settings(state.gate_reservations, readings) if cache_totals else None
-        self._book.price_gates(state, readings, now, launch_index=index, memory=None if compact_preview else pricing,
+        self._book.price_gates(state, readings, now, launch_index=index, memory=pricing,
                                keep_closed_spot=record is not None, known_launches=launches, price_settings=price_settings)
         if price_settings is not None:
-            until = (_availability_totals_until(state, settings, now, request, bills, readings)
-                     if launches is not None and request.attempt not in launches else request.at + 1)
+            until = (_availability_totals_until(state, settings, now, request, added, bills, readings)
+                     if launches is not None and not any(row.attempt in launches for row in (request, *added))
+                     else request.at + 1)
             periods: list[_ReservationPeriod] = []
-            amounts = _reservation_period_totals(state, settings, now, fixed, readings, complete,
+            amounts = _reservation_period_totals(state, settings, now, fixed, readings, complete, pricing,
                                                   daily_limit=request.daily_limit)
             breach = _reservation_limit_breach(amounts, settings, examined=periods)
             return _GateBookingProjection(breach_reason(breach),

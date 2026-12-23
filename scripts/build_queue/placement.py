@@ -22,7 +22,9 @@ GUEST_GATE_REASON_LABEL = "mac-linux"
 SCALER_GATE_REASON_LABEL = "aws"
 GATE_REASON_LABELS = (LOCAL_GATE_REASON_LABEL, GUEST_GATE_REASON_LABEL, SCALER_GATE_REASON_LABEL)
 CLOUD_SLOTS_FULL_REASON = "cloud slots full"
+AWS_SPENDING_CHECK_WAIT = "waiting for the AWS spending check"
 MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
+LOST_MAC_CLAIM_PREFIX = "Mac held by a lost run of "
 HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
@@ -534,7 +536,7 @@ class ReservedHost:
 
 @dataclass(frozen=True)
 class NoLocalHoldOwner:
-    """Remote host evidence does not depend on a local caller lineage."""
+    """This provider needs no local process identity for hold or block checks."""
 
 
 @dataclass(frozen=True)
@@ -711,9 +713,10 @@ class AllTargetsExcluded:
 def waits_for_capacity(reason: str) -> bool:
     """The queue can send either a reason code or its display text."""
     return (reason in ("busy", PLACEMENT_REASON_TEXT["busy"], "starting", "blocked", TARGET_HELD,
-                       HANA_GPU_RUN_LIMIT_WAIT, CLOUD_SLOTS_FULL_REASON, "waiting for an earlier request",
+                       HANA_GPU_RUN_LIMIT_WAIT, CLOUD_SLOTS_FULL_REASON, AWS_SPENDING_CHECK_WAIT,
+                       "waiting for an earlier request",
                        "a newer copy has priority")
-            or reason.startswith((MAC_ASSIGNMENT_HOLD_PREFIX, "GPU test slot", CARGO_FOLDER_WAIT_REASON))
+            or reason.startswith((MAC_ASSIGNMENT_HOLD_PREFIX, LOST_MAC_CLAIM_PREFIX, "GPU test slot", CARGO_FOLDER_WAIT_REASON))
             or reason.startswith("Hana GPU region ") and reason.endswith(" is busy")
             or re.match(r"\d+ of [1-9]\d* .+ runs on ", reason) is not None)
 

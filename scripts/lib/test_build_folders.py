@@ -1914,6 +1914,63 @@ for path in (original, staged, original.parent, staged / "child"):
                              folders.CheckFailed(reason))
         check.assert_not_called()
 
+    def test_numbered_copy_scan_skips_only_folders_that_stay_absent(self) -> None:
+        from scripts.lib import build_copies
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        revision = commit_repository(self.root, "source", allow_empty=True)
+        with build_copies.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                    work="test", purpose="scan") as copy:
+            pass
+        record = folders.numbered_copy_record(copy.path)
+        assert isinstance(record, folders.NumberedCopySource)
+        root = folders.build_root()
+        lstat = Path.lstat
+        scandir = os.scandir
+        cases = [(step, outcome) for step in ("repository", "unit", "numbers")
+                 for outcome in ("gone", "present again")]
+        cases.append(("repository", "denied"))
+        for index, (step, outcome) in enumerate(cases):
+            with self.subTest(step=step, outcome=outcome):
+                folder = root / f"copies-source-{index}"
+                if step != "repository":
+                    folder /= "unit"
+                folder.mkdir(parents=True, exist_ok=True)
+                errors: list[FileNotFoundError] = []
+
+                def remove_folder(read: Callable[[Path], object]) -> Never:
+                    folder.rmdir()
+                    try:
+                        _ = read(folder)
+                    except FileNotFoundError as error:
+                        errors.append(error)
+                        if outcome == "present again":
+                            folder.mkdir()
+                        raise
+                    self.fail("The scan read the deleted folder")
+
+                def check(path: Path) -> os.stat_result:
+                    if path == folder:
+                        if errors and outcome == "denied":
+                            raise PermissionError(path)
+                        if not errors and step != "numbers":
+                            remove_folder(lstat)
+                    return lstat(path)
+
+                def scan(path: Path) -> object:
+                    if path == folder and step == "numbers":
+                        remove_folder(scandir)
+                    return scandir(path)
+
+                with mock.patch.object(Path, "lstat", check), mock.patch.object(os, "scandir", scan):
+                    records = list(folders.numbered_copy_records())
+                self.assertEqual(len(errors), 1)
+                if outcome == "gone":
+                    self.assertEqual(records, [record])
+                else:
+                    self.assertCountEqual(records, [record, folders.UnreadableNumberedCopySource(folder, str(errors[0]))])
+
     def test_kept_copy_and_unit_walks_share_temporary_folder_rules(self) -> None:
         root = folders.build_root()
         repo = root / "widget"
@@ -6906,7 +6963,11 @@ os._exit(0)
                 return systemd_run(argv)
             return cast(subprocess.CompletedProcess[str], original(argv, **options))  # pyright: ignore[reportArgumentType, reportCallIssue]
 
-        with (mock.patch.object(folders, "active_test_run_folder", return_value=None),
+        home = self.root.parent / "home"
+        home.mkdir()
+        (home / ".claude").symlink_to(Path(__file__).resolve().parents[2])
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
               mock.patch.object(subprocess, "run", side_effect=run)):
             with folders.tool_folder("copies-source", detached_removal=True) as path:
                 _ = (path / "output").write_text("x")

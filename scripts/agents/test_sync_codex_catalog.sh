@@ -488,21 +488,23 @@ test_sync_uses_the_loaded_registry_for_model_pins() (
     printf '%s\n' '{"models":[{"slug":"gpt-current","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}' \
         > "$MODELS_CACHE"
     run_sync >/dev/null 2>"$STDERR_FILE" || fail "could not seed the catalog: $(<"$STDERR_FILE")"
+    registry_read_probe "$TEST_DIR" "$AGENTS"
     export TEST_PYTHON_EXECUTABLE TEST_PYTHON_CALLS
     TEST_PYTHON_EXECUTABLE="$("$SCRIPT_DIR/../lib/py" -c 'import sys; print(sys.executable)')"
     TEST_PYTHON_CALLS="$TEST_DIR/catalog-table-python-calls"
     export CLAUDE_PYTHON="$TEST_DIR/catalog-table-python"
     cat > "$CLAUDE_PYTHON" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1##*/}" == models_registry.py ]]; then
-    printf '%s\n' "$2" >> "$TEST_PYTHON_CALLS"
-fi
+case "${1##*/}" in
+    models_registry.py|sync_codex_catalog.py) printf '%s\n' "${1##*/}" >> "$TEST_PYTHON_CALLS" ;;
+esac
 exec "$TEST_PYTHON_EXECUTABLE" "$@"
 EOF
     chmod +x "$CLAUDE_PYTHON"
     run_sync --check >/dev/null 2>"$STDERR_FILE" || fail "catalog check failed: $(<"$STDERR_FILE")"
     registry_calls="$(<"$TEST_PYTHON_CALLS")"
-    [[ "$registry_calls" == $'shell\ncodex-pins\ncatalog\nshell' ]] || fail "catalog check used an unexpected registry command: $registry_calls"
+    [[ "$registry_calls" == sync_codex_catalog.py ]] || fail "Unexpected catalog commands: $registry_calls"
+    [[ "$(wc -l < "$TEST_REGISTRY_READS")" -eq 1 ]] || fail "Expected one registry read: $(cat "$TEST_REGISTRY_READS")"
 )
 test_sync_uses_the_loaded_registry_for_model_pins
 
@@ -593,17 +595,23 @@ chmod 640 "$AGENTS"
 
 test_failed_catalog_move_removes_both_files() (
     mkdir -p "$TEST_DIR/fail-move"
-    cat > "$TEST_DIR/fail-move/mv" <<'EOF'
-#!/usr/bin/env bash
-echo "Forced catalog move failure" >&2
-exit 1
+    cat > "$TEST_DIR/fail-move/sitecustomize.py" <<'EOF'
+import os
+import sys
+
+def refuse_replace(event, args):
+    if event == "os.rename" and args[1] == os.environ["TEST_REGISTRY_PATH"] and os.path.isfile(args[0]):
+        raise PermissionError("Forced catalog move failure")
+
+sys.addaudithook(refuse_replace)
 EOF
-    chmod +x "$TEST_DIR/fail-move/mv"
-    if PATH="$TEST_DIR/fail-move:$PATH" run_sync >/dev/null 2>"$STDERR_FILE"; then
+    cp "$AGENTS" "$TEST_DIR/before-move.conf"
+    if PYTHONPATH="$TEST_DIR/fail-move:$PYTHONPATH" run_sync >/dev/null 2>"$STDERR_FILE"; then
         fail "The catalog sync ignored the failed move."
     fi
     assert_contains "$(<"$STDERR_FILE")" "Forced catalog move failure" "The test did not reach the move."
-    if compgen -G "$AGENTS.??????" >/dev/null; then
+    cmp "$AGENTS" "$TEST_DIR/before-move.conf" || fail "The failed replacement changed the registry."
+    if compgen -G "$AGENTS.??????" >/dev/null || compgen -G "$TEST_DIR/.models.conf.*.tmp" >/dev/null; then
         fail "The failed catalog move left a temporary file."
     fi
     [[ ! -d "$(dirname "$SYNC_STATE")/sync.lock" ]] || fail "The failed catalog move kept the lock."

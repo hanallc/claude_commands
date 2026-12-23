@@ -28,7 +28,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.production.question_test_support import legacy_question_store
-from scripts.production import list_destination
+from scripts.production import list_destination, list_records, list_settings
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
@@ -805,7 +805,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                         answered, = self.questions()
                         self.assertNotIn("followup", answered.item)
                         self.assertEqual(answered.item.get("followups"), [
-                            {"followup": request().words, "reply": "An answer"}])
+                            {"followup": request().words, "reply": "An answer", "replied_at": answered.item.get("answered_at")}])
                     case submissions.SubmissionKind.PROPOSAL:
                         issue, = self.proposals()
                         self.assertEqual(proposal_issue.review_log(issue)[-1].words, "Answer: An answer")
@@ -869,6 +869,23 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (0, 0))
 
     @legacy_question_store()
+    def test_retiring_keeper_cannot_unfreeze_a_question(self) -> None:
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={PRODUCER}\n")
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        before = saved.path.read_bytes()
+        question = update_registration.read_question_record(saved.path)
+        question.item["waiting_why"] = "Review the page."
+        list_settings.write_routes(list_records.folder(PRODUCER), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        retiring = replace(self.members, pending_retire=(PRODUCER,))
+        with patch.object(staff, "snapshot", return_value=retiring):
+            with self.assertRaisesRegex(update_registration.RegistrationFailure, "read only"):
+                update_registration.write_question_record(question)
+            with patch.object(staff, "list_keeper_id", side_effect=staff.ListKeeperUnset("Unknown folder.")):
+                with self.assertRaises(conf.Unusable):
+                    update_registration.write_question_record(question)
+        self.assertEqual(saved.path.read_bytes(), before)
+
+    @legacy_question_store()
     def test_move_uses_the_legacy_question_and_investigation_owners(self) -> None:
         scope = read_production(OWNER, self.members)
         title = "Which check passed?"
@@ -885,6 +902,17 @@ class ReviewSubmissionTests(unittest.TestCase):
         note = question.path.read_text().replace(f"production_id: {OWNER}\n", "")
         legacy_key = json.dumps({"request_key": key})[1:-1]
         _ = question.path.write_text(note.replace("registration: {", f"registration: {{{legacy_key}, ", 1))
+
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={PRODUCER}\n")
+        folder = list_records.folder(PRODUCER)
+        list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        run = reply_proofs.ProofMoveRun(dry_run=False, configured_vaults=lambda: ())
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=run, legacy_owner=OWNER), 0)
+        found = update_registration.keyed_question(scope, self.identities, key)
+        assert found is not None
+        self.assertEqual(found.path, question.path)
+        self.assertIn("request_key", question.path.read_text())
+        list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.SOURCE})
 
         report = submissions.submit(request(submissions.SubmissionKind.INVESTIGATION))
         token = self.put_proof_in_old_note(report)

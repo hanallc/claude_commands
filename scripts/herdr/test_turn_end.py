@@ -388,6 +388,7 @@ class TurnEndTests(unittest.TestCase):
 
         with (patch.object(send, "_send", side_effect=route_notice),
               patch.object(send, "machine", return_value="mac"),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             self.assertIs(self.case.finish(name), turn_end.TurnOutcome.DONE)
             _ = self.case.finish(name)
@@ -729,6 +730,7 @@ class TurnEndTests(unittest.TestCase):
                         self.assertTrue(free)
                 queued, = send.read_queue(queue)
                 self.assertIn("The final type check passed.", queued["text"])
+                self.assertFalse(queued.get("resume_failure"))
                 self.assertNotIn(pane, world.locations)
                 self.assertEqual(len(world.launches), launches)
                 self.assertTrue(send.take_kept_request(row.id), attempt)

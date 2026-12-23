@@ -1577,6 +1577,70 @@ class WorkerCommandTests(unittest.TestCase):
                                              PaneWorkerResume(idle.row.id, IdleWorker())])
         self.assertEqual(result.results, [])
 
+    def test_move_worker_reads_use_the_state_at_exit(self) -> None:
+        from scripts.lib.resume_message import BusyPass, PaneWorkerResume, ResumeWorkers, resume_message
+
+        row = self.fixture.worker("impl", family="codex")
+        parent = self.fixture.parent.id
+        record = staff.snapshot()
+        source = worker_admission.transcript_source(row, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
+        path = self.run_dir / unit_runs.STATE_FILE
+        active = json.dumps({"owner_staff_id": parent, "pass": {"impl": {
+            "worker_id": row.id, "status": "active", "instance_id": "dispatch-impl",
+            "launcher_command": ["assign.sh", "same command"]}}})
+        idle = json.dumps({"owner_staff_id": parent, "pass": {}})
+        busy = json.dumps({"type": "event_msg", "payload": {"type": "user_message",
+                           "message": "End your final reply with DONE dispatch-impl."}}) + "\n"
+        done = busy + json.dumps({"type": "event_msg", "payload": {"type": "agent_message",
+                                  "message": "DONE dispatch-impl"}}) + "\n"
+        working = [PaneWorkerResume(row.id, BusyPass("dispatch-impl"))]
+        for name, state, before, after, expected in (
+                ("busy to done", active, busy, done, []),
+                ("idle to busy", idle, busy, busy, working),
+                ("submitted after read", active, "", busy, working),
+                ("unchanged", active, busy, busy, working)):
+            with self.subTest(name=name), patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(path.parent.parent), "UNIT_RUN_DIR": str(self.run_dir)}):
+                atomic_file.write_text_atomic(path, state)
+                atomic_file.write_text_atomic(source, before)
+                reads = worker.MoveWorkerReads()
+                with (patch.object(json, "loads", wraps=json.loads) as parse,
+                      patch.object(worker, "transcript_receipt", wraps=worker.transcript_receipt) as receipt):
+                    reads.prepare([parent], record)
+                    self.assertIn(path, reads.states)
+                    self.assertEqual(receipt.call_count, int(state == active))
+                    parse.reset_mock()
+                    if state != active:
+                        atomic_file.write_text_atomic(path, active)
+                    if before != after:
+                        atomic_file.write_text_atomic(source, after)
+                    result = worker.resume_workers(parent, record, reads=reads)
+                    self.assertEqual(result.panes, expected)
+                    self.assertEqual(receipt.call_count, 1 + int(before != after))
+                    self.assertEqual(sum(item.args == (active,) for item in parse.call_args_list), int(state != active))
+                    self.assertEqual(resume_message("move", workers=result),
+                                     resume_message("move", workers=ResumeWorkers(panes=expected)))
+
+    def test_move_worker_reads_recover_after_a_failure_or_an_early_exit(self) -> None:
+        from scripts.lib.resume_message import IdleWorker, PaneWorkerResume
+
+        row = self.fixture.worker("impl", family="codex")
+        parent = self.fixture.parent.id
+        record = staff.snapshot()
+        path = self.run_dir / unit_runs.STATE_FILE
+        atomic_file.write_text_atomic(path, json.dumps({"owner_staff_id": parent, "pass": {}}))
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped), patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(path.parent.parent), "UNIT_RUN_DIR": str(self.run_dir)}):
+                reads = worker.MoveWorkerReads()
+                if stopped:
+                    reads.stopped.add(parent)
+                with (patch.object(reads, "state", side_effect=RuntimeError("read failed")) as read,
+                      redirect_stderr(io.StringIO()) as errors):
+                    reads.prepare([parent], record)
+                self.assertEqual(read.call_count, int(not stopped))
+                self.assertEqual(errors.getvalue(), "" if stopped else f"anomaly: {parent}: early worker read: read failed\n")
+                result = worker.resume_workers(parent, record, reads=reads)
+                self.assertEqual(result.panes, [PaneWorkerResume(row.id, IdleWorker())])
+
     def test_resume_workers_keeps_a_claude_child_launcher_without_a_native_pass(self) -> None:
         from scripts.lib.resume_message import BusyPass, IdleWorker, PaneWorkerResume, Resumable, Unavailable, resume_message
 
@@ -4543,6 +4607,15 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.without_done = False
         return row, pane, worker_panes.ParkWaitingPass(self.run_dir, instance, instance)
 
+    def test_committed_run_stop_prevents_parking(self) -> None:
+        row, _, park = self.worker_ready_to_park()
+        _, record = self.detached_record(row, "stopping")
+        record.update(status="running", pane_dispatch_id=park.instance, run_stop_committed=True)
+        with patch.object(detached_runs, "live_runs", return_value=[record]):
+            receipt = self.receipt()
+        assert isinstance(receipt, worker.DispatchWaitingForRuns)
+        self.assertFalse(receipt.can_park)
+
     def test_failed_park_keeps_the_open_worker_stop_policy(self) -> None:
         self.check_failed_park_keeps_the_open_worker_stop_policy()
 
@@ -4586,14 +4659,14 @@ class WorkerCommandTests(unittest.TestCase):
         record.update(status="running", pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
                       exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
-        deliver = detached_runs._send_result
+        deliver = detached_runs._send_result  # pyright: ignore[reportPrivateUsage]
 
-        def park_before_delivery(saved_path: Path, saved: detached_runs.RunRecord) -> None:
+        def park_before_delivery(saved_path: Path, saved: detached_runs.RunRecord, *, retry: bool) -> None:
             self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
             closed = worker_panes.close(self.fixture.parent.id, staff.WorkerName.parse(row.name), park=park)
             self.assertIsInstance(closed, worker_panes.Closed)
             self.assertNotIn(pane, self.fixture.world.locations)
-            deliver(saved_path, saved)
+            deliver(saved_path, saved, retry=retry)
 
         restored: list[tuple[str, staff.StaffRow]] = []
 
@@ -4618,7 +4691,7 @@ class WorkerCommandTests(unittest.TestCase):
         scope: process_stop.RunSliceIdentity = {"unit": "fixture.slice", "path": "/fixture.slice",
                                                 "device": 4, "inode": 9}
         record.update(pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
-                      exit_code=143, worker_park_confirmed=True, shell_waiter=True, completion_after_slice_cleanup=True,
+                      exit_code=143, shell_waiter=True, completion_after_slice_cleanup=True,
                       finished_at=datetime.now(timezone.utc).isoformat(), command_slice=scope)
         atomic_file.write_text_atomic(path, json.dumps(record))
         with (patch.object(process_stop, "slice_has_ended", return_value=True),
@@ -6095,15 +6168,15 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.agent.submitted, [])
 
     def test_named_busy_worker_refuses_a_second_prompt_before_compaction(self) -> None:
-        status = self.run_dir / "impl2_status"
+        status = self.run_dir / "impl_status"
         original = self.prompt
         following = self.run_dir / "next-prompt.md"
         atomic_file.write_text_atomic(following, "Check the next change.\n")
 
         def assign_named(prompt: Path) -> tuple[int, str, str]:
             return self.command("assign", "impl", str(prompt), "--session-dir", str(self.run_dir),
-                "--slot", "impl2", "--phase", "8", "--kind", "assign", "--name", "impl2", "--reply", str(self.reply),
-                "--launcher-command", json.dumps(["assign.sh", "--to", "impl2", "--prompt", str(prompt)]))
+                "--slot", "impl", "--phase", "8", "--kind", "assign", "--name", "impl", "--reply", str(self.reply),
+                "--launcher-command", json.dumps(["assign.sh", "--to", "impl", "--prompt", str(prompt)]))
 
         self.agent.finish_after = 100
         with patch.dict(os.environ, {progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
@@ -6382,6 +6455,23 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual((added.row.name, added.row.id), ("impl", idle.row.id))
         self.assertEqual([row.name for row in staff.snapshot().children(self.fixture.parent.id, "worker")], ["impl"])
 
+    def test_add_maps_a_new_name_and_keeps_an_existing_name(self) -> None:
+        def add(name: str) -> tuple[str, str]:
+            with redirect_stderr(io.StringIO()) as errors:
+                added = worker.add(self.fixture.parent.id, "impl", name=name)
+            assert isinstance(added, worker_panes.OpenWorker)
+            return added.row.name, errors.getvalue()
+
+        line = "style-ticket-7: a worker name is a role and a number. {} does this work.\n"
+        first = self.opened("impl")
+        self.assertEqual(add("style-ticket-7"), ("impl", line.format("impl")))
+        self.fixture.world.locations[first.pane]["agent_status"] = "working"
+        self.assertEqual(add("style-ticket-7"), ("impl2", line.format("impl2")))
+        _ = self.opened("old-name")
+        self.assertEqual(add("old-name"), ("old-name", ""))
+        self.assertEqual({row.name for row in staff.snapshot().children(self.fixture.parent.id, "worker")},
+                         {"impl", "impl2", "old-name"})
+
     def test_first_standard_assignment_creates_the_default_team(self) -> None:
         default_team = {"impl", "fix", "review", "test"}
         for role, ready_hooks, after_hold in (
@@ -6581,12 +6671,11 @@ class WorkerCommandTests(unittest.TestCase):
         })
         selected = accounts.claude_account_dir("claude2")
         _ = claude_catalog_environment(selected, {"sonnet": "claude-sonnet-role-fixture"})
-        for index, model in enumerate(("sonnet", "claude-sonnet-role-fixture")):
-            name = f"override-{index}"
+        for name, model in (("impl", "sonnet"), ("test", "claude-sonnet-role-fixture")):
             with (self.subTest(model=model), patch.dict(os.environ, environment),
                   patch.object(herdr, "launch_prepared_agent", side_effect=self.fixture.world.launch_through_herdr)):
-                code, output, errors = self.command("assign", "impl", str(self.prompt),
-                    "--session-dir", str(self.run_dir), "--slot", "impl", "--phase", "8", "--kind", "impl",
+                code, output, errors = self.command("assign", name, str(self.prompt),
+                    "--session-dir", str(self.run_dir), "--slot", name, "--phase", "8", "--kind", "impl",
                     "--name", name, "--reply", str(self.reply), "--model", model,
                     "--launcher-command", json.dumps(["assign.sh", "--model", model]))
                 self.assertEqual((code, output), (0, "submitted\n"), errors)
@@ -8637,9 +8726,8 @@ class WorkerCommandTests(unittest.TestCase):
             "codex.agents": {"gpt-fixture": "high", "gpt-override": "medium"},
         }, update=True)
         state = self.run_dir / unit_runs.STATE_FILE
-        for status, result in (("canceled", False), ("interrupted", False), ("interrupted", True)):
+        for name, status, result in (("impl", "canceled", False), ("impl2", "interrupted", False), ("impl3", "interrupted", True)):
             with self.subTest(status=status, result=result):
-                name = f"i1716-fixture-{status}-inherited" + ("-result" if result else "")
                 self.agent.without_done = result
                 arguments = ("--session-dir", str(self.run_dir), "--slot", name, "--phase", "8", "--kind", "impl",
                              "--launcher-command", '["assign.sh"]', "--name", name)

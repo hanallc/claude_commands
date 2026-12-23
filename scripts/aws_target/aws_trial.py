@@ -8,7 +8,7 @@ except FileNotFoundError:
 import argparse
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stdout, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -45,6 +45,7 @@ from scripts.lib import cancellation, process_stop
 from scripts.build_queue.admission_records import process_start_time
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.build_targets import target_config
+from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
 from scripts.aws_target.controller_lock import ledger_writer
@@ -189,12 +190,12 @@ def sweep_trial_branches(repo: Path, clone_url: str, prefix: str, now: int) -> N
         print(f'paired trial: could not sweep old branches for {prefix}', file=sys.stderr)
 
 
-def module_request(trial: PairedTrialRequest, module: str, attempt: str, expires: int) -> dict[str, object]:
+def module_request(trial: PairedTrialRequest, module: str, attempt: str, expires: int, *, unit: str = "") -> dict[str, object]:
     return {'task': 'paired', 'attempt': attempt, 'base': asdict(trial.base), 'changed': asdict(trial.changed),
             'commit': trial.changed.commit, 'tree': trial.changed.tree, 'head': trial.changed.commit,
             'origin': trial.clone_url, 'clone_url': trial.clone_url, 'mode': 'test-affected',
             'module': module, 'modules': ['scripts/' + module], 'rounds': trial.rounds, 'source_key': '',
-            'expires': expires, 'gate_job': snapshot_codec.snapshot_value(PAIRED_TRIAL_JOB),
+            'expires': expires, 'gate_job': snapshot_codec.snapshot_value(replace(PAIRED_TRIAL_JOB, unit=unit)),
             'module_time_limit_s': cloud_gate.settings().number('module_time_limit_s'),
             'delivery_s': cloud_gate.settings().number('termination_timeout_s') + 2 * cloud_gate.settings().number('api_timeout_s')}
 
@@ -211,7 +212,7 @@ def cpu_gate_request(repo: Path, folder: Path, trial: PairedTrialRequest, size: 
         'mode': 'test-affected', 'modules': ['scripts/' + module for module in trial.modules],
         'expires': expires, 'source_key': '', 'split': True, 'named_modules': True,
         'module_time_limit_s': values.whole('lifetime_minutes') * 60,
-        'gate_job': snapshot_codec.snapshot_value(StepJob('test-modules', modules=len(trial.modules))),
+        'gate_job': snapshot_codec.snapshot_value(StepJob('test-modules', unit=gate.aws_run_unit(repo), modules=len(trial.modules))),
     }
     if isinstance(source, gate_source.CurrentFilesSource):
         gate_source.archive(repo, folder, (commit, origin_main))
@@ -862,10 +863,11 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
                     branch = f'{prefix}-{expires}-{folder.name}-{variant}'
                     _ = checked_git(args.repo, 'check-ref-format', 'refs/heads/' + branch)
                     _ = checked_git(args.repo, 'push', clone_url, revision.commit + ':refs/heads/' + branch)
+            team = gate.aws_run_unit(args.repo)
             for module in trial.modules:
                 path = folder / uuid4().hex
                 path.mkdir()
-                cloud_gate.save(path / 'request.json', {**module_request(trial, module, path.name, expires), **source_fields})
+                cloud_gate.save(path / 'request.json', {**module_request(trial, module, path.name, expires, unit=team), **source_fields})
                 cloud_gate.save(path / 'deployment.json', deployment)
                 attempts.add(path.name)
         stop_timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())

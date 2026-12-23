@@ -263,14 +263,27 @@ def preview_snapshot(environment: Mapping[str, str] | None = None) -> ReadOnlyPr
                                               frozen_catalog=True))
 
 
+class CatalogPaths(NamedTuple):
+    config: Path
+    cache: Path
+    state: Path
+
+
+def catalog_paths(environment: Mapping[str, str]) -> CatalogPaths:
+    home = Path(environment.get("HOME", str(Path.home())))
+    return CatalogPaths(
+        Path(environment.get("CODEX_CONFIG_FILE") or home / ".codex/config.toml"),
+        Path(environment.get("CODEX_MODELS_CACHE_FILE") or home / ".codex/models_cache.json"),
+        Path(environment.get("CODEX_CATALOG_SYNC_STATE_FILE") or home / ".local/state/codex-agent-catalog-sync/last_success"),
+    )
+
+
 def _sync_catalog(path: Path, environment: Mapping[str, str]) -> None:
     if environment.get("MODELS_CONFIG_TIER_ONLY") == "1":
         return
-    home = Path(environment.get("HOME", str(Path.home())))
     script = Path(__file__).resolve().parents[1] / "agents/sync_codex_catalog.sh"
-    state = Path(environment.get("CODEX_CATALOG_SYNC_STATE_FILE") or home / ".local/state/codex-agent-catalog-sync/last_success")
-    sources = (Path(environment.get("CODEX_CONFIG_FILE") or home / ".codex/config.toml"),
-               Path(environment.get("CODEX_MODELS_CACHE_FILE") or home / ".codex/models_cache.json"))
+    config, cache, state = catalog_paths(environment)
+    sources = (config, cache)
     if not path.is_file() or not os.access(script, os.X_OK):
         return
     if state.is_file() and not any(source.exists() and source.stat().st_mtime > state.stat().st_mtime for source in sources):
@@ -354,6 +367,23 @@ ROLE_READ_TASKS = {**ROLE_LAUNCH_TASKS, MESSAGE_REVIEW_MODEL_KEY: MESSAGE_REVIEW
 _WORKER_TASKS = {
     "impl": "implement", "implement": "implement", "test": "test", "fix": "fix", "review": "review",
 }
+
+
+def recorded_role_name(name: str) -> str:
+    """The ledger contains bare kinds and task IDs for the same role. Keep unknown names intact."""
+    prefix, dot, kind = name.partition(".")
+    if not dot:
+        kind = name
+    if not dot or prefix in ("delegate", "direct", "worker"):
+        if kind in _WORKER_TASKS:
+            return f"worker.{_WORKER_TASKS[kind]}"
+        if kind in ("astra-designer", "astra-reviewer"):
+            role, _ = _role_task(kind, "")
+            return registry_rows.role_write_address(registry_rows.parse_role_key(f"{role}.model"))[1]
+    for key, task in ROLE_LAUNCH_TASKS.items():
+        if name == task:
+            return registry_rows.role_write_address(registry_rows.parse_role_key(key))[1]
+    return name
 
 
 class NativeDefaultEffort(NamedTuple):
@@ -1555,9 +1585,14 @@ def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModel
         os.environ if environment is None else environment, OPERATION_ENVIRONMENT[0], registry_path(environment)))
 
 
+def registry_snapshot(path: Path) -> LaunchModelConfiguration:
+    """Read the specified registry and CLI settings without inherited rows or catalog sync."""
+    return LaunchModelConfiguration(*_snapshot(os.environ, "", path))
+
+
 def current_launch_snapshot() -> LaunchModelConfiguration:
     """Read the current registry from disk for a configured staff start."""
-    return LaunchModelConfiguration(*_snapshot(os.environ, "", registry_path()))
+    return registry_snapshot(registry_path())
 
 
 def optional_launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
@@ -3001,7 +3036,7 @@ def main() -> int:
                 configuration = RegistryEditBase(*_snapshot(
                     os.environ, OPERATION_ENVIRONMENT[1], arguments.registry, synchronize=True))
             else:
-                configuration = RegistryEditBase(*_snapshot(os.environ, "", arguments.registry))
+                configuration = registry_snapshot(arguments.registry)
             print(configuration_shell(configuration), end="")
             return 0
         conf_reads.record("models")

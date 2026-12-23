@@ -54,7 +54,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
 from scripts.review_links import answer_sources, list_page, staff_names
-from scripts.review_links import new_item_dialog, question_path, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions
+from scripts.review_links import new_item_dialog, question_path, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions, send_hold
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -2096,7 +2096,8 @@ class ChangePageTests(unittest.TestCase):
     def set_up_review(self, *, changes: int, legacy_links: bool = False, list_keeper: bool = True) -> None:
         self.temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="change-page-test-")))
         self.enterContext(accepting_console_text())
-        self.enterContext(patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}))
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.temporary), "NOTIFY_STATE_DIR": str(self.temporary / "notify")}))
         if legacy_links:
             cache_home = self.temporary / "cache"
             seed_interpreter_cache(cache_home)
@@ -2183,15 +2184,17 @@ class ChangePageTests(unittest.TestCase):
         self.messages = []
         self.raw_messages = []
         self.delivery_done = threading.Event()
-        deliver = change_page.deliver
+        deliver = change_page.deliver_with_outcome
 
-        def finish_delivery(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery, status: change_page.DeliveryStatus) -> None:
+        def finish_delivery(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                            status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
             try:
-                deliver(delivery, status)
+                return deliver(delivery, status)
             finally:
                 self.delivery_done.set()
 
-        _ = self.enterContext(patch.object(change_page, "deliver", side_effect=finish_delivery))
+        # A save that waited for an earlier save calls this function directly. All other saves reach it through deliver.
+        _ = self.enterContext(patch.object(change_page, "deliver_with_outcome", side_effect=finish_delivery))
         _ = self.enterContext(patch.object(change_page, "send_message", side_effect=self.capture_message))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         if legacy_links:
@@ -3310,12 +3313,13 @@ class ChangePageTests(unittest.TestCase):
             self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS), "message delivery did not finish")
         return reply
 
-    def http_request(self, path: str, fields: dict[str, str]) -> Reply:
+    def http_request(self, path: str, fields: dict[str, str], request: str = "") -> Reply:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
         try:
             if fields:
                 connection.request("POST", path, urlencode(fields),
-                                   {"Content-Type": "application/x-www-form-urlencoded"})
+                                   {"Content-Type": "application/x-www-form-urlencoded",
+                                    **({send_hold.REQUEST_HEADER: request} if request else {})})
             else:
                 connection.request("GET", path)
             response = connection.getresponse()
@@ -3500,7 +3504,7 @@ class ChangePageTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30))
+                firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30)
             finally:
                 complete.set()
                 server.shutdown()
@@ -3836,9 +3840,13 @@ class ChangePageTests(unittest.TestCase):
                 _, after, _ = self.browser("questions")
                 self.assertNotIn(key, after.rows)
                 count = len(self.messages)
-                duplicate = self.http_request(path, self.browser_fields(forms, key, "answer", "Use compact"))
-                self.assertEqual(duplicate.status, 400)
-                self.assertIn("no longer open", duplicate.body)
+                repeated = self.finished_save(path, self.browser_fields(forms, key, "answer", "Use compact\nKeep the choices"))
+                self.assertEqual((repeated.status, json.loads(repeated.body)),
+                                 (200, {"answer": "Use compact\nKeep the choices"}))
+                for outcome, words in (("answer", "Use compact"), ("feedback", "Use compact\nKeep the choices")):
+                    different = self.finished_save(path, self.browser_fields(forms, key, outcome, words))
+                    self.assertEqual(different.status, 400)
+                    self.assertIn("no longer open", different.body)
                 self.assertEqual(len(self.messages), count)
 
         with self.subTest(requests="two prepared answers"):
@@ -4654,54 +4662,110 @@ class ChangePageTests(unittest.TestCase):
         landed = self.legacy_browser_reply(path).body
         self.assert_no_delivery_controls(landed)
 
-    def test_a_failed_browser_save_returns_plain_words_and_accepts_the_same_typed_answer_again(self) -> None:
+    def finished_save(self, path: str, fields: dict[str, str], request: str = "") -> Reply:
+        """Send a save. Wait for its result when an earlier save of the item still runs."""
+        reply = self.http_request(path, fields, request)
+        if reply.status != 202:
+            return reply
+        return self.kept_result(f"{send_hold.HOLD_PATH}/{cast(send_hold.HeldFields, json.loads(reply.body))['hold']}")
+
+    def kept_save(self, path: str, fields: dict[str, str], request: str = "") -> str:
+        """Repeat a save while an earlier one waits. Return the address of its result."""
+        kept = self.http_request(path, fields, request)
+        self.assertEqual(kept.status, 202, kept.body)
+        self.assertNotIn("/private/", kept.body)
+        return f"{send_hold.HOLD_PATH}/{cast(send_hold.HeldFields, json.loads(kept.body))['hold']}"
+
+    def kept_result(self, address: str) -> Reply:
+        """Wait until the server applies a kept save."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (reply := self.http_request(address, {})).status == 202:
+            self.assertLess(time.monotonic(), deadline, "The server did not apply the kept save.")
+        return reply
+
+    def wait_for_repeats(self, action: Mock) -> None:
+        """Wait until the server repeats the failed save two times."""
+        calls, deadline = action.call_count, time.monotonic() + TEST_HANG_GUARD_SECS
+        while action.call_count < calls + 2:
+            self.assertLess(time.monotonic(), deadline, "The server did not repeat the save.")
+            time.sleep(0.02)
+
+    def test_a_failed_browser_save_returns_plain_words_and_applies_the_kept_answer_one_time(self) -> None:
+        _ = write_config_fixture(self.temporary / "config/review_links.conf",
+                                 "save.retry_seconds=1\npage_request_timeout_seconds=1\n")
         _ = self.git("remote", "add", "origin", "https://github.com/hanallc/claude_commands.git")
         path, forms, body = self.browser()
         del body
         fields = self.browser_fields(forms, "page-owner/C1", "not works", "Keep <my> words & outcome")
-        for refusal in ("bad proposal /private/file.json", "feature_log: bad proposal /private/file.json"):
-            with (self.subTest(refusal=refusal),
-                  patch.object(feature_log, "drop_review", side_effect=feature_log.FeatureLogError(refusal))):
-                for _attempt in range(3):
-                    failed = self.http_request(path, fields)
-                    self.assertEqual(failed.status, 503)
-                    self.assertEqual(json.loads(failed.body), {"reason": "The feature log could not be updated."})
-                    self.assertNotIn("/private/", failed.body)
+        other = self.browser_fields(forms, "page-owner/C3", "not works", "Another row")
+        plain = {"reason": "The feature log could not be updated."}
+        fault = "bad proposal /private/file.json"
+        with patch.object(feature_log, "drop_review", side_effect=feature_log.FeatureLogError(fault)) as drop:
+            # The server repeats only a failed save that has a request ID.
+            failed = self.http_request(path, fields, send_hold.new_hold_id())
+            self.assertEqual(failed.status, 503)
+            self.assertEqual(json.loads(failed.body), plain)
+            kept: list[str] = []
+            for refusal in (fault, f"feature_log: {fault}"):
+                with self.subTest(refusal=refusal):
+                    drop.side_effect = feature_log.FeatureLogError(refusal)
+                    kept.append(self.kept_save(path, fields))
+                    self.wait_for_repeats(drop)
                     self.assertEqual(len(change_review.pending(self.review_list)), 3)
-                    self.assertEqual(self.messages[-1][2].splitlines()[1], "feature_log: bad proposal /private/file.json")
+                    self.assertEqual(self.messages[-1][2].splitlines()[1], f"feature_log: {fault}")
                     self.assertEqual(len(self.messages), 1)
-        with patch.object(feature_log, "drop_review", side_effect=feature_log.FeatureLogError("another failure")):
-            self.assertEqual(self.http_request(path, fields).status, 503)
-        self.assertEqual(len(self.messages), 2)
-        with patch.object(feature_log, "drop_review", side_effect=feature_log.FeatureLogError("bad proposal /private/file.json")):
-            other = self.browser_fields(forms, "page-owner/C3", "not works", "Another row")
-            self.assertEqual(self.http_request(path, other).status, 503)
-        self.assertEqual(len(self.messages), 3)
-        status = change_page.DeliveryStatus(self.root)
-        with patch.object(feature_log, "drop_review", side_effect=feature_log.FeatureLogError("bad proposal /private/file.json")):
+            drop.side_effect = feature_log.FeatureLogError("another failure")
+            self.wait_for_repeats(drop)
+            self.assertEqual(len(self.messages), 2)
+            drop.side_effect = feature_log.FeatureLogError(fault)
+            failed = self.http_request(path, other, send_hold.new_hold_id())
+            self.assertEqual((failed.status, json.loads(failed.body)), (503, plain))
+            self.assertEqual(len(self.messages), 3)
+            kept.append(self.kept_save(path, other))
+            status = change_page.DeliveryStatus(self.root)
             with self.assertRaises(change_page.FeatureLogFailed):
                 _ = change_page.closeout_before_save(self.page, self.production, "C1", "not works", status)
-        self.assertEqual(len(self.messages), 3)
-        self.delivery_done.clear()
-        saved = self.http_request(path, fields)
-        self.assertEqual(saved.status, 200)
-        self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-        rows = change_review.review_rows(self.review_list)
-        self.assertEqual(next(row["Verdict"] for row in rows if row["#"] == "C1"), "not works: Keep <my> words & outcome")
+            self.assertEqual(len(self.messages), 3)
+        for address in kept:
+            self.assertEqual(self.kept_result(address).status, 200)
+        rows = {row["#"]: row.get("Verdict", "") for row in change_review.review_rows(self.review_list)}
+        self.assertEqual((rows["C1"], rows["C3"]), ("not works: Keep <my> words & outcome", "not works: Another row"))
+        for words in ("Keep <my> words & outcome", "Another row"):
+            self.assertEqual(sorted(recipient for recipient, _, message in self.messages[3:] if words in message),
+                             ["builder-unit", "page-owner"])
 
         key = self.file_user_question("Choose a safe save")
         path, forms, _ = self.browser("questions")
         fields = self.browser_fields(forms, key, "answer", "Keep my typed answer")
+        before = len(self.messages)
         with patch.object(update_registration, "write_selected_item", side_effect=OSError("private save unavailable")):
-            failed = self.http_request(path, fields)
-        self.assertEqual(failed.status, 503)
-        self.assertIn("could not be saved", failed.body)
-        self.assertIn(key, self.browser("questions")[1].rows)
-        self.delivery_done.clear()
-        saved = self.http_request(path, fields)
-        self.assertEqual(saved.status, 200, saved.body)
-        self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-        self.assertEqual(json.loads(saved.body)["answer"], "Keep my typed answer")
+            request = send_hold.new_hold_id()
+            failed = self.http_request(path, fields, request)
+            self.assertEqual(failed.status, 503)
+            self.assertIn("could not be saved", failed.body)
+            self.assertIn(key, self.browser("questions")[1].rows)
+            address = self.kept_save(path, fields, request)
+        saved = self.kept_result(address)
+        self.assertEqual((saved.status, json.loads(saved.body)), (200, {"answer": "Keep my typed answer"}))
+        self.assertNotIn(key, self.browser("questions")[1].rows)
+        self.assertEqual(sum("Keep my typed answer" in message for _, _, message in self.messages[before:]), 1)
+
+    def test_equal_words_of_a_new_request_get_no_earlier_receipt(self) -> None:
+        key = self.file_user_question("Choose a draft")
+        path, forms, _ = self.browser("questions")
+        before = len(self.messages)
+
+        def answer(words: str, request: str) -> tuple[int, dict[str, object]]:
+            reply = self.finished_save(path, self.browser_fields(forms, key, "answer", words), request)
+            return reply.status, cast(dict[str, object], json.loads(reply.body))
+
+        first, second, third = (send_hold.new_hold_id() for _ in range(3))
+        closed = (400, {"reason": "this question is no longer open; refresh the page"})
+        self.assertEqual(answer("Keep the draft.", first), (200, {"answer": "Keep the draft."}))
+        self.assertEqual(answer("Use the other draft.", second), closed)
+        self.assertEqual(answer("Keep the draft.", third), closed)
+        self.assertEqual(answer("Keep the draft.", first), (200, {"answer": "Keep the draft."}))
+        self.assertEqual(sum("Keep the draft." in message for _, _, message in self.messages[before:]), 1)
 
     def test_a_later_browser_delivery_failure_leaves_the_row_saved_without_controls(self) -> None:
         path, forms, body = self.browser()
@@ -5287,9 +5351,7 @@ class ChangePageTests(unittest.TestCase):
                 self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
                 record = change_page.DeliveryStatus(self.root).path(self.page, "C1")
                 pending = (record.read_bytes(), record.stat().st_mtime_ns)
-                refused = self.http_request(path, fields)
-                self.assertEqual(refused.status, 400)
-                self.assertEqual(json.loads(refused.body), {"reason": change_page.WITH_SHOWRUNNER})
+                kept = self.kept_save(path, fields)
                 self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), pending)
                 self.assertEqual(self.messages, [])
             finally:
@@ -5297,9 +5359,9 @@ class ChangePageTests(unittest.TestCase):
                 self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
         sent = (record.read_bytes(), record.stat().st_mtime_ns)
         self.delivery_done.clear()
-        refused = self.http_request(path, fields)
-        self.assertEqual(refused.status, 400)
-        self.assertEqual(json.loads(refused.body), {"reason": change_page.WITH_SHOWRUNNER})
+        for refused in (self.kept_result(kept), self.http_request(path, fields)):
+            self.assertEqual(refused.status, 400)
+            self.assertEqual(json.loads(refused.body), {"reason": change_page.WITH_SHOWRUNNER})
         self.assertFalse(self.delivery_done.is_set())
         self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), sent)
         self.assertEqual(len(self.messages), 1)
@@ -6144,11 +6206,15 @@ class ChangePageTests(unittest.TestCase):
             thread.start()
             try:
                 # A clean tab of the shared Firefox stays open until the last case posts its results.
-                shown = firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
-                                               window_size=(390, 1200), timeout=45)
+                try:
+                    firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
+                                           window_size=(390, 1200), timeout=45)
+                except AssertionError as error:
+                    missing = [case for case in cases if case not in results]
+                    error.add_note(f"Firefox did not report these Review cases: {missing}")
+                    raise
                 for kind, mode in cases:
                     with self.subTest(kind=kind, mode=mode):
-                        self.assertTrue(shown, "Firefox did not complete the browser checks.")
                         self.assertEqual(results.get((kind, mode)), [[]],
                                          "The browser must complete every check without a failure.")
             finally:

@@ -663,6 +663,7 @@ class Sample(unittest.TestCase):
             return 0
 
         with (mock.patch.object(trial, 'paired_service', side_effect=service),
+              mock.patch.object(admission_records, 'request_owner', return_value=admission_records.OwnerNotGiven('fixture')),
               mock.patch.object(time, 'time', return_value=1700000000)):
             self.assertEqual(self.invoke_trial(), 0)
         self.assertEqual(self.remote_branches(), branches)
@@ -1257,7 +1258,8 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         previous = self.remote_branches()
         cloud_gate.save(self.state / 'gate-deployment.json', {'template': 'fixture',
             'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']})
-        with (mock.patch.object(trial, 'sweep_trial_branches', side_effect=AssertionError('remote branch sweep')),
+        with (mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', CLAUDE_SESSION_NAME='impl'),
+              mock.patch.object(trial, 'sweep_trial_branches', side_effect=AssertionError('remote branch sweep')),
               mock.patch.object(trial, 'delete_trial_branches', side_effect=AssertionError('remote branch deletion')),
               mock.patch.object(trial, 'paired_service', return_value=0) as service):
             status = trial.paired_main(['--base', self.base, '--changed', self.changed, '--repo', str(self.repo),
@@ -1270,6 +1272,7 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         request = cloud_gate.read(request_path)
         self.assertEqual(request['source_form'], gate_source.SOURCE_FORM)
         self.assertEqual(request['origin_main'], self.base)
+        self.assertEqual(cloud_gate.saved_gate_job(request), StepJob('test-modules', 'tools', modules=1))
         archive = folder / gate_source.SOURCE_ARCHIVE
         self.assertEqual(tuple(folder.rglob('*.pack')), (archive,))
         self.assertEqual(archive.read_bytes()[:4], b'PACK')
@@ -1287,13 +1290,15 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         cloud_gate.save(self.state / 'gate-deployment.json', deployment)
         arguments = ['--commit', commit, '--cpu-box-type', 'c7a.large', '--cpu-trial-id', 'list2484', '--repo', str(self.repo),
                      '--modules', 'fixture/test_sample.py', 'fixture/test_second.py']
-        with (mock.patch.object(trial, 'paired_service', return_value=0) as service,
+        with (mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', CLAUDE_SESSION_NAME='impl'),
+              mock.patch.object(trial, 'paired_service', return_value=0) as service,
               mock.patch.object(trial, 'network_git', side_effect=AssertionError('remote Git'))):
             self.assertEqual(trial.main(arguments, self.settings, self.state), 0)
         service.assert_called_once()
         path, = (self.state / 'paired-trials').glob('*/*/request.json')
         request = cloud_gate.read(path)
         self.assertNotIn('task', request)
+        self.assertEqual(cloud_gate.saved_gate_job(request), StepJob('test-modules', 'tools', modules=2))
         self.assertEqual(request['cpu_trial_type'], 'c7a.large')
         self.assertEqual(request['cpu_trial_id'], 'list2484')
         self.assertEqual(request['box_type_pin'], 'c7a.large')
