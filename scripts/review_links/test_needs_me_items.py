@@ -975,7 +975,8 @@ window.reloadRetries=async row=>{
         go_ledger.remove(root, second_receipt)
         with redirect_stderr(io.StringIO()) as errors:
             gone = list_page.saved_words_retries(root, root, signed_fields)
-        self.assertEqual((gone.complete, gone.lost, gone.retries, errors.getvalue()), (True, (second.ask_id,), partial.retries, ""))
+        self.assertEqual((gone.complete, gone.lost, gone.retries), (True, (second.ask_id,), partial.retries))
+        self.assertRegex(errors.getvalue(), rf"\Areview-links List Go {second_receipt}: .*No such file or directory.*\n\Z")
         _ = the_list.close(MORTY.id, closed.id, "The report is complete.", source=MORTY.name)
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
               self.studio_review_server() as origin):

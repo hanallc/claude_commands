@@ -2237,29 +2237,27 @@ function reloadVideo(video) {
   video.currentTime = time;
 }
 async function videoFailed(video) {
-  const {error, reloaded} = video;
+  const {error} = video;
   if (error.code !== MediaError.MEDIA_ERR_DECODE) {
-    // Code 4 is an unknown format or a failed request. A second load of a file that the server sends shows which one.
-    const readable = error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED &&
-      await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store'}).then(reply => reply.ok, () => false);
-    if (video.error !== error) return;
-    if (!readable) return video.pause();
-    if (!reloaded) {
+    // Code 4 is an unknown format or a failed request. The status and a second load show which one.
+    const status = error.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? 0 :
+      await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store', signal: pageRequestSignal()})
+        .then(reply => reply.status, () => 0);
+    if (video.error !== error || !video.isConnected) return;
+    const sent = status === 200 || status === 206;
+    if (!sent && status !== 404 && status !== 416) return video.pause();
+    if (sent && video.reloadedAt === undefined) {
       const playing = !video.paused;
-      video.reloaded = true;
+      video.reloadedAt = video.currentTime;
       reloadVideo(video);
       if (playing) video.play().catch(() => {});
       return;
     }
   }
+  video.pause();
   const player = video.parentElement;
   video.hidden = player.querySelector('.video-bar').hidden = true;
   player.querySelector('p').hidden = false;
-}
-function playVideo(video) {
-  if (video.error) reloadVideo(video);
-  // The error event reports a failed load.
-  video.play().catch(() => {});
 }
 function bindVideo(player) {
   const video = player.querySelector('video'), button = player.querySelector('button');
@@ -2286,14 +2284,20 @@ function bindVideo(player) {
   for (const event of ['durationchange','progress','loadeddata','play','pause','ended','seeked','timeupdate']) {
     video.addEventListener(event, update);
   }
-  video.addEventListener('loadedmetadata', () => { video.reloaded = false; });
+  // One automatic reload is permitted until the video plays past that place or the user presses Play.
+  video.addEventListener('timeupdate', () => {
+    if (!video.paused && video.currentTime > video.reloadedAt) video.reloadedAt = undefined;
+  });
   video.addEventListener('error', () => videoFailed(video));
   if (video.error) videoFailed(video);
   update();
   button.onclick = () => {
     if (!video.paused) return video.pause();
     if (video.ended) video.currentTime = 0;
-    playVideo(video);
+    video.reloadedAt = undefined;
+    if (video.error) reloadVideo(video);
+    // The error event reports a failed load.
+    video.play().catch(() => {});
   };
   bar.oninput = () => { if (video.readyState) video.currentTime = bar.valueAsNumber; };
   video.onclick = () => {
@@ -2317,10 +2321,12 @@ function bindVideo(player) {
   };
 }
 // Both lists must stay connected during moveBefore. A file URL includes the picture id.
+// A player whose first load failed gives its place to the new player, which loads the file again.
 function replaceImages(fresh) {
   const players = new Map();
   for (const video of list.querySelectorAll('.video-slot video')) {
-    if (!video.hidden) players.set(video.src, video);
+    const empty = video.error && !video.readyState && !video.currentTime;
+    if (video.hidden || !empty) players.set(video.src, video);
   }
   const moves = [];
   for (const slot of fresh.querySelectorAll('.video-slot')) {
@@ -2341,7 +2347,7 @@ function replaceImages(fresh) {
         const time = video.currentTime, playing = !video.paused, large = player.hasAttribute('popover');
         mark.before(kept);
         if (time) video.currentTime = time;
-        if (playing) playVideo(video);
+        if (playing) video.play().catch(() => {});
         if (large) player.showPopover?.();
       }
     } catch {

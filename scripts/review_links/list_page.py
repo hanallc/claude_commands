@@ -4965,17 +4965,13 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
             continue
         try:
             entry = go_ledger.read(ledger, ask.go_id)
-        except FileNotFoundError as error:
-            # Another read cannot find a record that is gone. A missing folder can come back.
-            if (ledger / go_ledger.LEDGER_FOLDER).is_dir():
-                lost.append(ask.ask_id)
-            else:
-                print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
-                complete = False
-            continue
         except (OSError, ValueError) as error:
             print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
-            complete = False
+            # Another read cannot find a record that is gone. A missing folder can come back.
+            if isinstance(error, FileNotFoundError) and (ledger / go_ledger.LEDGER_FOLDER).is_dir():
+                lost.append(ask.ask_id)
+            else:
+                complete = False
             continue
         if (entry["go_id"], entry["item"], entry["ask"], entry["target"], entry["what"]) != (
                 ask.go_id, f"{keeper}/{identity}", ask.ask_id, ask.target, ask.what):
