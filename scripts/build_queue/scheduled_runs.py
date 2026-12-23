@@ -136,8 +136,11 @@ def command_timeout() -> int:
 
 
 def command(*args: str, allow_no_matches: bool = False) -> str:
+    environment = {**os.environ, "LC_ALL": "C"}
+    if args[:2] == ("systemctl", "--user") and "XDG_RUNTIME_DIR" not in environment:
+        environment["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     result = subprocess.run(args, capture_output=True, text=True, errors="replace", check=False, timeout=command_timeout(),
-                            env={**os.environ, "LC_ALL": "C"})
+                            env=environment)
     if not (allow_no_matches and result.returncode == 1 and not result.stderr and not result.stdout):
         result.check_returncode()
     return result.stdout

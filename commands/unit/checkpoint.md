@@ -93,8 +93,11 @@ Loop/verbose only:
    says drift requires a live session mapping, active coordination-run marker,
    or `CARGO_BERTH_RUN`. Exit `6` has already spent the engine's single
    ten-second deadline: invoke no retry.
-6. Stage the phase, its plan doc, and `${NEXT_ITEMS_PATH}` when
-   approved and changed. Every code checkpoint uses this message:
+6. Stage the phase changes. For a plan inside the repository, stage the plan and any approved changes to `${NEXT_ITEMS_PATH}`.
+   For an outside plan, edit it in place.
+   Do not stage the outside plan or its `-next.md` file (`${NEXT_ITEMS_PATH}`).
+   Skip the shrink commit for an outside plan.
+   Every code checkpoint uses this message:
 
    ```
    checkpoint(<plan-slug>): phase N — <title>
@@ -304,15 +307,18 @@ Loop/verbose only:
    If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
    Continue with step 9 when the command lists these files.
    If release fails, retain the record and retry this step on recovery.
+   After a new commit, retry with the current HEAD hash.
 9. Run <PushCheckpoint/>. Outside a production, report
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.
    This report follows successful release when the phase was active.
 10. In a production unit, run
-   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id>`.
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id> --started <start time of this work, ISO with zone>`.
+   Use the same time that the checkpoint notice sends as `Started`.
    Keep the line for <ProductionUnit/> item 3's checkpoint notice.
 </CheckpointCommit>
 
 <ShrinkCommit>
+Skip this commit for a plan outside the repository.
 Style units apply <StyleStandingLifetime/> in `docs/direct/style_unit.md` instead of shrink.
 
 Loop/verbose only, after <RunPhaseShrink/> passes its structural check. The

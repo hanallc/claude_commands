@@ -7,6 +7,15 @@ full.
 time — a work order composed from memory is the most common source of a phase
 that builds the wrong thing.
 
+If `plan_tool.py format` prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip step 5 and the pending add-on review.
+
+In a sequenced plan, the List selects the next item. Its number is the phase ID.
+Use `--phase <number>` in step 1.
+In step 3, start the item with `--item L<number>`. Omit `--plan-doc` because `--item` identifies the work.
+Skip step 5.
+After each edit, run `plan_tool.py save --plan <document>` as described in “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
+
 1. For a phased plan, validate the target Work Order before reading any of its
    fields:
 
@@ -33,10 +42,9 @@ that builds the wrong thing.
    else audits — `/plan:phase_review`'s `<StateAndConsequenceAudit/>` inspects
    only what a phase already shipped — so run that audit against the resolution
    here and state its destination and owner alongside it. An in-repository
-   destination is the Spec/Files/gate edit already being made. A destination in
-   another repository goes to `${NEXT_ITEMS_PENDING}`, never straight to the
-   next-items file. This stop is an interactive point: run
-   <ReviewPendingAddOns/> after the resolution.
+   destination is the Spec/Files/gate edit already being made. For another repository, follow “Found work” after the move.
+   Before the move, put the destination in `${NEXT_ITEMS_PENDING}`. Do not write directly to the next-items file.
+   This stop is an interactive point. Before the move, run <ReviewPendingAddOns/> after the resolution.
    After editing a resolution into Spec, Files, or the acceptance gate, rerun
    the shared validation above before continuing. A validation failure blocks
    dispatch.
@@ -60,7 +68,7 @@ that builds the wrong thing.
 4. A direct-ready plan has `## Delegation Context` and a target
    `#### Work Order` per `~/.claude/docs/direct_plan_format.md`. `verbose`
    requires one.
-5. For a phased plan, derive `${NEXT_ITEMS_PATH}` beside `${PLAN_DOC}`. Lowercase
+5. For a phased plan before the owner moves, derive `${NEXT_ITEMS_PATH}` beside `${PLAN_DOC}`. Lowercase
    its filename stem, replace each run of non-alphanumeric characters with one
    hyphen, trim leading/trailing hyphens, and append `-next.md`. Stop if the
    normalized stem is empty. The file need not exist.

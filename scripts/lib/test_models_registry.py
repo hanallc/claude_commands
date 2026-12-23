@@ -1151,7 +1151,7 @@ class LaunchSettingsTests(unittest.TestCase):
         agents = Path(__file__).resolve().parents[1] / "agents"
         commands = (
             ["bash", "-c", 'source "$1"; agents_resolve direct.impl', "resolver", str(agents / "models_config.sh")],
-            ["bash", str(agents / "default_models.sh"), "direct"],
+            ["bash", str(agents / "default_models.sh"), "worker"],
         )
         _ = (self.root / "cli.conf").write_text("interactive.family=claude\n")
         cases = [(section, f"[{section}]\n") for section in (
@@ -1553,6 +1553,24 @@ class LaunchSettingsTests(unittest.TestCase):
                 _ = write_registry(self.path, {"roles": ExactRows({key: "claude:opus:high"})})
                 with self.assertRaisesRegex(ValueError, rf"invalid role key '{re.escape(key)}\.model'"):
                     _ = models_registry.preview_snapshot()
+
+    def test_recorded_role_names_keep_settings_names_and_unknown_tasks(self) -> None:
+        for expected, names in (
+            ("worker.implement", ("impl", "implement", "worker.impl", "direct.impl", "direct.implement",
+                                  "delegate.impl", "delegate.implement")),
+            ("worker.test", ("test", "direct.test", "delegate.test")),
+            ("worker.fix", ("fix", "direct.fix", "delegate.fix")),
+            ("worker.review", ("review", "direct.review", "delegate.review")),
+            ("designer", ("worker.astra-designer", "direct.astra-designer", "design_roles.designer")),
+            ("design_reviewer", ("worker.astra-reviewer", "direct.astra-reviewer", "design_roles.reviewer")),
+            ("unit", ("production.director",)),
+            ("showrunner", ("production.showrunner",)),
+            ("producer", ("producer_defaults.model",)),
+            ("worker", ()), ("direct.simplify", ()), ("", ()),
+        ):
+            for name in (*names, expected):
+                with self.subTest(name=name):
+                    self.assertEqual(models_registry.recorded_role_name(name), expected)
 
     def test_role_keys_round_trip_canonical_addresses(self) -> None:
         cases: tuple[tuple[str, registry_rows.RoleKind, tuple[str, ...], registry_rows.RoleSettingName], ...] = (

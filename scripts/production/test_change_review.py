@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from collections import Counter
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Callable, Generator
 from datetime import UTC, date, datetime, timedelta
@@ -1343,6 +1344,14 @@ class ParseTest(unittest.TestCase):
         self.assertIn("needs three parts",
                       change_review.problem("Add tests", "Change-Review: incomplete", files))
 
+    def test_a_rust_file_in_a_tests_folder_can_omit_a_line(self) -> None:
+        test_file = "crates/hana/tests/render_warmup/capture_draw.rs"
+        self.assertEqual(change_review.problem("Fix a comment", "Fix a comment", (test_file,)), "")
+        for other in ("crates/hana/src/render/capture_draw.rs", "crates/hana/tests/Cargo.toml"):
+            with self.subTest(other=other):
+                for files in ((other,), (test_file, other)):
+                    self.assertIn("no Change-Review line", change_review.problem("Fix a comment", "Fix a comment", files))
+
     def test_a_missing_or_malformed_line_is_named(self) -> None:
         self.assertIn("no Change-Review line", change_review.problem("checkpoint(x): y", "checkpoint(x): y\n", ("a.py",)))
         self.assertIn(change_review.FORM, change_review.problem("checkpoint(x): y", "checkpoint(x): y\n", ("a.py",)))
@@ -2299,6 +2308,47 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(len(written), 1, written)
         self.assertEqual(len(fetches), 1, fetches)
         self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+
+    def test_a_push_reads_each_list_item_once_for_all_entries(self) -> None:
+        """List 6000: an entry that reads the List again made a push of 22 entries hold the List locks for minutes."""
+        others = [the_list.add(KEEPER_ID, f"Other work {number}", owner=self.unit.id, source="test", changes={}).id
+                  for number in range(3)]
+        added = [self.recorded_merge(f"Pushed work {number}", branch=f"branch-{number}") for number in range(3)]
+        real = record_store.NumberedRecords.text
+        reads: Counter[str] = Counter()
+
+        def text(store: record_store.NumberedRecords, identity: str, *, sources: list[Path] | None = None,
+                 path: Path | None = None) -> str:
+            reads[identity] += 1
+            return real(store, identity, sources=sources, path=path)
+
+        with mock.patch.object(record_store.NumberedRecords, "text", text):
+            written = change_review.add_changes(self.repo, self.doc, "integration", added[-1][1])
+        self.assertEqual(len(written), 3, written)
+        self.assertLessEqual({(item, merged[:change_review.SHORT]) for item, merged in added}, change_review.entry_keys())
+        self.assertEqual({item: reads[item] for item in others}, dict.fromkeys(others, 1))
+
+    def test_a_push_sees_a_link_that_another_writer_saves_between_two_entries(self) -> None:
+        """List 6000: the held read looks at each file again under the locks, so the holder check stays."""
+        other = the_list.add(KEEPER_ID, "Work of another writer", owner=self.unit.id, source="test", changes={})
+        (first, first_merge), (second, second_merge) = [
+            self.recorded_merge(f"Pushed work {number}", branch=f"branch-{number}") for number in range(2)]
+        real = the_list.link_published_change
+        taken: list[str] = []
+
+        def link(destination: list_destination.ListDestination, key: str) -> None:
+            real(destination, key)
+            if not taken:
+                owner, _, number = key.partition("/C")
+                taken.append(f"{owner}/C{int(number) + 1}")
+                real(list_destination.ListDestination(KEEPER_ID, other.number), taken[0])
+
+        with (mock.patch.object(the_list, "link_published_change", side_effect=link),
+              redirect_stderr(io.StringIO()) as printed,
+              self.assertRaisesRegex(change_review.ChangeReviewError, f"not added to its item: {second} ")):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", second_merge)
+        self.assertIn(f"{second}: another List item already holds {taken[0]}", printed.getvalue())
+        self.assertIn((first, first_merge[:change_review.SHORT]), change_review.entry_keys())
 
     def test_a_failed_fetch_of_origin_main_stops_the_push(self) -> None:
         _, merged = self.recorded_merge("Work whose fetch fails")

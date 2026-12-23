@@ -528,6 +528,28 @@ class QueuePlaceTests(unittest.TestCase):
             first = "queue: all targets excluded · mac: repository lane is closed · natedev: the fixture lane on natedev is 0"
             self.assertEqual(log.getvalue().splitlines(), [first, first.replace(placement.LANE_CLOSED, "the target is off"), first])
 
+    def test_placement_log_ends_with_full_cloud_slots_and_not_with_the_spending_check(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            destination = replace(request.constraints.candidates[0].destination, provider="scaler", target="claude-aws")
+            aws = placement.CandidateEligibility(destination, placement.TemporaryExclusion(placement.AWS_SPENDING_CHECK_WAIT))
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.TemporaryExclusion("AWS is on"))
+            check = wire.PlacementWait(request.episode, request.since, 1, (aws, local))
+            slots_full = replace(aws, eligibility=placement.TemporaryExclusion(placement.CLOUD_SLOTS_FULL_REASON))
+            full = replace(check, eligibility=(slots_full, local))
+            free_natedev = replace(check, eligibility=(slots_full, replace(local, eligibility=placement.AllowedHost())))
+            answers = [check, full, check, full, free_natedev, client.LeftQueue()]
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=answers),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            self.assertEqual(log.getvalue().splitlines(),
+                             ["queue: all targets excluded · claude-aws: cloud slots full · natedev: AWS is on"])
+
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
 

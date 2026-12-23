@@ -218,9 +218,9 @@ def _state_line(saved: SavedAlert, now: float, zone: ZoneInfo, block: BlockText,
     holder, detail = display_field(saved["holder"]), display_field(saved["detail"])
     suffix = f"; {query_reason}" if query_reason else ""
     if saved["cause"] == "blocked":
-        words = hold_words.words_line(hold_words.read_words(saved))
+        words = hold_words.saved_words(hold_words.read_words(saved), prefix=" | ")
         return (f"MAC BLOCKED by {holder} since {clock_text(saved['since'], zone)} ({detail}): {waiting_steps_text(waiting)} "
-                + f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}. | {words}")
+                + f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}.{words}")
     if saved["cause"] == "claim_idle":
         cause = f"Claim of {holder} ({detail}) runs no build or test on the Mac"
     elif saved["cause"] == "disk":

@@ -1,19 +1,21 @@
 """Check admission, the drain, the backup, the restore and the recovery from each state."""
 from __future__ import annotations
 
+import io
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
+from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import IO, cast, override
 from unittest.mock import patch
 
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import manifest
 from scripts.list_stop import admission, backup, list_stop
@@ -31,6 +33,14 @@ from scripts.list_stop import admission
 print("start", flush=True)
 with admission.operation():
     print("admitted", flush=True)
+"""
+ADMITTED = """
+from scripts.list_stop.admission import admitted
+@admitted
+def change() -> None:
+    print("changed", flush=True)
+print("start", flush=True)
+change()
 """
 KILLED = """
 import os, signal, sys
@@ -72,6 +82,7 @@ class ListStopTest(unittest.TestCase):
             f"store.list={self.root}\nleave_out.list=*.lock list-stop.json\n"))
         values = {"SHOWRUNNER_STATE_DIR": str(self.root), "CONF_DIR": str(configs)}
         self.enterContext(patch.dict("os.environ", values))
+        admission.prepare()
 
     def start(self, code: str, *arguments: str) -> subprocess.Popen[str]:
         process = subprocess.Popen([sys.executable, "-c", code, *arguments], cwd=ROOT, text=True,
@@ -124,6 +135,82 @@ class ListStopTest(unittest.TestCase):
         self.assertEqual(list_stop.main(["release"]), 0)
         self.assertEqual(waiting.communicate(timeout=20)[0], "admitted\n")
 
+    def test_an_admitted_command_waits_in_a_stop_and_runs_one_time_after_the_release(self) -> None:
+        with list_stop.list_stop("test") as stop:
+            stop.back_up()
+            stop.start_change()
+            stop.start_check()
+            stop.switch()
+        waiting = subprocess.Popen([sys.executable, "-c", ADMITTED], cwd=ROOT, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.end, waiting)
+        self.assertEqual(cast(IO[str], waiting.stdout).readline(), "start\n")
+        self.assertIn("The List is stopped.", cast(IO[str], waiting.stderr).readline())
+        self.assertIsNone(waiting.poll())
+        self.assertEqual(list_stop.main(["release"]), 0)
+        self.assertEqual(waiting.communicate(timeout=20)[0], "changed\n")
+        self.assertEqual(waiting.returncode, 0)
+
+    def test_an_admitted_function_runs_without_admission_where_it_cannot_write_the_state(self) -> None:
+        read_only = self.root.parent / "read-only"
+        read_only.mkdir()
+        read_only.chmod(0o555)
+        self.addCleanup(read_only.chmod, 0o755)
+
+        @admission.admitted
+        def change(value: int) -> int:
+            return value + 1
+
+        with patch.dict("os.environ", {"SHOWRUNNER_STATE_DIR": str(read_only)}):
+            self.assertEqual(change(1), 2)
+        self.assertEqual(list(read_only.iterdir()), [])
+
+    def test_list_writers_wait_before_the_first_record_read(self) -> None:
+        from scripts.production import proposal_issue, staff, the_list
+        from scripts.review_links import move_question_history
+
+        class AdmissionWait(Exception):
+            pass
+
+        class WaitNotice(io.StringIO):
+            @override
+            def write(self, text: str, /) -> int:
+                if "The List is stopped." in text:
+                    raise AdmissionWait
+                return super().write(text)
+
+        home = self.root.parent / "home"
+        home.mkdir()
+        admission.write(admission.StopRecord("test", StopState.SWITCHED, self.root.parent / "backup"))
+        keeper, unit = staff.StaffId("keeper"), staff.StaffId("unit")
+        issue, today = home / "proposal.md", date.today()
+        writers: dict[str, Callable[[], object]] = {
+            "goal": lambda: the_list.goal_main(["card"]),
+            "producer": lambda: the_list.move_open_producer(keeper, "L2", keeper, unit, source="test"),
+            "rename": lambda: the_list.rename_unit_references(unit, "old", "new", unique=True),
+            "history": move_question_history.main,
+            "approval": lambda: proposal_issue.approve(issue, {}, "user", "owner", today),
+            "review": lambda: proposal_issue.approve_from_review(issue, unit, today, ()),
+            "unanswered": lambda: proposal_issue.approve_unanswered(issue, {}, "user", "owner", today),
+        }
+        argv = ["move_question_history", "--live", "--root", str(home), "--output", str(home.parent / "output")]
+        with (patch.dict(os.environ, {"HOME": str(home), "STAFF_FILE": str(home / "staff.json")}),
+              patch.object(sys, "argv", argv), redirect_stderr(WaitNotice())):
+            for name, writer in writers.items():
+                with self.subTest(writer=name), self.assertRaises(AdmissionWait):
+                    _ = writer()
+
+    def test_fire_scheduled_skips_the_drain_and_the_stop(self) -> None:
+        command = [sys.executable, "-m", "scripts.production.the_list", "fire-scheduled", "--interval-seconds", "60"]
+        environment = dict(os.environ, HOME=str(self.root.parent), STAFF_FILE=str(self.root.parent / "staff.json"))
+        with file_lock.exclusive(self.root / admission.GATE_LOCK):
+            drain = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+        admission.write(admission.StopRecord("test", StopState.SWITCHED, self.root.parent / "backup"))
+        stopped = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+        for phase, result in (("drain", drain), ("stop", stopped)):
+            with self.subTest(phase=phase):
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
     def test_recovery_from_each_state_after_the_tool_dies(self) -> None:
         for state in StopState:
             if state is StopState.RELEASED:
@@ -151,6 +238,55 @@ class ListStopTest(unittest.TestCase):
                 raise RuntimeError("the change failed")
         self.assertEqual(self.item.read_text(encoding="utf-8"), "old")
         self.assertFalse(admission.is_stopped())
+
+    def check_recovery(self) -> None:
+        self.assertEqual(self.item.read_text(encoding="utf-8"), "old")
+        self.assertFalse(self.item.with_name("L2.md").exists())
+        saved = admission.read()
+        self.assertIs(saved.state if saved else None, StopState.RELEASED)
+        self.assertFalse(admission.is_stopped())
+
+    @contextmanager
+    def fail_folder_sync(self, state: StopState) -> Generator[None]:
+        sync = atomic_file.sync_folder
+
+        def fail_sync(folder: Path) -> None:
+            saved = admission.read()
+            if folder == self.root and saved and saved.state is state:
+                raise OSError(f"folder sync failed for {state}")
+            sync(folder)
+
+        with patch.object(atomic_file, "sync_folder", fail_sync):
+            yield
+
+    @contextmanager
+    def failed_switch(self, error: type[OSError]) -> Generator[list_stop.ListStop]:
+        with self.assertRaises(error):
+            with list_stop.list_stop("test") as stop:
+                stop.back_up()
+                stop.start_change()
+                _ = self.item.write_text("new", encoding="utf-8")
+                _ = self.item.with_name("L2.md").write_text("added", encoding="utf-8")
+                stop.start_check()
+                yield stop
+        self.check_recovery()
+
+    def test_switch_recovers_when_replace_fails(self) -> None:
+        with self.failed_switch(atomic_file.AtomicPublicationFailed) as stop:
+            with patch.object(os, "replace", side_effect=OSError("replace failed")):
+                stop.switch()
+
+    def test_switch_recovers_when_folder_sync_fails_after_replace(self) -> None:
+        with self.failed_switch(atomic_file.AtomicDurabilityUnconfirmed) as stop:
+            with self.fail_folder_sync(StopState.SWITCHED):
+                stop.switch()
+
+    def test_first_write_recovers_when_folder_sync_fails_after_replace(self) -> None:
+        with self.fail_folder_sync(StopState.STOPPED):
+            with self.assertRaises(atomic_file.AtomicDurabilityUnconfirmed):
+                with list_stop.list_stop("test"):
+                    self.fail("The change started after the first write failed.")
+        self.check_recovery()
 
     def test_a_release_before_the_switch_is_refused(self) -> None:
         process = self.start(KILLED, "changing", str(self.item))

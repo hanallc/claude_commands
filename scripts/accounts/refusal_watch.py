@@ -41,7 +41,7 @@ from scripts.production import showrunners, staff
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami.note_file import canonical_label
-from scripts.whoami import usage_store
+from scripts.whoami import usage_store, weekly_windows
 from scripts.whoami.run_out import WEEK
 from scripts.whoami.quota_alert import (RefusedAt, _refusal_window, blocked_next_move_line, blocked_next_move_reason_key, notify_blocked_next_move,  # pyright: ignore[reportPrivateUsage]
                          BlockedHeadReason as BlockedHeadReason, NoTargetReading as NoTargetReading,
@@ -2372,8 +2372,9 @@ def _login_probes(now: datetime, dry_run: bool, account_config: conf.ConfigRead)
         if usage_store.latest_read_outcome(usage) not in (agent_accounts.UsageReadOutcome.STALE_TOKEN,
                                                        agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
             continue
-        previous = attempts.get(named.label)
-        if previous is not None and now - previous.at < renewal_interval:
+        reset = weekly_windows.reset_time(usage["weekly"]) if "weekly" in usage else None
+        if accounts.next_login_renewal(attempts.get(named.label), reset or accounts.NoResetKnown(),
+                                       now, renewal_interval) > now:
             continue
         if dry_run:
             lines.append(f"would renew {named.label}")

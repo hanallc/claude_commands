@@ -65,7 +65,6 @@
     "gpu_size_trial_gp3_usd_per_gib_month_by_region": 97,
     "gpu_size_trial_spot_max_usd_per_hour": 80,
     "hana_gpu_instance_types": 93,
-    "hana_gpu_route_enabled": 3,
     "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
     "lifetime_minutes": 131,
@@ -99,7 +98,9 @@
   "producer_map": {
     "450ac99b-caed-49ba-8c6f-29016df421ab": 5847,
     "4dbdb78e-a83b-4248-b8f9-ff278dcbc60c": 141,
-    "fc7c1ea3-c806-4e97-80bc-babd3768e047": 102
+    "98878706-3385-479a-b41d-b31d71a239d6": 5848,
+    "fc7c1ea3-c806-4e97-80bc-babd3768e047": 102,
+    "fee063b5-80e5-41e2-81fc-cd46a91fa000": 5849
   },
   "review_links": {
     "accounts_moves_shown_after_end_minutes": 5846,

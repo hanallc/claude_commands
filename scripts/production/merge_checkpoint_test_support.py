@@ -38,7 +38,7 @@ from typing import IO, ClassVar, NamedTuple, cast, override
 from scripts.lib import process_group
 from scripts.lib.git_test_support import fixture_git_environment
 
-from scripts.production import merge_checkpoint
+from scripts.production import merge_checkpoint, showrunners
 from scripts.production import change_review
 from scripts.direct import progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
@@ -96,7 +96,7 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
             cwd: Path | str | None = None, stdin: int | None = None, stdout: int | None = None,
             stderr: int | None = None, input: str | None = None, errors: str | None = None,
             pass_fds: Sequence[int] = ()) -> subprocess.CompletedProcess[str]:
-        # Most calls are Git. Copy the environment and resolve paths only for a fake or the recorder.
+        # Most calls are Git. Copy the environment and resolve paths only for in-process calls.
         executable = Path(shutil.which(command[0], path=(os.environ if env is None else env).get("PATH"))
                           or command[0])
         script, args = executable, command[1:]
@@ -114,6 +114,9 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
             return invoke_cli(fake, main, args, child_environment(env), child_directory(cwd))
         if script == Path(progress_history.__file__):
             return invoke_recorder(args, child_environment(env), child_directory(cwd))
+        if script == Path(showrunners.__file__):
+            return invoke_cli(showrunners, lambda: showrunners.main(args), args, child_environment(env),
+                              child_directory(cwd), production_state=True)
         if errors is not None:
             return real_run(command, capture_output=capture_output, text=text, check=check,
                             timeout=timeout, env=env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
@@ -196,12 +199,19 @@ def verify_status(args):
         return 1
     key = "_".join(args).replace("/", "_")
     if args[:1] == ["test"]:
-        package_key = "test-" + args[1] if len(args) > 1 else "test"
-        package_marker = state / ("fail-once-" + package_key)
-        if package_marker.exists():
-            package_marker.unlink()
-            return 1
-        if (state / ("fail-always-" + package_key)).exists():
+        packages = args[1].split(",") if len(args) > 1 else []
+        failed = False
+        for index, package in enumerate(packages, 1):
+            package_marker = state / ("fail-once-test-" + package)
+            if package_marker.exists():
+                package_marker.unlink()
+            elif not (state / ("fail-always-test-" + package)).exists():
+                continue
+            if len(packages) == 1:
+                return 1
+            failed = True
+            print(f"  FAIL [ 1.000s] ({index}/{len(packages)}) {package} fixture_test")
+        if failed:
             return 1
         key = "test"
     marker = state / ("fail-once-" + key)
@@ -269,6 +279,8 @@ if fail_once.exists():
     fail_once.unlink()
     raise SystemExit(1)
 if (state / "gate-red").exists() and "-E" not in args:
+    print("    FAIL [  0.1s] (1/1) fixture bump_contract_failed", flush=True)
+    print(" Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped", flush=True)
     print("    FAIL [  0.1s] (1/1) fixture bump_contract_failed", flush=True)
     raise SystemExit(1)
 '''.replace("__TEST_REPOSITORY__", repr(str(Path(__file__).resolve().parents[2])))
@@ -369,7 +381,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         cls.fixture_snapshot = cls.fixture_root.with_name("snapshot")
         builder = cls()
         builder.bind_fixture(cls.fixture_root)
-        with isolated_staff_file(Path(builder.env["STAFF_FILE"]), builder.env):
+        with isolated_staff_file(Path(builder.env["STAFF_FILE"]), builder.env, message_root=builder.root):
             builder.build_fixture()
         _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
         shutil.rmtree(cls.fixture_root)
@@ -391,7 +403,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.bind_fixture(self.fixture_root)
         environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
-        _ = self.enterContext(isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env))
+        _ = self.enterContext(isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root))
 
     def save_fixture(self, name: str) -> Path:
         """Save a private copy of the prepared repositories and their local state."""
@@ -419,7 +431,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.state = self.root / "stub-state"
         home = self.root / "home"
         private = copies_environment(root, repository="origin", configuration=self.root)
-        self.env = {**fixture_git_environment(root.parent), **private, **interpreter_cache_environment(root.parent / "interpreter-cache"), "CONF_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"), "HOME": str(home), "STAFF_FILE": str(home / ".local/state/staff/staff.json"),
+        self.env = {**fixture_git_environment(root.parent), **private, **interpreter_cache_environment(root.parent / "interpreter-cache"), "CONF_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"), "HOME": str(home), "STAFF_FILE": str(root / "staff.json"),
                     "GIT_CONFIG_SYSTEM": os.devnull,
                     # Fixture bump gates stay in the test's own scope; GateScopeTests covers the real scope.
                     "BUILDLOG_SCOPE": "0",
@@ -489,10 +501,10 @@ class MergeCheckpointFixture(unittest.TestCase):
             # which waited for a screen click after the test ended. A shell script starts the Python stub.
             self.executable(home_stubs / name, STUB)
             self.executable(directory / name, f'#!/bin/sh\nexec {shlex.quote(str(home_stubs / name))} "$@"\n')
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             _ = fixture_member("showrunner", name="example")
         self.production_doc()
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             owner = fixture_member("showrunner", name="example", doc=staff.LiveDoc(remote.local_machine(), self.doc))
             for name, folder in (("alpha", self.unit), ("beta", self.other)):
                 _ = fixture_member("unit", name=name, parent=owner.id,
@@ -644,7 +656,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
         self.env["BUMP_TEST_ORIGIN"] = str(self.origin)
         self.env.update(fake_unit_host.environment(self.state))
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             production_membership("example", "alpha")
             runner = fixture_member("showrunner", name="example")
             director = unit_membership("example", "alpha")
@@ -706,7 +718,7 @@ class MergeCheckpointFixture(unittest.TestCase):
     def move_bump_recipients(self) -> None:
         timer = next((self.root / "notifier").glob("showrunner-*/conf"))
         timer_text = timer.read_text()
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             for path in (self.root / "sessions").glob("*.json"):
                 row = cast(dict[str, object], json.loads(path.read_text()))
                 old_id = staff.native_id(cast(str, row["sessionId"]))
@@ -946,7 +958,7 @@ class MergeCheckpointFixture(unittest.TestCase):
             "else: raise SystemExit(2)", "",
         ]))
         self.executable(self.bin / "send.py", STUB)
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             relationship = fixture_member("showrunner", name=parent).id if parent else staff.StaffRoot()
             _ = fixture_member("showrunner", name="example-style", parent=relationship,
                                doc=staff.LiveDoc(remote.local_machine(), doc))

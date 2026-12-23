@@ -22,7 +22,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     list_destination, list_records, change_review, delivery_state, delivery_store, investigation, list_exchange,
-    merge_records, record_store, repeat_rule, staff, the_list, update_registration, waiting_why,
+    merge_records, record_store, repeat_rule, staff, the_list, update_registration, waiting_why, workflow,
 )
 from scripts.review_links import (
     console_paths, list_question_delivery, console, image_store, list_draft, list_page, picture_links, serve,
@@ -589,8 +589,9 @@ class ListPageTests(ListPageFixture):
 
     def investigation_detail(self, *titles: str, closed: bool = True, other_link: str = "",
                              missing: bool = False, answer: str = "") -> str:
-        reports = [investigation.write_record(OWNER.id, title, "What happened?", waiting_why="Work continues.")
-                   for title in titles]
+        reports = [investigation.write_record(OWNER.id, title, "What happened?" if index == 0 else "Which worker ran?",
+                                              waiting_why="Work continues.")
+                   for index, title in enumerate(titles)]
         if answer:
             _ = investigation.answer(OWNER.id, reports[0].id, answer)
         keys = [review_items.investigation_record_key(report) for report in reports]
@@ -629,6 +630,11 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(detail.count("<h3>Investigation</h3>"), 1)
         self.assertEqual(detail.count('class="investigation-state"'), 2)
         self.assertLess(detail.index("First question"), detail.index("Second question"))
+        first, second = detail.split('<section class="list-investigations">')[1].split("</section>")[0].split("</li>")[:2]
+        self.assertIn("The queue stopped.", first)
+        self.assertNotIn("Which worker ran?", first)
+        self.assertIn("Which worker ran?", second)
+        self.assertNotIn("The queue stopped.", second)
 
     def test_closed_investigation_keeps_other_links(self) -> None:
         detail = self.investigation_detail("Check the queue", other_link="https://example.invalid/report")
@@ -1508,7 +1514,7 @@ class ListPageTests(ListPageFixture):
     return response;
    }
    const response=await fetchPage(url,options);
-   if(url===studioCardPath && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
+   if(url==='/console/studio/card' && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
       (await response.clone().json()).words_saved===true){
     return Response.json(null);
    }
@@ -1548,6 +1554,55 @@ class ListPageTests(ListPageFixture):
             self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.WORKING)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_verdict_stays_in_place_during_the_save(self) -> None:
+        # List 5921: a pressed change went away until its slow save ended.
+        with self.studio_linked_changes_fixture() as (_item, page, _status, _deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const shown=(number,action)=>Boolean(change(number)?.getClientRects().length) &&
+  thumb(number,action).getAttribute('aria-pressed')==='true';
+ const fetchPage=window.fetch.bind(window);
+ const delayed=async(number,action,reply,duringSave)=>{
+  const release=Promise.withResolvers();
+  window.fetch=async(url,options)=>{
+   if(url==='/console/studio/card' && options?.method==='POST') await release.promise;
+   else return fetchPage(url,options);
+   return reply ? reply() : fetchPage(url,options);
+  };
+  try{
+   thumb(number,action).click();
+   const pending=window.fixturePendingChange;
+   const finished=new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
+   await paint();
+   check(shown(number,action),'C'+number+' shows '+action+' in its place at the press.');
+   check(thumb(number,action).disabled,'C'+number+' accepts no second verdict during the save.');
+   await duringSave?.();
+   release.resolve();
+   await finished;
+  }finally{release.resolve();window.fetch=fetchPage;}
+ };
+ await delayed(1,'works',null,async()=>{
+  check(heading()==='Changes · 1 of 5 closed','The count changes at the press.');
+  const toggle=()=>row(1).querySelector('.list-toggle').click();
+  toggle();await paint();toggle();
+  await ready(()=>change(1)?.getClientRects().length,'the item after a close and an open',null);
+  check(shown(1,'works') && heading()==='Changes · 1 of 5 closed','The opened item keeps the verdict of the active save.');
+ });
+ await ready(()=>shown(1,'works') && heading()==='Changes · 1 of 5 closed' && !thumb(1,'works').disabled,
+             'the saved Works verdict',null);
+ for(const [number,action] of [[2,'works'],[4,'not works']]){
+  await delayed(number,action,()=>Response.json({reason:'The verdict could not save.'},{status:400}));
+  await ready(()=>!shown(number,action) && !thumb(number,action).disabled,'the change before the refused verdict',null);
+  check(change(number).getClientRects().length && heading()==='Changes · 1 of 5 closed',
+        'The refused verdict restores C'+number+' and the count.');
+  const notice=change(number).querySelector('[data-change-notice]');
+  check(!notice.hidden && notice.textContent==='The verdict could not save.','C'+number+' shows its failed save.');
+ }
+""")
+            self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
+                              for row in ('C1', 'C2', 'C4')], ['works', '', ''])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_icons_save_works_and_showrunner_check(self) -> None:
         with self.studio_linked_changes_fixture() as (_item, page, status, deliveries):
             self.assertTrue(change_review.withdraw_row(page.review_list, 'C3', 'The change is obsolete.', NOW,
@@ -1565,7 +1620,8 @@ class ListPageTests(ListPageFixture):
  await paint();
  check(button(2,'validate').form.elements.feedback===document.activeElement,'The check form receives focus.');
  press(2,'validate','Check the recipient hint.');
- await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-pressed')==='true','the showrunner check');
+ // The icon shows the check at the press. The new card makes the icon unavailable.
+ await ready(()=>icon(2,'Showrunner checks').getAttribute('aria-disabled')==='true','the showrunner check',null);
  check(heading()==='Changes · 1 of 5 closed','The count includes only the Works verdict.');
  const details=change(2).querySelector('details');
  if(details.open) details.querySelector('summary').click();
@@ -1906,7 +1962,7 @@ class ListPageTests(ListPageFixture):
  const count=name=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+name+'"]').dataset.filterCount;
  const total=document.querySelector('[data-list-count]');
  check(count('question')==='1' && count('answered')==='1','Question holds the question and Answered holds the answer.');
- check(total.textContent.endsWith(' · 2 need you'),'The total adds the Question and Answered counts.');
+ check(total.textContent.endsWith(' · 1 need you'),'Only the open question needs an answer.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2912,8 +2968,7 @@ class ListPageTests(ListPageFixture):
         exchange, = list_records.load(MORTY.id, item.id).filed_exchanges
         self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_question_refusals_stay_on_their_own_cards(self) -> None:
+    def two_question_item(self) -> list_records.ListItem:
         item = self.studio_team_question()
         first, = the_list.question_item_exchanges(item)
         assert isinstance(first.asked_at, datetime)
@@ -2932,6 +2987,90 @@ class ListPageTests(ListPageFixture):
             _ = the_list.file_exchanges(source, (exchange,), exchange.question,
                 linked=list_destination.ListDestination(MORTY.id, item.number), owner=OTHER.id, members=staff.snapshot())
 
+        return item
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the question dialog.")
+    def test_two_question_dialog(self) -> None:
+        _ = self.two_question_item()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(r"""
+ const item=row(1),buttons=item.querySelectorAll('[data-wait-answer]');
+ const fetchPage=window.fetch;
+ let release;
+ const loading=new Promise(resolve=>{release=resolve;});
+ window.fetch=async(url,options)=>{
+  if(new URL(url,location.href).searchParams.has('body')) await loading;
+  return fetchPage(url,options);
+ };
+ await openRow(item);
+ const cards=node=>[...node.querySelectorAll('[data-studio-question-card]')];
+ const ready=node=>cards(node).filter(c=>c.dataset.loaded==='ready').length===2;
+ const deadline=()=>new Promise(resolve=>setTimeout(()=>resolve('Question load failed.'),5000));
+ buttons[1].click();
+ release();
+ await until(()=>ready(recordDetails(item)),deadline());
+ await until(()=>ready(dialog),deadline());
+ check(document.activeElement.closest('[data-studio-question-card]')?.dataset.studioQuestionCard===buttons[1].dataset.waitAnswer,
+       'Focus the selected question in the dialog.');
+ close();
+ const posts=[];
+ window.fetch=(url,options)=>{
+  if(options?.method!=='POST') return fetchPage(url,options);
+  posts.push(new URLSearchParams(options.body).get('feedback'));
+  return Promise.resolve(new Response(JSON.stringify({reason:"Retry this answer."}),{status:400}));
+ };
+ for(const [index,button] of buttons.entries()){
+  button.click();
+  const card=cards(dialog).find(c=>c.dataset.studioQuestionCard===button.dataset.waitAnswer);
+  const field=card.querySelector('textarea');
+  field.value='Answer '+index;field.dispatchEvent(new Event('input',{bubbles:true}));
+  card.querySelector('[value="answer"]').click();await paint();
+  await until(()=>!item.hidden,deadline());
+  check(posts[index]==="Answer "+index,'Send the loaded question '+index);
+  close();
+ }
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks a saved dialog answer.")
+    def test_dialog_answer_hides_the_wait_at_the_press(self) -> None:
+        item = self.studio_team_question()
+        with (patch.object(serve.ReviewLinksHandler, "deliver_review", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('[data-wait-answer]').click();
+ const choice=()=>dialog.querySelectorAll('input[name=choice]')[1];
+ await until(choice);
+ const send=()=>dialog.querySelector('button[value=answer]').click();
+ choice().click();
+ const fetchPage=window.fetch;
+ let refuse=true;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST' && refuse){
+   refuse=false;
+   return Promise.resolve(new Response(JSON.stringify({reason:'Check the choice.'}),{status:400}));
+  }
+  return fetchPage(url,options);
+ };
+ send();
+ check(item.hidden,'Hide the source row before a refusal.');
+ await until(()=>!item.hidden && dialog.innerText.includes('Check the choice.'),
+  new Promise(resolve=>setTimeout(()=>resolve('Restore the refusal. '+dialog.innerText),5000)));
+ await until(()=>dialog.querySelector('button[value=answer]:enabled') && choice(),
+  new Promise(resolve=>setTimeout(()=>resolve('Restore the form.'),5000)));
+ if(!choice().checked) choice().click();
+ send();
+ check(item.hidden,'Hide the source row before the save.');
+ await until(()=>!dialog.open,new Promise(resolve=>setTimeout(()=>resolve('The dialog stayed open.'),5000)));
+""")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(saved.state, list_records.ItemState.CLOSED)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_question_refusals_stay_on_their_own_cards(self) -> None:
+        item = self.two_question_item()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         with (patch.object(review_page.ReviewSnapshotCache, "save",
                            side_effect=[ValueError("Keep the second answer."), ValueError("Keep the first answer.")]) as save,
@@ -3683,8 +3822,8 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(path.read_text(), stored)
 
         names = staff_names.StaffNames(staff.StaffSnapshot((), retired_producers=(DWIGHT,)))
-        self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names), DWIGHT.name)
-        self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names), "old-unit")
+        self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names, definition=workflow.FIXED), DWIGHT.name)
+        self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names, definition=workflow.FIXED), "old-unit")
 
     def test_item_text_links_http_urls_and_escapes_other_text(self) -> None:
         source = 'See <proof> (https://console.test/path?x=1&y=2), http://console.test/end.:<next>"'
@@ -4075,7 +4214,7 @@ class ListPageTests(ListPageFixture):
         step = f'<p>Read <strong>this</strong> <a class="item-url" href="{url}" target="_blank" rel="noopener">{url}</a>.</p>'
         self.assertIn(f'<td data-label="Next step">{step}</td>', row)
         self.assertEqual(row.count("<a "), 1)
-        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read())
+        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(), definition=workflow.FIXED)
         self.assertIn(f'<div class="list-top-next">{step}</div>', band)
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved.get("next_step_html"), step)
@@ -4262,14 +4401,14 @@ class ListPageTests(ListPageFixture):
         item = replace(item, questions=(question,))
         late = '<span class="list-state state-blocked" data-question-late>Late</span>'
         self.assertFalse(the_list.question_late(item, MORTY.id))
-        self.assertNotIn(late, list_page.item_state_badges(item))
+        self.assertNotIn(late, list_page.item_state_badges(item, definition=workflow.FIXED))
         receipts = list_records.folder(MORTY.id) / ".question-reminders"
         receipts.mkdir()
         _ = (receipts / f"{item.id}-Q1-owner").write_text(NOW.isoformat())
         self.assertFalse(the_list.question_late(item, MORTY.id))
         _ = (receipts / f"{item.id}-Q1-producer").write_text(NOW.isoformat())
         self.assertTrue(the_list.question_late(item, MORTY.id))
-        self.assertIn(late, list_page.item_state_badges(item, question_late=True))
+        self.assertIn(late, list_page.item_state_badges(item, question_late=True, definition=workflow.FIXED))
         answered = replace(question, answer=question_record.Answer("It ran out of disk.", NOW.isoformat()))
         self.assertFalse(the_list.question_late(replace(item, questions=(answered,)), MORTY.id))
 

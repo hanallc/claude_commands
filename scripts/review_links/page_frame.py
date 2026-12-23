@@ -125,7 +125,7 @@ def snapshot_generation() -> str:
 
 
 OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
-                         "placement_disk", "rebuilds", "review", "settings", "studio"))
+                         "placement_disk", "rebuilds", "review", "settings", "studio", "workflow"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -234,6 +234,9 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
     content = content.replace(b'</head>', style + b'</head>', 1)
     if recipient is not OwnerNewItem.UNAVAILABLE:
         markup = dialog()
+        for asset in re.finditer(r'<(script|style|template) data-shared[^>]*>(.*?)</\1>', markup, re.S):
+            if asset[2].encode() in content:
+                markup = markup.replace(asset[0], '', 1)
         if CONSOLE_DIALOG_ASSETS.encode() in content:
             markup = markup.replace(CONSOLE_DIALOG_ASSETS, '', 1)
         content = content.replace(b'</body>', markup.encode() + b'</body>', 1)
@@ -1009,7 +1012,8 @@ border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:co
 [data-send-pending],[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
-.page-status>span:not(:first-child):not(.page-status-announcement)::before{content:'·';margin:0 10px;color:var(--ink-3)}
+.page-status>span:not(.page-status-announcement):has(~span:not([hidden],.page-status-announcement))::after{
+ content:'·';margin:0 12px 0 6px;color:var(--ink-3);font-weight:400}
 .page-status svg{display:block;width:16px;height:16px;flex:none}
 .page-status-state{font-weight:600;color:var(--room)}
 .page-status[data-state=Reading] .page-status-state{color:var(--accent)}
@@ -1796,6 +1800,8 @@ function trackHeldRequest(key,id,releaseOnPageHide){
  heldRequests.set(key,request);
  return request;
 }
+// The console menu does not load again while a send of this page has no result.
+document.sendActive=()=>heldRequests.size>0;
 function createSendToast(){
  const host=sendUndoHost(),view=host.defaultView;
  if(!view.getSendUndoStack){
@@ -2110,9 +2116,9 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoPressed}={}){
+function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
  let held=false,motion,preview;
- function setHeld(value,undoEnded=false){
+ function setHeld(value){
   preview?.removeAttribute('data-send-pending');
   preview=null;
   if(held===value) return false;
@@ -2124,7 +2130,7 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoP
   }
   card.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
-  changed?.(held,undoEnded);
+  changed?.(held);
   return true;
  }
  return {
@@ -2139,15 +2145,11 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoP
     if(!setHeld(false)) return;
     const rollback=undoPressed?.();
     return ()=>{
-     if(releaseAtUndoEnd) changed?.(false,true);
-     else{
-      rollback?.();
-      setHeld(true);
-     }
+     rollback?.();
+     setHeld(true);
     };
    }
-   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-    releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined);
+   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id);
   },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),

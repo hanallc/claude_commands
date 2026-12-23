@@ -19,10 +19,11 @@ from pathlib import Path
 from typing import TypedDict, cast
 from uuid import uuid4
 
+from scripts.list_stop.admission import admitted
 from scripts.accounts import accounts
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_reader, herdr, pane_launch
-from scripts.lib import build_folders
+from scripts.lib import build_folders, main_publish
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
@@ -499,9 +500,13 @@ def _main(argv: list[str]) -> int:
                   "launch": retained, "directors": [row.id for row in record.rows
                       if row.parent == staff.ReportsTo(request.child.owner.id) and base_kind(row.kind) in {"unit", "showrunner"}]}
         save(path, fields, Step.PREPARED)
-    return apply(request, path, fields, record)
+    try:
+        return apply(request, path, fields, record)
+    except main_publish.Refusal as error:
+        raise add_unit.publication_refusal(Path(__file__), argv, error) from error
 
 
+@admitted
 def main(argv: list[str]) -> int:
     def run() -> int:
         with staff.operation():

@@ -55,7 +55,7 @@ from scripts.lib.agent_program import is_agent_process, is_claude_process as is_
 from scripts.lib import agent_scope
 from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix
 from scripts.lib import legacy_identity
-from scripts.lib import process_start
+from scripts.lib import process_start, process_stop
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
@@ -1798,12 +1798,12 @@ def _target_check_retries() -> Generator[None]:
 
 
 @contextmanager
-def observation_snapshot() -> Generator[None]:
+def observation_snapshot(*, fresh_panes: tuple[HerdrPlace, ...] = ()) -> Generator[None]:
     """Read each pane, process, and layout once for a status pass."""
     if pane_reader.pane_observations.get() is not None:
         yield
         return
-    token = pane_reader.pane_observations.set(pane_reader.PaneObservations())
+    token = pane_reader.pane_observations.set(pane_reader.PaneObservations(fresh_panes=fresh_panes))
     try:
         with pane_evidence_run(), process_snapshot():
             yield
@@ -1889,13 +1889,63 @@ class Herdr(pane_reader.HerdrReader):
         """Keep the pane label independent of its agent lifecycle."""
         _ = self.run("pane", "rename", pane, text)
 
+    def _terminal_title(self, pane: str, deadline: float) -> str:
+        row = self.result("pane", "get", pane, deadline=deadline)
+        title = pane_reader.json_object(row.get("pane"), "pane get").get("terminal_title")
+        return title if isinstance(title, str) else ""
+
+    def _wait_for_title(self, pane: str, marker: str, deadline: float) -> bool:
+        while time.monotonic() < deadline:
+            try:
+                if self._terminal_title(pane, deadline) == marker:
+                    return True
+            except (HerdrFailure, OSError, subprocess.SubprocessError):
+                # A failed read gives no proof that Herdr processed the reset.
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(PANE_POLL_SECONDS, remaining))
+        return False
+
+    def _reset_keyboard(self, pane: str, deadline: float) -> bool:
+        """The title confirms that Herdr read the reset before it encodes Ctrl-G."""
+        try:
+            device = pane_reader.shell_terminal(self, pane, deadline)
+            if device is None:
+                return True
+            title = self._terminal_title(pane, deadline)
+            marker = secrets.token_hex(16)
+            reset = f"\x1b[<99u\x1b]2;{marker}\x07".encode()
+            restore = b"\x1b]2;" + "".join(filter(str.isprintable, title)).encode() + b"\x07"
+            fd = os.open(device, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                if os.write(fd, reset) != len(reset):
+                    raise OSError("incomplete keyboard reset")
+                confirmed = self._wait_for_title(pane, marker, deadline)
+                if os.write(fd, restore) != len(restore):
+                    raise OSError("incomplete title restore")
+                return confirmed
+            finally:
+                os.close(fd)
+        except (OSError, HerdrFailure, subprocess.SubprocessError) as error:
+            detail = " ".join(str(error).splitlines())
+            print(f"herdr {self.session}:{pane}: cannot reset the shell keyboard: {detail}", file=sys.stderr)
+            return True
+
     def _clear_shell_input(self, pane: str, deadline: float) -> None:
         # Ctrl-G clears unfinished input even before zsh shows a continuation prompt.
+        failure = "Herdr did not confirm the keyboard reset of the pane in time"
         try:
-            self._send_keys(pane, "ctrl+g")
+            send_ctrl_g = True
             while time.monotonic() < deadline:
+                if send_ctrl_g:
+                    if not self._reset_keyboard(pane, deadline) or time.monotonic() >= deadline:
+                        break
+                    self._send_keys(pane, "ctrl+g")
+                    failure = "no clean shell prompt after Ctrl-G"
                 screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
-                if not _continuation_prompt(screen):
+                send_ctrl_g = screen.rstrip().endswith("3;5u")
+                if not send_ctrl_g and not _continuation_prompt(screen):
                     return
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1903,7 +1953,7 @@ class Herdr(pane_reader.HerdrReader):
                 time.sleep(min(PANE_POLL_SECONDS, remaining))
         except HerdrFailure as error:
             raise HerdrFailure(f"{self.session}:{pane}: cannot clear the unfinished command: {error}") from error
-        raise HerdrFailure(f"{self.session}:{pane}: no clean shell prompt after Ctrl-G")
+        raise HerdrFailure(f"{self.session}:{pane}: {failure}")
 
     @_target_check_retries()
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
@@ -2323,19 +2373,34 @@ class Herdr(pane_reader.HerdrReader):
         identity = pane_reader.json_text(pane.get("pane_id"), "pane id")
         if not isinstance(self.pane_activity(identity), PaneAtShell):
             limit = conf.read("shutdown").number("own_pane_shell_seconds")
-            if not self._shell_within(identity, limit):
+            if isinstance(self._shell_within(identity, limit), PaneRunning):
                 raise OwnPaneNotAtShell(member.name, str(member.current_session), identity, limit)
         return ExistingPane(identity, pane_reader.json_text(pane.get("terminal_id"), "terminal id"))
 
-    def _shell_within(self, pane: str, seconds: float) -> bool:
-        """Read the pane until it is at the shell or the time passes."""
+    def wait_for_shell_after_stop(self, pane: str) -> None:
+        """Wait for the wrapper to release the foreground before the close checks the target."""
+        settings = conf.read("shutdown")
+        seconds = worker_lifecycle.stop_budget(float(settings.text("stop_grace_seconds")),
+                                               float(settings.text("kill_grace_seconds")), daemon_client=False)
+        try:
+            activity = self._shell_within(pane, seconds)
+        except HerdrFailure as error:
+            if error.code == "pane_not_found":
+                return
+            raise
+        if isinstance(activity, PaneRunning):
+            programs = ", ".join(activity.commands) or "unknown program"
+            raise HerdrFailure(f"pane {pane} still has foreground work after the stop: {programs}")
+
+    def _shell_within(self, pane: str, seconds: float) -> PaneAtShell | PaneRunning:
+        """Return the last observation when the shell takes the foreground or the time expires."""
         end = time.monotonic() + operation_deadline.remaining(seconds)
-        while not isinstance(self.pane_activity(pane), PaneAtShell):
+        while isinstance(activity := self.pane_activity(pane), PaneRunning):
             remaining = end - time.monotonic()
             if remaining <= 0:
-                return False
+                break
             time.sleep(min(PANE_POLL_SECONDS, remaining))
-        return True
+        return activity
 
     def producer_row_tab(self, row_id: str, title: str, workspace: str,
                          *, record: staff.StaffSnapshot | ReadStaffAtUse = _READ_STAFF_AT_USE) -> NewTab | ExistingPane:
@@ -3080,6 +3145,7 @@ class Herdr(pane_reader.HerdrReader):
                                     load.composer_ready()
                                 with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                                     if isinstance(restart_pane, ScopedRestartPane):
+                                        restart_pane.observe_start()
                                         self.check_command_target(pane, terminal, target=restart_pane.identity,
                                                                   codex=kind == "codex")
                                     _ = self.run("agent", "rename", pane, agent_name)
@@ -5364,9 +5430,28 @@ def _codex_conversations(scan: pane_reader.CodexProcessScan, wanted: str) -> Cod
                 add_unknown(pid, "Codex thread unknown")
     if wanted in live:
         return CodexConversations(live, ())
+
+    def exited(pid: int) -> bool:
+        # Only the candidate's own process record can prove its exit.
+        if pane_reader.platform() == "darwin":
+            try:
+                _ = pane_reader.darwin_process_identity(pid)
+            except pane_reader.DarwinProcessGone:
+                return True
+            except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                return False
+        else:
+            try:
+                _ = (process_root / str(pid) / "stat").stat()
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            except OSError:
+                return False
+        return False
+
     return CodexConversations(live, tuple(
         entry if isinstance(entry, str) else f"{_process_display_name(entry[0])} ({entry[1]})"
-        for entry in unknown))
+        for entry in unknown if isinstance(entry, str) or not exited(entry[0])))
 
 
 def read_conversation(identity: str, kind: str = "", *,
@@ -6063,6 +6148,7 @@ class IdleRestartSource:
     kind: Literal["claude", "codex"]
     pid: int
     started: str
+    end_observations: Callable[[], None]
 
     def check_idle(self) -> None:
         """Read the composer and current state on the selected terminal."""
@@ -6089,12 +6175,14 @@ class ScopedRestartPane(ExistingPane):
 
     identity: str
     why: str
+    observe_start: Callable[[], None]
 
     @classmethod
-    def for_agent(cls, pane: str, terminal: str, identity: str, why: str) -> ScopedRestartPane:
+    def for_agent(cls, pane: str, terminal: str, identity: str, why: str,
+                  observe_start: Callable[[], None] = lambda: None) -> ScopedRestartPane:
         if pane_reader.platform() != "linux":
             raise OSError("This machine has no agent scope limits")
-        return cls(pane, terminal, identity, why)
+        return cls(pane, terminal, identity, why, observe_start)
 
     def command(self, agent: list[str]) -> list[str]:
         line = f"Restarting this session. {self.why}"
@@ -6145,8 +6233,8 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
                 or key in {"ANTHROPIC_API_KEY", "SHELL", "TMUX", "TMUX_PANE"}):
             del base_env[key]
     base_env.update(environment)
-    for identity in ("STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
-        _ = base_env.pop(identity, None)
+    for key in ("STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", process_stop.DETACHED_SLICE_ENV):
+        _ = base_env.pop(key, None)
     for key in unset_environment:
         _ = base_env.pop(key, None)
     return pane_reader.child_environment(base_env)
@@ -6287,6 +6375,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             owner = membership.by_member_reference(session_id or agent) or membership.by_path(agent)
             if owner is not None:
                 session_id = owner.current_session
+            elif isinstance(destination, ProfileSwitchPaneLaunch):
+                # Staff has no session yet for the new Claude destination of a profile switch.
+                owner = membership.by_member_reference(agent)
+            if owner is not None:
                 member = owner.id
                 folder_member = session_folder.member_for(owner, membership)
                 if (owner.kind == "session" and kind == "claude" and "--resume" in agent_arguments
@@ -6391,7 +6483,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             removals = (prepared.unset_environment | {
                 "STAFF_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
                 "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
-                pane_launch.CLAUDE_FORK_NAME_ENV,
+                pane_launch.CLAUDE_FORK_NAME_ENV, process_stop.DETACHED_SLICE_ENV,
             }) - {"TERM", "COLORTERM"}
             script += ("for legacy_label in $(env); do case $legacy_label in SHOWRUNNER_*=*) "
                       'unset "${legacy_label%%=*}";; esac; done; '

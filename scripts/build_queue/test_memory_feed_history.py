@@ -986,6 +986,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             ("scripts/herdr/pane_reader.py", True),
             ("scripts/mac_test/command_capture.py", True),
             ("scripts/mac_test/offload.py", True),
+            ("scripts/mac_test/offload_folder_record.py", True),
             ("scripts/buildlog/charts.py", True),
             ("scripts/buildlog/holds.py", True),
             ("scripts/production/hold_words.py", True),
@@ -1037,14 +1038,23 @@ class MemoryFeedTests(MemoryFeedFixture):
 
     def test_each_wait_state_keeps_its_reason_and_the_other_readings(self) -> None:
         words = fixture_hold_words()
-        with mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
-            _ = build_hold.write_hold(fixture.root / "holders", build_hold.HolderIdentity("research", "research"),
-                "a disk walk", build_hold.NoReleaseEta(), datetime.fromtimestamp(fixture.clock.now(), UTC), words=words)
-            request = fixture.service_request()
-            waiting, = fixture.server.handle_request(request)
-            assert isinstance(waiting, wire.Wait)
-            held_step, = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.waiting
-        assert isinstance(held_step.reason, admission_records.HomeHeld)
+        held_reasons: list[admission_records.HomeHeld] = []
+        for has_saved_words in (False, True):
+            with mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
+                holders = fixture.root / "holders"
+                _ = build_hold.write_hold(holders, build_hold.HolderIdentity("research", "research"),
+                    "a disk walk", build_hold.NoReleaseEta(), datetime.fromtimestamp(fixture.clock.now(), UTC))
+                if has_saved_words:
+                    path = build_hold.holder_path(holders, "research")
+                    record = cast(dict[str, object], json.loads(path.read_text()))
+                    _ = path.write_text(json.dumps({**record, "words": hold_words.words_record(words)}) + "\n")
+                request = fixture.service_request()
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, wire.Wait)
+                held_step, = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.waiting
+            assert isinstance(held_step.reason, admission_records.HomeHeld)
+            held_reasons.append(held_step.reason)
+        held_without_words, held_with_words = held_reasons
         hold_reason = "natedev is held by research for a disk walk; waiting for release"
         reasons = (
             (admission_records.PressureUnavailable("cannot read /private/proc/pressure/memory"), "/private/proc/pressure/memory", False),
@@ -1052,7 +1062,8 @@ class MemoryFeedTests(MemoryFeedFixture):
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
             (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for memory on natedev", True),
-            (held_step.reason, hold_reason + " | " + hold_words.words_line(words), False),
+            (held_without_words, hold_reason, False),
+            (held_with_words, hold_reason + " | " + hold_words.words_line(words), False),
         )
         for reason, expected, has_blocker in reasons:
             with self.subTest(reason=reason):
@@ -1069,6 +1080,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 row = page["waiters"][-1 if has_blocker else 0]
                 self.assertIn(expected, row["reason"])
                 if isinstance(reason, admission_records.HomeHeld):
+                    self.assertEqual(row["reason"], expected)
                     self.assertEqual(row.get("why"), "build hold")
                 if isinstance(reason, placement.CargoFolderWait):
                     self.assertEqual(row["name"], "fixture: nextest")
@@ -1354,7 +1366,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         accepted = re.search(r'^case "\$CMD" in\n    ([\w|-]+)\) ;;', script.read_text(), re.MULTILINE)
         assert accepted is not None
         verbs = set(accepted[1].split("|"))
-        jobs = (("gate.py",), ("gate.py", "--tests-only"), ("gate.py", "--nightly"),
+        jobs = (("gate.py",), ("gate.py", "--tests-only"), ("gate.py", "--types-only"),
                 ("gate.py", "--promote-only"), ("gate.py", "--affected"), ("gate.py", "--affected", "--module", "test_sample"))
         recorded_jobs: list[str] = []
         for command in jobs:
@@ -2082,14 +2094,13 @@ class MemoryFeedTests(MemoryFeedFixture):
                          ["natedev or mac", "natedev",
                           "natedev"])
 
-        legacy_words = " | nate's words: not recorded"
-        hold = "build hold by fixture owner until released — fixture hold" + legacy_words
+        hold = "build hold by fixture owner until released — fixture hold"
         disk = "the target needs more disk space"
         cases: tuple[tuple[Literal["claim", "hold", "outage", "free", "staging hold", "two holds"],
                            bool, bool, str, str, str, bool], ...] = (
             ("claim", True, False, "", "Mac: busy with nextest hana_catalyst", "busy with nextest hana_catalyst", False),
             ("claim", False, False, "", "Mac: busy with nextest hana_catalyst", "—", False),
-            ("hold", False, False, "", "Mac: blocked by fixture owner until released" + legacy_words, hold, False),
+            ("hold", False, False, "", "Mac: blocked by fixture owner until released", hold, False),
             ("hold", False, True, "", "", hold, False),
             ("hold", False, False, "blocked", "", hold, False),
             ("staging hold", False, False, "blocked", "", "blocked", False),
@@ -2113,7 +2124,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 self.assertEqual(rows[0]["machine_waits"], [*waits,
                     memory_feed.MachineWait(machine="mac", place=1, reason=mac_reason)])
 
-        staging_hold = "build hold by staging owner until released — fixture hold" + legacy_words
+        staging_hold = "build hold by staging owner until released — fixture hold"
         pinned_cases: tuple[tuple[Literal["hold", "two holds", "staging only", "staging second"],
                                   bool, str, str, str], ...] = (
             ("two holds", False, "mac-staging", "", staging_hold),
@@ -2373,7 +2384,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                    + "idle 10 min; /build:mac unblock clears it.")
         cases = (
             ("idle", 0, words, blocked + " | " + hold_words.words_line(words)),
-            ("idle", 0, UNRECORDED_WORDS, blocked + " | nate's words: not recorded"),
+            ("idle", 0, UNRECORDED_WORDS, blocked),
             ("busy", 0, UNRECORDED_WORDS, ""),
             ("unreachable", 0, UNRECORDED_WORDS, "MAC UNREACHABLE until 07:38: 7 steps wait for the Mac."),
             ("unreadable", 0, UNRECORDED_WORDS, "MAC IDLE WATCH: Mac state unreadable: P15 F11 L0 run."),
@@ -2663,7 +2674,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             cases = (("--affected",), ("--affected", "--full"), ("--affected", "--module", "test_sample")) if mode == SuiteMode.TARGETED.value else (
                 ("--unit", "devtools", "--merge-branch", "sdlc"),
                 ("--tests-only", "--full"), ("--tests-only", "--module", "test_sample"),
-                ("--nightly", "--merge-branch", "sdlc"), ("--promote-only",))
+                ("--types-only", "--merge-branch", "sdlc"), ("--promote-only",))
             for arguments in (*cases, memory_feed.CommandUnreadable("missing cmdline"), admission_records.PidNotRecorded()):
                 with self.subTest(mode=mode, arguments=arguments):
                     argv = ("python3", "gate.py", *arguments) if isinstance(arguments, tuple) else ()

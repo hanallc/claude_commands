@@ -53,7 +53,6 @@ ROLE_KINDS: dict[str, staff.Kind] = {
     "worker": "worker",
 }
 DESIGN_TASKS: dict[staff.WorkerRole, str] = {"astra-designer": "designer", "astra-reviewer": "reviewer"}
-ORDINARY_WORKER_ROLES = tuple(role for role in staff.WORKER_ROLES if role not in DESIGN_TASKS)
 
 
 @dataclass(frozen=True)
@@ -229,7 +228,7 @@ def _codex_model_labels(home: Path, model: str) -> set[str]:
 
 
 def _codex_footer_matches(footer: tuple[str, ...], labels: set[str], effort: str) -> bool:
-    fields = {field.strip() for line in footer for field in line.split(" · ")}
+    fields = {field.strip() for line in footer for field in line.split("|")}
     return any(f"{label} {effort}{tier}" in fields for label in labels for tier in ("", " fast", " standard", " flex"))
 
 
@@ -599,7 +598,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
     if role.kind == "unit" and target.kind == "codex":
         raise ValueError("units and showrunners start only on Claude until the pilot ends")
     if role.kind == "worker":
-        passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
+        passes = staff.ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
     owners: list[models_registry.RoleDefaultOwner] = []
     record = staff.StaffSnapshot(())
@@ -616,7 +615,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
                    revalidate: bool = False) -> int:
     rows = [row for row in role_rows(record, role) if not row.is_document_worker]
     if role.kind == "worker" and target.kind == "claude":
-        names = role.worker_roles or ORDINARY_WORKER_ROLES
+        names = role.worker_roles or staff.ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
     if role.kind in ("producer", "unit", "showrunner", "worker") and any(
             item.section == "roles" and models_registry.is_named_profile_key(item.key, role.kind)

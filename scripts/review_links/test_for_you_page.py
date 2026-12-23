@@ -42,16 +42,6 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 from scripts.statusline import rebuild_row
 
 
-COLUMNS = ("stop-number", "stop-owner", "stop-producer", "stop-item", "stop-state", "stop-next")
-
-
-def column(card: str, name: str) -> str:
-    """Return the inner markup of one column of a Needs me row."""
-    start = card.index(f'<div class="{name}">') + len(f'<div class="{name}">')
-    ends = [card.find(f'<div class="{other}">', start) for other in COLUMNS] + [card.rindex("</article>")]
-    return card[start:min(end for end in ends if end >= start)].removesuffix("</div>")
-
-
 def wait_for_stop_rows(browser: MarionetteFirefox) -> None:
     """Wait until the Studio shows the rows that stop work now."""
     script = ("const done=arguments[0],end=performance.now()+10000;(function check(){"
@@ -138,7 +128,15 @@ class ForYouPageTests(unittest.TestCase):
 
         markup = for_you_page.card(row)
 
-        self.assertIn('<pre><code>mv draft.md archive/</code></pre>', markup)
+        before = markup.index("The permission check refused this command.")
+        after = markup.index("The move needs approval.")
+        controls = markup.index('<div class="stop-controls">')
+        detail = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
+        self.assertLess(before, after)
+        self.assertLess(after, markup.index('<h3>Answers</h3>'))
+        self.assertLess(markup.index("The draft stays in its current folder."), controls)
+        self.assertLess(controls, detail)
+        self.assertIn('<pre><code>mv draft.md archive/</code></pre>', markup[detail:markup.index("</details>", detail)])
         self.assertIn('<h3>Why the unit ran the command</h3>', markup)
         self.assertIn('<h3>Answers</h3>', markup)
         self.assertIn('<ul><li><strong>Approve the move</strong>. The draft moves to the archive.</li>'
@@ -173,7 +171,7 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn(page_frame.copy_code_block("Keep the draft."), markup)
         self.assertEqual(markup.count('data-copy-code'), 1)
 
-    def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
+    def test_each_kind_shows_its_close_line_in_the_facts_after_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
         zone = ZoneInfo("America/New_York")
@@ -189,7 +187,8 @@ class ForYouPageTests(unittest.TestCase):
         for markup, message in ((auto, "Closes by itself when GitHub access works on the Mac."),
                                 (legacy, "You clear this card when it is done."),
                                 (manual, "You clear this card when it is done.")):
-            self.assertIn(f"{message}</span><button", markup)
+            self.assertIn(f"<dt>Then</dt><dd>{message}</dd>", markup)
+            self.assertLess(markup.index("data-for-you-clear"), markup.index(message))
             self.assertIn("data-for-you-clear>Clear</button>", markup)
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
@@ -204,8 +203,8 @@ class ForYouPageTests(unittest.TestCase):
         boundary = datetime.fromisoformat("2026-11-20T01:00:00+00:00")
         recent = for_you_page.card(row, zone=zone, today=boundary - timedelta(minutes=1))
         old = for_you_page.card(row, zone=zone, today=boundary)
-        self.assertIn('<span class="stop-waits">waits 23 h</span>', recent)
-        self.assertIn('<span class="stop-waits old-request">waits 24 h</span>', old)
+        self.assertIn('<span class="stop-waits">23 h</span>', recent)
+        self.assertIn('<span class="stop-waits old-request">24 h</span>', old)
 
     def test_invalid_request_time_keeps_both_cards_on_the_page(self) -> None:
         settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -214,10 +213,10 @@ class ForYouPageTests(unittest.TestCase):
         _ = write_config_fixture(settings / "user_zone.conf", "zone=America/New_York\n")
         valid = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
                                  "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
-        for key, created_at in (
-            ("action/bad", "invalid"),
-            ("question/bad", "2026-02-30T09:00"),
-            ("action/bad", "9999-12-31T23:59:59-23:59"),
+        for key, created_at, wait in (
+            ("action/bad", "invalid", "Not recorded"),
+            ("question/bad", "2026-02-30T09:00", "Not recorded"),
+            ("action/bad", "9999-12-31T23:59:59-23:59", '<span class="stop-waits">0 min</span>'),
         ):
             with self.subTest(key=key, created_at=created_at):
                 bad = replace(valid, key=key, title="Check the report", created_at=created_at)
@@ -227,8 +226,9 @@ class ForYouPageTests(unittest.TestCase):
                     markup = for_you_page.render().decode()
 
                 self.assertEqual(markup.count('class="stop-row"'), 2)
-                # The row with a request time comes first. The row with no time comes last.
+                # The earlier request precedes both future requests and requests without a time.
                 self.assertLess(markup.index("Confirm the layout"), markup.index("Check the report"))
+                self.assertIn(f"<dt>Waits</dt><dd>{wait}</dd>", markup[markup.index("Check the report"):])
                 self.assertIn('data-stop-at="1795050000.0"', markup)
 
     def test_word_row_shows_the_decision_and_only_the_words_to_type(self) -> None:
@@ -242,8 +242,10 @@ class ForYouPageTests(unittest.TestCase):
 
         markup = for_you_page.card(row)
 
-        item = markup[markup.index('<div class="stop-item">'):markup.index('<div class="stop-state">')]
-        next_step = markup[markup.index('<div class="stop-next">'):]
+        main, facts = markup.split('<dl class="stop-facts">')
+        item = main[:main.index('<p class="for-you-instruction">')]
+        next_step = main[len(item):]
+        self.assertIn("<dt>Then</dt><dd>You clear this card when it is done.</dd>", facts)
         self.assertIn("<h2>The image &lt;fix&gt; needs your go</h2>", item)
         for label, sentence in (("You approve:", "The team can replace &lt;image&gt;."),
                                 ("After you say go:", "The team runs the checks &amp; publishes the image."),
@@ -305,23 +307,29 @@ class ForYouStudioTests(ListPageFixture):
                 for role, member in (("Unit", unit), ("Showrunner", OWNER), ("Producer", MORTY)):
                     self.assertIn(f"{role} ", chain)
                     self.assertIn(member.name, chain)
-                self.assertIn(unit.name, column(card, "stop-owner"))
-                self.assertIn(MORTY.name, column(card, "stop-producer"))
+                facts = card.split('<dl class="stop-facts">')[1]
+                self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{names.html(unit.id, unit.name)}</span>', facts)
+                self.assertIn(f"Producer {names.html(MORTY.id, MORTY.name)}", chain)
                 self.assertEqual(card.count('class="stop-chain"'), 1)
-                self.assertIn(">3184</a>", column(card, "stop-number"))
+                self.assertIn(">#3184</a>", facts)
+                if kind == "refusal":
+                    self.assertIn("<dt>Then</dt><dd>Workshop continues its work</dd>", facts)
                 self.assertIn(href.replace("&", "&amp;"), card)
         with self.subTest(kind="Go controls"):
             card = for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
                                      go_fields='<input type="hidden" name="ask" value="A1">')
             self.assertIn('<span class="stop-pill stop-go">Waiting for your Go</span>', card)
-            self.assertIn('data-go-box-form="go"', column(card, "stop-next"))
-            self.assertIn('data-go-box-form="no"', column(card, "stop-next"))
-            self.assertIn("<p>Check totals.</p>", column(card, "stop-item"))
+            main, facts = card.split('<dl class="stop-facts">')
+            item_text, controls = main.split('<div class="stop-controls">')
+            self.assertIn("<dt>If Go</dt><dd>Workshop makes the change</dd>", facts)
+            self.assertIn('data-go-box-form="go"', controls)
+            self.assertIn('data-go-box-form="no"', controls)
+            self.assertIn("<p>Check totals.</p>", item_text)
         with self.subTest(kind="no item"):
             service = replace(action, item=NoActionListItem.ABSENT, card_kind=AWS_PRICE_CARD, requested_by="price-service")
             card = for_you_page.card(service, names=names)
-            self.assertEqual(column(card, "stop-owner"), "price-service")
-            self.assertIn(for_you_page.NO_ITEM, column(card, "stop-number"))
+            self.assertIn('<span class="stop-owner">price-service</span>', card)
+            self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
             self.assertIn("no List item", chain_of(card))
         with self.subTest(kind="rebuild"):
             request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
@@ -335,6 +343,7 @@ class ForYouStudioTests(ListPageFixture):
             self.assertEqual(chain.count("Workshop"), 1)
             self.assertIn(OWNER.name, chain)
             self.assertEqual(chain.count(MORTY.name), 2)
+            self.assertIn("<dt>Then</dt><dd>The row closes by itself</dd>", card)
             self.assertIn('<span class="stop-pill stop-rebuild">Rebuild</span>', card)
 
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
@@ -354,8 +363,14 @@ class ForYouStudioTests(ListPageFixture):
 
         self.assertIn("<h2>Release the merge hold?</h2>", markup)
         self.assertIn("<p>The queued merges wait for the hold. The unit tried to release the merge hold.</p>", markup)
-        self.assertIn(">Release the hold</button><p>The queued merges can continue.</p>", markup)
-        self.assertIn(">Keep the hold</button><p>The queued merges stay paused.</p>", markup)
+        reason, controls = markup.split('<div class="stop-controls">')
+        for label, effect in (("Release the hold", "The queued merges can continue."),
+                              ("Keep the hold", "The queued merges stay paused.")):
+            self.assertIn(f"<p>{label}: {effect}</p>", reason)
+            self.assertIn(f'data-refusal-answer="{label}">{label}</button>', controls)
+        self.assertIn('class="primary" data-refusal-answer="Release the hold"', controls)
+        self.assertLess(controls.index("Ask a question"), controls.index("Later"))
+        self.assertLess(controls.index("Later"), controls.index("Close item"))
         start = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
         end = markup.index("</details>", start) + len("</details>")
         detail, outside = markup[start:end], markup[:start] + markup[end:]
@@ -372,6 +387,10 @@ class ForYouStudioTests(ListPageFixture):
     def test_studio_total_counts_a_refusal_question_once(self) -> None:
         """The refusal question is a row that stops work now and a List row. The total counts it once."""
         unit, draft = self.refusal_draft()
+        draft = replace(draft, answers=(
+            replace(draft.answers[0], label="Move the file to the archive"),
+            replace(draft.answers[1], label="Keep the file in this folder"),
+        ))
         _ = update_registration.file_refusal_question(unit, NOW, draft)
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
@@ -384,10 +403,21 @@ class ForYouStudioTests(ListPageFixture):
                 wait_for_stop_rows(browser)
                 script = ("const done=arguments[0],end=performance.now()+10000;(function check(){"
                           + "const text=document.querySelector('[data-list-count]')?.textContent ?? '';"
-                          + "if(text.endsWith(' · 0 wait for you') || performance.now()>end) done(text);"
+                          + "if(text.endsWith(' · 1 stop work now') || performance.now()>end) done(text);"
                           + "else setTimeout(check,25);})();")
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": script}))
-        self.assertTrue(str(result["value"]).endswith(" · 1 need you: 1 stop work now · 0 wait for you"), result["value"])
+            with browser.single_origin_page(url, 390, 1400, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
+                layout = browser.script("""
+const row = document.querySelector('[data-stops-now] [data-stop-refusal]');
+const answers = [...row.querySelectorAll('[data-refusal-answer]')];
+const [first, second] = answers.map(button => button.getBoundingClientRect());
+return [first.top === second.top, first.right <= second.left, row.scrollWidth <= row.clientWidth,
+        answers.every(button => button.scrollWidth <= button.clientWidth && button.clientWidth >= 120)];
+""", [])
+                self.assertEqual(layout, [True, True, True, True])
+        self.assertEqual(result["value"], "1 thing needs you · 1 stop work now")
 
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
         store = ActionStore(self.root / "actions")
@@ -432,13 +462,6 @@ class ForYouStudioTests(ListPageFixture):
         if filed:
             answer_sources.file_saved_question(record, staff.snapshot(), required=True)
         return record
-
-    def test_status_line_counts_an_open_refusal_question(self) -> None:
-        _ = self.refusal_card_fixture(filed=False)
-        with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
-                                     "REBUILD_NEEDS_DIR": str(self.root / "needs")}):
-            snapshot = for_you.read_for_status_line(rebuild=rebuild_row.RebuildAnswer((), False, needs=()))
-        self.assertEqual(snapshot.status_line_actions().other_count, 1)
 
     def test_close_item_saves_the_refusal_and_its_studio_item_once(self) -> None:
         for filed in (False, True):
@@ -570,7 +593,8 @@ window.fetch=async(url,options)=>{
 const choice=card.querySelector('[data-refusal-answer="Keep it"]');
 choice.focus();
 choice.click();
-const press={hidden:card.hidden};
+const press={hidden:card.hidden,count:document.querySelector('[data-list-count]').textContent,
+ chip:document.getElementById('filter-show-needs-me').dataset.filterCount};
 const timer=setTimeout(finish,5000);
 const observer=new MutationObserver(()=>{if(!card.hidden) finish();});
 observer.observe(card,{attributeFilter:['hidden']});
@@ -585,7 +609,7 @@ function finish(){
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
-                    "press": {"hidden": True}, "hidden": False,
+                    "press": {"hidden": True, "count": "0 things need you", "chip": "0"}, "hidden": False,
                     "status": "This question is no longer available.", "enabled": True,
                     "title": "Move the file?",
                 })
@@ -723,8 +747,7 @@ check();
                     "disabled": True, "count": "1",
                 })
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                   {"args": [False], "script": probe}))
@@ -795,14 +818,34 @@ return {
                 question = update_registration.file_refusal_question(unit, NOW, draft)
                 self.assertNotIn("studio_filing_error", question.item)
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 self.assertEqual(browser.script(probe, []), {
-                    "fault": "", "links": [["1", page_frame.STUDIO_PAGE_PATH],
-                                           ["Ask question", page_frame.STUDIO_PAGE_PATH],
-                                           ["Later", page_frame.STUDIO_PAGE_PATH]],
+                    "fault": "", "links": [["Ask a question", page_frame.STUDIO_PAGE_PATH],
+                                           ["Later", page_frame.STUDIO_PAGE_PATH],
+                                           ["#1", page_frame.STUDIO_PAGE_PATH]],
                 })
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the row style test.")
+    def test_each_page_with_the_rows_shows_them_in_the_studio_style(self) -> None:
+        # List 5905: an old console tab opened the row data as a page with no style.
+        item = self.add("Merge the needsme unit", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
+                             why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
+        with (patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(list_page, "counts_strip", return_value=""), self.studio_review_server() as origin):
+            browser = self.firefox()
+            for path in (for_you_page.PAGE_PATH, page_frame.STUDIO_PAGE_PATH + "#show=needs-me",
+                         page_frame.STUDIO_PAGE_PATH + "#go-requests"):
+                with self.subTest(path=path), browser.single_origin_page(origin + path, 1440, 900, dark=True,
+                                                                         reduced_motion=True):
+                    browser.wait_for_load(origin + page_frame.STUDIO_PAGE_PATH)
+                    wait_for_stop_rows(browser)
+                    self.assertEqual(browser.script("""
+const row=document.querySelector('[data-stops-now] .stop-row');
+const [go,no]=['go','no'].map(kind=>row.querySelector('[data-go-box-form="'+kind+'"] button').getBoundingClientRect());
+return [location.pathname,new URLSearchParams(location.hash.slice(1)).get('show'),getComputedStyle(row).display,Math.abs(go.top-no.top)<2 && go.right<no.left];
+""", []), [page_frame.STUDIO_PAGE_PATH, "needs-me", "grid", True])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:

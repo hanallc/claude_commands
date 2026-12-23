@@ -2523,6 +2523,12 @@ def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
     settings = conf.read("direct")
     deadline = time.monotonic() + settings.number("worker_first_turn_seconds")
     with operation_deadline.within(deadline):
+        ready = client.wait_for_prompt_input(pane, int(operation_deadline.remaining() * 1000), codex=True)
+        if isinstance(ready, herdr.PromptInputTimedOut):
+            screen = ready.screen if isinstance(ready.screen, str) else "Herdr could not read the screen."
+            command = shlex.join(client.argv("pane", "list"))
+            raise herdr_types.HerdrFailure(
+                f"The Codex start screen has no empty input line. Run `{command}` to see the open panes.\n{screen}")
         client.prompt_terminal(pane, terminal, settings.text("worker_first_turn_text"))
         return wait_first_turn(client, pane, deadline)
 
@@ -2546,8 +2552,8 @@ def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session:
     raise herdr_types.HerdrFailure(failure)
 
 
-def _codex_start_session(client: herdr.Herdr, pane: str, *,
-                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
+def codex_start_session(client: herdr.Herdr, pane: str, *,
+                        pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
     row = client.pane_row(pane) if isinstance(pane_row, pane_reader.PaneNotRead) else pane_row
     if isinstance(row, pane_reader.NoPane):
         raise herdr_types.HerdrFailure("Codex pane is missing")
@@ -2678,7 +2684,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                         return AdmissionRefused(str(error))
                 recorder_lock.close()
                 try:
-                    native = (_codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
+                    native = (codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
                               client.native_session(identity, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane))
                     if policy.settings.kind == "codex":
                         entry = client.codex_launch(identity)
@@ -2917,7 +2923,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if not identity and policy.settings.kind == "codex":
             if isinstance(outcome, herdr.PromptNotSubmitted) and deferred_opening is None:
                 raise herdr_types.HerdrFailure(outcome.reason)
-            native = _codex_start_session(client, launched.pane)
+            native = codex_start_session(client, launched.pane)
             command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
                 command.environment, command.argv, kind="codex")
@@ -3240,7 +3246,7 @@ def main(arguments: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start-or-resume")
     _ = start.add_argument("name")
-    _ = start.add_argument("--role", required=True)
+    _ = start.add_argument("--role", choices=staff.ORDINARY_WORKER_ROLES, required=True)
     _ = start.add_argument("--account", default="")
     end = commands.add_parser("close")
     _ = end.add_argument("name")
@@ -3273,13 +3279,10 @@ def main(arguments: list[str] | None = None) -> int:
             return ExitCode.REFUSED
         role = cast(WorkerRole, args.role)
         account = DestinationWorkerAccount(args.account) if args.account else ConfiguredWorkerAccount.CURRENT
-        existing = worker_admission.find_worker(record, owner.id, name.value)
         configuration: models_registry.LaunchModelConfiguration | None = None
 
         def preflight_kind() -> Literal["claude", "codex"] | None:
             nonlocal configuration
-            if role.startswith("astra-"):
-                return resume_launch_kind(role, existing)
             try:
                 configuration = models_registry.launch_snapshot()
             except (OSError, ValueError, subprocess.SubprocessError):

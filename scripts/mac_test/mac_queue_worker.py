@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Generator, Mapping
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -118,14 +119,35 @@ def run_smoke_copy(command: list[str]) -> int:
     return 0
 
 
+def read_caller_order(wait_seconds: float) -> str:
+    """Read the next order. An empty order means that the input closed or the caller sent no sign of life."""
+    from scripts.mac_test.offload_folder_record import CALLER_ALIVE
+
+    descriptor = sys.stdin.fileno()
+    while select.select([descriptor], [], [], wait_seconds)[0]:
+        order = os.read(descriptor, 1)
+        if order != CALLER_ALIVE:
+            return order.decode("ascii", errors="replace")
+    return ""
+
+
 def hold_offload_folder(machine: str, repository_request: str, unit: str, state: Path) -> int:
-    """Hold the folder until the offload coordinator confirms clearance."""
+    """Hold the folder until the offload coordinator confirms clearance or its connection is gone.
+
+    A lost network does not close the input. So a caller that names a wait sends signs of life.
+    """
     from scripts.agents import remote
     from scripts.lib import build_folders
-    from scripts.mac_test.offload import (
-        SavedOffloadFolder, clear_fixed_folder_record, hold_fixed_folder_changes, recover_idle_fixed_offload_folder,
-    )
+    from scripts.mac_test import offload_folder_record
+    from scripts.mac_test.offload_folder_record import SavedOffloadFolder, clear_fixed_folder_record, hold_fixed_folder_changes
 
+    wait = os.environ.get(offload_folder_record.CALLER_WAIT_ENVIRONMENT)
+    if wait is None:
+        # An old caller sends no sign of life.
+        read_order, confirmation = partial(sys.stdin.read, 1), offload_folder_record.FOLDER_CONFIRMED
+    else:
+        read_order = partial(read_caller_order, float(wait))
+        confirmation = offload_folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT
     if "/" in repository_request:
         raise ValueError("the offload request must name only a repository")
     if state.is_absolute() or ".." in state.parts or state.suffix != ".folder":
@@ -143,6 +165,8 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         try:
             checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
         except BlockingIOError:
+            from scripts.mac_test.offload import recover_idle_fixed_offload_folder
+
             path = build_folders.check_fixed_repository_placement(name, machine=machine)
             try:
                 recovered = recover_idle_fixed_offload_folder(path, target)
@@ -164,15 +188,16 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
             if not os.path.samestat(fence.stat(), os.fstat(lock.fileno())):
                 raise BlockingIOError(f"{fence}: the dispatch fence changed")
             print("build_folder=" + json.dumps(str(checkout)), flush=True)
-            if sys.stdin.read(1) != "+":
+            if read_order() != "+":
                 fence.unlink()
                 return 1
             write_text_atomic(record, str(checkout.resolve()) + "\n", new_file_mode=0o600)
             write_text_atomic(marker, str(record) + "\n", new_file_mode=0o600)
         # Keep the fixed build lease. The receiver and test take their own holds.
+        # An early end keeps the record and the fence, so the next attempt first proves that the work ended.
         setup.close()
-        print("build_folder_confirmed", flush=True)
-        if sys.stdin.read(1) != "\n":
+        print(confirmation.decode(), end="", flush=True)
+        if read_order() != "\n":
             return 1
         lease.close()
         clear_fixed_folder_record(SavedOffloadFolder(record))

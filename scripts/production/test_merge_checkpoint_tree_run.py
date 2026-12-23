@@ -11,6 +11,7 @@ from textwrap import dedent
 from typing import cast, final, override
 from unittest.mock import patch
 
+from scripts.build_queue.admission_jobs import ItemRecord
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import checkpoint_gate, land_queue, merge_bisect, merge_checkpoint
 from scripts.production.merge_checkpoint_test_support import (
@@ -101,6 +102,175 @@ class MergeCheckpointTreeRunTests(MergeCheckpointFixture):
 
         self.addCleanup(assert_launches)
         return tuple(merge_bisect.CommandId(".", command) for command in commands)
+
+    def test_joined_packages_keep_command_ids_and_items(self) -> None:
+        self.write(self.promote, "Cargo.toml", '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')
+        names = ("alpha", "beta", "gamma")
+        scope = frozenset(self._package(self.promote, f"crates/{name}", name) for name in names)
+        base = self._commit(self.promote, "Cargo.toml", "crates")
+        commands = tuple(self._rust_command(f"crates/{name}", name) for name in names)
+        alpha, beta, gamma = commands
+        joined = "alpha,beta,gamma"
+        retry = "  FLAKY 2/2 [ 0.1s] beta::tests recovered\n"
+        memory = "killed for memory: cargo nextest run --workspace; retrying once\n"
+        summary = "  Summary [ 0.1s] 3 tests run: 2 failed\n"
+        signal = "  FAIL [ 0.1s] (1/3) alpha one\n  SIGSEGV [ 0.1s] (2/3) beta crash\n"
+        red = "  FAIL [ 0.1s] (1/3) beta::tests one\n  FAIL [ 0.1s] (2/3) gamma two\n"
+        for case, status, output, expected in (
+            ("pass", 0, memory + retry, [joined]),
+            ("red", 1, retry + red + summary, [joined, "alpha"]),
+            ("signal", 1, retry + signal + summary, [joined, "gamma"]),
+            ("cancelled", 77, "  FAIL [ 0.1s] (1/3) alpha stale\n", [joined, *names]),
+            ("build", 101, "error[E0001]: build error\n", [joined, "alpha", "beta"]),
+            ("no verdict", 127, "", [joined, "alpha", "beta"]),
+            ("items", 0, "", ["alpha,beta", "gamma"]),
+        ):
+            with self.subTest(case=case):
+                authorized: list[tuple[merge_bisect.CommandId, ...]] = []
+
+                def authorize(_tip: str, _tree: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
+                    authorized.append(selected)
+                    return True
+
+                def item(step: checkpoint_gate.CheckpointTestStep) -> ItemRecord:
+                    return ItemRecord("L2" if case == "items" and step.command[-1] == "gamma" else "L1", "SUBMITTED")
+
+                def launch(command: list[str], folder: Path, **_options: object) -> subprocess.CompletedProcess[str]:
+                    if command[-1] == joined:
+                        self.assertEqual(folder, self.tree_checkout)
+                        return subprocess.CompletedProcess(command, status, output, "")
+                    if command[-1] == "beta" and case != "cancelled":
+                        return subprocess.CompletedProcess(command, 1, "  FAIL [ 0.1s] (1/1) beta one\n", "")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                with patch.object(checkpoint_gate, "run_test_command", side_effect=launch) as run:
+                    result = merge_checkpoint.run_tree(merge_bisect.Run(merge_bisect.Purpose.MAIN, base, ()),
+                                                       scope, self.tree_checkout, log=self.state / "group.log",
+                                                       authorize=authorize, item_for_step=item)
+                assert isinstance(result, merge_bisect.GateResult), result
+                self.assertEqual(authorized, [commands])
+                self.assertEqual([call.args[0] for call in run.call_args_list], [[self.verify, "test", name] for name in expected])
+                if case == "red":
+                    self.assertEqual(result.results, {alpha: merge_bisect.PASSED,
+                                                      beta: merge_bisect.Failed(frozenset({"beta::tests one"})),
+                                                      gamma: merge_bisect.Failed(frozenset({"gamma two"}))})
+                elif case == "signal":
+                    self.assertEqual(result.results, {alpha: merge_bisect.Failed(frozenset({"alpha one"})),
+                                                      beta: merge_bisect.Failed(frozenset({"beta crash"})),
+                                                      gamma: merge_bisect.PASSED})
+                elif case in ("build", "no verdict"):
+                    self.assertEqual(result.results, {alpha: merge_bisect.PASSED,
+                                                      beta: merge_bisect.Failed(frozenset({"beta one"}))})
+                else:
+                    self.assertEqual(result.results, dict.fromkeys(commands, merge_bisect.PASSED))
+                retries: set[tuple[merge_bisect.CommandId, str]] = {(beta, "beta::tests recovered")} if case in ("pass", "red", "signal") else set()
+                if case == "pass":
+                    retries.add((alpha, "cargo nextest run --workspace"))
+                self.assertEqual(result.retried, retries)
+
+    def test_planner_observes_joined_packages_in_authorized_order(self) -> None:
+        self.write(self.promote, "Cargo.toml", '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')
+        names = ("alpha", "beta", "gamma")
+        paths = tuple(self._package(self.promote, f"crates/{name}", name) for name in names)
+        commands = tuple(self._rust_command(f"crates/{name}", name) for name in names)
+        failure = merge_bisect.Failed(frozenset({"beta bad"}))
+        for count in (2, 3):
+            with self.subTest(count=count):
+                if count == 3:
+                    self.write(self.promote, "crates/beta/.cargo/config.toml", "# Private configuration\n")
+                base = self._commit(self.promote, "Cargo.toml", "crates")
+                scope = frozenset(paths[:count])
+                initial = merge_bisect.GateResult("tip", "tree", (commands[1],), {commands[1]: failure})
+                plan = merge_bisect.start(("row",), {"row": frozenset()}, base, scope, initial)
+                action = merge_bisect.next_action(plan)
+                assert isinstance(action, merge_bisect.Run)
+                authorized: list[merge_bisect.GateToRun] = []
+
+                def authorize(commit: str, tree: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
+                    assert isinstance(action, merge_bisect.Run)
+                    gate = merge_bisect.prepare_gate(plan, action, commit, tree, selected)
+                    assert isinstance(gate, merge_bisect.GateToRun)
+                    authorized.append(gate)
+                    return True
+
+                def launch(command: list[str], *_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+                    if command[-1] == "alpha,beta":
+                        output = "  FLAKY 2/2 [ 0.1s] alpha ok\n  FAIL [ 0.1s] (2/2) beta bad\n  Summary [ 0.1s] 2 tests run: 1 failed\n"
+                        return subprocess.CompletedProcess(command, 1, output, "")
+                    if "gamma" in command[-1]:
+                        return subprocess.CompletedProcess(command, 1, "  FAIL [ 0.1s] (1/1) gamma bad\n", "")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                with patch.object(checkpoint_gate, "run_test_command", side_effect=launch) as run:
+                    result = merge_checkpoint.run_tree(action, scope, self.tree_checkout, log=self.state / "group.log",
+                                                       authorize=authorize)
+                assert isinstance(result, merge_bisect.GateResult), result
+                gate, = authorized
+                _ = merge_bisect.observe(plan, gate, result)
+                self.assertEqual(result.selected, commands[:count])
+                self.assertEqual([call.args[0][-1] for call in run.call_args_list],
+                                 ["alpha,beta", "alpha"] if count == 2 else ["alpha", "beta", "gamma"])
+                if count == 2:
+                    self.assertEqual(result.results, {commands[0]: merge_bisect.PASSED, commands[1]: failure})
+                    self.assertEqual(result.retried, {(commands[0], "alpha ok")})
+                else:
+                    self.assertEqual(result.results, {commands[0]: merge_bisect.PASSED, commands[1]: merge_bisect.PASSED,
+                                                      commands[2]: merge_bisect.Failed(frozenset({"gamma bad"}))})
+
+    def test_early_red_names_the_bad_row_after_an_authorized_confirmation(self) -> None:
+        self.write(self.promote, "Cargo.toml", '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')
+        names = ("alpha", "beta", "gamma")
+        paths = tuple(self._package(self.promote, f"crates/{name}", name) for name in names)
+        self.base = self._commit(self.promote, "Cargo.toml", "crates")
+        _ = self.git("reset", "--hard", self.base, cwd=self.unit)
+        row = self.checkpoint(paths[0], "// bad change\n", push=False)
+        commands = tuple(self._rust_command(f"crates/{name}", name) for name in names)
+        for joined in (False, True):
+            with self.subTest(joined=joined):
+                failed = "beta" if joined else "alpha"
+
+                def item(step: checkpoint_gate.CheckpointTestStep) -> ItemRecord:
+                    index = names.index(step.command[-1])
+                    return ItemRecord("L1" if joined and index < 2 else f"L{index + 1}", "SUBMITTED")
+
+                def launch(command: list[str], *_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+                    if failed in command[-1].split(","):
+                        return subprocess.CompletedProcess(command, 1, f"  FAIL [ 0.1s] (1/2) {failed} bad\n", "")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                scope = frozenset(paths)
+                with patch.object(checkpoint_gate, "run_test_command", side_effect=launch):
+                    initial = merge_checkpoint.run_tree(merge_bisect.Run(merge_bisect.Purpose.BISECT, self.base, (row,)),
+                                                        scope, self.tree_checkout, item_for_step=item)
+                assert isinstance(initial, merge_bisect.GateResult)
+                plan = merge_bisect.start((row,), {row: frozenset()}, self.base, scope, initial)
+                main = merge_bisect.next_action(plan)
+                assert isinstance(main, merge_bisect.Run)
+                green = merge_bisect.GateResult(self.base, "main-tree", commands, dict.fromkeys(commands, merge_bisect.PASSED))
+                plan = merge_bisect.observe(plan, main, green)
+                action = merge_bisect.next_action(plan)
+                assert isinstance(action, merge_bisect.Run)
+                authorized: list[merge_bisect.GateToRun] = []
+
+                def authorize(commit: str, tree: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
+                    assert isinstance(action, merge_bisect.Run)
+                    gate = merge_bisect.prepare_gate(plan, action, commit, tree, selected)
+                    assert isinstance(gate, merge_bisect.GateToRun)
+                    authorized.append(gate)
+                    return True
+
+                with patch.object(checkpoint_gate, "run_test_command", side_effect=launch) as run:
+                    result = merge_checkpoint.run_tree(action, scope, self.tree_checkout, authorize=authorize, item_for_step=item)
+                assert isinstance(result, merge_bisect.GateResult)
+                gate, = authorized
+                self.assertEqual(gate.selected, commands)
+                self.assertEqual(result.selected, commands[:2] if joined else commands[:1])
+                self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["alpha,beta", "alpha"] if joined else ["alpha"])
+                finished = merge_bisect.observe(plan, gate, result)
+                decision, = merge_bisect.results(finished).rows
+                self.assertEqual((decision.row, decision.outcome), (row, merge_bisect.Outcome.SENT_BACK))
+                self.assertEqual(decision.evidence, {(commands[names.index(failed)], f"{failed} bad")})
+                self.assertEqual(merge_bisect.command_attempts(finished, result.tree, commands[2]), 0)
 
     def test_selection_uses_scope_and_packages_in_each_tree(self) -> None:
         self.write(self.promote, "Cargo.toml", '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n')

@@ -10,6 +10,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
+import errno
 import fnmatch
 import hashlib
 import hmac
@@ -103,9 +104,6 @@ class LeaseStatus:
     state: LeaseState
     owner: str = ""
 
-    def text(self) -> str:
-        return f"{self.state.value} ({self.owner})" if self.owner else self.state.value
-
 
 @dataclass(frozen=True)
 class GateDetails:
@@ -121,7 +119,7 @@ class NoGateDetails(Enum):
 
 class GateRootNotSelected(Enum):
     NOT_SELECTED = "this review has no gate root"
-    UNAVAILABLE = "cannot verify the legacy gate root; manual review"
+    UNAVAILABLE = "this tool cannot check the former build folder on the memory disk"
 
 
 class GateDeviceUnavailable(Enum):
@@ -215,8 +213,8 @@ class NoUseFound(Enum):
 
 class GatePathUse(Enum):
     CLEAR = ""
-    ALIAS = "gate root open through another path; live use not provable"
-    UNREADABLE = "cannot check for other paths to the gate root"
+    ALIAS = "a program can use the folder through another path, and this tool cannot check that"
+    UNREADABLE = "this tool cannot check if a program uses the folder through another path"
 
 
 class CleanupTaskState(Enum):
@@ -264,6 +262,15 @@ MOVE_TERMINAL_REQUIRED = "--go needs a terminal for the typed yes. Nothing moved
 REMOTE_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/disks/cleanup_old_folders.py --host-list"
 MAC_UNREACHABLE = "mac unreachable"
 PROC_ROOT = "/proc"
+# Keep PWD evidence distinct from the working directory in the sort order.
+PWD_USE = "uses it in PWD"
+PROGRAM_USE_ACTIONS = {
+    tmp_sweep.WORKS_IN: "works in this folder",
+    tmp_sweep.ROOTS_IN: "has its root in this folder",
+    tmp_sweep.MAPS_FILE: "maps a file in this folder",
+    tmp_sweep.HOLDS_FILE: "holds a file open in this folder",
+    tmp_sweep.WRITES_FILE: "holds a file open for writing in this folder",
+}
 DIGEST = re.compile(r"[0-9a-f]{64}")
 CONFIG_SECTION = re.compile(r'\[([a-zA-Z0-9-]+)(?:\.([a-zA-Z0-9.-]+)|[ \t]+"((?:[^"\\]|\\.)*)")?\]')
 CONFIG_KEY = re.compile(r"[a-zA-Z][a-zA-Z0-9-]*")
@@ -276,20 +283,25 @@ GIT_READ_CONFIG = (
 )
 GLOB_CHARACTERS = frozenset("*?[")
 BARE_GIT_NAMES = frozenset(("head", "objects", "refs"))
-GIT_KEEP_REASON = "holds Git work: the owner saves it, then removes the folder by hand"
-UNREGISTERED_GIT = "not a registered linked worktree"
+GIT_KEEP_REASON = "holds Git work; the owner saves it first"
+UNREGISTERED_GIT = "Git does not list this as a linked work folder"
 NO_LOCAL_ORIGIN = "no local source repository"
 SOURCE_LACKS_DATA = "the clone has Git data that its source lacks"
 SHOWN_MISSING_REFS = 3
-NO_CLEANUP_SETTING = removal_guard.Kept("list only: no setting names it")
+NO_CLEANUP_SETTING = removal_guard.Kept("the cleanup settings do not name it")
 GATE_IF_NAMED = removal_guard.Kept("would remove if named")
-GATE_RECOVERY = "gate recovery record"
-GATE_OTHER_OWNER = "other user's files; live use not provable"
-GATE_GIT_KEEP_REASON = "holds a Git repository; manual review"
-GATE_ALTERNATES = "Git alternates; manual review"
+GATE_RECOVERY = "it may hold data that a stopped merge check needs to continue"
+GATE_OTHER_OWNER = "some files belong to another user, so this tool cannot check all program use"
+GATE_GIT_KEEP_REASON = "it may hold a Git repository; a person must check it first"
+GATE_ALTERNATES = "it may use data from another Git repository; a person must check it first"
+UNKNOWN_FOLDER = "this tool does not know what made this folder, so it does not remove it"
+UNKNOWN_FILE = "this tool does not know what made this file, so it does not remove it"
+FOLDER_CHANGED = "the folder changed while this tool read it"
+FOLDER_BUSY = "a program holds the folder, or this tool cannot check that"
+RECORDS_CHANGED = "the folder records changed"
 GATE_MOVE_LABEL = "would move to disk"
 STANDARD_CLEANUP_ONLY = removal_guard.Kept("use the standard cleanup list to remove this folder")
-GATE_GIT_STORAGE = "Git data in the gate root; manual review"
+GATE_GIT_STORAGE = "Git names a place on the memory disk; a person must check it first"
 TEST_GATE_KINDS = ("t", "targeted-test")
 GATE_PREFIXES = ("merge-gate-recovery", "gate-recovery", "phase-44ca-gate",
                  "merge-gate", "fc", "mg", "g", *TEST_GATE_KINDS)
@@ -478,7 +490,7 @@ class CleanupBounds:
                 if not follow_links:
                     if exclude_gate:
                         require_git_pointer_outside_gate(path, self)
-                    raise GitMetadataRefused(entry, "is a symlink")
+                    raise GitMetadataRefused(entry, "is a link")
                 links += 1
                 if links > 40:
                     raise ValueError(f"too many links in Git storage path: {path}")
@@ -582,11 +594,11 @@ class CleanupGuard:
     def check_registration(self, checkout: git_files.Checkout) -> Generator[CheckedCleanup]:
         path = checkout.git_dir
         if not is_worktree_registration(checkout) or self.bounds.storage_path(path) != path:
-            raise removal_guard.ChangedEntry("cannot verify the Git worktree registration")
+            raise removal_guard.ChangedEntry("this tool cannot check the Git records for this work folder")
         require_unlocked_registration(path)
         with self._open_checked(path) as checked:
             if removal_guard.identity(checked.info) != removal_guard.identity(checkout.git_dir_status):
-                raise removal_guard.ChangedEntry("Git worktree registration changed")
+                raise removal_guard.ChangedEntry("the Git records for this work folder changed")
             yield checked
 
     @contextmanager
@@ -731,7 +743,8 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
                 gate_issue = GATE_OTHER_OWNER
             elif not gate_issue and not (stat.S_ISDIR(stamp.mode) or stat.S_ISREG(stamp.mode)
                                          or (moving and (stat.S_ISLNK(stamp.mode) or stat.S_ISFIFO(stamp.mode)))):
-                issue = "contains a socket or device" if moving else "contains a link or an unknown entry type"
+                issue = ("it holds a socket or a device, so this tool does not move it" if moving
+                         else "it holds a link or another special file, so this tool does not remove it")
                 gate_issue = f"{issue}: {path}"
             elif (not gate_issue and not stat.S_ISDIR(stamp.mode)
                   and path.parts[-3:] == ("objects", "info", "alternates")):
@@ -760,7 +773,7 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
                 if info.st_dev != checked.info.st_dev or removal_guard.mount_id(descriptor) != checked.mount:
                     raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path))
                 if entry_stamp(os.fstat(descriptor)) != stamp:
-                    raise removal_guard.ChangedEntry("folder changed during assessment")
+                    raise removal_guard.ChangedEntry(FOLDER_CHANGED)
                 names = tuple(sorted(os.listdir(descriptor)))
                 if git is not CleanupGit.PROTECTED and not in_git and git_metadata(names):
                     bare = BARE_GIT_NAMES.issubset(name.casefold() for name in names)
@@ -769,7 +782,7 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
                 for child in names:
                     visit(descriptor, child, path / child)
                 if entry_stamp(os.fstat(descriptor)) != stamp:
-                    raise removal_guard.ChangedEntry("folder changed during assessment")
+                    raise removal_guard.ChangedEntry(FOLDER_CHANGED)
             finally:
                 os.close(descriptor)
         elif gate and isinstance(entries, dict) and sys.platform == "linux":
@@ -780,7 +793,7 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
                 if info.st_dev != checked.info.st_dev or removal_guard.mount_id(descriptor) != checked.mount:
                     raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path))
                 if entry_stamp(os.fstat(descriptor)) != stamp:
-                    raise removal_guard.ChangedEntry("entry changed during assessment")
+                    raise removal_guard.ChangedEntry(FOLDER_CHANGED)
             finally:
                 os.close(descriptor)
         if isinstance(entries, dict):
@@ -789,7 +802,7 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
                     else LinkNotRead.NO_DESTINATION)
             entries[path] = CleanupEntry(stamp, names, link)
         if entry_stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != stamp:
-            raise removal_guard.ChangedEntry("entry changed during assessment")
+            raise removal_guard.ChangedEntry(FOLDER_CHANGED)
 
     checked.recheck()
     visit(checked.parent, checked.name, checked.path)
@@ -945,7 +958,7 @@ def require_saved_cargo_output(checked: CheckedCleanup, entries: dict[Path, Clea
     target = path / "target"
     if (entries[path].children != ("target",) or not stat.S_ISDIR(entries[target].stamp.mode)
             or not cargo_target(entries, target, target, checked.bounds.home)):
-        raise removal_guard.ChangedEntry("review only: saved target contents are not verified as Cargo output")
+        raise removal_guard.ChangedEntry("this tool cannot confirm that Cargo made the saved files")
 
 
 def is_worktree_registration(checkout: git_files.Checkout) -> bool:
@@ -982,7 +995,7 @@ class LinkedWorktree:
 def review_registration(checked: CheckedCleanup, entries: dict[Path, CleanupEntry]) -> LinkedWorktree:
     tree = inspect_cleanup_tree(checked, entries)
     if tree.git is not CleanupGit.NONE:
-        raise removal_guard.ChangedEntry("Git worktree registration contains a repository")
+        raise removal_guard.ChangedEntry("the Git records for this work folder contain a repository")
     require_unlocked_registration(checked.path)
     # The save creates a temporary directory here. It changes the root's timestamps.
     return LinkedWorktree(digest(tuple(
@@ -1023,19 +1036,26 @@ class GitCleanupReview:
                        self.head, self.status, self.refs, self.stash, self.stash_reflog))
 
     def summary(self, *, eligible: bool) -> str:
-        dirty = "yes" if any(record and not record.startswith("# ") for record in self.status.split("\0")) else "no"
-        stash = "yes" if self.stash else "no"
-        state = f"dirty: {dirty}, unpushed: {self.unpushed}, stash: {stash}"
+        dirty = any(record and not record.startswith("# ") for record in self.status.split("\0"))
+        changes = "uncommitted changes" if dirty else "no uncommitted changes"
+        stash = "a stash" if self.stash else "no stash"
+        state = f"{changes}, {commits_not_pushed(self.unpushed)}, {stash}"
         if isinstance(self.kind, LocalClone):
             origin = str(self.kind.origin)
-            state = f"clone of {origin!r}, {state}"
+            state = f"Git clone of {origin!r}: {state}"
             if eligible:
-                state += f"; saved to {origin!r} refs/rescue on --go"
+                state += f"; the removal first saves its commits in {origin!r}"
         elif isinstance(self.kind, LinkedWorktree):
-            state += f"; registration: {str(self.checkout.git_dir)!r}"
+            state = f"Git work folder: {state}"
             if eligible:
-                state += "; saved to refs/rescue on --go"
+                state += "; the removal first saves its commits in the main repository"
+        else:
+            state = f"Git: {state}"
         return state
+
+
+def commits_not_pushed(count: int) -> str:
+    return f"{count} {'commit' if count == 1 else 'commits'} not pushed"
 
 
 class NoGitReview(Enum):
@@ -1048,7 +1068,7 @@ class GitCleanupRefused(removal_guard.ChangedEntry):
 
 class GitMetadataRefused(GitCleanupRefused):
     def __init__(self, path: Path, reason: str) -> None:
-        super().__init__(f"review only: Git metadata {str(path)!r} {reason}")
+        super().__init__(f"the Git entry {str(path)!r} {reason}")
 
 
 class GateGitStorage(GitCleanupRefused):
@@ -1060,7 +1080,7 @@ class MissingGateGitDirectory(FileNotFoundError):
     """A gate checkout names a Git directory that does not exist."""
 
 
-WRONG_GIT_WORKTREE = "review only: Git worktree root does not match the row path"
+WRONG_GIT_WORKTREE = "Git names a different work folder"
 
 
 def git_config_value(line: str, lines: Iterator[str]) -> str:
@@ -1173,7 +1193,7 @@ def require_safe_git_config(common_dir: Path, git_dir: Path, worktree: Path, bou
                 ("git", "config", "--file", "-", "--no-includes", "--null", "--list"),
                 cwd="/", input=content.encode("utf-8", "surrogateescape"), capture_output=True, check=False)
         if values.returncode:
-            raise GitCleanupRefused("review only: cannot read local Git config")
+            raise GitCleanupRefused("this tool cannot read the local Git settings")
         for item in values.stdout.split(b"\0"):
             key, separator, value = item.partition(b"\n")
             if key.startswith(b"include.") or (key.startswith(b"includeif.") and key.endswith(b".path")):
@@ -1197,13 +1217,13 @@ def check_git_config_path(value: str, origins: tuple[Path, Path], bounds: Cleanu
     for origin in origins:
         candidate = origin / path
         if bounds.forbids_walk(candidate) or bounds.forbids_walk(Path(os.path.normpath(candidate))):
-            raise GitCleanupRefused(f"review only: local Git config names a protected path: {value}")
+            raise GitCleanupRefused(f"the local Git settings name a protected path: {value}")
         try:
             _ = bounds.storage_path(candidate)
         except FileNotFoundError:
             continue
         except removal_guard.ChangedEntry as error:
-            raise GitCleanupRefused(f"review only: local Git config names a protected path: {value}") from error
+            raise GitCleanupRefused(f"the local Git settings name a protected path: {value}") from error
 
 
 def git_read_options() -> tuple[str, ...]:
@@ -1341,7 +1361,7 @@ def review_cleanup_git(checked: CheckedCleanup, tree: CleanupTree, guard: Cleanu
             has_linked_trees = os.path.lexists(checkout.git_dir / "worktrees") and any(
                 worktree.path != path for worktree in linked_trees(checkout.git_dir))
         if has_linked_trees:
-            kind = removal_guard.Kept("the clone has registered linked worktrees")
+            kind = removal_guard.Kept("Git lists other work folders for this clone")
         else:
             kind = local_clone(checkout, checked.bounds)
     else:
@@ -1421,7 +1441,7 @@ def checked_git_files(path: Path, bounds: CleanupBounds, *, exclude_gate: bool =
     if not named_registration and exclude_gate:
         require_git_pointer_outside_gate(named, bounds)
     if not named_registration and not gate_borrower:
-        raise GitMetadataRefused(marker, "points outside the row and its named registration")
+        raise GitMetadataRefused(marker, "points to an unexpected place")
     try:
         git_dir = bounds.storage_path(named, follow_links=False, exclude_gate=exclude_gate)
     except FileNotFoundError as error:
@@ -1429,14 +1449,14 @@ def checked_git_files(path: Path, bounds: CleanupBounds, *, exclude_gate: bool =
             raise MissingGateGitDirectory(str(error)) from error
         raise
     if not named_registration:
-        raise GitMetadataRefused(marker, "points outside the row and its named registration")
+        raise GitMetadataRefused(marker, "points to an unexpected place")
     common = git_dir.parent.parent
     git_info = git_dir.lstat()
     common_info = common.lstat()
     if exclude_gate:
         bounds.require_git_on_another_device(common_info)
     if not stat.S_ISDIR(git_info.st_mode) or not stat.S_ISDIR(common_info.st_mode):
-        raise GitMetadataRefused(marker, "does not name a registration directory")
+        raise GitMetadataRefused(marker, "does not name a folder for Git records")
     check_git_pointer(git_dir / "gitdir", marker, bounds, exclude_gate=exclude_gate)
     check_git_pointer(git_dir / "commondir", common, bounds, exclude_gate=exclude_gate)
     return git_files.Checkout(path, git_dir, common, git_info, common_info)
@@ -1447,9 +1467,9 @@ def check_git_pointer(pointer: Path, expected: Path, bounds: CleanupBounds, *, e
     if Path(os.path.normpath(named)) != expected:
         if exclude_gate:
             require_git_pointer_outside_gate(named, bounds)
-        raise GitMetadataRefused(pointer, "points outside the row and its named registration")
+        raise GitMetadataRefused(pointer, "points to an unexpected place")
     if bounds.storage_path(named, follow_links=False, exclude_gate=exclude_gate) != expected:
-        raise GitMetadataRefused(pointer, "points outside the row and its named registration")
+        raise GitMetadataRefused(pointer, "points to an unexpected place")
 
 
 def require_git_pointer_outside_gate(path: Path, bounds: CleanupBounds) -> None:
@@ -1665,7 +1685,7 @@ def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) 
         gates = gate_places(bounds)
     except OSError as error:
         assert isinstance(bounds.gate, Path)
-        gate_error = f"cannot read the gate root: {removal_guard.single_line(error)}"
+        gate_error = f"this tool cannot read the folder on the memory disk: {removal_guard.single_line(error)}"
         assignments[bounds.gate] = Candidate(bounds.gate, removal_guard.Kept(gate_error), CleanupPlace.UNREADABLE_GATE_ROOT)
         gates = {}
 
@@ -1678,7 +1698,7 @@ def collect(machine: Machine, settings: conf.ConfigRead, bounds: CleanupBounds) 
         return expansions[pattern]
 
     for places, decision in ((dead, RemovalAssessment.PENDING),
-                             (list_only, removal_guard.Kept(f"kept: {reason}, list only"))):
+                             (list_only, removal_guard.Kept(f"{reason}; this tool never removes it"))):
         for pattern in places:
             if bounds.protects(pattern):
                 continue
@@ -1767,11 +1787,20 @@ class CleanupProcessReview:
     pwd_failure: removal_guard.Kept | NoUseFound = NoUseFound.CLEAR
     unreadable_processes: tuple[tuple[int, str], ...] = ()
     gate_paths: GatePathUse = GatePathUse.CLEAR
+    program_names: tuple[tuple[int, str], ...] = ()
 
     def all_uses(self) -> Iterator[tuple[str, int, str]]:
         yield from self.paths
         for path, pid in self.pwd_users:
-            yield str(path), pid, "uses it in PWD"
+            yield str(path), pid, PWD_USE
+
+    def use_reason(self, pid: int, action: str) -> str:
+        if action == PWD_USE:
+            action = tmp_sweep.WORKS_IN
+        name = next((name for number, name in self.program_names if number == pid), None)
+        if name is None:
+            name = process_name(pid)
+        return f"the program {table_text(name)} (pid {pid}) {PROGRAM_USE_ACTIONS.get(action, action)}"
 
 
 class ProcessCheckRequest(TypedDict):
@@ -1791,6 +1820,7 @@ class ProcessCheckResult(TypedDict):
     pwd_failure: str
     unreadable: tuple[tuple[int, str], ...]
     gate_paths: str
+    program_names: tuple[tuple[int, str], ...]
 
 
 class WorkerReview(TypedDict):
@@ -1841,7 +1871,7 @@ def message_rows(raw: object, columns: tuple[type[str] | type[int], ...]) -> Ite
         yield fields
 
 
-def unreadable_records(raw: object) -> tuple[tuple[int, str], ...]:
+def process_name_records(raw: object) -> tuple[tuple[int, str], ...]:
     return tuple((cast(int, pid), cast(str, name)) for pid, name in message_rows(raw, (int, str)))
 
 
@@ -1886,8 +1916,9 @@ class WorkerChannel:
             tuple((Path(cast(str, path)), cast(int, pid))
                   for path, pid in message_rows(fields.get("pwd_users"), (str, int))),
             removal_guard.Kept(pwd_failure) if pwd_failure else NoUseFound.CLEAR,
-            unreadable_records(fields.get("unreadable")),
+            process_name_records(fields.get("unreadable")),
             GatePathUse(gate_paths),
+            program_names=process_name_records(fields.get("program_names")),
         )
 
 
@@ -2163,7 +2194,8 @@ def read_process_use(paths: Sequence[Path], *, check_links: bool,
     failure = removal_guard.Kept(incomplete_scan_reason(()))
     if isinstance(worker_fds, tmp_sweep.WorkerRemovalDescriptors):
         return CleanupProcessReview(path_failure=failure, pwd_failure=failure)
-    pwd_failure = removal_guard.Kept("cannot read the process PWD list") if check_links else NoUseFound.CLEAR
+    pwd_failure = (removal_guard.Kept("cannot read the working directories of programs")
+                   if check_links else NoUseFound.CLEAR)
     if not paths:
         return CleanupProcessReview(pwd_failure=pwd_failure)
     prefix = tuple(map(str, paths))
@@ -2171,7 +2203,7 @@ def read_process_use(paths: Sequence[Path], *, check_links: bool,
             if ignored_fds else tmp_sweep.lsof_paths(prefix, require_complete=True, same_user_only=True))
     if not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return CleanupProcessReview(path_failure=failure, pwd_failure=pwd_failure)
-    return CleanupProcessReview(tuple(uses.paths), pwd_failure=pwd_failure)
+    return CleanupProcessReview(tuple(uses.paths), pwd_failure=pwd_failure, program_names=tuple(uses.commands.items()))
 
 
 def answer_process_check(channel: WorkerChannel, request: dict[str, object]) -> None:
@@ -2190,12 +2222,15 @@ def answer_process_check(channel: WorkerChannel, request: dict[str, object]) -> 
         worker_fds=tmp_sweep.WorkerRemovalDescriptors(pid, frozenset(cast(list[int], fds))),
         gate_root=Path(gate) if gate else GateRootNotSelected.NOT_SELECTED,
     )
+    # Read names in the process table that supplied the paths.
+    pids = {number for _, number, _ in uses.all_uses()}
     result: ProcessCheckResult = {
         "kind": "process-result", "paths": uses.paths, "pwd_users": tuple((str(path), pid) for path, pid in uses.pwd_users),
         "path_failure": uses.path_failure.reason if isinstance(uses.path_failure, removal_guard.Kept) else "",
         "pwd_failure": uses.pwd_failure.reason if isinstance(uses.pwd_failure, removal_guard.Kept) else "",
         "unreadable": uses.unreadable_processes,
         "gate_paths": uses.gate_paths.value,
+        "program_names": tuple((number, process_name(number)) for number in sorted(pids)),
     }
     channel.send(result)
 
@@ -2214,7 +2249,7 @@ def find_process_use(path: Path, uses: CleanupProcessReview, *, sidecars: tuple[
     sidecar_names = frozenset(map(str, sidecars))
     for name, pid, action in sorted(uses.all_uses()):
         if name in sidecar_names or any(name == folder or name.startswith(folder + "/") for folder in folders):
-            return removal_guard.Kept(f"pid {pid} {action}")
+            return removal_guard.Kept(uses.use_reason(pid, action))
     return NoUseFound.CLEAR
 
 
@@ -2239,7 +2274,7 @@ def check_worktree_link(checked: CheckedCleanup, uses: CleanupProcessReview,
         pids = [pid for path, pid in uses.pwd_users if path.is_relative_to(checked.path)]
         if pids:
             pid = min(pids)
-            return removal_guard.Kept(f"pid {pid} {removal_guard.single_line(process_name(pid))} uses the link in PWD")
+            return removal_guard.Kept(uses.use_reason(pid, PWD_USE))
         if isinstance(membership, removal_guard.Kept):
             return membership
         for row in membership.all_rows:
@@ -2262,21 +2297,23 @@ def review_worktree_folder(checked: CheckedCleanup, uses: CleanupProcessReview,
     path = checked.path
     for name, pid, action in sorted(uses.all_uses(), key=lambda use: (use[2] != tmp_sweep.WORKS_IN, use)):
         if Path(name).is_relative_to(path):
-            reason = f"pid {pid} {action}"
+            reason = uses.use_reason(pid, action)
             if isinstance(membership, staff.StaffSnapshot):
                 row = membership.by_worktree(Machine.NATEDEV.value, Path(name))
                 reason += f"; staff row {removal_guard.single_line(row.name)}" if row is not None else "; no staff row found"
             else:
                 reason += f"; {membership.reason}"
-            return Row(path, None, removal_guard.Kept(reason), place=CleanupPlace.REVIEW_FOLDER)
-    reason = "review only"
+            outcome = list_only(NO_CLEANUP_SETTING, removal_guard.Kept(reason))
+            return Row(path, None, outcome, place=CleanupPlace.REVIEW_FOLDER)
+    outcome = NO_CLEANUP_SETTING
     if isinstance(uses.path_failure, removal_guard.Kept):
-        reason += f"; {uses.path_failure.reason}"
+        outcome = list_only(outcome, uses.path_failure)
     try:
         details = worktree_git_state(checked)
     except GateGitStorage as error:
-        return Row(path, None, removal_guard.Kept(str(error)), place=CleanupPlace.REVIEW_FOLDER)
-    return Row(path, None, removal_guard.Kept(reason), details, place=CleanupPlace.REVIEW_FOLDER)
+        outcome = list_only(NO_CLEANUP_SETTING, removal_guard.Kept(str(error)))
+        return Row(path, None, outcome, place=CleanupPlace.REVIEW_FOLDER)
+    return Row(path, None, outcome, details, place=CleanupPlace.REVIEW_FOLDER)
 
 
 def worktree_git_state(checked: CheckedCleanup) -> str:
@@ -2293,7 +2330,8 @@ def worktree_git_state(checked: CheckedCleanup) -> str:
         unpushed = (0 if "# branch.oid (initial)" in items
                     else int(cleanup_git(path, "rev-list", "--count", "HEAD", "--not", "--remotes")))
         checked.recheck()
-        return f"dirty: {dirty}, unpushed: {unpushed}, branch: {branch!r}"
+        changes = f"{dirty} uncommitted {'change' if dirty == 1 else 'changes'}"
+        return f"Git work folder: {changes}, {commits_not_pushed(unpushed)}, branch: {branch!r}"
     except GateGitStorage:
         raise
     except (OSError, ValueError, StopIteration, removal_guard.Refused) as error:
@@ -2320,16 +2358,18 @@ def review_lease(path: Path, check: LeasePidCheck) -> FolderLeaseReview:
     except FileNotFoundError:
         return FolderLeaseReview(LeaseStatus(LeaseState.ABSENT))
     except (OSError, ValueError):
-        return FolderLeaseReview(LeaseStatus(LeaseState.UNREADABLE), removal_guard.Kept("cannot read the folder lease"))
+        failure = removal_guard.Kept("this tool cannot read the folder record")
+        return FolderLeaseReview(LeaseStatus(LeaseState.UNREADABLE), failure)
     pid = fields.get("pid")
     start = fields.get("process_start")
     if type(pid) is not int or pid <= 0:
-        return FolderLeaseReview(LeaseStatus(LeaseState.UNREADABLE), removal_guard.Kept("cannot read the lease PID"))
+        failure = removal_guard.Kept("this tool cannot read the program number in the folder record")
+        return FolderLeaseReview(LeaseStatus(LeaseState.UNREADABLE), failure)
     owner = f"PID {pid}"
     if isinstance(start, str) and start:
         owner += f" start {start!r}"
     unreadable = LeaseStatus(LeaseState.UNREADABLE, owner)
-    invalid_start = removal_guard.Kept(f"cannot verify the start time for lease PID {pid}")
+    invalid_start = removal_guard.Kept(f"this tool cannot check when the program started, PID {pid}")
     linux = sys.platform != "darwin"
     start_identity = ""
     if check is LeasePidCheck.MATCH_START_IF_PRESENT and "process_start" in fields:
@@ -2339,7 +2379,7 @@ def review_lease(path: Path, check: LeasePidCheck) -> FolderLeaseReview:
             return FolderLeaseReview(unreadable, invalid_start)
     current = process_start.process_start(pid)
     if isinstance(current, process_start.Unreadable):
-        return FolderLeaseReview(unreadable, removal_guard.Kept(f"cannot verify lease PID {pid}"))
+        return FolderLeaseReview(unreadable, removal_guard.Kept(f"this tool cannot check the program with PID {pid}"))
     if isinstance(current, process_start.Started):
         if check is LeasePidCheck.MATCH_START and (not isinstance(start, str) or not start):
             return FolderLeaseReview(unreadable, invalid_start)
@@ -2350,7 +2390,7 @@ def review_lease(path: Path, check: LeasePidCheck) -> FolderLeaseReview:
             return FolderLeaseReview(unreadable, invalid_start)
         if check is LeasePidCheck.ANY_LIVE_PID or start is None or matches:
             return FolderLeaseReview(LeaseStatus(LeaseState.ALIVE, owner),
-                                     removal_guard.Kept(f"lease PID {pid} is still running"))
+                                     removal_guard.Kept(f"a program with PID {pid} is still running"))
     return FolderLeaseReview(LeaseStatus(LeaseState.DEAD, owner))
 
 
@@ -2393,6 +2433,14 @@ class WorktreeSidecars:
         return max(modified_ns, self.newest_ns) if isinstance(self.newest_ns, int) else modified_ns
 
 
+def removal_refusal_reason(lease: build_folders.RefusedRemovalLease) -> str:
+    if isinstance(lease, build_folders.KeptCopyRemovalLease):
+        return "a keep file protects the folder"
+    if isinstance(lease, build_folders.FixedFolderRemovalLeaseRefused):
+        return "this tool cannot remove a fixed build folder"
+    return FOLDER_BUSY
+
+
 def inspect_sidecars(parent: int, guard: CleanupGuard, related: tuple[Path, ...]) -> WorktreeSidecars:
     stamps: dict[str, build_folders.SidecarIdentity] = {}
     size = 0
@@ -2403,12 +2451,16 @@ def inspect_sidecars(parent: int, guard: CleanupGuard, related: tuple[Path, ...]
             info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             continue
+        except OSError as error:
+            if error.errno == errno.ENAMETOOLONG:
+                raise removal_guard.ChangedEntry("this tool cannot check the folder records") from error
+            raise
         if path.parent == guard.bounds.gate and info.st_uid != os.geteuid():
             raise removal_guard.ChangedEntry(GATE_OTHER_OWNER)
         key = removal_guard.identity(info)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_dev != device
                 or guard.crosses_mount(path, key)):
-            raise removal_guard.ChangedEntry(f"cannot verify worktree sidecar: {path}")
+            raise removal_guard.ChangedEntry("this tool cannot check a folder record")
         stamps[path.name] = (*key, info.st_ctime_ns)
         size += info.st_blocks * 512
         modified.append(info.st_mtime_ns)
@@ -2420,7 +2472,7 @@ def confirm_sidecars(checked: CheckedCleanup, guard: CleanupGuard, related: tupl
     if (inspect_sidecars(checked.parent, guard, related) != approved or (approved.stamps and (
             not isinstance(lease, build_folders.HeldFolderRemovalLease)
             or lease.sidecar_identities() != approved.stamps))):
-        raise removal_guard.ChangedEntry("worktree sidecars changed or their lock is unavailable")
+        raise removal_guard.ChangedEntry("the folder records changed, or this tool cannot lock them")
     check = (LeasePidCheck.MATCH_START_IF_PRESENT if guard.bounds.is_gate_child(checked.path)
              else LeasePidCheck.ANY_LIVE_PID)
     if isinstance(reason := keep_for_lease(checked.path, check=check), removal_guard.Kept):
@@ -2432,7 +2484,7 @@ def approved_sidecar_targets(path: Path, guard: CleanupGuard, lease: build_folde
                              approved: WorktreeSidecars) -> Generator[list[removal_guard.CleanupTarget]]:
     lock_stamp = approved.stamps.get(worktree_sidecar_names(path)[1])
     if lock_stamp is None or lease.sidecar_identities() != approved.stamps:
-        raise removal_guard.ChangedEntry("worktree sidecars changed")
+        raise removal_guard.ChangedEntry(RECORDS_CHANGED)
     check = (LeasePidCheck.MATCH_START_IF_PRESENT if guard.bounds.is_gate_child(path)
              else LeasePidCheck.ANY_LIVE_PID)
     if isinstance(reason := keep_for_lease(path, check=check), removal_guard.Kept):
@@ -2474,7 +2526,7 @@ def require_absent_base(path: Path, parent: int) -> None:
         _ = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return
-    raise removal_guard.ChangedEntry("the sidecars have a folder or another entry beside them")
+    raise removal_guard.ChangedEntry("a folder or file now has the name in these records")
 
 
 def orphan_sidecars(path: Path, parent: int, guard: CleanupGuard) -> WorktreeSidecars:
@@ -2482,7 +2534,7 @@ def orphan_sidecars(path: Path, parent: int, guard: CleanupGuard) -> WorktreeSid
     related = tuple(path.with_name(name) for name in worktree_sidecar_names(path))
     sidecars = inspect_sidecars(parent, guard, related)
     if not sidecars.stamps:
-        raise removal_guard.ChangedEntry("the orphan sidecars are gone")
+        raise removal_guard.ChangedEntry("the folder records are gone")
     return sidecars
 
 
@@ -2496,15 +2548,15 @@ def review_orphan(path: Path, guard: CleanupGuard, uses: CleanupProcessReview) -
             if isinstance(use, removal_guard.Kept):
                 outcome = use
             elif isinstance(lease, build_folders.RefusedRemovalLease):
-                outcome = removal_guard.Kept("a folder lock is held or unreadable")
+                outcome = removal_guard.Kept(removal_refusal_reason(lease))
             elif lock in sidecars.stamps and (
                     not isinstance(lease, build_folders.HeldFolderRemovalLease)
                     or lease.sidecar_identities() != sidecars.stamps):
-                outcome = removal_guard.Kept("worktree sidecars changed")
+                outcome = removal_guard.Kept(RECORDS_CHANGED)
             elif isinstance(reason := keep_for_lease(path, check=LeasePidCheck.ANY_LIVE_PID), removal_guard.Kept):
                 outcome = reason
             elif sidecars != orphan_sidecars(path, parent, guard):
-                outcome = removal_guard.Kept("worktree sidecars changed")
+                outcome = removal_guard.Kept(RECORDS_CHANGED)
             else:
                 outcome = NO_CLEANUP_SETTING
     if outcome != NO_CLEANUP_SETTING:
@@ -2534,7 +2586,7 @@ def gate_tree_refusal(kind: str, tree: CleanupTree) -> str:
         return GATE_GIT_KEEP_REASON
     if tree.gate_issue:
         return tree.gate_issue
-    return "unknown gate entry type" if kind == UNKNOWN_GATE_KIND else ""
+    return UNKNOWN_FOLDER if kind == UNKNOWN_GATE_KIND else ""
 
 
 def is_gate_recovery(kind: str, tree: CleanupTree) -> bool:
@@ -2569,7 +2621,8 @@ def require_vacant_move_target(target: Path, directory: int) -> None:
             _ = os.stat(name, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
             continue
-        raise removal_guard.ChangedEntry(f"move target already exists: {target.with_name(name)}")
+        raise removal_guard.ChangedEntry(f"move target already exists: {target}" if name == target.name
+                                         else f"the new place already has a folder record for {target}")
 
 
 @dataclass(frozen=True)
@@ -2658,13 +2711,13 @@ def require_movable_gate(checked: CheckedCleanup, kind: str, tree: CleanupTree,
     if kind in ("gate-recovery", "merge-gate-recovery"):
         raise removal_guard.ChangedEntry(GATE_RECOVERY)
     if tree.gate_issue or kind == UNKNOWN_GATE_KIND:
-        raise removal_guard.ChangedEntry(tree.gate_issue or "unknown gate entry type")
+        raise removal_guard.ChangedEntry(tree.gate_issue or UNKNOWN_FOLDER)
     git_files: list[GateGitFile] = []
     for path, entry in entries.items():
         if path.name.casefold() != ".git" or stat.S_ISDIR(entry.stamp.mode):
             continue
         if not stat.S_ISREG(entry.stamp.mode):
-            raise removal_guard.ChangedEntry("linked worktree; its registration is elsewhere")
+            raise removal_guard.ChangedEntry("the .git entry is a special file that this tool cannot check")
         git_file = check_gate_git_file(path, entry.stamp, checked.mount)
         require_movable_git_registration(checked, git_file)
         git_files.append(git_file)
@@ -2704,9 +2757,7 @@ def assess_gate(candidate: Candidate, guard: CleanupGuard, uses: CleanupProcessR
                 notes = [*use_notes]
                 if isinstance(base_lease.keep, removal_guard.Kept):
                     notes.append(base_lease.keep.reason)
-                if notes:
-                    raise removal_guard.ChangedEntry("orphan gate sidecars. " + ". ".join(notes))
-                raise removal_guard.ChangedEntry("orphan gate sidecars")
+                raise removal_guard.ChangedEntry(". ".join(["the folder is missing, but its records remain", *notes]))
             info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
             size = info.st_blocks * 512 + sidecars.size
             newest = sidecars.newest_with(info.st_mtime_ns)
@@ -2716,7 +2767,8 @@ def assess_gate(candidate: Candidate, guard: CleanupGuard, uses: CleanupProcessR
                 if info.st_uid != os.geteuid():
                     raise removal_guard.ChangedEntry(GATE_OTHER_OWNER)
                 raise removal_guard.ChangedEntry(
-                    "gate entry is a link" if stat.S_ISLNK(info.st_mode) else "unknown gate entry type")
+                    "this is a link, not a folder, so this tool does not remove it"
+                    if stat.S_ISLNK(info.st_mode) else UNKNOWN_FILE)
             size, newest = None, GateEvidenceUnavailable.UNKNOWN
             with guard.check(path) as checked:
                 entries: dict[Path, CleanupEntry] = {}
@@ -2737,13 +2789,13 @@ def assess_gate(candidate: Candidate, guard: CleanupGuard, uses: CleanupProcessR
                         raise removal_guard.ChangedEntry(owner.keep.reason)
                 with build_folders.folder_removal_lease(path, children=True, wait=False, root=Path("/")) as lease:
                     if isinstance(lease, build_folders.RefusedRemovalLease):
-                        raise removal_guard.ChangedEntry("a folder lock is held or unreadable")
+                        raise removal_guard.ChangedEntry(removal_refusal_reason(lease))
                     if moving and (candidate.decision is RemovalAssessment.PENDING
                                    or candidate.decision == NO_CLEANUP_SETTING):
                         if isinstance(lease, build_folders.HeldFolderRemovalLease):
                             confirm_sidecars(checked, guard, related, lease, sidecars)
                         if inspect_sidecars(checked.parent, guard, related) != sidecars:
-                            raise removal_guard.ChangedEntry("worktree sidecars changed")
+                            raise removal_guard.ChangedEntry(RECORDS_CHANGED)
                         from scripts.lib import session_move
 
                         target = gate_move_target(path, guard.bounds)
@@ -2830,9 +2882,7 @@ def assess(candidates: Sequence[Candidate], guard: CleanupGuard, machine: Machin
                     rows.append(Row(path, size, link, place=candidate.place))
                     continue
                 if candidate.place is CleanupPlace.REVIEW_FOLDER:
-                    row = review_worktree_folder(checked, uses, membership)
-                    rows.append(Row(path, row.size, list_only(NO_CLEANUP_SETTING, row.outcome), row.git,
-                                    place=candidate.place))
+                    rows.append(review_worktree_folder(checked, uses, membership))
                     continue
                 if path.name.startswith(SAVED_TARGET_PREFIX):
                     entries: dict[Path, CleanupEntry] = {}
@@ -2863,18 +2913,18 @@ def assess(candidates: Sequence[Candidate], guard: CleanupGuard, machine: Machin
                 elif isinstance(git, GitCleanupReview) and isinstance(git.kind, removal_guard.Kept):
                     outcome = git.kind
                 elif any(other.path != path and other.path.is_relative_to(path) for other in candidates):
-                    outcome = removal_guard.Kept("contains another cleanup candidate")
+                    outcome = removal_guard.Kept("it contains another folder or file on this list")
                 elif isinstance(reason := keep_for_process(path, uses, sidecars=related), removal_guard.Kept):
                     outcome = reason
                 else:
                     with build_folders.folder_removal_lease(path, children=True, wait=False, root=Path("/")) as lease:
                         if isinstance(lease, build_folders.RefusedRemovalLease):
-                            outcome = removal_guard.Kept("a folder lock is held or unreadable")
+                            outcome = removal_guard.Kept(removal_refusal_reason(lease))
                         elif isinstance(reason := keep_for_leases(path, tree.lease_owners, pid_check), removal_guard.Kept):
                             outcome = reason
                         elif sidecars.stamps and (not isinstance(lease, build_folders.HeldFolderRemovalLease)
                                                   or lease.sidecar_identities() != sidecars.stamps):
-                            outcome = removal_guard.Kept("worktree sidecars changed or their lock is unavailable")
+                            outcome = removal_guard.Kept("the folder records changed, or this tool cannot lock them")
                         else:
                             if isinstance(git, GitCleanupReview) and isinstance(git.kind, LocalClone):
                                 require_no_borrowers(path, git.kind, guard.bounds, (other.path for other in candidates))
@@ -3118,7 +3168,7 @@ def remove_held_configured_folder(checked: CheckedCleanup, guard: CleanupGuard, 
                                             create=not related and os.path.lexists(
                                                 build_folders.lease_path(path))) as lease:
         if isinstance(lease, build_folders.RefusedRemovalLease):
-            raise removal_guard.ChangedEntry("a folder lock is held or unreadable")
+            raise removal_guard.ChangedEntry(removal_refusal_reason(lease))
         sidecars = inspect_sidecars(checked.parent, guard, related)
         require_no_process_use(path, fds, sidecars=related, gate_root=gate_root)
         entries: dict[Path, CleanupEntry] = {}
@@ -3391,7 +3441,7 @@ def move_gate_folder(move: GateMoveAttempt, guard: CleanupGuard, approval: Would
         existing = {name: stamp for name, stamp in locked_sidecars.stamps.items()
                     if not (lease.created and name == lock_name)}
         if existing != sidecars.stamps or (lease.created and lock_name in sidecars.stamps):
-            raise removal_guard.ChangedEntry("worktree sidecars changed")
+            raise removal_guard.ChangedEntry(RECORDS_CHANGED)
         entries: dict[Path, CleanupEntry] = {}
         tree = inspect_cleanup_tree(checked, entries, mode=CleanupMode.MOVE_GATE_GIT)
         git_files = require_movable_gate(checked, details.kind, tree, entries)
@@ -3706,83 +3756,86 @@ def remove_remote(review: HostList, run_ssh: SshRunner) -> int:
     return answer.returncode
 
 
-def show_gate_totals(review: HostList, mode: CleanupMode) -> None:
-    groups: dict[tuple[str, str], list[int | None]] = {}
-    kept: dict[str, list[int | None]] = {}
-    for row in review.rows:
-        if isinstance(row.gate, GateDetails):
-            if isinstance(row.outcome, WouldMove):
-                verdict = GATE_MOVE_LABEL
-            elif isinstance(row.outcome, WouldRemove):
-                verdict = "would remove"
-            elif row.outcome == GATE_IF_NAMED:
-                verdict = GATE_IF_NAMED.reason
-            else:
-                verdict = "kept"
-                kept.setdefault(row.outcome.reason, []).append(row.size)
-            groups.setdefault((row.gate.kind, verdict), []).append(row.size)
-    show_moves = mode is CleanupMode.MOVE_GATE_GIT and review.machine is Machine.NATEDEV
-    if groups or show_moves:
-        def total(label: str, sizes: list[int | None]) -> str:
-            gib = sum(size or 0 for size in sizes) / (1 << 30)
-            unknown = sizes.count(None)
-            note = f", {unknown} sizes unknown" if unknown else ""
-            return f"{label}: {len(sizes)} ({gib:.3f} GiB{note})"
+ListSizeUnit = Literal["MiB", "GiB"]
 
-        test_sizes = [size for kind in TEST_GATE_KINDS for size in groups.get((kind, GATE_IF_NAMED.reason), [])]
-        totals = [total(f"t and targeted-test {GATE_IF_NAMED.reason}", test_sizes)]
-        moves = [size for (_, verdict), sizes in groups.items() if verdict == GATE_MOVE_LABEL for size in sizes]
-        if moves or show_moves:
-            totals.append(total(GATE_MOVE_LABEL, moves))
-        for kind, verdict in sorted(groups, key=lambda group: (group[0] not in TEST_GATE_KINDS, group)):
-            totals.append(total(f"{kind} {verdict}", groups[kind, verdict]))
-        totals.extend(total(f"kept ({table_text(reason)})", sizes) for reason, sizes in sorted(kept.items()))
-        print(f"Gate rows on {review.machine.value}: " + "; ".join(totals))
+
+def list_size(size: int | None, unit: ListSizeUnit) -> str:
+    if size is None:
+        return "unknown"
+    unit_bytes = 1 << (30 if unit == "GiB" else 20)
+    return f"<0.01 {unit}" if size * 100 < unit_bytes else f"{size / unit_bytes:.2f} {unit}"
+
+
+def show_list_total(reviews: Sequence[HostList], mode: CleanupMode) -> ListSizeUnit:
+    moving = mode is CleanupMode.MOVE_GATE_GIT
+    approved = WouldMove if moving else WouldRemove
+    verdict = "would move from memory to disk" if moving else "would be removed"
+    rows = [row for review in reviews for row in review.rows]
+    sizes = [row.size for row in rows if isinstance(row.outcome, approved)]
+    total = sum(size for size in sizes if size is not None)
+    unit: ListSizeUnit = "GiB" if total * 100 >= 1 << 30 else "MiB"
+    if sizes:
+        unknown = sizes.count(None)
+        note = f" ({unknown} with unknown size)" if unknown else ""
+        print(f"{folder_count(len(sizes))}, {list_size(total, unit)}, {verdict}{note}")
+    else:
+        print(f"No folders {verdict}.")
+    staying = len(rows) - len(sizes)
+    if staying:
+        print(f"{folder_count(staying)} {'stays' if staying == 1 else 'stay'}")
+    return unit
+
+
+def row_result(row: Row, now_ns: int) -> str:
+    outcome = row.outcome
+    use = "no program use found"
+    if isinstance(outcome, WouldMove):
+        result = f"{GATE_MOVE_LABEL}: new place {str(outcome.target)!r}; {use}"
+    elif isinstance(outcome, WouldRemove):
+        result = f"would remove: {use}"
+    elif outcome == GATE_IF_NAMED:
+        result = f"stays: {NO_CLEANUP_SETTING.reason}; {use}"
+    else:
+        result = f"stays: {outcome.reason}"
+    if row.git:
+        result += f", {row.git}"
+    if row.sidecars and not isinstance(outcome, removal_guard.Kept):
+        result += "; the records of the folder go with it"
+    if isinstance(row.gate, GateDetails):
+        ended = dict.fromkeys(lease.owner for lease in row.gate.leases if lease.state is LeaseState.DEAD)
+        for owner in ended:
+            result += f"; the recorded program ended ({owner})"
+        if isinstance(row.gate.newest_ns, int):
+            days = (now_ns - row.gate.newest_ns) // (86_400 * 10**9)
+            age = "today" if days <= 0 else f"{days} {'day' if days == 1 else 'days'} ago"
+            result += f"; last changed {age}"
+    return table_text(result)
 
 
 def show(local: HostList, mac: HostList | MacListUnavailable | LocalListOnly, *,
          mode: CleanupMode = CleanupMode.STANDARD) -> None:
+    reviews = (local, mac) if isinstance(mac, HostList) else (local,)
+    unit = show_list_total(reviews, mode)
     uid = os.geteuid()
     if uid == 0:
-        print("Use check: processes of all users.")
+        print("Programs checked: all users.")
     else:
         try:
             user = pwd.getpwuid(uid).pw_name
         except KeyError:
             user = str(uid)
-        print(f"Use check: processes of {user} only; other users' processes are not checked.")
+        print(f"Programs checked: {user} only. Programs of other users are not checked.")
     if local.unreadable_processes:
         reason = incomplete_scan_reason(local.unreadable_processes)
         print(reason[0].upper() + reason[1:])
-    print("Machine\tPlace\tBytes\tResult")
-    reviews = (local, mac) if isinstance(mac, HostList) else (local,)
+    print("Machine\tPlace\tSize\tResult")
+    now_ns = time.time_ns()
     for review in reviews:
         for row in review.rows:
-            if isinstance(row.outcome, WouldMove):
-                reason = f"{GATE_MOVE_LABEL} at {str(row.outcome.target)!r}"
-            else:
-                reason = row.outcome.reason if isinstance(row.outcome, removal_guard.Kept) else "would remove"
-            if row.git:
-                reason = f"{reason}, {row.git}"
-            if row.sidecars:
-                reason = f"{reason}; includes {', '.join(map(repr, row.sidecars))}"
-            if isinstance(row.gate, GateDetails):
-                gate = row.gate
-                newest = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(gate.newest_ns // 10**9))
-                          if isinstance(gate.newest_ns, int) else gate.newest_ns.value)
-                leases = ", ".join(lease.text() for lease in gate.leases) or LeaseState.ABSENT.value
-                reason += f"; kind={gate.kind}; newest={newest}; lease={leases}; use={gate.use}"
-            size = row.size if row.size is not None else "unknown"
-            print(f"{review.machine.value}\t{str(row.path)!r}\t{size}\t{table_text(reason)}")
+            print(f"{review.machine.value}\t{str(row.path)!r}\t{list_size(row.size, unit)}\t{row_result(row, now_ns)}")
     if isinstance(mac, MacListUnavailable):
-        print(f"mac\t-\tunknown\t{table_text(mac.message())}")
-    for review in reviews:
-        total = sum(row.size or 0 for row in review.rows)
-        note = " measured (some sizes unknown)" if any(row.size is None for row in review.rows) else ""
-        print(f"{review.machine.value} total: {total} bytes{note}")
-        show_gate_totals(review, mode)
-    if isinstance(mac, MacListUnavailable):
-        print("mac total: unknown")
+        detail = f" ({table_text(mac.detail)})" if mac.detail else ""
+        print(f"The Mac did not answer{detail}. This list has no folders of the Mac.")
 
 
 def table_text(text: str) -> str:
@@ -3874,7 +3927,6 @@ def finish_cleanup(args: Arguments, local: HostList, run_ssh: SshRunner, apply_l
         approval = digest((approval, MAC_UNREACHABLE))
     if args.go is CleanupRequest.LIST:
         show(local, mac)
-        print(f"Digest: {approval}")
         show_apply_command(local, mac, approval, host_list=args.host_list)
         return 0
     if isinstance(mac, MacListUnavailable):
@@ -3911,9 +3963,6 @@ def finish_gate_move(args: Arguments, local: HostList,
     folders = folder_count(len(moves))
     gib = sum(row.size or 0 for row in moves) / (1 << 30)
     if args.go is CleanupRequest.LIST:
-        unknown = sum(row.size is None for row in moves)
-        note = f" (size unknown for {unknown})" if unknown else ""
-        print(f"{folders}, {gib:.2f} GiB{note}, would move from memory to disk.")
         print(MOVE_COMMAND)
         return 0
     _ = sys.stdout.flush()
@@ -4048,7 +4097,7 @@ def run_masked_cleanup(command: Sequence[str], args: Arguments, run_ssh: SshRunn
         channel = WorkerChannel(cast(TextIO, child.stdout), cast(TextIO, child.stdin))
         report = receive_worker_report(channel, "review")
         local = HostList(Machine.NATEDEV, decode_cleanup_rows(report.get("rows"), Machine.NATEDEV),
-                         unreadable_records(report.get("unreadable")))
+                         process_name_records(report.get("unreadable")))
         if args.go is CleanupRequest.LIST:
             finish_worker(child, channel)
 

@@ -941,11 +941,10 @@ def submission_list_receipt(saved: review_submissions.SavedSubmission,
         else:
             return fields
         if isinstance(destination, list_destination.ListDestination) and item.number == destination.number:
-            report = item.report
             key = review_items.submission_review_key(saved)
-            if isinstance(report, list_records.ListReport):
-                verified = (report.submission_scope == saved.key
-                            and (report.evidence_key == key or report.original_evidence_key == key)
+            if reports := list_records.item_reports(item):
+                verified = (any(report.submission_scope == saved.key
+                                and key in (report.evidence_key, report.original_evidence_key) for report in reports)
                             and investigation.list_destination_has_submission(destination, saved.key))
             else:
                 verified = (key in item.reviews or key == the_list.original_question_link(item)
@@ -1029,7 +1028,7 @@ def _submission_reference(saved: review_submissions.SavedSubmission) -> str:
     if isinstance(saved.record, investigation.Investigation) and isinstance(
             saved.record.list_destination, list_destination.ListDestination):
         return f"List item {saved.record.list_destination.number}"
-    return f"“{review_submissions.submission_title(saved.words, word_cut=saved.kind == new_item_dialog.SubmissionKind.BUG)}”"
+    return f"“{review_submissions.title_for_kind(saved.kind, saved.words)}”"
 
 
 def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
@@ -1050,10 +1049,7 @@ def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: r
     evidence = studio_card_place(key)
     words = saved.words
     keeper = route["keeper"]
-    # An Enhancement or a Feature saves with words that start with its type, as in "Feature:".
-    word_cut = (saved.kind == new_item_dialog.SubmissionKind.BUG
-                or list_records.title_type(words.lstrip()) in (list_records.ItemType.ENHANCEMENT, list_records.ItemType.FEATURE))
-    title = review_submissions.submission_title(words, word_cut=word_cut)
+    title = review_submissions.title_for_kind(saved.kind, words)
     named = list_records.title_type(title)
     requester = (the_list.filing_requester(route["author"], members) if "author" in route
                  else list_records.RequestedBy.NATE)

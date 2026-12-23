@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 
-from scripts.review_links import new_item_dialog, page_frame
+from scripts.review_links import new_item_dialog, page_frame, record_table, schedule_controls
 
 # The parts that every page shares: the frame, the owner heading and the New item dialog.
 SHARED_PARTS = (page_frame.STYLE, page_frame.REFRESH_SCRIPT, page_frame.PAGE_SCRIPT_ERRORS, page_frame.HEADING_STYLE,
                 page_frame.OWNER_STYLE, page_frame.CONSOLE_DIALOG_ASSETS,
-                new_item_dialog.STYLE, new_item_dialog.PAGE_STATE_STYLE, new_item_dialog.SCRIPT)
+                new_item_dialog.STYLE, new_item_dialog.PAGE_STATE_STYLE, new_item_dialog.SCRIPT,
+                record_table.DATE_TIME_FIELDS_SCRIPT, schedule_controls.ASSETS)
 
 
 def script_version(*parts: str) -> str:

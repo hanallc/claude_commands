@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from typing import cast
 
@@ -82,11 +83,17 @@ def prepare_tools(revision: str, packages: Sequence[str]) -> tuple[str, ...]:
     select = f'packages: builtins.map (name: (builtins.getAttr name packages).outPath) [ {attrs} ]'
     try:
         result = subprocess.check_output([*nix, 'eval', '--json', f'github:NixOS/nixpkgs/{revision}#legacyPackages.x86_64-linux',
-                                          '--apply', select], timeout=300, text=True)
+                                          '--apply', select], timeout=300, text=True, stderr=subprocess.PIPE)
         paths = tool_paths(cast(object, json.loads(result)))
         _ = subprocess.check_output([*nix, 'path-info', '--recursive', '--store', NIX_BINARY_CACHE, *paths],
-                                    timeout=300, text=True)
+                                    timeout=300, text=True, stderr=subprocess.PIPE)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+            diagnostic = cast(object, error.stderr)
+            if isinstance(diagnostic, bytes):
+                diagnostic = diagnostic.decode(errors='replace')
+            if isinstance(diagnostic, str) and diagnostic:
+                print(diagnostic.rstrip(), file=sys.stderr)
         raise GateToolsUnavailable('GateToolsUnavailable: pinned packages are unavailable in the Nix binary cache') from error
     return paths
 

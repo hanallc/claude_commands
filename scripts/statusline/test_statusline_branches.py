@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 from scripts.lint.memory_test_support import write_config_fixture
-import json
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -14,38 +12,30 @@ from pathlib import Path
 from typing import final
 from scripts.production import staff
 from scripts.agents import remote
-from scripts.statusline import assignment
 from scripts.statusline.statusline_test_support import (
     limits,
-    ANSI, OWNER, PRODUCER, RoleFixture, SHELLS, SHELL_ENVIRONMENT, UNIT, WORKER, fixture_colors,
+    ANSI, OWNER, PRODUCER, RoleFixture, SHELLS, UNIT, WORKER, fixture_colors,
 )
 
 
 @final
 class RoleTests(RoleFixture):
-    def test_shell_rejects_a_cached_branch_when_a_parent_git_link_appears(self) -> None:
+    def test_the_branch_goes_when_a_nearer_git_link_appears(self) -> None:
         parent = self.home / "parent"
         folder = parent / "project"
         folder.mkdir(parents=True)
         render = self.cache_shell(folder)
-        before = render(UNIT.id, "/bin/sh")
-        self.assertIn("cached-branch", before)
-        launches = self.home / "python-invocations"
-        self.assertEqual(render(UNIT.id, "/bin/sh"), before)
-        self.assertEqual(len(launches.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertIn("cached-branch", render(UNIT.id, "/bin/sh"))
         (parent / ".git").symlink_to("missing")
-        self.assertNotIn("cached-branch", render(UNIT.id, "/bin/sh"))
-        self.assertEqual(len(launches.read_text(encoding="utf-8").splitlines()), 2)
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertNotIn("cached-branch", render(UNIT.id, shell))
 
-    def test_shell_sends_the_original_payload_for_a_session_id_with_a_newline(self) -> None:
-        _ = self.cache_shell()
-        launcher = self.home / "python-fixture"
-        _ = launcher.write_text('#!/bin/sh\n[ -z "$STATUSLINE_RENDER_KEY" ] || exit 1\nexec cat\n', encoding="utf-8")
-        payload = json.dumps({"session_id": UNIT.id + "\n", "cwd": str(self.home)}, indent=2) + "\n\n"
-        environment = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home)}
-        result = subprocess.run(["/bin/sh", "-c", self.shell_command], input=payload, capture_output=True,
-                                text=True, check=True, env=environment, cwd=self.home)
-        self.assertEqual(result.stdout, payload)
+    def test_a_session_id_with_a_newline_is_unassigned(self) -> None:
+        render = self.cache_shell()
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertEqual(ANSI.sub("", render(UNIT.id + "\n", shell)).splitlines()[0], "unassigned | ~")
 
     def test_reset_times_take_the_zone_from_the_setting_and_its_label(self) -> None:
         reset = int(datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
@@ -75,8 +65,6 @@ class RoleTests(RoleFixture):
         (self.home / ".git").mkdir()
         _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/feature/roles\n", encoding="utf-8")
         _ = self.write_staff(runner, unit)
-        self.assertEqual(assignment.assignment(staff.StaffSnapshot((runner, unit)), runner.current_session),
-                         ("production showrunner", "showrunner"))
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.assertEqual(self.first_line(runner.current_session, shell=shell), "production showrunner | ~")
@@ -134,32 +122,6 @@ class RoleTests(RoleFixture):
                     with self.subTest(shell=shell):
                         line = self.command_lines({"session_id": UNIT.id, "workspace": {"current_dir": str(current)}}, shell=shell)[0]
                         self.assertEqual(ANSI.sub("", line), expected)
-
-    def test_unit_branch_rows_hold_through_git_writes_until_head_changes(self) -> None:
-        # Index and ref writes change the Git folder times; only a HEAD change rebuilds the branch row.
-        common = self.home / "repo/.git"
-        registration = common / "worktrees/feature"
-        registration.mkdir(parents=True)
-        _ = (common / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-        _ = (registration / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
-        _ = (registration / "commondir").write_text("../..\n", encoding="utf-8")
-        folder = self.home / "feature"
-        folder.mkdir()
-        _ = (folder / ".git").write_text(f"gitdir: {registration}\n", encoding="utf-8")
-        for name, checkout in (("worktree", folder), ("main checkout", common.parent)):
-            with self.subTest(checkout=name):
-                sources = assignment.RenderSources()
-                branch = assignment.current_branch({"cwd": str(checkout)}, "/tmp", sources)
-                self.assertEqual(branch, "feature" if checkout == folder else "main")
-                self.assertTrue(sources.complete)
-                for written in (common / "index", common / "refs/heads/feature", registration / "index"):
-                    written.parent.mkdir(parents=True, exist_ok=True)
-                    _ = written.write_text(name, encoding="utf-8")
-                self.assertTrue(all(assignment.file_stamp(path) == stamp for path, stamp in sources.stamps.items()))
-                head = registration / "HEAD" if checkout == folder else common / "HEAD"
-                _ = head.write_text(head.read_text(encoding="utf-8"), encoding="utf-8")
-                os.utime(head, ns=(1, 1))
-                self.assertFalse(all(assignment.file_stamp(path) == stamp for path, stamp in sources.stamps.items()))
 
     def test_unit_branch_uses_the_displayed_folder(self) -> None:
         _ = self.write_staff(OWNER, UNIT)

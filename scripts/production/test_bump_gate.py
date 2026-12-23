@@ -60,6 +60,8 @@ class BumpGateTests(unittest.TestCase):
                 + '"${BUILDLOG_FIRST_STEP_SINCE:--}"\n'
                 + 'if [[ "$2" == merge && "$#" == 2 ]]; then\n'
                 + '    echo "        FAIL [   0.001s] (1/1) bin checks::flaky"\n'
+                + '    echo "     Summary [   0.001s] 1 test run: 0 passed, 1 failed, 0 skipped"\n'
+                + '    echo "        FAIL [   0.001s] (1/1) bin checks::flaky"\n'
                 + '    exit 1\n'
                 + 'fi\n'
             )
@@ -108,7 +110,7 @@ class BumpGateTests(unittest.TestCase):
                 _ = (package / "Cargo.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
                 (package / "src/lib.rs").touch()
 
-            command = ["bash", verify, "test", "alpha", "+", "test", "beta"]
+            command = ["bash", verify, "test", "alpha,beta"]
             rows = "verify.sh: step result: test alpha exit=0\nverify.sh: step result: test beta exit=0\n"
             checkpoint_gate.save_record(record_path, record)
             with (mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_VERIFY": verify}),
