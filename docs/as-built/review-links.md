@@ -733,6 +733,7 @@ The POST requires a same-origin Origin header and the current request token.
 A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
 The console saves a held request when the hold ends. Undo cancels it before the save.
 The console refuses a held request from any other page with HTTP 400.
+The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
@@ -1871,6 +1872,35 @@ Approve or Send feedback sets the mark to `done`.
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+
+The page loads **Role profiles** between **Roles** and **Models** from `?view=move-data`.
+The address `?view=move-form` shows the same form.
+Select a role with members to show or hide their names.
+The tab keeps open roles across refreshes.
+If the read fails, the card shows a warning and keeps any previous rows.
+The next successful read clears the warning.
+Each live worker name includes the parent name, for example `gomez/impl`.
+If two members have the same display name, the page shows their full staff paths.
+Document jobs keep their saved profiles.
+
+1. Select **Move** beside a member.
+2. Select a model and effort within the current family.
+3. Select an account with capacity or **Keep current account**.
+4. Select **Save** to move the live member immediately.
+
+A live Codex worker can move to the workers account or keep its current account for a profile change.
+The window shows each choice only if that account has capacity for the selected model.
+The page shows **Move** if any Codex model has at least one choice.
+**Remove** stays available for a worker with its own profile.
+The row shows **Pending** while the request runs or the result stays unknown.
+The row shows **Failed** if the server refuses the move or reports a failed member.
+A failed save keeps the choices in the dialog.
+Select **Remove** to restore the role default.
+A later group move replaces the account pin.
+A role default change keeps each member’s own profile.
+The pilot registry keeps role moves for test members.
+Test members keep both model families and the timing choices.
+
 The **GitHub access** card shows one line per machine that needs attention.
 Each refresh uses the saved check time for each machine.
 The local check is late after 15 minutes.

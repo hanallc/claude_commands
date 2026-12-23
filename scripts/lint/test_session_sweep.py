@@ -439,6 +439,14 @@ class EndedFolderTests(unittest.TestCase):
         _ = self.write("cache/objects/output")
         self.assertIsInstance(self.ended(), int)
 
+    def test_two_clones_that_only_name_each_other_keep_the_session(self) -> None:
+        first, second = self.folder / "first", self.folder / "second"
+        self.git("init", "-q", "--initial-branch=main", str(first))
+        self.git("-C", str(first), "commit", "-qm", "only in session", "--allow-empty")
+        self.git("clone", "-q", str(first), str(second))
+        self.git("-C", str(first), "remote", "add", "origin", str(second))
+        self.assertIn(self.ended(), [f"{REASON.GIT_WORK.value} ({repo})" for repo in (first, second)])
+
     def test_a_clean_repo_with_all_commits_on_origin_main_can_go(self) -> None:
         self.saved_repo()
         self.assertIsInstance(self.ended(), int)

@@ -1436,7 +1436,7 @@ gpt-test=medium,high
         self.assertEqual(direct, [("accounts/accounts.py", "_exec_program")])
 
     def test_a_member_pin_expires_when_its_group_moves(self) -> None:
-        _ = moves.pin_member(self.row.id, "units", "claude3", test_pin=False)
+        _ = moves.pin_member(self.row.id, "units", "claude3", test_member=False)
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude3")
         document = cast(dict[str, object], json.loads(self.groups.read_text()))
         document["units"] = {"label": "claude2", "move_id": "next-move"}

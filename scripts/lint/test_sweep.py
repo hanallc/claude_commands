@@ -759,7 +759,8 @@ class SweepTests(SweepCase):
             with self.assertRaisesRegex(ValueError, "expected the configured main checkout"):
                 _ = finished_output.RepositorySweep(source.with_name("elsewhere"))
         self.assertEqual(rows, [sweep.FinishedWorktree(source, unit, finished)])
-        assess.assert_called_once_with(source, unit, "unit", snapshot, keep_unstarted=True)
+        assess.assert_called_once_with(source, unit, "unit", snapshot,
+                                       keep_unfinished_work=finished_worktrees.OpenWork(frozenset()))
 
     def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
         write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
