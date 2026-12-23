@@ -209,6 +209,31 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     clear.assert_called_once_with(card)
                     self.assertEqual(json.loads(path.read_bytes())["state"], "released")
 
+    def test_mac_stored_list_presses_apply_once(self) -> None:
+        """The store adds a field to each form. natedev accepts only the form of the page."""
+        picture, first, second = self.joined_picture_delete_forms()
+        mac = self.mac_server(self.root.parent / "mac")
+        attempt, words = "a" * 32, "Use a & b = c."
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}",
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        first["token"] = list_page.request_token(mac.root, staff.StaffId(first["keeper"]), first["id"], first["request"])
+        forms = (({**first, "action": "tell", "words": words}, {"failure_attempt": attempt}),
+                 (first, {list_page.PICTURE_DELETE_SOURCE: f'{second["keeper"]}/{second["id"]}'}))
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)),
+              patch.object(list_page, "save_action", wraps=list_page.save_action) as save):
+            for fields, added in forms:
+                with self.subTest(action=fields["action"]):
+                    save.reset_mock()
+                    stored = urlencode({**fields, **added}).encode()
+                    key = mac.send_holds.hold(studio_page.PAGE_PATH, headers, stored, 60)["hold"]
+                    self.assertTrue(mac.send_holds.send_now(key))
+                    status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")
+                    self.assertEqual(status, 200, result)
+                    save.assert_called_once()
+        item = list_records.load(staff.StaffId(first["keeper"]), first["id"])
+        self.assertIn(words, str(item))
+        self.assertTrue(image_store.is_removed(picture))
+
     def test_mac_open_form_tokens(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
         path = studio_page.PAGE_PATH + "?" + list_page.DELIVERED_SEEN_QUERY

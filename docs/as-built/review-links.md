@@ -16,6 +16,7 @@ It sends record requests, refreshes, attachments and Undo requests to natedev.
 It replaces a valid Mac form token with the matching token for natedev.
 Only natedev stores new record presses.
 The Mac sends a stored press with its original request ID.
+It removes the two fields that the store adds to a List form, because natedev accepts only the form of the page.
 It sends the press again at the usual interval when natedev gives no answer.
 When natedev refuses the press, the Mac keeps the file and sends it again at its next start.
 The Mac leaves all other pending records on its disk.

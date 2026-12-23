@@ -245,6 +245,7 @@ CONSOLE_DOCUMENTS = {
 
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+STORED_LIST_FIELDS = frozenset((b"failure_attempt", list_page.PICTURE_DELETE_SOURCE.encode()))
 CONSOLE_NEWS_PATH = f"/{change_page.CONSOLE_FOLDER}/{console.NEWS_NAME}"
 FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 # These sends change no List record, so a List stop does not hold them.
@@ -7513,8 +7514,13 @@ class MacSendHolds(StudioSendHolds):
             with self._lock:
                 self._active[hold_id] = applying
         headers = [*saved["headers"].items(), (send_hold.REQUEST_HEADER, hold_id)]
+        form = base64.b64decode(saved["body"])
+        if route.path in LIST_ACTION_PATHS:
+            # The store added these fields after the check of the form. The headers have the attempt.
+            # One signed delete removes the picture, so its other items need no field.
+            form = b"&".join(part for part in form.split(b"&") if part.partition(b"=")[0] not in STORED_LIST_FIELDS)
         try:
-            status, received, body = self.forward.send("POST", route, headers, base64.b64decode(saved["body"]))
+            status, received, body = self.forward.send("POST", route, headers, form)
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             return self._keep(hold_id, "No answer from natedev.")
         fields = {name.lower(): value for name, value in received}
