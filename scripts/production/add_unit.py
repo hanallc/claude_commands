@@ -3219,11 +3219,11 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     print(f"Branch {launch.branch}, worktree {launch.worktree}")
                     print(f"Account {source_cast.account} -> {unit_account.label}, model {model}, effort {effort}")
                     return 0
-                retry = ["agents", "cast", native, "unit", unit, "--showrunner", production.name,
+                retry = [native, "unit", unit, "--showrunner", production.name,
                          "--unit-type", launch.unit_type]
                 if explicit_plan is not None:
                     retry.extend(["--plan", str(explicit_plan)])
-                print(f"If the cast stops, run {shlex.join(retry)}", flush=True)
+                print(f"If the cast stops, run agents cast {shlex.join(retry)}", flush=True)
                 if isinstance(prior_intent, member_launch.UnitLaunchIntent):
                     _clear_unit_intent(production, unit)
                     prior_intent = member_launch.NO_UNIT_LAUNCH_INTENT
