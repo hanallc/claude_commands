@@ -4562,7 +4562,8 @@ The console lists it as **Mockups**, with the Lucide `image` icon.
 Use `/console_shot` on natedev to compare a Builds page element on local `origin/main` and a branch.
 The command makes each page with the template and the code of its own commit, so a change in a shared page file shows in the picture.
 The command uses one clock and one private reading. For feed changes, supply separate readings with the same `read_at`.
-It writes `before.png` and `after.png` outside the build queue in a scope with an 8 GiB memory limit.
+It writes `before.png` and `after.png` outside the build queue in a scope.
+`command.memory_max_gib` in `config/detached_runs.conf` sets the memory limit of the scope.
 
 A showrunner or unit uses one command to register an image, a pair or a sequence.
 

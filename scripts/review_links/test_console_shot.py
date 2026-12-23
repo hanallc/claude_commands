@@ -83,6 +83,7 @@ class ConsoleShotTests(unittest.TestCase):
         self.out = root / "pictures"
         self.environment = {**fixture_git_environment(root), "CONF_DIR": str(root), "HOME": str(root)}
         _ = (root / "memory_feed.conf").write_text(f"output_folder={self.folder}\n")
+        _ = (root / "detached_runs.conf").write_text("# whole: 1..\ncommand.memory_max_gib=8\n")
         _ = (self.folder / "report.json").write_text('{"value":12}')
         _ = (self.folder / "memory.json").write_text('{"value":12,"read_at":123}')
         _ = subprocess.run(["git", "init", "-q", str(self.repo)], check=True, env=self.environment)

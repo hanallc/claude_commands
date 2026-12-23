@@ -282,17 +282,14 @@ def render(repo: Path, work: Path, args: Options) -> int:
     return 0
 
 
-MEMORY_GIB = 8
-
-
-def start_scope(unit: str, work: Path, repo: Path, args: Options) -> subprocess.Popen[bytes]:
+def start_scope(unit: str, work: Path, repo: Path, args: Options, memory_gib: int) -> subprocess.Popen[bytes]:
     command = [str(ROOT / "scripts/lib/py"), "-c",
                "from scripts.review_links.console_shot import render_main; raise SystemExit(render_main())",
                str(work), str(repo), "--page", args.page, "--branch", args.branch, "--part", args.part,
                "--width", str(args.width), "--height", str(args.height), "--data", args.data,
                "--out", args.out, "--hover", args.hover, *(word for click in args.click for word in ("--click", click))]
     return subprocess.Popen(["systemd-run", "--user", "--scope", "--collect", "--quiet", "--expand-environment=no", "--unit=" + unit,
-                             *scope_memory_args(MEMORY_GIB * 1024**3),
+                             *scope_memory_args(memory_gib * 1024**3),
                              "--", *command], cwd=ROOT, start_new_session=True, env={**os.environ, "TMPDIR": str(work)})
 
 
@@ -324,13 +321,13 @@ def defer_stop() -> Generator[None]:
         raise Stopped()
 
 
-def run_scope(work: Path, repo: Path, args: Options) -> int:
+def run_scope(work: Path, repo: Path, args: Options, memory_gib: int) -> int:
     unit = "console-shot-" + uuid.uuid4().hex + ".scope"
     print(f"Scope {unit} in {work}", flush=True)
     process = None
     try:
         with defer_stop():
-            process = start_scope(unit, work, repo, args)
+            process = start_scope(unit, work, repo, args, memory_gib)
         return process.wait()
     except BaseException:
         if process is None:
@@ -383,10 +380,11 @@ def compare(args: Options, repo: Path) -> tuple[int, Result]:
 
     if args.data:
         args.data = str(Path(args.data).resolve())
+    memory_gib = conf.read("detached_runs").whole("command.memory_max_gib")
     root = Path(conf.read(conf.repository_root() / "config/build_folders.conf").text("roots.system")).expanduser()
     with tempfile.TemporaryDirectory(prefix="page-", dir=root) as folder:
         work = Path(folder)
-        status = run_scope(work, repo, args)
+        status = run_scope(work, repo, args, memory_gib)
         if status == 0:
             return 0, publish(work, Path(args.out).resolve())
         if status in (10, 11):
@@ -394,7 +392,7 @@ def compare(args: Options, repo: Path) -> tuple[int, Result]:
         if status in (12, 13):
             return 2, failure("part absent on this side", SIDES[status - 12])
         if status in (-signal.SIGKILL, 137):
-            print(f"the render was killed, most likely at its {MEMORY_GIB} GiB memory limit", file=sys.stderr)
+            print(f"the render was killed, most likely at its {memory_gib} GiB memory limit", file=sys.stderr)
             return 1, failure("memory limit")
         return 1, failure("stopped" if status < 0 else "render failed")
 
