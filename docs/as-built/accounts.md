@@ -1057,6 +1057,9 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `Herdr.footer()` reads the lines below the composer on that screen.
 `scripts/lib/session_footer.py` parses the footer.
 `set_model` and `clone_session` use the same parser.
+If a Codex footer shows no model, `codex_pane_models` uses the pair from the rollout of the live process (List 6051).
+The conversation, process ID, process start and Codex home must match before and after the read.
+Account moves, model changes, clones and family switches use this function.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
 Herdr upkeep saves confirmed model and effort pairs for workers and other Claude sessions in `worker_models.json` under the Accounts state folder.
