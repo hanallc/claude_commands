@@ -913,6 +913,7 @@ def encode_prompt_outcome(outcome: PromptSubmitOutcome) -> str:
     if isinstance(outcome, PromptNotSubmitted):
         return json.dumps({**fields, "kind": "not submitted", "reason": outcome.reason,
                            **({"state": outcome.state} if outcome.state == "not_sent" else {}),
+                           **({"agent_started": True} if outcome.agent_started else {}),
                            **({"screen": outcome.screen} if isinstance(outcome.screen, str) else {})})
     process = outcome.process
     return json.dumps({**fields, "kind": "submitted", "at": outcome.at.isoformat(),
@@ -942,7 +943,8 @@ def decode_prompt_outcome(text: str) -> PromptSubmitOutcome:
                 return PromptNotSubmitted(cast(str, row["reason"]),
                                           screen if isinstance(screen, str) else PromptScreenNotRead(),
                                           "not_sent" if row.get("state") == "not_sent"
-                                          else "unknown", publication_error)
+                                          else "unknown", publication_error,
+                                          agent_started=row.get("agent_started") is True)
     except (ValueError, TypeError):
         pass
     return PromptNotSubmitted("launcher supplied no valid submit proof")

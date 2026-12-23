@@ -1974,7 +1974,7 @@ class PromptSubmissionTests(unittest.TestCase):
                     self.assertEqual(errors.getvalue(), "")
                 else:
                     self.assertEqual(outcome, herdr.PromptNotSubmitted("native session is unavailable; pane retained",
-                                                                     state="not_sent"))
+                                                                     agent_started=True, state="not_sent"))
                     target.assert_not_called()
                     self.assertEqual(self.typed, [])
                     self.assertIn("native session is unavailable", errors.getvalue())
