@@ -924,7 +924,12 @@ If a file cannot open, the notice stays ready for the next check.
 The List calls the sender after it saves the notice as sending.
 If the deadline prevents the sender from starting, the List restores the notice to ready.
 If the List cannot confirm acceptance, it records one uncertainty entry.
-The List calls `send.py` at most once per notice.
+The List calls `send.py` at most once per notice, except for a held instruction.
+The sender can hold an instruction, for example while its owner is paused or offline.
+The List then saves the notice as held and sends the same message with the same key at each check.
+The sender keeps one copy. Its result says if that copy still waits.
+If a check for a held instruction fails, the instruction stays held.
+If the instruction is still held after `confirm_wait_minutes`, the producer gets one message that says so.
 The List starts runs due within two upkeep intervals in order of their saved start times.
 It keeps the latest due run even after an outage.
 The same save records the other runs older than two intervals as missed.
@@ -933,7 +938,9 @@ Use `the_list.py confirm --id L<n>` to confirm the latest active run.
 The start message includes `--run` to select that exact run.
 The owner saved for that run or the List producer can confirm.
 On the Mac, the command forwards the confirmation to natedev.
-The confirmation time starts when the sender accepts the owner's instruction or the List marks its delivery uncertain.
+The confirmation time starts when the sender delivers the owner's instruction or the List marks its delivery uncertain.
+For a held instruction, it starts at the first check after the arrival.
+A confirmation with the run key of a held instruction is accepted, because only the instruction gives the key.
 If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
 It sends no phone text to nate.
 A run saved before this change can still hold a phone notice; the List never sends it.

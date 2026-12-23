@@ -2192,9 +2192,6 @@ if "Lose receipt" in text and key.endswith(":producer_start"):
     sys.exit(3)
 if to == "user":
     print("KEPT: held during silence")
-elif key.endswith(":owner_start") and "Accepted notice" not in text:
-    print("QUEUED: owner is offline")
-    sys.exit(1)
 else:
     print("SENT: delivered")
 """

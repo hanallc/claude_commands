@@ -47,7 +47,7 @@ from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.production.list_records import (
     AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
-    AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
+    AwaitingArrival, AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
     Eta, EtaDescription, EtaMoveRequest, EtaRange, EtaStatus, EvidenceCopyRemoved, FeedbackRecipient,
     FieldChange, GoClosedInTab, GoClosedNo, GoDone, GoGiven, GoNotDelivered, GoRefused, GoRequestDetails,
     GoResult, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
@@ -788,12 +788,17 @@ def require_active_parking(value: Parking, moment: datetime) -> None:
 
 
 def _run_delivery_fields(delivery: RunDelivery) -> dict[str, object]:
-    confirmation = delivery.confirmation
+    match delivery.confirmation:
+        case AwaitingConfirmation(deadline):
+            confirmation, confirm_by = "waiting for confirmation", time_text(deadline)
+        case AwaitingArrival(report_at):
+            confirmation, confirm_by = "waiting for arrival", time_text(report_at)
+        case waiting_or_result:
+            confirmation, confirm_by = waiting_or_result.value, ""
     return {"key": delivery.key, **scheduled_run_fields(delivery.run),
             "title": delivery.title, "owner": delivery.owner, "producer": delivery.producer,
             "log_index": delivery.log_index,
-            "confirmation": "waiting for confirmation" if isinstance(confirmation, AwaitingConfirmation) else confirmation,
-            "confirm_by": time_text(confirmation.deadline) if isinstance(confirmation, AwaitingConfirmation) else "",
+            "confirmation": confirmation, "confirm_by": confirm_by,
             "notices": [[notice.kind, notice.state] for notice in delivery.notices]}
 
 
@@ -6081,8 +6086,9 @@ def _with_run_delivery(item: ListItem, delivery: RunDelivery, moment: datetime, 
 
 def _settle_run_confirmations(item: ListItem, moment: datetime) -> ListItem:
     for delivery in item.run_deliveries:
-        if isinstance(delivery.confirmation, AwaitingConfirmation):
-            settled = replace(delivery, confirmation=RunResult.MANUALLY_SETTLED)
+        if isinstance(delivery.confirmation, (AwaitingArrival, AwaitingConfirmation)):
+            sent = delivery.end_hold() if isinstance(delivery.confirmation, AwaitingArrival) else delivery
+            settled = replace(sent, confirmation=RunResult.MANUALLY_SETTLED)
             item = _with_run_delivery(item, settled, moment)
     return item
 
@@ -6119,6 +6125,10 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
             notices = (*delivery.notices, *(ScheduledNotice(kind) for kind in list_records.TIMEOUT_NOTICES))
             expired = replace(delivery, confirmation=RunResult.NOT_CONFIRMED, notices=notices)
             item = _with_run_delivery(item, expired, moment, model=model)
+        elif (isinstance(confirmation, AwaitingArrival) and moment >= confirmation.report_at
+              and all(notice.kind is not RunNotice.PRODUCER_HELD for notice in delivery.notices)):
+            late = replace(delivery, notices=(*delivery.notices, ScheduledNotice(RunNotice.PRODUCER_HELD)))
+            item = _with_run_delivery(item, late, moment, model=model)
     due = _due_schedule(item.schedule, moment, normal_window)
     if isinstance(due, NoDueRun):
         return item
@@ -6157,7 +6167,12 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
             raise ListError("the scheduled run is waiting for its owner instruction")
         if confirmation is RunResult.MANUALLY_SETTLED:
             raise ListError("a manual state change settled the scheduled run")
-        if not isinstance(confirmation, AwaitingConfirmation) or moment >= confirmation.deadline:
+        if isinstance(confirmation, AwaitingArrival):
+            # Only the instruction gives the run key, so the key proves the arrival before the next check.
+            if run_key != delivery.key:
+                raise ListError("the scheduled run is waiting for its owner instruction")
+            delivery = delivery.end_hold()
+        elif not isinstance(confirmation, AwaitingConfirmation) or moment >= confirmation.deadline:
             raise ListError("the confirmation time has passed")
         _save(store, _with_run_delivery(item, replace(delivery, confirmation=RunResult.CONFIRMED), moment,
                                         model=list_settings.read_model(store.folder())))
@@ -6190,8 +6205,8 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
                    f"Confirm with `{_LAUNCHER} confirm --id {identity} --run {delivery.key}`.")
         message = new_item_dialog.append_feedback(message, delivery.run.start_feedback)
     else:
-        heading = f"Scheduled List item {number} has no confirmation"
-        message = f"{heading}. {delivery.title} was due at {due}."
+        problem = ("did not reach its owner yet" if notice is RunNotice.PRODUCER_HELD else "has no confirmation")
+        message = f"Scheduled List item {number} {problem}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     # The owner acts at the start time, so the instruction does not wait for a message group.
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
@@ -6240,7 +6255,8 @@ def _scheduled_send_budget_is_short(budget: float) -> bool:
 
 def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNotice,
                            capture: ScheduledNoticeCapture, on_started: Callable[[], None], *,
-                           require_full_budget: bool) -> bool:
+                           require_full_budget: bool) -> NoticeState:
+    """Return the notice state after the send. READY means that the sender did not start."""
     # Keep the sender output available even if a child keeps its descriptors open.
     report, output, errors = capture.report, capture.output, capture.errors
     try:
@@ -6254,14 +6270,14 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
         time_left = inherited_deadline - launch_time
         send_seconds = _scheduled_send_seconds()
         if time_left <= 0 or (require_full_budget and time_left < send_seconds):
-            return False
+            return NoticeState.READY
         budget = min(time_left, send_seconds)
         deadline = min(inherited_deadline, launch_time + send_seconds)
         child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
                                  stdout=output, stderr=errors, start_new_session=True,
                                  pass_fds=(report_fd,), env=environment)
     except TimeoutError:
-        return False
+        return NoticeState.READY
     timed_out = False
     with child:
         on_started()
@@ -6290,7 +6306,8 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     attempt = send_result.send_outcome(status, stdout)
     if (isinstance(attempt, send_result.ConfirmedSendOutcome)
             and attempt.header.outcome in {"sent", "queued", "kept", "skipped", "replaced"}):
-        return True
+        held = notice is RunNotice.OWNER_START and send_result.handoff_wait(attempt.header) is not None
+        return NoticeState.HELD if held else NoticeState.ACCEPTED
     detail = (stderr or stdout).strip() or "message delivery failed"
     raise ListError(detail)
 
@@ -6356,8 +6373,10 @@ def _settle_notice(store: record_store.NumberedRecords, item: ListItem, delivery
                    state: NoticeState, wait: timedelta) -> None:
     moment = now()
     delivery = _change_notice(delivery, kind, state)
-    if kind is RunNotice.OWNER_START and delivery.confirmation is AwaitingInstruction.OWNER:
-        delivery = replace(delivery, confirmation=AwaitingConfirmation(moment + wait))
+    if state is NoticeState.HELD:
+        delivery = replace(delivery, confirmation=AwaitingArrival(moment + wait))
+    elif kind is RunNotice.OWNER_START and isinstance(delivery.confirmation, (AwaitingInstruction, AwaitingArrival)):
+        delivery = replace(delivery.end_hold(state), confirmation=AwaitingConfirmation(moment + wait))
     uncertain = UncertainNotice(kind) if state is NoticeState.UNCERTAIN else DeliveryUncertainty.NONE
     _save(store, _with_run_delivery(item, delivery, moment, uncertain=uncertain, model=list_settings.read_model(store.folder())))
 
@@ -6373,35 +6392,41 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
         delivery = next((run for run in item.run_deliveries if run.key == run_key), None)
         if delivery is None:
             return False
-        notice = next(entry for entry in delivery.notices if entry.kind is kind)
+        notice = next((entry for entry in delivery.notices if entry.kind is kind), None)
+        if notice is None:
+            return False
         if notice.state is NoticeState.SENDING:
             _settle_notice(store, item, delivery, kind, NoticeState.UNCERTAIN, wait)
             return False
-        if notice.state is not NoticeState.READY:
+        if notice.state not in (NoticeState.READY, NoticeState.HELD):
             return False
         capture = ScheduledNoticeCapture(capture_files.enter_context(TemporaryFile()),
                                          capture_files.enter_context(TemporaryFile()),
                                          capture_files.enter_context(TemporaryFile()))
         operation_deadline.check()
-        _save(store, _with_run_delivery(item, _change_notice(delivery, kind, NoticeState.SENDING), now()))
-        result = NoticeState.ACCEPTED
+        # The same key makes the sender report a held copy. It sends no second copy.
+        saved = NoticeState.HELD if notice.state is NoticeState.HELD else NoticeState.SENDING
+        if saved is NoticeState.SENDING:
+            _save(store, _with_run_delivery(item, _change_notice(delivery, kind, saved), now()))
         try:
-            started = _send_scheduled_notice(identity, delivery, kind, capture, preparing.close,
+            result = _send_scheduled_notice(identity, delivery, kind, capture, preparing.close,
                                              require_full_budget=require_full_budget)
         except (ListError, OSError, subprocess.SubprocessError) as error:
             print(f"the_list: {identity}: {kind}: {error}", file=sys.stderr)
-            result = NoticeState.UNCERTAIN
-        else:
-            if not started:
-                # A restore failure before replacement leaves SENDING, so the next pass records UNCERTAIN.
+            result = NoticeState.HELD if saved is NoticeState.HELD else NoticeState.UNCERTAIN
+        if result is NoticeState.READY:
+            # A restore failure before replacement leaves SENDING, so the next pass records UNCERTAIN.
+            if saved is NoticeState.SENDING:
                 _save(store, item)
-                return True
+            return True
+        if result is saved:
+            return False
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
             return False
         item = list_records.load(store.owner, identity)
         current = next((run for run in item.run_deliveries if run.key == run_key), None)
-        if current is not None and ScheduledNotice(kind, NoticeState.SENDING) in current.notices:
+        if current is not None and ScheduledNotice(kind, saved) in current.notices:
             _settle_notice(store, item, current, kind, result, wait)
     return False
 
@@ -6426,14 +6451,14 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
                 for notice in delivery.notices:
                     if not notice.needs_check():
                         continue
-                    if (attempted and notice.state is NoticeState.READY
+                    if (attempted and notice.state is not NoticeState.SENDING
                             and _scheduled_send_budget_is_short(operation_deadline.remaining())):
                         deferred = True
                         continue
                     if _deliver_scheduled_notice(store, identity, delivery.key, notice.kind, wait,
                                                  require_full_budget=attempted):
                         deferred = True
-                    attempted = attempted or notice.state is NoticeState.READY
+                    attempted = attempted or notice.state is not NoticeState.SENDING
     except TimeoutError:
         return True
     return deferred
