@@ -726,7 +726,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
                     "held": True, "partial": True, "kept": True, "wordsSaved": True, "removed": True,
-                    "itemLink": ["List item 37", "/console/studio.html#item=keeper%2FL37"],
+                    "itemLink": ["37", "/console/studio.html#item=keeper%2FL37"],
                     "status": "Answer sent.",
                 })
         send.assert_called_once()
