@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Event
 from typing import cast
 from unittest.mock import patch
@@ -16,8 +17,8 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (
-    change_page, go_ledger, list_page, review_actions, review_items, review_link, review_page, save_receipts, send_hold, serve,
-    studio_page, unapplied_saves,
+    change_page, go_ledger, list_page, new_item, review_actions, review_items, review_link, review_page, save_receipts, send_hold,
+    serve, studio_page, unapplied_saves,
 )
 from scripts.review_links.review_links_test_support import (
     ReviewLinksServerFixture, capture_sender, setUpModule as setUpModule,
@@ -33,6 +34,19 @@ class UnappliedTests(ReviewLinksServerFixture):
         headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REQUEST_HEADER: request}
         status, _, result = self.held_http("POST", path, body.encode(), headers=headers)
         return status, result
+
+    def restart_server(self, root: Path) -> serve.ReviewLinksServer:
+        """Start a second server on the same root and wait for the end of its recovery."""
+        recovered = Event()
+
+        def last_recovery(_root: Path, *, stopping: Callable[[], bool]) -> None:
+            del stopping
+            recovered.set()
+
+        with patch.object(new_item, "recover_scheduled_notices", side_effect=last_recovery):
+            restarted = self.enterContext(serve.ReviewLinksServer(("127.0.0.1", 0), root))
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS), "The start did not finish its recovery.")
+        return restarted
 
     def test_changed_go_keeps_one_message_until_the_new_answer(self) -> None:
         self.prepare_server()
@@ -200,6 +214,101 @@ class UnappliedTests(ReviewLinksServerFixture):
             send.assert_called_once()
             self.assertIn("Kept title", str(send.call_args))
 
+    def test_start_without_delivery_sends_the_item_message_later(self) -> None:
+        self.prepare_server()
+        keeper, item = self.list_keeper_item("First title")
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))))
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+        form = urlencode(dict(keeper=keeper.id, id=item.id, request=request, token=token, action="edit-title", until="",
+                              words=json.dumps(["Older title", "Kept title"])))
+        with patch.object(change_page, "send_once",
+                          return_value=[change_page.UnconfirmedDelivery(keeper.id, "The sender has not confirmed delivery.")]):
+            status, result = self.submit(studio_page.PAGE_PATH, form, send_hold.new_hold_id())
+            self.assertEqual((status, result.get("applied")), (200, False), result)
+            restarted = self.restart_server(self.root)
+            restarted.retry_studio_notices()
+        with capture_sender("send_message") as send:
+            restarted.retry_studio_notices()
+            restarted.retry_studio_notices()
+            send.assert_called_once()
+            self.assertIn("Kept title", str(send.call_args))
+        feedback, = the_list.feedback_requests(list_records.load(keeper.id, item.id)).values()
+        self.assertEqual(feedback.state, "sent")
+
+    def test_start_without_delivery_sends_the_review_message_later(self) -> None:
+        case = self.review_fixture(changes=1)
+        with patch.object(review_link, "review_root", return_value=case.root):
+            fields = parse_qs(case.body("page-owner/C1", "feedback", "Keep the old note."))
+            note = unapplied_saves.keep(case.root, fields, send_hold.new_hold_id(), "Send feedback",
+                                        "The item changed.", datetime.now(UTC))
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()):
+                self.assertFalse(unapplied_saves.finish(note, list_page.deliver))
+                # A later answer on the row removes the note. The message must still reach the producer.
+                unapplied_saves.clear_review(case.root, note.row)
+                restarted = self.restart_server(case.root)
+                restarted.retry_studio_notices()
+            with capture_sender("send_message") as send:
+                restarted.retry_studio_notices()
+                restarted.retry_studio_notices()
+                send.assert_called_once()
+                self.assertIn("Keep the old note.", str(send.call_args))
+
+    def test_missing_record_keeps_the_key_of_the_first_send(self) -> None:
+        for held in (False, True):
+            for restart in (False, True):
+                with self.subTest(held=held, restart=restart):
+                    self.check_missing_record(held, restart)
+
+    def check_missing_record(self, held: bool, restart: bool) -> None:
+        """The producer gets the words at the first send, but the result does not confirm it."""
+        case = self.review_fixture(changes=1)
+        with patch.object(review_link, "review_root", return_value=case.root):
+            fields = parse_qs(case.body("page-owner/C1", "feedback", "Keep the old note."))
+            note = unapplied_saves.keep(case.root, fields, send_hold.new_hold_id(), "Send feedback",
+                                        "The item changed.", datetime.now(UTC))
+            received: dict[str, str] = {}
+            results: list[change_page.DeliveryOutcome] = [change_page.DeliveryUnconfirmed(held=held)]
+
+            def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str) -> change_page.DeliveryOutcome:
+                self.assertEqual(recipient, note.producer)
+                _ = received.setdefault(key, message)
+                return results[-1]
+
+            missing = review_items.ReviewRecordMissing("This item is no longer on the list.")
+            with patch.object(change_page, "send_to_staff", side_effect=send):
+                self.assertFalse(unapplied_saves.finish(note, list_page.deliver))
+                with patch.object(review_items, "read_reply_target", side_effect=missing):
+                    self.assertFalse(unapplied_saves.finish(note, list_page.deliver))
+                    results.append(change_page.DeliveryConfirmed())
+                    with patch.object(staff, "delivery_recorded", return_value=held):
+                        if restart:
+                            self.restart_server(case.root).retry_studio_notices()
+                        _ = unapplied_saves.finish(note, list_page.deliver)
+                    self.assertTrue(unapplied_saves.finish(note, list_page.deliver))
+            message, = received.values()
+            self.assertIn("Keep the old note.", message)
+
+    def test_missing_record_without_a_first_send_survives_a_restart(self) -> None:
+        case = self.review_fixture(changes=1)
+        missing = review_items.ReviewRecordMissing("This item is no longer on the list.")
+        with (patch.object(review_link, "review_root", return_value=case.root),
+              patch.object(review_items, "read_reply_target", side_effect=missing)):
+            fields = parse_qs(case.body("page-owner/C1", "feedback", "Keep the old note."))
+            for durable in (False, True):
+                with self.subTest(durable=durable):
+                    note = unapplied_saves.keep(case.root, fields, send_hold.new_hold_id(), "Send feedback",
+                                                str(missing), datetime.now(UTC))
+                    with patch.object(change_page, "send_to_staff",
+                                      return_value=change_page.DeliveryUnconfirmed(held=durable, kept=durable)):
+                        self.assertEqual(unapplied_saves.finish(note, list_page.deliver), durable)
+                    with capture_sender("send_message") as send:
+                        restarted = self.restart_server(case.root)
+                        restarted.retry_studio_notices()
+                    messages = self.sent_messages(send).get(f"session:{note.producer}", [])
+                    self.assertEqual(len(messages), 0 if durable else 1, messages)
+                    self.assertTrue(all("Keep the old note." in message for message in messages))
+                    self.assertTrue(unapplied_saves.finish(note, list_page.deliver))
+
     def test_kept_repair_completes_the_browser_request(self) -> None:
         self.prepare_server()
         _, fields, hold = self.held_repair()
@@ -228,8 +337,10 @@ class UnappliedTests(ReviewLinksServerFixture):
                     after = review_items.read_reply_target(case.root, key, staff.snapshot())
                     self.assertEqual(before.state, after.state)
                     self.assertEqual([event.words for event in after.log if "Keep the old note." in event.words],
-                                     [note.feedback().words])
+                                     [note.message("The item changed.")])
+                    self.assertIn("Reason: The item changed.", note.message(note.reason))
                     send.assert_called_once()
+                    self.assertIn("Reason: The item changed.", str(send.call_args))
                     self.assertIn(before.owner, str(send.call_args))
 
     def test_review_words_go_to_the_producer_after_a_restart(self) -> None:

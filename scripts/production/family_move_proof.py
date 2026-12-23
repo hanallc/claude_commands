@@ -17,11 +17,13 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
 from http.client import HTTPConnection
+from http.server import HTTPServer
 from threading import Event, Thread
 from typing import cast
 from urllib.parse import urlencode
@@ -43,6 +45,7 @@ from scripts.review_links import review_items, review_link, review_page, send_ho
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
+REQUEST_SECONDS = 120.0
 
 
 type Snapshot = dict[Path, backup.Entry]
@@ -358,28 +361,42 @@ def question_place(keeper: staff.StaffId) -> tuple[str, str, tuple[str, ...]]:
     return page.get("reply_chip", ""), page.get("needs_me", ""), tabs
 
 
-def request(server: serve.ReviewLinksServer, path: str, fields: dict[str, str], headers: dict[str, str],
-            expected: int = 200) -> dict[str, object]:
+def exchange(server: HTTPServer, path: str, fields: dict[str, str], headers: dict[str, str],
+             limit: float) -> tuple[int, str, bytes]:
+    """Return the status, the hold header and the body of one request."""
     origin = f"http://{BOX_ADDRESS}:{server.server_port}"
-    connection = HTTPConnection(BOX_ADDRESS, server.server_port, timeout=120)
+    connection = HTTPConnection(BOX_ADDRESS, server.server_port, timeout=limit)
     try:
         connection.request("POST" if fields else "GET", path, urlencode(fields) if fields else None,
                            {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded", **headers})
         with connection.getresponse() as response:
-            status, body = response.status, response.read()
+            return response.status, response.headers.get("X-Send-Hold", ""), response.read()
     finally:
         connection.close()
-    result = cast(dict[str, object], json.loads(body)) if status in (expected, 202) else {}
-    if status == expected:
-        return result
-    if hold := result.get("hold"):
+
+
+def held_result(server: HTTPServer, hold: str, *, limit: float = REQUEST_SECONDS) -> tuple[int, bytes]:
+    """Read the final reply from the address that the page reads."""
+    ends = time.monotonic() + limit
+    while (left := ends - time.monotonic()) > 0:
+        status, marker, body = exchange(server, f"{send_hold.HOLD_PATH}/{hold}", {}, {}, left)
+        if marker != send_hold.HoldHeader.PENDING.value:
+            return status, body
+        time.sleep(0.1)
+    raise RuntimeError(f"The held request {hold} has no reply after {limit:g} seconds.")
+
+
+def request(server: HTTPServer, path: str, fields: dict[str, str], headers: dict[str, str],
+            expected: int = 200) -> dict[str, object]:
+    status, marker, body = exchange(server, path, fields, headers, REQUEST_SECONDS)
+    if status == 202 and marker != send_hold.HoldHeader.HELD.value:
+        raise RuntimeError(f"Proof request to {path} returned 202 without the hold header.")
+    if status == 202 and expected != 202:
         # The server keeps a repeat until the first action ends. Read its result as the page does.
-        outcome = server.send_holds.result(str(hold), wait=120)
-        if isinstance(outcome, send_hold.HeldResponse):
-            status = outcome.status
-            if status == expected:
-                return cast(dict[str, object], json.loads(outcome.body))
-    raise RuntimeError(f"Proof request to {path} returned {status}, expected {expected}.")
+        status, body = held_result(server, str(cast(dict[str, object], json.loads(body))["hold"]))
+    if status != expected:
+        raise RuntimeError(f"Proof request to {path} returned {status}, expected {expected}.")
+    return cast(dict[str, object], json.loads(body))
 
 
 def stop_command(*args: str) -> bool:
@@ -482,10 +499,10 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> No
                 if not proof.passed:
                     return
                 _ = server.send_holds.send_now(hold)
-                outcome = server.send_holds.result(hold, wait=120)
-                if not isinstance(outcome, send_hold.HeldResponse):
-                    raise RuntimeError(f"The held {kind} form has no response.")
-                result = request(server, f"{send_hold.HOLD_PATH}/{hold}", {}, {})
+                status, body = held_result(server, hold)
+                if status != 200:
+                    raise RuntimeError(f"The held {kind} form returned {status}, expected 200.")
+                result = cast(dict[str, object], json.loads(body))
             saved = notices(words)
             proof.check(f"the {kind} form saves and sends its words once",
                         bool(result.get("studio_url")) and len(saved) == 1 and saved[0].state == "sent"

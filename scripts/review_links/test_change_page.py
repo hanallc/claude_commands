@@ -3837,9 +3837,13 @@ class ChangePageTests(unittest.TestCase):
                 _, after, _ = self.browser("questions")
                 self.assertNotIn(key, after.rows)
                 count = len(self.messages)
-                duplicate = self.http_request(path, self.browser_fields(forms, key, "answer", "Use compact"))
-                self.assertEqual(duplicate.status, 400)
-                self.assertIn("no longer open", duplicate.body)
+                repeated = self.finished_save(path, self.browser_fields(forms, key, "answer", "Use compact\nKeep the choices"))
+                self.assertEqual((repeated.status, json.loads(repeated.body)),
+                                 (200, {"answer": "Use compact\nKeep the choices"}))
+                for outcome, words in (("answer", "Use compact"), ("feedback", "Use compact\nKeep the choices")):
+                    different = self.finished_save(path, self.browser_fields(forms, key, outcome, words))
+                    self.assertEqual(different.status, 400)
+                    self.assertIn("no longer open", different.body)
                 self.assertEqual(len(self.messages), count)
 
         with self.subTest(requests="two prepared answers"):
@@ -4655,6 +4659,13 @@ class ChangePageTests(unittest.TestCase):
         landed = self.legacy_browser_reply(path).body
         self.assert_no_delivery_controls(landed)
 
+    def finished_save(self, path: str, fields: dict[str, str]) -> Reply:
+        """Send a save. Wait for its result when an earlier save of the item still runs."""
+        reply = self.http_request(path, fields)
+        if reply.status != 202:
+            return reply
+        return self.kept_result(f"{send_hold.HOLD_PATH}/{cast(send_hold.HeldFields, json.loads(reply.body))['hold']}")
+
     def kept_save(self, path: str, fields: dict[str, str]) -> str:
         """Repeat a save while an earlier one waits. Return the address of its result."""
         kept = self.http_request(path, fields)
@@ -4730,9 +4741,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertIn(key, self.browser("questions")[1].rows)
             address = self.kept_save(path, fields)
         saved = self.kept_result(address)
-        # The first save applied the answer, so the repeat finds a closed question.
-        self.assertEqual((saved.status, json.loads(saved.body)),
-                         (400, {"reason": "this question is no longer open; refresh the page"}))
+        self.assertEqual((saved.status, json.loads(saved.body)), (200, {"answer": "Keep my typed answer"}))
         self.assertNotIn(key, self.browser("questions")[1].rows)
         self.assertEqual(sum("Keep my typed answer" in message for _, _, message in self.messages[before:]), 1)
 

@@ -4,11 +4,15 @@ from __future__ import annotations
 import io
 import json
 import os
+from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
+from typing import override
 from unittest.mock import patch
 
 from scripts.lint.memory_test_support import write_config_fixture
@@ -18,6 +22,7 @@ from scripts.production import family_move, family_move_proof, list_exchange, li
 from scripts.production import record_store, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
+from scripts.review_links import send_hold
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 
 
@@ -385,3 +390,53 @@ class FamilyMoveTests(ListPageFixture):
             self.assertEqual(checks[name].found, 1)
             fault, = checks[name].faults
             self.assertTrue(fault.startswith(keys[1]), fault)
+
+    def test_proof_reads_a_held_reply_from_its_page_address(self) -> None:
+        replies: list[tuple[int, str, Mapping[str, object]]] = []
+        reads: list[tuple[str, str]] = []
+
+        class Page(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                _ = self.rfile.read(int(self.headers["Content-Length"]))
+                self.do_GET()
+
+            def do_GET(self) -> None:
+                reads.append((self.command, self.path))
+                status, marker, fields = replies.pop(0) if len(replies) > 1 else replies[0]
+                body = json.dumps(fields).encode()
+                self.send_response(status)
+                if marker:
+                    self.send_header("X-Send-Hold", marker)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        _ = self.enterContext(patch.object(family_move_proof, "BOX_ADDRESS", "127.0.0.1"))
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), Page))
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        hold = "a" * 24
+        held = (202, "held", {"hold": hold})
+        pending = (202, "pending", {"pending": True})
+
+        def send() -> dict[str, object]:
+            return family_move_proof.request(server, "/save", {"words": "Keep the layout."}, {})
+
+        replies[:] = [held, pending, pending, (200, "", {"outcome": "saved"})]
+        self.assertEqual(send(), {"outcome": "saved"})
+        self.assertEqual(reads, [("POST", "/save"), *[("GET", f"{send_hold.HOLD_PATH}/{hold}")] * 3])
+        replies[:] = [held, (404, "", {"reason": "This send was undone."})]
+        with self.assertRaisesRegex(RuntimeError, "returned 404, expected 200"):
+            _ = send()
+        replies[:] = [(202, "", {"hold": hold})]
+        with self.assertRaisesRegex(RuntimeError, "without the hold header"):
+            _ = send()
+        replies[:] = [pending]
+        with self.assertRaisesRegex(RuntimeError, "has no reply after 0.2 seconds"):
+            _ = family_move_proof.held_result(server, hold, limit=0.2)
