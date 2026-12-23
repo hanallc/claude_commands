@@ -4488,6 +4488,7 @@ const until=async(test,message)=>{
             browser.navigate(f'http://127.0.0.1:{self.port}{url}')
             words = 'Keep these words after the copy changes.'
             _ = browser.command('Runtime.evaluate', {'expression': r"""
+ const heldReply=Promise.withResolvers();
  const selectedForm=document.querySelector('[data-review-form]');
  const draft=selectedForm.elements.feedback;
  draft.value=WORDS;
@@ -4508,7 +4509,10 @@ const until=async(test,message)=>{
    const response=await fetchBefore(...args);
    if(response.headers.get('Content-Type')?.includes('application/json')){
     const reply=await response.clone().json();
-    if(reply.kept || !response.ok) resolve([response.status,reply.applied,reply.words_saved]);
+    if(reply.kept || !response.ok){
+     resolve([response.status,reply.applied,reply.words_saved]);
+     await heldReply.promise;
+    }
    }
    return response;
   };
@@ -4520,6 +4524,12 @@ const until=async(test,message)=>{
             self.assertNotIn('exceptionDetails', result, result)
             value = cast(dict[str, object], result['result']).get('value')
             self.assertEqual(value, [200, False, True])
+            # The page reloads when it gets the saved reply, so the test releases the reply and waits for that load.
+            browser.loaded.clear()
+            _ = browser.command('Runtime.evaluate', {'expression': 'heldReply.resolve()'}, browser.session)
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not browser.loaded:
+                _ = browser.read(deadline)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_called_once()
             saved = list_records.load(keeper, identity)
