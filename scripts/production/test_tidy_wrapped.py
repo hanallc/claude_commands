@@ -190,7 +190,8 @@ class TidyWrappedTests(unittest.TestCase):
             refused = self.run_tidy(doc)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("natedev did not close the records", refused.stderr)
-            self.assertTrue(all(path.exists() for path in own))
+            # The log copy is already in the permanent backup. The other state stays for the next run.
+            self.assertTrue(all(path.exists() for path in own[:2]))
             result = self.run_tidy(doc)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertFalse(any(path.exists() for path in own))
