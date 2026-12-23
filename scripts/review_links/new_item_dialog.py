@@ -979,7 +979,7 @@ def _read_notice(value: object) -> Notice:
 
 def read_request(value: object, *, has_capture: bool = False, limits: NewItemLimits | None = None) -> NewItemRequest:
     """Decode the JSON fields for Send."""
-    from scripts.production import list_records, workflow
+    from scripts.production import workflow
 
     limits = limits if limits is not None else read_new_item_limits()
     data = _mapping(value, "New item")
@@ -1015,11 +1015,11 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     if page_state is not None and (
             not page or kind != SubmissionKind.BUG or
             not (isinstance(evidence, PageDataEvidence) or isinstance(evidence, NoEvidence) and page_state.title)):
-        label = workflow.read().word(list_records.ItemType.BUG)
+        label = workflow.read().shown("types", "bug")
         raise SubmissionError(f"Send page state from a console {label} dialog.")
     if page_state is not None and len(json.dumps(
             evidence_fields(evidence), ensure_ascii=False, separators=(",", ":")).encode()) > limits.page_data.bytes:
-        label = workflow.read().word(list_records.ItemType.BUG)
+        label = workflow.read().shown("types", "bug")
         raise SubmissionError(f"The {label} page data exceeds its size limit.")
     images = tuple(
         PastedImage(_text(image.get("media_type"), "Image type", 32),
@@ -1257,8 +1257,8 @@ SCHEDULED_DRAFT_ID = re.compile(r"s1-[0-9a-f]{32}")
 
 class ScheduledDraftRequired(SubmissionConflict):
     def __init__(self) -> None:
-        from scripts.production import list_records, workflow
-        label = workflow.read().word(list_records.ItemType.SCHEDULED)
+        from scripts.production import workflow
+        label = workflow.read().shown("types", "scheduled")
         super().__init__(f"This draft ID is invalid for {label}. Start a new {label} draft.")
 
 
@@ -1322,8 +1322,8 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
     if producer_route:
         allowed.add("assignee_id")
     if set(fields) - allowed:
-        from scripts.production import list_records, workflow
-        label = workflow.read().word(list_records.ItemType.SCHEDULED)
+        from scripts.production import workflow
+        label = workflow.read().shown("types", "scheduled")
         raise SubmissionError(f"Send the instruction, start, and repeat for a {label} item.")
     recipient = staff.StaffId(_text(fields.get("recipient_id"), "Recipient ID", 128))
     check_recipient_id(recipient)
@@ -1332,7 +1332,7 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
                                _read_assignment(fields.get("assignee_id")), schedule)
 
 
-# list_records imports this module before it defines ItemType. Resolve the member names at render time.
+# Read the type names from the workflow when the dialog opens.
 KINDS = ((SubmissionKind.BUG, "BUG", "bug"),
          ("enhancement", "ENHANCEMENT", "sparkles"),
          ("feature", "FEATURE", "zap"),
@@ -1361,13 +1361,13 @@ def render_unavailable_page(definition: workflow.Definition | Literal["read"] = 
 def render_dialog(endpoint: str, *, studio_endpoint: str = "",
                   definition: workflow.Definition | Literal["read"] = "read") -> str:
     """Render the dialog for the page owner and Builds row buttons."""
-    from scripts.production import list_records, workflow
+    from scripts.production import workflow
 
     settings = read_new_item_limits()
     words = workflow.read() if definition == "read" else definition
 
     def chip(kind: str, member: str, icon: str) -> str:
-        label = html.escape(words.word(list_records.ItemType[member]))
+        label = html.escape(words.shown("types", member.lower()))
         return (
             f'<label class="new-item-chip" data-kind="{kind}" title="{label}">'
             + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'

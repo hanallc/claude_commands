@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 import ctypes
+from dataclasses import replace
 import os
 import re
 import struct
@@ -774,6 +775,26 @@ class StudioPageCacheTests(unittest.TestCase):
             renewed = case.cache.read("show=answered")
         self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
         self.assertNotEqual(renewed.etag, kept.etag)
+
+    def test_a_read_ends_when_a_list_stop_changes_the_view(self) -> None:
+        case = self.fixture()
+        view = record_store.ListView()
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+
+        def inputs() -> studio_cache.StudioInputs:
+            return replace(case.inputs.read(), revision=repr(record_store.list_view()))
+
+        def build(query: str) -> bytes:
+            nonlocal view
+            body = case.renderer.build(query)
+            self.assertLess(case.renderer.renders, 5, "The read does not end.")
+            view = record_store.ListView(released=case.record.parent)
+            return body
+
+        cache = studio_cache.StudioPageCache(build, inputs)
+        page = record_store.stable_list_read(lambda: cache.read(""))
+        self.assertEqual(page.inputs.revision, repr(view))
+        self.assertEqual(case.renderer.renders, 2)
 
     def pending_read(self, case: Fixture, query: str = "") -> str:
         case.renderer.go.clear()

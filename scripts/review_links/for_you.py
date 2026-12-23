@@ -315,7 +315,7 @@ def action_source_paths() -> tuple[Path, Path, Path]:
 
 def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSource]) -> list[Path]:
     paths: list[Path] = []
-    root = record_store.state_root()
+    root = record_store.list_root()
     sources.append(root)
     sources.append(root / ".list-exchanges")
     try:
