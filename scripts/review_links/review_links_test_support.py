@@ -2638,9 +2638,9 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
         recovered = threading.Event()
         recover = list_page.recover_pending
         def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                               stopping: Callable[[], bool]) -> None:
+                               stopping: Callable[[], bool], held: Callable[[str], bool]) -> None:
             try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
+                recover(ledger, send_notice=send_notice, stopping=stopping, held=held)
             finally:
                 recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,

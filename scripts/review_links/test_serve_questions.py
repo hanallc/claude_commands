@@ -712,9 +712,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         recover = list_page.recover_pending
 
         def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
-                            stopping: Callable[[], bool]) -> None:
+                            stopping: Callable[[], bool], held: Callable[[str], bool]) -> None:
             try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
+                recover(ledger, send_notice=send_notice, stopping=stopping, held=held)
             finally:
                 finished.set()
 
