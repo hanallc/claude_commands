@@ -122,7 +122,7 @@ class RegistrationTests(RegistrationFixture):
     def test_question_link_shows_the_studio_filing_error(self) -> None:
         error = BlockingIOError(EAGAIN, "The number lock is busy.", str(self.root / "question-numbers.lock"))
         row = for_you.ForYouRow("question/fixture", "action", "Archive the draft", "", "", "", "", "", "", "",
-                              "open", "automatic", "", studio_filing_error=registration.studio_filing_reason(error))
+                              "open", "automatic", studio_filing_error=registration.studio_filing_reason(error))
         record = registration.QuestionRecord(self.root / "question.md", self.owner_id, self.owner_id,
             registration.OutstandingItem(since="2026-12-05T00:00", text=row.title, asked_by=self.owner_id,
                                          question="Where should the draft go?", permission_refusals=["fixture"],
