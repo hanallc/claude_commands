@@ -499,7 +499,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
                 # The next save of an item runs in its own request only after this call ends.
                 posts = (review_posts if route.path in serve.CARD_SAVE_PATHS else
-                         list_posts if route.path in serve.LIST_ACTION_PATHS else HandlerCalls())
+                         list_posts if route.path in serve.LIST_ACTION_PATHS else
+                         go_posts if route.path == go_ledger.GO_PATH else HandlerCalls())
                 with posts.running():
                     super().store_direct(route, apply, received)
 
@@ -2578,26 +2579,17 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
     def post_go(self, body: str, *, client: str = "127.0.0.1",
                 send_error: Exception | Callable[..., change_page.DeliveryOutcome | None] | None = None
                 ) -> tuple[int, bytes, Mock]:
-        """Post one Go and wait until its delivery ends."""
-        delivered = threading.Event()
-        deliver = list_page.deliver_go
+        """Post one Go and wait until its delivery and its save end, so the next Go of the item runs in its own request."""
         go_post = serve.ReviewLinksHandler.go_post
 
         def post_from_client(handler: serve.ReviewLinksHandler) -> None:
             handler.client_address = (client, handler.client_address[1])
             go_post(handler)
 
-        def deliver_and_finish(ledger: Path, go_id: str) -> None:
-            try:
-                _ = deliver(ledger, go_id)
-            finally:
-                delivered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send_error) as delivery,
-              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client),
-              patch.object(list_page, "deliver_go", side_effect=deliver_and_finish)):
+              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client)):
             code, reply = self.post(go_ledger.GO_PATH, body)
-            if code == 200:
-                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(self.go_posts.wait_until_none_run(), "The Go POST did not finish.")
         return code, reply, delivery
 
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import json
 import runpy
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import re
 import shutil
 import unittest
@@ -706,6 +706,28 @@ window.refreshChoice=snapshot=>{
  check(dialog.innerText.includes('Not sent to Chris.'),'Show the failure without a table row.');
 """.replace("HELD_RESULT", json.dumps(held)), add_item=False, reduced_motion=True)
 
+    def test_timer_clears_a_kept_go_without_words(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Review totals", number=1)
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run it.",
+                               why="It needs approval.", config=False, requester=MORTY.id, source=MORTY.name)
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+        receipt, _ = list_page.save_go(root, root, urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token,
+                                                                 page=list_page.PAGE_PATH)), "192.0.2.2")
+        text = re.escape(list_page.NO_DELIVERY_UNCONFIRMED)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(held=True, kept=True)):
+            self.assertIsInstance(list_page.deliver_go(root, receipt), change_page.DeliveryUnconfirmed)
+        self.assertRegex(self.render_card_fixture(root, include_counts=False).decode(), r'data-answer-failures="[^"]*' + text)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            list_page.recover_goes(root)
+        self.assertNotRegex(self.render_card_fixture(root, include_counts=False).decode(), r'data-answer-failures="[^"]*' + text)
+
+    def test_studio_row_without_a_notice_to_deliver(self) -> None:
+        item = self.add("Review totals", number=1)
+        with patch.object(the_list, "feedback_notice_time", return_value=NOW):
+            facts, _ = list_page.project_studio_row(MORTY.id, item, "no notice")
+        self.assertEqual(facts["feedback"], ("", "", ""))
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")
     def test_choice_retry_after_reload(self) -> None:
         root = self.root / "reviews"
@@ -740,6 +762,10 @@ window.reloadRetries=async row=>{
  readback=()=>({complete:true,words_retries:[...answers,{kind:'list',fields:{request:'park'},preview:{words:'Later',recipients:['Sam']}}]});
  await reloadRetries(row);
  check(recordDetails(row).querySelectorAll('[data-words-retry]').length===2,'Keep the answer and the action.');
+ readback=()=>({complete:true,words_retries:[],lost:[answers[0].fields.ask]});
+ await reloadRetries(row);
+ check(recordDetails(row).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
+  'Keep the words of a Go whose record is gone.');
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(row);
  check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove both confirmed retries.');
@@ -873,6 +899,17 @@ window.reloadRetries=async row=>{
  readback=()=>{reads++;return {complete:true,words_retries:[]};};
  await refreshRetries();await flush();
  check(reads>0,'Read an empty incomplete list again on refresh.');
+ readback=()=>({complete:true,words_retries:answers});
+ await reloadRetries(current);
+ readback=()=>{reads++;return {complete:true,words_retries:[],lost:[answers[0].fields.ask]};};
+ await reloadRetries(current);
+ reads=0;
+ for(let turn=0;turn<2;turn++){await refreshRetries();await flush();}
+ check(reads===0,'Read a lost Go record only once.');
+ check(recordDetails(current).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
+  'Keep the lost words after a refresh.');
+ readback=()=>({complete:true,words_retries:[]});
+ await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');
  const priority=new URLSearchParams({keeper,id,action:'top',request:'pending',token:'signed',words:'First task'});
  const storage='studio-priority-words/'+current.dataset.key+'/pending';
@@ -935,6 +972,10 @@ window.reloadRetries=async row=>{
         mismatch["item"] = f"{MORTY.id}/{item.id}"
         with patch.object(go_ledger, "read", return_value=mismatch):
             self.assertEqual(list_page.saved_words_retries(root, root, signed_fields), partial)
+        go_ledger.remove(root, second_receipt)
+        with redirect_stderr(io.StringIO()) as errors:
+            gone = list_page.saved_words_retries(root, root, signed_fields)
+        self.assertEqual((gone.complete, gone.lost, gone.retries, errors.getvalue()), (True, (second.ask_id,), partial.retries, ""))
         _ = the_list.close(MORTY.id, closed.id, "The report is complete.", source=MORTY.name)
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
               self.studio_review_server() as origin):
