@@ -1088,9 +1088,10 @@ def _print_warning(message: str) -> None:
 
 @dataclass
 class _ReadinessCommits:
+    live: dict[Path, set[str]] = field(default_factory=dict)
     pending: dict[Path, tuple[str, int]] = field(default_factory=dict)
     failures: dict[Path, str] = field(default_factory=dict)
-    # Lists with a row whose Item write failed in this scan; their merges stay out of the List 2607 record.
+    # Retry the scan for lists where an item link or a step write failed.
     unbound: set[Path] = field(default_factory=set)
 
     def add(self, path: Path, subject: str, rows: list[str]) -> None:
@@ -1101,7 +1102,6 @@ class _ReadinessCommits:
         """Commit each pending list. A committed list leaves pending, so a later commit of this scan skips it."""
         if item_changes.moved():
             self.pending.clear()
-            return
         for path, (subject, _) in list(self.pending.items()):
             # _commit records its own failure in self.failures; a path with no new failure is committed.
             _ = self.failures.pop(path, None)
@@ -1112,6 +1112,12 @@ class _ReadinessCommits:
                 self.failures[path] = next(iter(str(error).splitlines()), type(error).__name__)
             if path not in self.failures:
                 del self.pending[path]
+        if self.live:
+            # Load the step writer after the List and Review modules initialize.
+            proving = cast(Callable[[Mapping[Path, set[str]], Callable[[Path], list[dict[str, str]]]], set[Path]],
+                           import_module("scripts.direct.item_steps").proving)
+            self.unbound.update(proving(self.live, review_rows))
+            self.live.clear()
 
     def report(self) -> None:
         for path, reason in self.failures.items():
@@ -2045,7 +2051,8 @@ class _ItemPublication:
                          for i, change in enumerate(changes, 1)]
         self.bindings: dict[int, _PendingItemBinding] = {}
         self.saved: dict[int, dict[str, str]] = {}
-        self.covered: set[str] = set()
+        # Each item with a change of this merge that has no saved entry number, and its row in this list.
+        self.covered: dict[str, str] = {}
         wanted = {identity: i for i, identity in enumerate(self.requests)}
         index = item_changes.index()
         self.merge = merge
@@ -2087,7 +2094,7 @@ class _ItemPublication:
                 continue
             if "entry" not in details:
                 if merge and details["merge"] and (merge.startswith(details["merge"]) or details["merge"].startswith(merge)):
-                    self.covered.add(holder)
+                    self.covered[holder] = entries.get(key, {}).get("#", "")
             elif details["merge"] == merge:
                 position = wanted.get((details["request"], details["entry"]))
                 if position is not None:
@@ -2130,6 +2137,17 @@ class _ItemPublication:
         self.reserved.add(key)
         self.persist(self.sources[position])
         return key
+
+    def live_rows(self, changes: Sequence[Visible | PublicationChange], settled: Iterable[int]) -> dict[str, Visible]:
+        """Name the row of each settled change that had its entry before this write."""
+        found: dict[str, Visible] = {}
+        for i in settled:
+            if isinstance(change := changes[i], PublicationChange):
+                row = (self.saved[i]["#"] if i in self.saved
+                       else self.covered.get(_change_identity(change, item_changes.index().items.keys()), ""))
+                if row:
+                    found[row] = change.item
+        return found
 
     def finish(self, rows: list[str]) -> list[str]:
         if not self.preview:
@@ -2245,7 +2263,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 automatic_image: str = "", requested_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED,
                 requester: staff.StaffId | list_exchange.Nate | RoutedChangeRequester = RoutedChangeRequester.OWNER,
                 rehearsal: ListRehearsal | None = None, settled: list[PublicationChange] | None = None,
-                before_push: bool = False) -> list[str]:
+                before_push: bool = False, live: dict[str, Visible] | None = None) -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
     owners supplies production documents; producers supplies fixed staff IDs for plain Visible changes.
@@ -2255,6 +2273,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     rehearsal runs the same write on its copy of the list and saves nothing else (List 2649).
     settled receives each change that has its row after the write: a new row, a filled entry or a covering row.
     A change that waits for a step or for its image is not settled (List 2467 rule 1).
+    The scan uses the row numbers in live to find the saved item and time after publication.
     """
     if not changes:
         return []
@@ -2290,6 +2309,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
 
     filled: list[str] = []
     settled_indices: list[int] = []
+    covered_rows: dict[PublicationChange, dict[str, str]] = {}
 
     def write(lines: list[str]) -> list[str]:
         filled.clear()
@@ -2305,13 +2325,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                         if request_id in row.get(ADD_REQUEST, "").split(", "):
                             raise ChangeReviewError(f"{_owner(candidate)}/{row['#']}: the add request is already saved")
         existing = _changes("".join(lines)) if any(isinstance(change, PublicationChange) for change in changes) else []
+        nonlocal covered_rows
         entries = item_changes.rows(path)
         if item_changes.moved():
             existing = [r for r in existing if item_changes.row_key(path, r["#"]) not in item_changes.index().holders]
             entries = [r for r in entries if not _withdrawn(r)]
         legacy = existing.copy() if item_changes.moved() else existing
         existing.extend(entries)
-        covered = _merge_covered(legacy, merge_changes, repo, merged)
+        covered_rows = _merge_covered(legacy, merge_changes, repo, merged)
         selected: list[int] = []
         # Two commits of one merge can carry the same line for one item; the first one takes the row.
         # A line with no item cell takes its checkpoint's item later, so its checkpoint stands for the item.
@@ -2326,7 +2347,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             if isinstance(change, PublicationChange) and change.entry_fill:
                 # The line fills the entry of its item that has no check steps, else it does nothing.
                 try:
-                    fill = _enrich_entry(path, lines, change.item, merged, rehearsal is not None)
+                    fill = _enrich_entry(path, lines, change.item, merged, plan.requests[index] if plan else None, rehearsal is not None)
                 except ChangeReviewError as error:
                     # A line image that is gone stops only this fill; the entry waits and the other rows go on.
                     on_image_problem(change, str(error))
@@ -2345,24 +2366,32 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                     continue
                 if change.pair_source:
                     # A pair text entry: only a row of its merge with its own words on its item covers it.
-                    if _pair_row(existing, change.item, merged):
+                    if entry := _entry_row(existing, change.item, merged, match_words=True):
+                        # A row that this write adds has no number yet. It is live through the write.
+                        if "#" in entry:
+                            covered_rows[change] = entry
                         settled_indices.append(index)
                         continue
                 # List 2649: only a row of its own merge on its own item covers a record entry.
                 elif change.item.from_record:
-                    if change in covered or _entry_row(existing, change.item, merged):
+                    if entry := covered_rows.get(change) or _entry_row(existing, change.item, merged):
+                        if "#" in entry:
+                            covered_rows[change] = entry
                         settled_indices.append(index)
                         continue
-                elif (change in covered or (not merge_changes and _covered(legacy, change, repo))
+                elif (change in covered_rows or (not merge_changes and _covered(legacy, change, repo))
                         or _brought_by_another_row(existing, change, repo, merged)):
                     settled_indices.append(index)
                     continue
                 # An entry with no check steps takes the unit's line, also when nate approved its picture (List 2607).
                 ready = not isinstance(change.item.readiness, AfterStep) or on_hold is None
                 if (ready and not change.item.from_record
-                        and (fill := _enrich_entry(path, lines, change.item, merged, rehearsal is not None)) is not None):
+                        and (fill := _enrich_entry(path, lines, change.item, merged, plan.requests[index] if plan else None,
+                                                   rehearsal is not None)) is not None):
                     if fill:
                         filled.append(fill)
+                        if live is not None:
+                            live[row_id(fill)] = change.item
                     settled_indices.append(index)
                     continue
                 if (approved := image_store.approved_at(change.item.image)) is not None:
@@ -2404,6 +2433,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             saved = item_changes.publish_rows(path, production, record, items, row_images, identities, producer_cells,
                 merged, added, plan.requests, rank, plan.journal.get("requester"),
                 rehearsal is not None, _print_warning, before_push=before_push, assign=plan.assign)
+            if live is not None:
+                live.update((row["#"], items[index]) for index, row in zip(row_images, saved))
             return [_join_cells(_cell(value) for value in row.values()) for row in saved]
         if rank:
             _add_column(path, lines, SECTION, URGENCY)
@@ -2444,6 +2475,13 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         return rows
 
     def report_settled() -> None:
+        if live is not None:
+            for index in settled_indices:
+                change = changes[index]
+                if isinstance(change, PublicationChange) and change in covered_rows:
+                    row = covered_rows[change]
+                    if _of_merge(row.get("Merged", ""), merged) and not _withdrawn(row):
+                        live[row["#"]] = change.item
         if settled is not None:
             settled.extend(change for index in settled_indices if isinstance(change := changes[index], PublicationChange))
 
@@ -2462,6 +2500,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         if author == list_exchange.Nate.USER.value:
             author = list_exchange.Nate.USER
         result = _bind_written_items(path, text, rows, production, record, bindings, author)
+        if live is not None:
+            live.update(bindings)
         if readiness is not None and not result.links_saved:
             readiness.unbound.add(path)
         if readiness is None:
@@ -2506,6 +2546,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             request_id = publication.request_id
             plan = _ItemPublication(publication, changes, merged, journal, rehearsal is not None)
             published = plan.finish(write(read(path).splitlines(keepends=True)))
+        if live is not None:
+            live.update(plan.live_rows(changes, settled_indices))
         report_settled()
         return [*filled, *published]
     if rehearsal is not None:
@@ -2712,28 +2754,28 @@ def _line_identity(change: PublicationChange) -> tuple[str, str, str, str]:
 
 
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
-                   repo: Path, merged: str) -> list[PublicationChange]:
+                   repo: Path, merged: str) -> dict[PublicationChange, dict[str, str]]:
     """Use text matches first, then pair merge rows with changes from the same known producer.
 
     For each producer, pair ready changes in commit order before held changes that all wait on one step.
     """
-    covered: list[PublicationChange] = []
+    covered: dict[PublicationChange, dict[str, str]] = {}
     used: set[int] = set()
     # An entry that was taken back covers nothing, so the rerun of its merge adds the entry again.
     rows = [row for row in rows if not (_withdrawn(row) and record_entry(row.get(CHECK, "")))]
-    matched: set[tuple[str, str, str, str]] = set()
+    matched: dict[tuple[str, str, str, str], dict[str, str]] = {}
     ordered_changes = (sorted(changes, key=lambda change: not isinstance(change.item.work_item, WorkListItem))
                        if any(item_changes.native(row["#"]) for row in rows) else changes)
     for change in ordered_changes:
         if change.item.from_record:
             # The entry may already carry the unit's own words; it stays the one row of its item.
             # List 2649: no text match and no producer pairing covers an entry; only its own item row does.
-            if _entry_row(rows, change.item, merged):
-                covered.append(change)
+            if entry := _entry_row(rows, change.item, merged, match_words=bool(change.pair_source)):
+                covered[change] = entry
             continue
         line = _line_identity(change)
         if line in matched:
-            covered.append(change)
+            covered[change] = matched[line]
             continue
         for index, row in enumerate(rows):
             native = item_changes.native(row["#"])
@@ -2744,8 +2786,8 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
                     continue
             if _covered([row], change, repo):
                 if native:
-                    matched.add(line)
-                covered.append(change)
+                    matched[line] = row
+                covered[change] = row
                 used.add(index)
                 break
     producers: dict[str, list[PublicationChange]] = {}
@@ -2767,25 +2809,20 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
                 and (found[0].startswith(merged) or merged.startswith(found[0]))):
             candidates = remaining.get(row.get(PRODUCER, ""))
             if candidates is not None and (change := next(candidates, None)) is not None:
-                covered.append(change)
+                covered[change] = row
     return covered
 
 
-def _pair_row(rows: Iterable[dict[str, str]], item: Visible, merged: str) -> bool:
-    """Whether a row of this merge has the words of a pair text entry on its item (List 2467 rule 1)."""
-    named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
-    change = _plain(_cell(item.change))
-    return bool(named) and any(_of_merge(row.get("Merged", ""), merged) and _plain(row.get(ITEM, "")) == named
-                               and _plain(row.get("Change", "")) == change and not _withdrawn(row) for row in rows)
-
-
-def _entry_row(rows: Iterable[dict[str, str]], item: Visible, merged: str) -> bool:
-    """Whether a row of this merge is linked on the item of a record entry."""
-    named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
-    if not named:
-        return False
-    return any(_of_merge(row.get("Merged", ""), merged) and _plain(row.get(ITEM, "")) == named and not _withdrawn(row)
-               for row in rows)
+def _entry_row(rows: Iterable[dict[str, str]], item: Visible, merged: str, *,
+               match_words: bool = False) -> dict[str, str] | None:
+    """Find the row on this item. A pair text entry also needs the same words."""
+    if not isinstance(item.work_item, WorkListItem):
+        return None
+    named = item.work_item.identity
+    words = _plain(_cell(item.change)) if match_words else ""
+    return next((row for row in rows if _of_merge(row.get("Merged", ""), merged)
+                 and _plain(row.get(ITEM, "")) == named and not _withdrawn(row)
+                 and (not match_words or _plain(row.get("Change", "")) == words)), None)
 
 
 def _withdrawn(row: Mapping[str, str]) -> bool:
@@ -2807,7 +2844,15 @@ def record_entry(check: str, *, hidden: bool = True) -> bool:
     return _plain(check).startswith(words)
 
 
-def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str, preview: bool) -> str | None:
+def _named_work_item(item: Visible) -> str:
+    """Use the item cell first, then the trailer or checkpoint."""
+    if isinstance(item.work_item, WorkListItem):
+        return item.work_item.identity
+    return next((fallback.identity for fallback in item.fallback_items if isinstance(fallback, WorkListItem)), "")
+
+
+def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str, request: tuple[str, int] | None,
+                  preview: bool) -> str | None:
     """List 2607: the unit's own line goes on the entry that the merge added before the push, never a second row.
 
     The entry is the row of this merge with the record's check words, on the line's item; with no item cell,
@@ -2818,17 +2863,15 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str, prev
     """
     if not merged:
         return None
-    # A line with no item cell goes on the entry of the item that it takes later: its trailer, then its checkpoint.
-    named = (item.work_item.identity if isinstance(item.work_item, WorkListItem)
-             else next((fallback.identity for fallback in item.fallback_items if isinstance(fallback, WorkListItem)), ""))
-    if item_changes.moved():
+    named = _named_work_item(item)
+    if request is not None:
         matches = [row for row in item_changes.rows(path) if not _withdrawn(row) and _of_merge(row["Merged"], merged)
                    and record_entry(row[CHECK], hidden=False) and (not named or row[ITEM] == named)]
         if len(matches) != 1:
             return None
         row = matches[0]
         image = _entry_image(item.image, row[IMAGE], row["#"], preview=preview) if item.image else row[IMAGE]
-        saved = item_changes.enrich(path, row, item, image, preview)
+        saved = item_changes.enrich(path, row, item, image, request, preview)
         return _join_cells(_cell(value) for value in saved.values())
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
@@ -7720,6 +7763,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             waiting.add(merge)
 
         written_paths: list[Path] = []
+        held: set[tuple[str, str]] = set()
 
         def write_changes(changes: Sequence[PublicationChange]) -> list[PublicationChange]:
             """Route and write the changes. Return each change that has its row."""
@@ -7728,6 +7772,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             merge_changes: dict[Path, list[PublicationChange]] = {}
             for change in changes:
                 readiness = change.item.readiness
+                if isinstance(readiness, AfterStep):
+                    held.add((change.item.change, _named_work_item(change.item)))
                 if isinstance(selection, CompletedStep) and isinstance(readiness, AfterStep) and readiness.step == selection.step:
                     matched_step = True
                 owner_doc = credited(change.source.production if isinstance(change.source, UnitSource) else production, record)
@@ -7748,12 +7794,20 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                 try:
                     derived = review_list is None or bool(own_list and Path(own_list).expanduser().absolute() == path.absolute())
                     with _ready_target(path, record, derived=derived) as target:
+                        live: dict[str, Visible] = {}
                         written = append_rows(target, selected, stamp.date(), merge if item_changes.moved() else short,
                                               owner_doc, record=record, repo=repo,
                                               on_hold=note if isinstance(selection, ReadinessScan) else None,
                                               merge_changes=merge_changes[path], added_at=stamp,
                                               on_image_problem=image_problem, readiness=commit_report, bind_items=True,
-                                              rehearsal=rehearsal, settled=settled, before_push=adding)
+                                              rehearsal=rehearsal, settled=settled, before_push=adding, live=live)
+                    if live and not adding and rehearsal is None:
+                        # A fallback text entry can describe a change that still waits for deployment.
+                        ready = {number for number, item in live.items() if isinstance(selection, CompletedStep)
+                                 or (isinstance(item.readiness, ReadyNow)
+                                     and not (item.from_record and (item.change, _named_work_item(item)) in held))}
+                        if ready:
+                            commit_report.live.setdefault(target, set()).update(ready)
                 except ReviewListDurabilityUnconfirmed as error:
                     raise ReviewListDurabilityUnconfirmed(path, [*rows, *error.written_rows], error) from error
                 except (ChangeReviewError, OSError, UnicodeError, list_records.ListError) as error:

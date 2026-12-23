@@ -138,6 +138,7 @@ from scripts.agents import remote
 from scripts.mac_test import nextest_log
 from scripts.direct import phase_paths, phase_reservation, recorder_state, work_record
 from scripts.lint import ended_work
+from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
     from scripts.production import staff
@@ -1607,6 +1608,16 @@ def repo_git_work(repo: Path) -> GitWork:
             if tip := main_tip(refs, f"refs/remotes/{remote}/"):
                 main.append(tip)
             continue
+        try:
+            _ = source.lstat()
+        except FileNotFoundError:
+            try:
+                source = worktree_records.main_checkout_for_word(build_folders.repo_word(repo))
+            except (worktree_records.Refused, RuntimeError):
+                return GitWork.UNREADABLE
+            clone = repo.resolve()
+            if source.is_relative_to(clone) or clone.is_relative_to(source):
+                return GitWork.UNREADABLE
         if checked_git(source, "rev-parse", "--show-prefix").strip():
             return GitWork.UNREADABLE
         source_refs = git_refs(source, "refs/heads/main", "refs/heads/master", "refs/tags/")

@@ -621,12 +621,20 @@ def _publish(path: Path, item: Visible, production: Path, record: staff.StaffSna
     return row
 
 
-def enrich(path: Path, row: dict[str, str], item: Visible, image: str, preview: bool) -> dict[str, str]:
+def enrich(path: Path, row: dict[str, str], item: Visible, image: str, request: tuple[str, int], preview: bool) -> dict[str, str]:
+    """Put the unit's line on the entry. The entry takes the request of that line, so the next scan finds it."""
     key = row_key(path, row["#"])
     identity = index().holders[key]
     def update(saved: ListItem) -> ListItem:
-        return changed_cells(saved, key, {**cells(saved, key), "Change": item.change,
-                                          "How to check": item.how(), "Image": image})
+        changed = changed_cells(saved, key, {**cells(saved, key), "Change": item.change,
+                                             "How to check": item.how(), "Image": image})
+        details = cast(ChangeDetails, changed.record_details[key]).copy()
+        if "entry" not in details:
+            return changed
+        details["request"], details["entry"] = request
+        changed = list_records.map_reports(changed, lambda report: replace(report, submission_scope=request[0])
+                                           if report.kind is ReportKind.CHANGE and report.evidence_key == key else report)
+        return replace(changed, record_details={**changed.record_details, key: details})
     if preview:
         _edit(identity, update, True)
     else:

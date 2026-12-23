@@ -22,9 +22,9 @@ from scripts.lib import land_main, live_settings, main_publish, main_sync, waiti
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import session_send
+from scripts.message import send_budget, session_send
 from scripts.agents import remote
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.test_production_doc import enrolled_document
 
@@ -552,7 +552,8 @@ class MainSyncTests(unittest.TestCase):
         self.assertEqual(len(log), 4)
 
     def test_each_blocked_run_uses_the_host_state_key_and_current_config_window(self) -> None:
-        with (unittest.mock.patch.object(main_sync, "sync", return_value=main_sync.Outcome("dirty", "local edit")),
+        with (unittest.mock.patch.object(sys, "platform", "linux"),
+              unittest.mock.patch.object(main_sync, "sync", return_value=main_sync.Outcome("dirty", "local edit")),
               unittest.mock.patch.object(socket, "gethostname", return_value="fixture-host"),
               unittest.mock.patch.object(subprocess, "run") as send):
             for minutes in (17, 23):
@@ -564,6 +565,67 @@ class MainSyncTests(unittest.TestCase):
                      + "cleared; the job retries every 15 minutes.", "--key", "main-sync-fixture-host-dirty",
                      "--repeat-minutes", str(minutes)], check=False, capture_output=True)
             self.assertEqual(send.call_count, 2)
+
+    def test_mac_sync_checks_warm_github_sign_in_once_per_refusal(self) -> None:
+        from scripts.agents.test_support import write_machine_config
+
+        write_machine_config(self.root / "config")
+        binaries = self.root / "bin"
+        status = binaries / "github-warm-status"
+        _ = status.write_text('#!/bin/sh\nexit "$WARM_STATUS"\n')
+        gh = binaries / "gh"
+        _ = gh.write_text(
+            '#!/bin/sh\necho "$*" >> "$HOME/requests"\n'
+            + 'case "$GH_RESULT" in\n'
+            + '  accepted) echo "{}" ;;\n'
+            + '  refused) echo "gh: Bad credentials (HTTP 401)" >&2; exit 1 ;;\n'
+            + '  network) echo "gh: network unreachable" >&2; exit 1 ;;\n'
+            + 'esac\n')
+        gh.chmod(0o755)
+        sender = self.root / "send.py"
+        _ = sender.write_text(
+            'import sys\nfrom pathlib import Path\n'
+            + 'with (Path.home() / "alerts").open("a") as output:\n'
+            + '    print(sys.argv[sys.argv.index("--text") + 1], file=output)\n'
+            + 'print("SENT: fixture")\n')
+        _ = git(self.writer, "checkout", "-q", "-b", "other")
+        requests = self.root / "requests"
+        alerts = self.root / "alerts"
+        requests.touch()
+        alerts.touch()
+        recipient = duty_alert.Recipient(staff.StaffId("fixture-alerts"))
+        with (unittest.mock.patch.object(session_send, "SEND_SCRIPT", sender),
+              unittest.mock.patch.object(send_budget, "seconds", return_value=10.0),
+              unittest.mock.patch.object(duty_alert, "recipient", return_value=recipient),
+              unittest.mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog")})):
+            if "GH_TOKEN" in os.environ:
+                del os.environ["GH_TOKEN"]
+            for platform, warm, response, blocked, calls, notices in (
+                    ("linux", True, "refused", False, 0, 0),
+                    ("darwin", False, "refused", False, 0, 0),
+                    ("darwin", True, "network", False, 1, 0),
+                    ("darwin", True, "refused", False, 2, 1),
+                    ("darwin", True, "refused", False, 3, 1),
+                    ("darwin", True, "network", True, 4, 1),
+                    ("darwin", True, "refused", True, 5, 1),
+                    ("darwin", True, "accepted", True, 6, 1),
+                    ("darwin", True, "refused", True, 7, 2)):
+                checkout = self.writer if blocked else self.checkout
+                with (self.subTest(platform=platform, warm=warm, response=response, calls=calls),
+                      unittest.mock.patch.object(sys, "platform", platform)):
+                    os.environ.update(WARM_STATUS="0" if warm else "1", GH_RESULT=response)
+                    self.assertEqual(main_sync.main(["--checkout", str(checkout)]), int(blocked))
+                    self.assertEqual(requests.read_text().splitlines(), ["api -X GET rate_limit"] * calls)
+                    self.assertEqual(alerts.read_text().splitlines(), [
+                        "GitHub sign-in on mac is refused (HTTP 401): the stored gh token no longer works."
+                    ] * notices)
+
+    def test_mac_sync_keeps_its_result_when_the_ci_module_is_missing(self) -> None:
+        with (unittest.mock.patch.object(sys, "platform", "darwin"),
+              unittest.mock.patch.dict(sys.modules, {"scripts.buildlog.ci": None})):
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout)]), 0)
+            _ = git(self.checkout, "checkout", "-q", "-b", "other")
+            self.assertEqual(main_sync.main(["--checkout", str(self.checkout)]), 1)
 
     def test_fetch_failure_advice_uses_the_credential_status(self) -> None:
         _ = git(self.checkout, "remote", "set-url", "origin", str(self.root / "missing.git"))

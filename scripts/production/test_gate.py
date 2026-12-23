@@ -406,6 +406,8 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lib/test_container.py", f'_PRIVATE_TEMP_PATHS = ("/tmp", "/var/tmp", "{memory}")'),
             ("scripts/build_targets/mac_linux.py",
              f"'--proc', '/proc', '--bind', str(tmp), str(TEMP), '--tmpfs', '{memory}',"),
+            ("scripts/direct/closed_copy.py",
+             f'binds = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "{memory}", "--tmpfs", "/tmp",'),
             ("scripts/build_targets/test_mac_linux.py",
              f"'--proc', '/proc', '--bind', os.environ['TMPDIR'], '/tmp', '--tmpfs', '{memory}',"),
             ("scripts/build_targets/test_mac_linux.py",
