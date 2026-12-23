@@ -15,10 +15,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from collections.abc import Callable, Generator
 from pathlib import Path
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, override
@@ -455,6 +456,80 @@ class _Refusal:
     message: str
 
 
+_ticket_results = Path(__file__).with_name("ticket_results")
+_record_ticket_results = False
+_variable = re.compile(
+    r"(?P<clock>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+\+00:00)"
+    + r"|(?P<native>\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)"
+    + r"|(?P<token>\b[0-9a-f]{32}\b)"
+    + r"|(?P<git>\b[0-9a-f]{40}\b)|(?P<digest>\b[0-9a-f]{64}\b)"
+)
+
+
+@dataclass(frozen=True)
+class _TicketResult:
+    reply: object
+    writes: tuple[str, ...]
+    rows: Counter[str]
+    before: int
+    after: int
+
+
+def _reply(value: object) -> str:
+    """Sort mappings and sets, including those inside a decision."""
+    if is_dataclass(value) and not isinstance(value, type):
+        parts = [f"{field.name}={_reply(cast(object, getattr(value, field.name)))}"
+                 for field in fields(value) if field.compare or field.repr]
+        # Python computes these values on request. Rust supplies them with the reply.
+        if isinstance(value, style_ledger.TicketReservation):
+            parts.append(f"editable_paths={_reply(value.editable_paths)}")
+        if isinstance(value, style_ledger.RuleCounts):
+            parts.append(f"complete={value.complete}")
+        return type(value).__name__ + "(" + ", ".join(parts) + ")"
+    if isinstance(value, dict):
+        pairs = sorted((_reply(k), _reply(v)) for k, v in cast(dict[object, object], value).items())
+        return "{" + ", ".join(f"{k}: {v}" for k, v in pairs) + "}"
+    if isinstance(value, (frozenset, set)):
+        items = sorted(map(_reply, cast(set[object] | frozenset[object], value)))
+        if not items:
+            return "frozenset()" if isinstance(value, frozenset) else "set()"
+        group = "{" + ", ".join(items) + "}"
+        return f"frozenset({group})" if isinstance(value, frozenset) else group
+    if isinstance(value, (tuple, list)):
+        parts = list(map(_reply, cast(tuple[object, ...] | list[object], value)))
+        if isinstance(value, list):
+            return "[" + ", ".join(parts) + "]"
+        return "(" + ", ".join(parts) + (",)" if len(parts) == 1 else ")")
+    return repr(value)
+
+
+def _ticket_changes(root: Path, seed: Counter[str], results: list[_TicketResult]) -> list[str]:
+    """Keep one name for each value across the reply, row changes and reopened ledger."""
+    names: dict[str, str] = {}
+    counts: Counter[str] = Counter()
+
+    def name(match: re.Match[str]) -> str:
+        value = match.group()
+        kind = str(match.lastgroup)
+        if value not in names:
+            counts[kind] += 1
+            names[value] = f"<{kind}{counts[kind]}>"
+        return names[value]
+
+    lines: list[str] = []
+    for result in results:
+        reply = _reply(result.reply)
+        reply = re.sub(rf"\b{result.before}\b", "<revision>", reply)
+        lines.append("reply " + reply)
+        lines.append(" ".join(("writes", *result.writes)))
+        lines.append("revision " + ("same" if result.before == result.after else "changed"))
+        for sign, rows in (("-", seed - result.rows), ("+", result.rows - seed)):
+            for row in sorted(rows.elements()):
+                lines.append(sign + " " + row.removeprefix("INSERT INTO ").removesuffix(";"))
+        seed = result.rows
+    return [_variable.sub(name, line.replace(str(root), "<root>")) for line in lines]
+
+
 class WriterComparisonCase(unittest.TestCase):
     root: Path = Path()
     repo: Path = Path()
@@ -475,21 +550,45 @@ class WriterComparisonCase(unittest.TestCase):
         with closing(sqlite3.connect(ledger.database)) as connection:
             return tuple(connection.iterdump())
 
+    _comparison: int = 0
+
+    def _check_ticket_result(self, key: str, lines: list[str], record: bool) -> None:
+        path = _ticket_results / (type(self).__module__.split(".")[-1] + ".json")
+        cases: dict[str, list[str]] = {}
+        if path.exists():
+            cases = cast(dict[str, list[str]], json.loads(path.read_text()))
+        if record:
+            cases[key] = lines
+            path.parent.mkdir(exist_ok=True)
+            _ = path.write_text(json.dumps(cases, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        if key not in cases:
+            raise KeyError(f"Missing ticket result {key} in {path}")
+        self.assertEqual(cases[key], lines, key)
+
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
                                exercise: Callable[[style_ledger.Ledger], object], *, coverage: bool = False,
                                proves: tuple[str, ...] = (), read_only: bool = False,
                                resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
         """Compare each result and each saved row. Keep the exact write order separate from the named proofs.
 
-        Run test_ticket_writer_* and test_style_ledger_*_comparisons.py with unittest. The inventory checks live action names.
+        To replace the answers, set ledger_test_support._record_ticket_results to True before unittest starts.
+        Only a Python run can save an answer. Rust must match the declared write order and the saved answer.
         """
         if not has_ticket_extension():
             self.skipTest("requires the ticket extension beside the reader")
         write = style_reader.TicketWriter.write
         recorded_at = datetime.now(timezone.utc).isoformat()
 
+        self._comparison += 1
+        key = f"{type(self).__name__}.{self._testMethodName}.{self._comparison}"
+
+        def rows(ledger: style_ledger.Ledger) -> Counter[str]:
+            return Counter(line for line in self.ledger_contents(ledger)
+                           if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
+                           and not (coverage and python_coverage_fact(line)))
+
         def run(source: style_config.ReaderSource, database: Path, expected: tuple[str, ...],
-                operation: Callable[[style_ledger.Ledger], object], names: tuple[str, ...]) -> tuple[object, list[str]]:
+                operation: Callable[[style_ledger.Ledger], object], names: tuple[str, ...]) -> _TicketResult:
             statements: list[str] = []
             with (mock.patch.object(style_config, "ticket_source", return_value=source),
                   mock.patch.object(style_config, "reader_protocol", return_value=1),
@@ -511,20 +610,22 @@ class WriterComparisonCase(unittest.TestCase):
                     self.assertFalse(set(names) - called, f"Missing ticket actions {sorted(set(names) - called)}")
                 else:
                     self.assertFalse(called, f"Python called ticket actions {sorted(called)}")
+                after = ledger.revision()
                 if read_only:
                     self.assertIsNotNone(result, "A read-only comparison needs a result")
-                    self.assertEqual(ledger.revision(), before)
+                    self.assertEqual(after, before)
                 else:
-                    self.assertNotEqual(ledger.revision(), before)
-                self.assertEqual(tuple(cast(str, call.args[1]) for call in writer.call_args_list),
-                                 expected if rust else ())
-                rows = sorted(line for line in self.ledger_contents(ledger)
-                              if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
-                              and not (coverage and python_coverage_fact(line)))
-                return result, rows
+                    self.assertNotEqual(after, before)
+                writes = tuple(cast(str, call.args[1]) for call in writer.call_args_list)
+                self.assertEqual(writes, expected if rust else ())
+                return _TicketResult(result, writes if rust else expected, rows(ledger), before, after)
 
-        sources = (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST)
-        outcomes: list[list[tuple[object, list[str]]]] = []
+        original_rows = rows(seed)
+        sources = (
+            style_config.ReaderSource.PYTHON,
+            style_config.ReaderSource.RUST,
+        )
+        outcomes: list[list[tuple[object, Counter[str]]]] = []
         for second in sources if resume else (None,):
             for first in sources:
                 database = self.root / (f"{first.value}-{second.value}.sqlite" if second else f"{first.value}.sqlite")
@@ -533,8 +634,10 @@ class WriterComparisonCase(unittest.TestCase):
                 outcome = [run(first, database, actions, exercise, proves)]
                 if resume and second:
                     outcome.append(run(second, database, *resume, ()))
-                outcomes.append(outcome)
-                self.assertEqual(outcomes[0], outcome, (first, second))
+                record = _record_ticket_results and first.value == "python" and second in (None, first)
+                self._check_ticket_result(key, _ticket_changes(self.root, original_rows, outcome), record)
+                outcomes.append([(step.reply, step.rows) for step in outcome])
+                self.assertEqual(outcomes[0], outcomes[-1], (first, second))
 
 
 class LedgerTestCase(WriterComparisonCase):

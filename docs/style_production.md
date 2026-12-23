@@ -314,8 +314,8 @@ Refill only the unit worktree's own plan copy:
 
 `next-phase` selects tickets through `cargo style next`.
 `queue` previews tickets through `cargo style queue`.
-Set `selection=rust` in `config/style_reader.conf`.
-Both commands refuse `selection=python` with exit 2.
+Python owns the SQLite transaction. The Rust extension applies every ledger change on the same connection.
+Python publishes the phase and starts its workers.
 
 Refill selects only from the unit's configured families.
 Refill alternates tier D structure tickets with ready build tickets for approved findings.

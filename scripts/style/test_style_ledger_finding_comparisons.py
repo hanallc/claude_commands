@@ -1,9 +1,11 @@
 """Compare finding decisions and saved rows on copies of the same ledger."""
 
+import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing, nullcontext
 from dataclasses import replace
+from typing import cast, override
 from unittest import mock
 
 from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_config, style_next_adapter, style_plan, style_reader
@@ -13,6 +15,14 @@ from scripts.style.ledger_test_support import LedgerTestCase, MOVED_FILE, PARENT
 
 
 class FindingComparisons(LedgerTestCase):
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        # The fold ID includes the commit of the anchor and thus the dates of its ancestors.
+        date = "2026-01-01T00:00:00+00:00"
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)))
+        super().setUpClass()
+
     def test_build(self) -> None:
         seed, issue = self.widen_ticket()
 

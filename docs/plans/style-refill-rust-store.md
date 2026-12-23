@@ -4,7 +4,7 @@ Replaced by [docs/plans/cargo-style.md](cargo-style.md). The reader moved to `cr
 
 Status: 2026-11-16. Phases 1–6 are complete. Phases 7–12 continue as phases S3–S8 of docs/plans/cargo-style.md, after its move and API phases.
 
-The showrunner selected Rust for selection. SQLite remains the ledger. The user controls the switch to Rust.
+Rust selects the work. SQLite stores the ledger. The dated phase records below retain the original rollout decisions.
 
 ## The ask
 
@@ -25,7 +25,7 @@ Move the complete selection calculation into the `cargo-style` package.
 Keep Git facts inside Rust throughout selection.
 Read authoritative SQLite rows in batches, then calculate with indexed Rust values.
 Save compact selection partitions in a separate SQLite cache.
-Keep the Python command line and all authoritative writes.
+Python provides the command line and owns the transaction. The Rust extension applies every ledger change.
 
 The acceptance targets are below 10 seconds cold and below 3 seconds warm on cargo-liner-style.
 The complete process tree must fit below 2 GiB.
@@ -53,8 +53,8 @@ That prediction underestimated Python selection and the cost of transferring fac
 | 4 | Rust blob facts remain in memory; the Rust path omits several saved blob kinds |
 | 5 | Module declarations use `module_scan` once per blob; crate-root checks share results |
 
-The switch in `config/style_reader.conf` defaults to Python.
-It selects a fact reader, not a complete selector.
+Phase 3 used a setting to select the fact reader. The initial default was Python.
+The installed Rust selector reads its own facts.
 The previous phase 6, “shadow, switch, delete,” becomes phase 12 below.
 
 ### Supplied measurements
@@ -152,7 +152,7 @@ Use `selection.sqlite` beside `ledger.sqlite` for disposable Rust results.
 This separates new cache writes from current ledger users.
 It permits cache deletion without removing judgments or findings.
 The Rust child opens the authoritative ledger read-only.
-Python retains all authoritative migrations and writes.
+The Rust extension uses the SQLite connection that Python opens for publication.
 
 Retain the current ledger journal mode.
 Do not include `VACUUM` or file shrinkage in a refill.
@@ -178,13 +178,13 @@ Do not replace the token reader with `syn` during this port.
 Python keeps the command line, staff lookup, and existing document parsers.
 It supplies compact rule definitions and external document observations once per request.
 Rust determines eligibility and ranking from those values.
-Python keeps ticket allocation, assignment, decision-file writes, plan writes, and worker dispatch.
+Rust records ticket allocation and assignment. Python writes decisions and plans and dispatches workers.
 It also keeps existing mutation locks and recovery behavior.
 
 The port includes selection calculations invoked by reconciliation and publication guards.
 Leaving those calculations in Python would move the delay outside the benchmark.
-Python writers may request Rust validation through the same child.
-They must not repeat source scans or selection in Python.
+Python requests proofs from Rust. Checks that need pending rows use the Rust extension on the same connection.
+The adapter does not repeat source scans or selection.
 
 ### Reads and indexes
 
@@ -239,7 +239,7 @@ Port compatible regex operations to native libraries only after proving their be
 A bounded compatibility adapter may handle unsupported Python regex constructs during construction.
 Expose adapter use in diagnostics and timing results.
 Phase 11 requires native support for the pinned rule catalog or a measured adapter within budget.
-An unsupported rule must produce a prerequisite error or an explicitly selected Python run.
+An unsupported rule returns a prerequisite error.
 It must never produce an empty candidate list as a substitute.
 
 ### Process boundary and publication
@@ -264,13 +264,13 @@ Use this publication sequence:
 1. Acquire the existing refill lock in Python.
 2. Capture the board, external inputs, and resolved revision identities.
 3. Request selection from Rust.
-4. Validate the returned source versions under the Python writer transaction.
+4. Check the returned source versions inside the transaction that Python owns.
 5. Validate relevant external identities and existing ownership guards.
-6. Apply the next existing mutation group through Python writers.
+6. Send the next group of ledger changes to the Rust extension in order.
 7. Send committed changes and refreshed observations to Rust.
 8. Continue selection from the resulting state.
 
-The writer rejects stale results before applying a mutation group.
+The adapter rejects stale results before the extension changes the ledger.
 An external change requires a new observation before further actions.
 Permit at most two automatic retries, then return the existing waiting or prerequisite-failure result.
 Include retry time in the command timing.
@@ -281,23 +281,20 @@ Retain current transaction boundaries and decision-file recovery order.
 Do not hold a SQLite write transaction across a decision command or Git operation.
 Request any additional Rust proof before acquiring the writer transaction.
 Inside that transaction, compare the proof's versions and apply the existing bounded writer checks.
-Do not ask the child to observe uncommitted Python writes through another connection.
+Use the extension on the same connection to check pending changes.
 
 The follow step must still skip decisions with missing generated content or a missing Parent line.
 An approval change before publication must still prevent a rename from becoming built.
 Partial publication must resume through the existing recovery path.
 Never save an action sequence as permission to replay writes on a later refill.
 
-### Switch and binary identity
+### Binary identity
 
-Add `selection=python|rust` beside the existing `reader` setting.
-Its default remains `python` until the user authorizes the change.
-Rust selection owns its source reader internally.
-Python selection continues to honor `reader=python|rust`.
+Rust selects work and reads the inputs for selection.
+The client checks the protocol and minimum version in `config/style_reader.conf`.
+The executable and SQLite extension must have the same build ID.
 
-Shadow comparison uses a separate command and private copies.
-It does not run the slow selector on every production refill.
-It does not write live tickets, plans, or proposals.
+The shadow comparison plan required private copies. It prohibited writes to live tickets, plans and proposals.
 
 Identify a build with its Rust sources, dependency lockfile, protocol version, and ported Python contract digest.
 Include relevant workspace settings in that identity.
@@ -307,9 +304,7 @@ Reject incompatible binaries before selection.
 
 Build and install the binary before enabling the selector.
 Do not compile synchronously inside a timed refill.
-The explicitly selected Python path remains usable without the new binary.
-A requested Rust run with no matching binary returns a prerequisite failure.
-Do not hide a slow Python fallback in a successful Rust timing result.
+A missing or incompatible installation stops the command before a ledger change.
 
 ## Warm reuse and change keys
 
@@ -344,11 +339,11 @@ Test resets must follow the same rule.
 Current `Ledger` admission rejects a newer schema, including read-only admission.
 An additive migration alone therefore does not preserve compatibility with old executables.
 Deploy Python admission support for both schemas before migrating the shared ledger.
-That compatibility release must keep Python selection and must not apply the new migration during ordinary ledger opening.
+Keep ordinary ledger opening separate from the explicit migration.
 Apply the explicit migration only after all active callers use that release.
 Measure trigger overhead on current judgment and ticket writes.
 Prove Python behavior before and after migration on a private backup.
-Rollback selects Python within the compatible release; it does not restore a schema-46 executable.
+Recovery requires a release that supports the ledger schema.
 
 ### Input identities
 
@@ -626,7 +621,7 @@ Acceptance fixtures include ordinary ticket assignment and declaration-follow pu
 
 ## Selection contract
 
-Phase 6 measures the existing Python `COUNT` calculation.
+Phase 6 measured the Python `COUNT` calculation. The following command lines document that measurement.
 It adds no production selector or publication path.
 The native request below defines the boundary for phases 7–12.
 Its schema admission and source triggers remain phase 10 work.
@@ -634,8 +629,8 @@ Its schema admission and source triggers remain phase 10 work.
 ### Request and reply
 
 The capture CLI uses `capture --repo --ledger --unit --folder`.
-The replay CLI uses `replay --folder --workspace --reader python|rust`.
-The measurement CLI uses `measure --folder --workspace --reader rust --stages`.
+The phase 6 replay used `replay --folder --workspace --reader python|rust`.
+The phase 6 measurement used `measure --folder --workspace --reader rust --stages`.
 A replay creates a new ledger copy and clears only derived tables.
 A measurement creates separate cold and warm worker processes.
 
@@ -955,7 +950,7 @@ Director decisions at phase start (2026-11-16):
 **Spec:**
 
 1. Capture. A new command makes a capture folder from a repository, a ledger and a unit. It copies the ledger through a `mode=ro` backup. It records the schema and the `refill_tables` version vector. It records the synced, unit, main, pushed and checkpoint revisions. It records branch presence. It copies each external input that selection reads. These inputs include rules, configuration, ignore files, proposals, plans, staff values and board values. It records locale and the ripgrep and Python versions. It records the checked `cargo-style --version` line in `tools.cargo_style`. A `manifest.json` gives a SHA-256 for each copied file.
-2. Replay. A replay runs the current Python `COUNT` refill on a fresh copy of the captured ledger, with `--reader python|rust`. It reads the captured external inputs where an existing setting can point there. For each read that has no setting, the replay compares the live file hash with the manifest and reports each difference. It adds no refusal. Two replays of one capture give the same digest.
+2. Replay. The phase 6 replay ran the Python `COUNT` refill on a fresh copy of the captured ledger, with `--reader python|rust`. It reads the captured external inputs where an existing setting can point there. For each read that has no setting, the replay compares the live file hash with the manifest and reports each difference. It adds no refusal. Two replays of one capture give the same digest.
 3. Benchmark reset. `refill_measure.clear_derived` deletes an explicit list of derived tables. It keeps `refill_tables`, `refill_rows` and `refill_results`.
 4. Stage measurement. A measure option times these stages separately: Python start, ledger reads, external file reads, Git subprocess calls, reader child calls, derived-result encoding and writes. It counts unique revision pairs, declaration searches, rule scans, Git subprocesses and reader requests. It reports candidate and finding counts beside the times. It wraps functions only inside the measure worker. Default selection does not change.
 5. Repeated work. The measurement names each loop whose call count grows with the product of two inputs (for example findings times declarations), with the counts.
@@ -1054,15 +1049,17 @@ bash ~/.claude/scripts/direct/verify.sh test cargo-style
 Do not invoke Cargo directly.
 The Mac requires its own binary from the Mac build queue.
 Verify architecture, source identity, protocol identity, and differential results before enabling Rust there.
-The Python path remains available on the Mac until that proof exists.
+A missing Mac installation stops selection.
 A natedev executable cannot serve as the Mac installation.
 
 ### Phase 12 proposal
 
+This proposal records the original schedule. The dated answers below give the showrunner’s decision.
+
 Use one day of private shadow comparisons after phase 11.
 Include mutation sequences and ordinary production input captures.
 Present results and a concrete switch change for user approval.
-After approval, retain the Python switch for one further observation day.
+The proposal allowed one further day of observation with the previous implementation available.
 
 The showrunner must confirm this schedule.
 This design does not authorize the switch or choose the user's process.
@@ -1070,8 +1067,8 @@ Keep the previous compatible release and configuration for rollback during obser
 Test rollback after cache publication and a normal ticket assignment.
 Rollback must not reverse authoritative schema or ticket formats.
 
-After observation, remove obsolete Python selection and private derived-cache consumers.
-Retain writer helpers required by other commands.
+After observation, remove the obsolete selection code and private consumers of the derived cache.
+Keep the transaction and recovery helpers that other commands need.
 Audit each old table before removing its triggers or rows.
 Do not delete the reference implementation before acceptance completes.
 
@@ -1098,7 +1095,7 @@ Do not delete the reference implementation before acceptance completes.
 2. Confirm capacity for concurrent phases 7 and 8 after phase 6.
 3. Confirm the proposed shadow and rollback observation schedule for phase 12.
 
-The user still owns the default switch decision.
+The user controls the switch to Rust.
 Architecture and measurement work can proceed before those process choices are settled.
 
 Answers from the showrunner (2026-11-16):
