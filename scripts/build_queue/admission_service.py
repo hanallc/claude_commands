@@ -65,6 +65,7 @@ from scripts.lib import cargo_target_config, conf, inotify, process_lineage
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
+from scripts.lib.session_paths import sessions_directory
 from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
 from scripts.build_queue import admission_protocol as wire
@@ -997,6 +998,8 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
         row["step_plan"] = record.plan
     if record.plan_ended:
         row["step_plan_ended"] = True
+    if isinstance(record.verify_slot, VerifySlotGrant):
+        row["uses_verify_slot"] = True
     if record.repo_identity:
         row["repo_identity"] = record.repo_identity
     if record.shape:
@@ -1227,6 +1230,13 @@ def reordered_move_line(line: records.QueueMoveLine, order: Sequence[str]) -> re
             members.append(replace(by_id[row_id], kept_before=len(kept)))
     return replace(line, members=tuple(members), kept=tuple(kept),
                    kept_runs=tuple(kept_runs[member.row_id] for member in kept))
+
+
+def follows_run_limit(limits: records.RepositoryRunLimits, machine: str, row: records.Waiter) -> bool:
+    """The step counts in the run limit of its repository on this machine."""
+    return "verify" in row or isinstance(limits.for_step(
+        machine, row.get("repository_name", ""), row.get("step", ""), ci_job=bool(row.get("ci_runner"))),
+        records.RepositoryRunLimit)
 
 
 def reservation_uses_verify_slot(record: ReservationRecord, slot: VerifyRunSlot) -> bool:
@@ -3405,6 +3415,10 @@ class AdmissionServer:
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
+        # List 6096: whether the user started each waiting command, by owner.
+        self.user_command: Callable[[wire.Owner], bool] = lambda owner: named_machines.user_command(
+            owner.pid, owner.start_time, proc=proc.path, sessions=sessions_directory())
+        self.user_commands: dict[str, bool] = {}
         self.remote_verify_slots: dict[str, str | RemoteVerifyLineage] = {}
         self.pending_cloud_groups: dict[str, PendingCloudGroup] = {}
         self.queue_pins: QueuePins = ()
@@ -4500,14 +4514,26 @@ class AdmissionServer:
             row, request = waiting.row, waiting.request
             owner = records.waiter_owner(row)
             if (owner not in ordered_owners or not isinstance(request, wire.AdmitRequest)
-                    or not isinstance(request.place, wire.LocalPlace) or "verify" not in row):
+                    or not isinstance(request.place, wire.LocalPlace) or not follows_run_limit(limits, self.host, row)):
                 continue
             if limits.exempt_unit and (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners):
                 continue
             repository = row.get("repository_name", "")
+            if "verify" not in row and not any(slot.repository == repository for slot in self.verify_run_slots.values()):
+                continue
             slot_owner, = self._verify_slot_owners(request.owner, request.run, repository)
-            slots[owner] = VerifyRunSlot(repository, slot_owner)
+            slot = VerifyRunSlot(repository, slot_owner)
+            # A Cargo command takes no slot of its own. Below a Verify run it uses the slot of that run (List 6096).
+            if "verify" in row or slot.key in self.verify_run_slots:
+                slots[owner] = slot
         return slots
+
+    def _user_command_owners(self, rows: Iterable[records.Waiter]) -> frozenset[str]:
+        """Find the waiting commands that the user started. Read the processes of each command one time."""
+        owners = {records.waiter_owner(row): wire.Owner(row["pid"], row["start_time"]) for row in rows}
+        self.user_commands = {key: self.user_commands[key] if key in self.user_commands else self.user_command(owner)
+                              for key, owner in owners.items()}
+        return frozenset(key for key, by_user in self.user_commands.items() if by_user)
 
     def _claim_slots(self, ordered: list[tuple[Path, records.RankedWaiter]]) -> None:
         held = self._held_owners()
@@ -5184,10 +5210,9 @@ class AdmissionServer:
                 local_owners.add(owner)
         local_rows = [(path, row) for path, row in ordered if records.waiter_owner(row) in local_owners]
         limits = config.policy.repository_runs
-        sessions = list(dict.fromkeys(session for _, row in local_rows
-            if not row.get("unit") and (session := row.get("session_id", ""))
-            and ("verify" in row or isinstance(limits.for_step(
-                self.host, row.get("repository_name", ""), row.get("step", "")), records.RepositoryRunLimit))))
+        limited_rows = [row for _, row in local_rows if follows_run_limit(limits, self.host, row)]
+        sessions = list(dict.fromkeys(session for row in limited_rows
+            if not row.get("unit") and (session := row.get("session_id", ""))))
         labels: Mapping[str, gate.UnitMembership] = gate.session_units(sessions) if sessions else {}
         exempt = frozenset(records.waiter_owner(row) for _, row in local_rows
             if (session := row.get("session_id", "")) in labels
@@ -5195,6 +5220,7 @@ class AdmissionServer:
         inputs = gate.build_queue_inputs(local_rows, memories, readings, now, unowned)
         inputs = replace(inputs, pending_remote_starts=pending_remote_starts & local_owners, local_waits=local_waits,
                          local_machine=self.host, run_limit_exempt_owners=exempt,
+                         user_command_owners=self._user_command_owners(limited_rows),
                          stopped_clients=frozenset(self._stopped_clients(now, config.policy)) & local_owners)
         represented = {(step.run.pid, step.run.start_time) for step in inputs.running
                        if isinstance(step.run, LiveBuildRun)}
