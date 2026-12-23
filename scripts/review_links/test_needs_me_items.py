@@ -899,6 +899,17 @@ window.reloadRetries=async row=>{
  readback=()=>{reads++;return {complete:true,words_retries:[]};};
  await refreshRetries();await flush();
  check(reads>0,'Read an empty incomplete list again on refresh.');
+ readback=()=>({complete:true,words_retries:answers});
+ await reloadRetries(current);
+ readback=()=>{reads++;return {complete:true,words_retries:[],lost:[answers[0].fields.ask]};};
+ await reloadRetries(current);
+ reads=0;
+ for(let turn=0;turn<2;turn++){await refreshRetries();await flush();}
+ check(reads===0,'Read a lost Go record only once.');
+ check(recordDetails(current).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
+  'Keep the lost words after a refresh.');
+ readback=()=>({complete:true,words_retries:[]});
+ await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');
  const priority=new URLSearchParams({keeper,id,action:'top',request:'pending',token:'signed',words:'First task'});
  const storage='studio-priority-words/'+current.dataset.key+'/pending';

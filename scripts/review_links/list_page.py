@@ -11933,7 +11933,8 @@ async function restoreSavedWordsRetries(item,source,retry){
   const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
   if(complete===true){
    for(const [id,record] of records){
-    if(record.sending || checked.has(id) || pendingIds.has(id) || record.go && lost.includes(id)) continue;
+    if(record.sending || checked.has(id) || pendingIds.has(id)) continue;
+    if(record.go && lost.includes(id)){record.lost=true;continue;}
     if(record.priority){
      if(!latestActionWordsChecks.has(key+'\n'+id))
       void checkActionWords(item,null,record.data,{priority:true});
@@ -12507,7 +12508,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(fresh) decodeListKeys(fresh);
  const currentCard=activeListCard()?.item ?? tableView.openItem;
  if(currentCard){
-  const retry=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>!record.sending);
+  const retry=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>!record.sending && !record.lost);
   void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry);
  }
  if(listOverlayBlocksRefresh()){
