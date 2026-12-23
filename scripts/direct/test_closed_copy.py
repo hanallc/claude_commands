@@ -1,6 +1,7 @@
 """A program in the closed copy changes no real run, repository or state file."""
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import socket
@@ -29,6 +30,16 @@ for folder in sys.argv[1:]:
         print("reached")
 """
 
+ENROLL = """
+import sys
+from pathlib import Path
+from unittest import mock
+from scripts.direct import phase_reservation
+from scripts.lib import conf
+with mock.patch.object(conf, "repository_root", return_value=Path(sys.argv[1])):
+    print(phase_reservation.enroll(phase_reservation.phase_directory(Path(sys.argv[2]), "34h"), "34h", "board_ready"))
+"""
+
 
 @unittest.skipUnless(shutil.which("bwrap"), "this machine has no bwrap")
 class ClosedCopyTests(unittest.TestCase):
@@ -51,6 +62,24 @@ class ClosedCopyTests(unittest.TestCase):
             self.assertNotEqual(subprocess.run(command, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS).returncode, 0)
         for path in (*files, root / "outside"):
             self.assertEqual(path.read_text(), "old\n")
+
+    def test_worktree_code_can_write_the_layer_of_a_live_run(self) -> None:
+        # List 6018: phase_reservation.py refuses a live run to this code, but the layer of the closed copy is not live.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repository, session = root / "repo", root / "sessions/one/unit"
+        _ = subprocess.run(["git", "init", "-q", str(repository)], check=True, env=fixture_git_environment(root),
+                           timeout=TEST_HANG_GUARD_SECS)
+        for folder in (session, root / "config", root / closed_copy.STATE):
+            folder.mkdir(parents=True)
+        _ = (root / "config/build_folders.conf").write_text(f"roots.session={root / 'sessions'}\n")
+        program = [sys.executable, "-c", ENROLL, str(root), str(session)]
+        code = Path(closed_copy.__file__).resolve().parents[2]
+        with mock.patch.dict(os.environ, HOME=str(root)), contextlib.chdir(code):
+            for command, code in ((program, 1), (closed_copy.command(session, repository, program), 0)):
+                result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual("is a live run folder" in result.stderr, code == 1, result.stderr)
+                self.assertEqual(list(session.iterdir()), [])
 
     def test_a_program_reaches_no_live_socket(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

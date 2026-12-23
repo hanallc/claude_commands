@@ -3664,6 +3664,96 @@ else:
 
 
 @final
+class LiveRunTests(unittest.TestCase):
+    """List 6018: a probe from a worktree wrote the phase record of a live run."""
+    runs: tuple[Path, ...] = ()
+    code: Path = Path(__file__).resolve().parents[2]
+    installed: Path = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude"
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        sessions = root / "sessions"
+        self.runs = sessions / "one" / "unit", sessions / "two" / "run" / "id"
+        for run in self.runs:
+            run.mkdir(parents=True)
+        (root / "config").mkdir()
+        _ = (root / "config/build_folders.conf").write_text(f"roots.session={sessions}\n")
+        _ = self.enterContext(mock.patch.object(conf, "repository_root", return_value=root))
+
+    def as_code(self, root: Path) -> None:
+        _ = self.enterContext(mock.patch.object(phase_reservation, "_code_root", return_value=root))
+
+    def enroll(self, run: Path) -> tuple[int, str]:
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            code = phase_reservation.main(["enroll", "--board", "board_ready", "--session-dir", str(run), "--phase", "34h"])
+        return code, errors.getvalue()
+
+    def assert_writes(self, run: Path) -> None:
+        self.assertEqual(self.enroll(run), (0, ""))
+        self.assertTrue((phase_reservation.phase_directory(run, "34h") / phase_reservation.STATE_FILE).is_file())
+
+    def test_each_command_of_worktree_code_refuses_a_live_run(self) -> None:
+        self.as_code(self.code)
+        script = self.code / "scripts/direct/phase_reservation.py"
+        commit = ["--commit", "HEAD"]
+        verbs = {"record-active": [], "claim": ["--repo", str(self.code)], "repair": ["--repo", str(self.code)],
+                 "enroll": ["--board", "board_ready"], "committed": commit, "clear": [],
+                 "release-held": ["--ticket", "1", "--merged", "HEAD"], "drift": ["--reservation", "r1"],
+                 "release": ["--reservation", "r1"], "release-adhoc-edit": commit}
+        for run in self.runs:
+            for verb, options in verbs.items():
+                arguments = [verb, *options, "--session-dir", str(run)]
+                if verb != "release-adhoc-edit":
+                    arguments += ["--phase", "34h"]
+                errors = io.StringIO()
+                with (self.subTest(run=run, verb=verb), mock.patch.object(sys, "argv", [str(script), *arguments]),
+                      mock.patch("subprocess.run", side_effect=AssertionError("a program started")),
+                      contextlib.redirect_stderr(errors)):
+                    self.assertEqual(phase_reservation.main(arguments), 2)
+                    self.assertIn(f"{run} is a live run folder, and the code in {self.code} must not write there", errors.getvalue())
+                    self.assertIn(shlex.join([str(self.installed / "scripts/lib/py"),
+                                              str(self.installed / "scripts/direct/phase_reservation.py"), *arguments]), errors.getvalue())
+                    self.assertIn(f"closed_copy.py --session-dir {run}", errors.getvalue())
+                    self.assertEqual(list(run.iterdir()), [])
+
+    def test_each_function_of_worktree_code_refuses_a_live_run(self) -> None:
+        self.as_code(self.code)
+        directory = phase_reservation.phase_directory(self.runs[0], "34h")
+        for write in (lambda: phase_reservation.enroll(directory, "34h", "board_ready"),
+                      lambda: phase_reservation._write_state(directory, ACTIVE)):  # pyright: ignore[reportPrivateUsage]
+            with self.subTest(), self.assertRaisesRegex(phase_reservation.StateRefused, "is a live run folder"):
+                _ = write()
+        self.assertEqual(list(self.runs[0].iterdir()), [])
+
+    def test_installed_code_and_the_list_copy_write_a_live_run(self) -> None:
+        from scripts.list_copy.box import INSTALLED, REAL_CODE
+
+        for run, root in zip(self.runs, (INSTALLED.resolve(), REAL_CODE), strict=True):
+            with self.subTest(root=root), mock.patch.object(phase_reservation, "_code_root", return_value=root):
+                self.assert_writes(run)
+
+    def test_worktree_code_writes_a_private_run_and_the_temporary_folder_of_a_run(self) -> None:
+        self.as_code(self.code)
+        private = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for run in (private, self.runs[0] / session_folder.TEMP / "probe"):
+            with self.subTest(run=run):
+                self.assert_writes(run)
+
+    def test_a_script_pin_has_the_rights_of_its_checkout(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "verify-scripts.one"
+        source = folder / "scripts/direct/phase_reservation.py"
+        source.parent.mkdir(parents=True)
+        for repository, refused in ((self.installed, False), (self.code, True)):
+            _ = (folder / ".verify-source").write_bytes(f"{repository}\0one\0".encode())
+            pin = {"VERIFY_SCRIPT_PIN": str(folder), "VERIFY_SCRIPT_REPO": str(repository), "VERIFY_SCRIPT_COMMIT": "one",
+                   "VERIFY_SCRIPT_PIN_IDENTITY": ""}
+            with (self.subTest(repository=repository), mock.patch.object(phase_reservation, "__file__", str(source)),
+                  mock.patch.dict(os.environ, pin)):
+                self.assertEqual(self.enroll(self.runs[0])[0], 2 if refused else 0)
+
+
 class HeldForTicketTests(unittest.TestCase):
     """A style ticket's checkpoint keeps its reservation, and `release-held` releases it at the ticket's merge."""
 
