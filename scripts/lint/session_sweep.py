@@ -20,6 +20,7 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    A bad tag keeps the folder. A Git ignored file also keeps the folder outside a valid cache.
    An unreadable folder stays. Exempt the lock file and the lease file of a saved copy, by their exact names beside
    the copy, when no process holds the lock (nate, Dec 23, List 6062). The removal holds that lock.
+   Exempt also the record files that the copy tool wrote in the copy, when the records agree.
 8. No repository outside the folder uses its Git objects. A borrower check that cannot read each candidate keeps the folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
@@ -45,7 +46,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from scripts.lib import build_folder_lock, build_folders, conf, finished_output, git_files, removal_guard, removal_proof, scratch, session_folder
+from scripts.lib import build_folder_lock, build_folders, conf, copy_record, finished_output, git_files, removal_guard, removal_proof, scratch, session_folder
 from scripts.lint import tmp_sweep
 from scripts.message import session_records
 from scripts.production import staff
@@ -305,6 +306,14 @@ def free_copy_files(directory: SessionDirectory, git: SavedSessionGit, held: Exi
     return frozenset(names)
 
 
+def recorded_copy_files(directory: SessionDirectory, git: SavedSessionGit) -> tuple[str, ...]:
+    """The record files that the copy tool wrote in a saved copy, when its records agree."""
+    if directory.path / GIT not in git.markers:
+        return ()
+    record = copy_record.read_record(directory.path / copy_record.RECORD)
+    return scratch.copy_record_files(directory.path, record) if isinstance(record, copy_record.Registered) else ()
+
+
 def loose_file_reason(path: Path) -> str:
     return f"{SessionKeepReason.LOOSE_FILE.value} ({removal_guard.single_line(str(path))})"
 
@@ -325,7 +334,7 @@ def folder_size_or_loose_file(folder: Path, git: SavedSessionGit, held: ExitStac
                 cached = not repository
             if cached:
                 caches.add(path)
-            copy_files = free_copy_files(directory, git, held)
+            copy_files = free_copy_files(directory, git, held).union(recorded_copy_files(directory, git))
             for name, info in directory.entries.items():
                 if stat.S_ISDIR(info.st_mode):
                     continue

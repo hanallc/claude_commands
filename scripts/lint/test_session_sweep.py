@@ -16,10 +16,11 @@ from pathlib import Path
 from typing import final, override
 from unittest import mock
 
-from scripts.lib import build_folder_lock, build_folders, cargo_output, finished_output, removal_guard, scratch, session_folder
+from scripts.lib import build_folder_lock, build_folders, cargo_output, copy_record, finished_output, removal_guard, scratch, session_folder
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
+from scripts.mac_test import floor_claims
 from scripts.lint.test_sweep_finished import HOLD, set_removal_mode
 
 LOCK = """
@@ -526,6 +527,46 @@ class EndedFolderTests(unittest.TestCase):
                 self.assert_copy_files_keep(copy)
                 _ = path.write_text(saved)
         self.assertIsInstance(self.ended(), int)
+
+    def recorded_copy(self) -> Path:
+        """Make a free saved copy with the four record files of the copy tool."""
+        with self.held_copy() as copy:
+            files = {copy_record.RECORD: json.dumps({"task": "gate:proof", "test_hana_clone": True}),
+                     floor_claims.MIRROR_SESSION: "s1\n", floor_claims.MIRROR_MARK: "registered remote mirror\n",
+                     floor_claims.MIRROR_RECORD: json.dumps(
+                         {"kind": "remote-mirror", "owner": "o", "repo": "hana", "session": "s1"})}
+            for name, text in files.items():
+                _ = (copy / name).write_text(text)
+            # The copy tool names its record files in the exclude file of the copy.
+            _ = (copy / ".git/info/exclude").write_text("".join(f"/{name}\n" for name in files))
+        return copy
+
+    def test_the_record_files_of_a_saved_copy_go_with_the_folder(self) -> None:
+        _ = self.recorded_copy()
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertFalse(self.folder.exists())
+
+    def test_record_files_that_do_not_agree_keep_the_folder(self) -> None:
+        copy = self.recorded_copy()
+        for name, text in ((copy_record.RECORD, "{}"), (floor_claims.MIRROR_SESSION, "s2\n"),
+                           (floor_claims.MIRROR_MARK, "other\n"), (floor_claims.MIRROR_RECORD, "{}")):
+            with self.subTest(name):
+                saved = (copy / name).read_text()
+                _ = (copy / name).write_text(text)
+                for result in (self.ended(), self.remove()):
+                    self.assertIsInstance(result, str)
+                self.assertTrue((copy / name).is_file())
+                _ = (copy / name).write_text(saved)
+        self.assertIsInstance(self.ended(), int)
+
+    def test_another_file_in_a_recorded_copy_keeps_the_folder(self) -> None:
+        copy = self.recorded_copy()
+        with (copy / ".git/info/exclude").open("a") as exclude:
+            _ = exclude.write(".direnv/\n")
+        path = self.write(f"{copy.name}/.direnv/flake-profile")
+        self.assert_kept(REASON.LOOSE_FILE, path)
+        self.assertEqual(self.remove(), f"{REASON.LOOSE_FILE.value} ({path})")
 
     def test_removal_checks_for_a_loose_file_under_the_folder_lock(self) -> None:
         self.assertEqual(self.ended(), 0)
