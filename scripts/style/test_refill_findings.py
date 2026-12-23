@@ -20,6 +20,10 @@ from scripts.style.refill_findings import encode_proof
 
 @final
 class FindingResultsTests(LedgerTestCase):
+    def use_stored_proofs(self) -> None:
+        # Exercise the stored proof even when the reader can answer from a ticket snapshot.
+        _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "_ticket_snapshot_available", return_value=False))
+
     def assert_recomputation(self, ids: tuple[str, ...], approval: bool) -> style_ledger.DeclarationReading:
         with self.ledger() as maintained:
             actual = maintained.declaration_reading(ids, lambda _: approval)
@@ -31,6 +35,7 @@ class FindingResultsTests(LedgerTestCase):
         return actual
 
     def test_finding_views_match_source_and_approval_changes(self) -> None:
+        self.use_stored_proofs()
         ledger, rule, finding = self.site_fixture(source="fn work() {}\n", line=1, before="work")
         ids = (finding.finding_id,)
         _ = self.assert_recomputation(ids, False)
@@ -92,6 +97,7 @@ class FindingResultsTests(LedgerTestCase):
             self.assertIsInstance(after.outcomes[0], style_ledger.DeclarationGoneFromFile)
 
     def test_a_recalculated_proof_keeps_its_stored_row(self) -> None:
+        self.use_stored_proofs()
         ledger, _, finding = self.site_fixture(source="fn work() {}\n", line=1, before="work")
         ids = (finding.finding_id,)
         _ = self.assert_recomputation(ids, False)
@@ -117,6 +123,7 @@ class FindingResultsTests(LedgerTestCase):
             self.assertEqual(connection.execute(orphans).fetchone(), (0,))
 
     def test_unchanged_views_read_no_historical_source(self) -> None:
+        self.use_stored_proofs()
         ledger, finding, base, tip = self.site_with_comment_checkpoint()
         _ = self.built_finding(ledger, self.sources[1], "value", "renamed")
         tip = ledger.synced_commit()

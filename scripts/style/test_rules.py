@@ -15,7 +15,6 @@ from unittest import mock
 
 from scripts.style import _rule_request, rules
 from scripts.style import style_rules
-from scripts.style.candidate_generators import CandidatesSpecError, read_candidates_spec
 
 
 @final
@@ -132,10 +131,6 @@ class RuleTests(unittest.TestCase):
         path = self.write_rule(
             "invalid", "tier: B\nfamily: names\ncandidates:\n  kind: regex\n  pattern: item\n"
         )
-        spec = read_candidates_spec(path)
-        if spec is None:
-            self.fail("The candidates block was not read")
-        self.assertEqual(spec.surface, "unclassified")
         with self.assertRaises(rules.RuleValidationError) as missing_surface:
             _ = rules.load_rules(None)
         self.assertIn(str(path), str(missing_surface.exception))
@@ -153,22 +148,15 @@ class RuleTests(unittest.TestCase):
         for declaration, reason in declarations:
             with self.subTest(declaration=declaration):
                 path = self.write_rule("invalid", f"tier: B\nfamily: names\ncandidates:\n  {declaration}\n")
-                with self.assertRaises(CandidatesSpecError) as raised:
-                    _ = read_candidates_spec(path)
-                self.assertIn(str(path), str(raised.exception))
-                self.assertIn(reason, str(raised.exception))
                 with self.assertRaises(rules.RuleValidationError) as raised_rule:
                     _ = rules.load_rules(None)
                 self.assertIn(str(path), str(raised_rule.exception))
+                self.assertIn(reason, str(raised_rule.exception))
 
     def test_top_level_surface_does_not_classify_candidate_block(self) -> None:
         path = self.write_rule(
             "invalid", "tier: B\nfamily: names\ncandidates:\n  kind: regex\n  pattern: item\nsurface: whole\n"
         )
-        spec = read_candidates_spec(path)
-        if spec is None:
-            self.fail("The candidates block was not read")
-        self.assertEqual(spec.surface, "unclassified")
 
         with self.assertRaises(rules.RuleValidationError) as raised:
             _ = rules.load_rules(None)

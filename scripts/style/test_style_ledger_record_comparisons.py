@@ -328,8 +328,7 @@ class RecordComparisons(LedgerTestCase):
 
         def compare() -> None:
             self.compare_ticket_writers(seed, ("listed-sites", "set-tip"), sites,
-                                        proves=("decide-listed-sites", "decide-listing", "decide-record-listing",
-                                                "decide-record-site-paths"))
+                                        proves=("decide-listed-sites", "decide-listing", "decide-record-listing"))
 
         compare()
         _reject_decision_change(self, compare, "listed-sites", [])

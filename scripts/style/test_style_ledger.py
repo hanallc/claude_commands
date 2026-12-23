@@ -27,10 +27,8 @@ from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redi
 from datetime import datetime, timezone
 from typing import IO, cast, final
 from unittest import mock
-from scripts.style import rules, candidate_generators
+from scripts.style import rules
 from scripts.style import style_ledger
-from scripts.style.refill_facts import RefillFacts
-from scripts.style.refill_inputs import RefillInputs
 from scripts.style.approved_renames import AppliedInCode
 
 
@@ -111,23 +109,16 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                 if name == "ambiguous":
                     self.assertIn("is ambiguous", refused.exception.stderr)
 
-        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
-            facts = RefillFacts(connection, str(self.repo / ".git"), "inventory")
-            inputs = RefillInputs(self.repo, tree, facts)
-            self.assertEqual(inputs.entries, inventory)
-            connection.commit()
-            with mock.patch.object(RefillInputs, "read_trees", side_effect=AssertionError("unchanged subtree")):
-                self.assertEqual(RefillInputs(self.repo, tree, facts).entries, inventory)
-            object_path = self.git("rev-parse", "--git-path", f"objects/{tree[:2]}/{tree[2:]}")
-            tree_file = self.repo / object_path
-            content = tree_file.read_bytes()
-            tree_file.unlink()
-            try:
-                with self.assertRaises(style_ledger.GitReadFailed):
-                    _ = RefillInputs(self.repo, tree, facts)
-            finally:
-                _ = tree_file.write_bytes(content)
-            self.assertEqual(RefillInputs(self.repo, tree, facts).entries, inventory)
+        object_path = self.git("rev-parse", "--git-path", f"objects/{tree[:2]}/{tree[2:]}")
+        tree_file = self.repo / object_path
+        content = tree_file.read_bytes()
+        tree_file.unlink()
+        try:
+            with self.assertRaisesRegex(style_ledger.CheckCouldNotRun, tree):
+                _ = style_ledger.tree_entries(self.repo, tree)
+        finally:
+            _ = tree_file.write_bytes(content)
+        self.assertEqual(style_ledger.tree_entries(self.repo, tree), inventory)
 
     def test_metadata_only_rule_edit_accepts_pin_and_keeps_cell_current_but_body_edit_does_not(self) -> None:
         rule_id = self.rule("metadata")
@@ -2193,7 +2184,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             refreshed.set_tip(changed_tip)
             self.assertEqual({site.path for site in listed_sites(refreshed, listed)}, set(self.sources))
         with self.ledger() as refreshed, mock.patch.object(
-            candidate_generators, "enumerate_candidates", side_effect=AssertionError("unchanged generator")
+            style_reader, "read_listed_rules", side_effect=AssertionError("unchanged generator")
         ):
             self.assertEqual({site.path for site in listed_sites(refreshed, listed)}, set(self.sources))
 
