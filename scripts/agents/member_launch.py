@@ -412,6 +412,9 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
                 raise LaunchConfigurationRefused("the bound unit launch names another staff owner")
             _ = role_map.read_authoritative_role_map().test.account(intent.account.tool, requested=intent.account.label)
             return intent.launch()
+        if (isinstance(intent, UnitLaunchIntent) and row.kind == "unit" and row.name == intent.name
+                and row.parent == staff.ReportsTo(staff.StaffId(intent.parent_id))):
+            return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
         settings = staff_launch_settings(row, record, configuration, worker_family=worker_family,

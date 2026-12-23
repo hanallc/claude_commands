@@ -24,7 +24,7 @@ from scripts.lib.test_models_registry import registry_text, write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
 from scripts.accounts.test_role_map import set_fixture_test_route
-from scripts.herdr import pane_reader, herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.message import sessions
 from scripts.whoami import agent_accounts
@@ -34,7 +34,7 @@ from scripts.whoami.account_test_support import write_codex_auth
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
 from scripts.production import staff
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
-from scripts.production.production_doc import Production, read_production
+from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, unit_membership
 
 
@@ -581,9 +581,31 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
         native = fixture_runtime_id(name)
         # An interrupted Codex start can have no session ID yet.
-        for field in ("terminal", "launch_marker"):
-            with self.subTest(opening=field):
-                self.assertTrue(codex_start(claude, {"session_id": "", field: "saved"}))
+        with patch.object(herdr.Herdr, "panes", return_value=[]), patch.object(herdr.Herdr, "pane_activity") as activity:
+            self.assertTrue(codex_start(claude, {"session_id": "", "terminal": "saved"}))
+            claim = {"session_id": "", "herdr_session": "fixture", "pane": "w1:p1", "terminal": "saved", "launch_marker": "mark"}
+            with (self.subTest(process="outside the pane"),
+                  patch.object(herdr, "codex_processes_for_launch", return_value=[herdr.AgentProcessIdentity(7, 9)]),
+                  self.assertRaisesRegex(Refusal, "still runs outside the claimed terminal")):
+                _ = codex_start(claude, claim)
+            with (self.subTest(process="unknown"),
+                  patch.object(herdr, "codex_processes_for_launch", side_effect=herdr_types.HerdrFailure("process read failed")),
+                  self.assertRaisesRegex(herdr_types.HerdrFailure, "process read failed")):
+                _ = codex_start(claude, claim)
+            self.assertTrue(opening_file.exists())
+            with patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": "w1:p1", "terminal_id": "saved"}]):
+                activity.return_value = herdr.PaneRunning(("codex",))
+                self.assertTrue(codex_start(claude, claim))
+                activity.return_value = herdr.PaneAtShell()
+                with (self.subTest(process="none"), patch.object(herdr, "codex_processes_for_launch", return_value=[]),
+                      patch.object(herdr, "close_agent") as closed):
+                    self.assertFalse(codex_start(claude, claim))
+                    closed.assert_called_once_with("fixture", "w1:p1")
+                    self.assertFalse(opening_file.exists())
+                    # A new Codex start uses the empty pane again.
+                    self.assertTrue(codex_start(codex, claim))
+                    self.assertEqual(json.loads(opening_file.read_text()), claim)
+                    closed.assert_called_once()
         self.assertTrue(codex_start(claude, {"session_id": native, "terminal": "saved"}, native))
         self.assertFalse(codex_start(codex, {"session_id": native}))
         opening_file.unlink()
@@ -660,9 +682,12 @@ class AddUnitAccountsTests(AddUnitTestCase):
             with self.subTest(unit_type=unit_type):
                 self.check_named_codex_unit_account(unit_type)
 
-    def check_named_codex_unit_account(self, unit_type: staff.UnitType, *, live_row: str = "") -> None:
+    def test_live_codex_unit_drops_an_empty_start_and_uses_the_current_role(self) -> None:
+        self.check_named_codex_unit_account("direct", live_row="unit.live-dropped-direct", empty=True)
+
+    def check_named_codex_unit_account(self, unit_type: staff.UnitType, *, live_row: str = "", empty: bool = False) -> None:
         live = bool(live_row)
-        name = f"live-codex-{unit_type}" if live else f"i1716-00e4a339-5-codex-{unit_type}"
+        name = f"live-{'dropped' if empty else 'codex'}-{unit_type}" if live else f"i1716-00e4a339-5-codex-{unit_type}"
         identity = fixture_runtime_id(name)
         roles = {'unit': 'claude:opus:high', live_row or f'unit.{name}': 'codex:gpt-test:high'}
         _ = write_registry(self.agent_config, {'roles': roles})
@@ -752,7 +777,9 @@ class AddUnitAccountsTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
               patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": terminal}),
+              patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": pane, "terminal_id": terminal}]),
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
+              patch.object(herdr, "codex_processes_for_launch", return_value=[]),
               patch.object(herdr, "read_conversation", side_effect=reach),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
@@ -768,38 +795,54 @@ class AddUnitAccountsTests(AddUnitTestCase):
             self.assertIn("fixture launch interrupted", first.stderr)
             self.assertEqual(len(attempts), 1)
             saved = intent_file.read_bytes()
-            with (patch.object(role_map, "is_role_map_host", return_value=False),
-                  patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
-                self.assertIn("fixture authority is offline", self.cli(*command).stderr)
-            select_account("codex3")
-            changed = self.cli(*command)
-            self.assertNotEqual(changed.returncode, 0)
-            self.assertEqual(intent_file.read_bytes(), saved)
-            self.assertEqual(self.staff.staff_file.read_bytes(), roster)
-            self.assertEqual(len(attempts), 1)
-            select_account("codex2")
+            if empty:
+                # The start made no conversation and its process ended.
+                running = False
+                _ = write_registry(self.agent_config, {'roles': {'unit': 'codex:gpt-test:medium'}})
+                again = self.cli(*command)
+                self.assertIn(add_unit.dropped_start(name), again.stdout, again.stderr)
+                self.assertIn("destination never became ready", again.stderr)
+                self.assertEqual(len(attempts), 2)
+                self.assertNotIn("resume", attempts[-1])
+                opened.assert_called_once()
+                self.assertIn("codex:gpt-test:medium", intent_file.read_text())
+                return
             if live:
-                # The program of the role can change before the repeat. The repeat must not start a Claude session.
+                # The role and the workers account can change before the repeat. The start keeps its settings.
                 _ = write_registry(self.agent_config, {'roles': {'unit': 'claude:opus:high'}})
-                refused = self.cli(*command)
-                self.assertEqual(refused.returncode, 2, refused.stderr)
-                self.assertIn("Run agents set-model units <model> <effort> to set the model.", refused.stderr)
-                self.assertEqual((intent_file.read_bytes(), self.staff.staff_file.read_bytes()), (saved, roster))
-                _ = write_registry(self.agent_config, {'roles': {
-                    'unit': 'claude:opus:high', live_row: 'claude:opus:high, codex:gpt-test:high'}})
-            failure = self.cli(*command)
+                select_account("codex3")
+                with (patch.object(role_map, "is_role_map_host", return_value=False),
+                      patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
+                    failure = self.cli(*command)
+                self.assertEqual(intent_file.read_bytes(), saved)
+            else:
+                with (patch.object(role_map, "is_role_map_host", return_value=False),
+                      patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
+                    self.assertIn("fixture authority is offline", self.cli(*command).stderr)
+                select_account("codex3")
+                changed = self.cli(*command)
+                self.assertNotEqual(changed.returncode, 0)
+                self.assertEqual(intent_file.read_bytes(), saved)
+                self.assertEqual(self.staff.staff_file.read_bytes(), roster)
+                self.assertEqual(len(attempts), 1)
+                select_account("codex2")
+                failure = self.cli(*command)
             self.assertIn("destination never became ready", failure.stderr)
-            if live:
-                # The repeat continues the Codex process without a Codex model in the role.
-                _ = write_registry(self.agent_config, {'roles': {'unit': 'claude:opus:high'}})
+            # A stopped conversation of the saved start resumes in its pane without --resume.
+            repeats = 1 if live and unit_type == "merge" else 0
+            running = not repeats
             if live and unit_type == "direct":
+                select_account("codex2")
                 # It also continues when the saved intent is gone.
                 drop = ["--production", self.production_name, name, "--drop-launch-intent"]
                 dropped = invoke_cli(add_unit, lambda: add_unit.main(drop), drop, self.env, self.checkout, production_state=True)
                 self.assertEqual(dropped.returncode, 0, dropped.stderr)
             recovered = self.cli(*command)
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
-            self.assertEqual(len(attempts), 1)
+            self.assertEqual(len(attempts), 1 + repeats)
+            if repeats:
+                self.assertEqual(attempts[-1][-2:], ["resume", identity])
+                select_account("codex2")
             opened.assert_called_once()
             self.assertEqual(prompts, [True, True])
             self.assertFalse(intent_file.exists())
@@ -809,9 +852,9 @@ class AddUnitAccountsTests(AddUnitTestCase):
             # The role of the live unit names only Claude now. The conversation keeps its program.
             resumed = self.cli(*command, "--resume", identity, "--cwd", str(self.unit_tree(name)))
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
-        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(attempts), 2 + repeats)
         self.assertEqual(attempts[-1][-2:], ["resume", identity])
-        for operation, launch_arguments in zip(("start", "resume"), attempts, strict=True):
+        for operation, launch_arguments in zip(("start", *["resume"] * (1 + repeats)), attempts, strict=True):
             with self.subTest(operation=operation):
                 folder = str(self.unit_tree(name).resolve())
                 self.assertEqual(launch_arguments[:4], ["--no-daemon", "-C", folder, "-c"])

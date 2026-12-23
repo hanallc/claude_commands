@@ -2111,15 +2111,16 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             _ = environment.pop(member_launch.UNIT_LAUNCH_INTENT_ENV, None)
             row = _launch_member(tool, arguments, identity)
             record = staff.authority_snapshot()
-            validate_unit_launch_account(intent, record=record,
-                                         member=row if isinstance(row, staff.StaffRow) else None)
+            test_launch = validate_unit_launch_account(
+                intent, record=record, member=row if isinstance(row, staff.StaffRow) else None)
             if isinstance(row, member_launch.LaunchWithoutStaff):
                 owner = models_registry.prospective_unit_owner(intent.name, intent.parent_id, intent.intent_id, record)
                 configured = intent.launch()
             else:
                 owner = models_registry.resolve_profile_owner("unit", row.id, record)
                 configured = member_launch.configured_launch(row.id, worker_family=tool, intent=intent)
-            if (not isinstance(owner, (models_registry.EnrolledProfileOwner, models_registry.ProspectiveUnitOwner))
+            if test_launch and (
+                    not isinstance(owner, (models_registry.EnrolledProfileOwner, models_registry.ProspectiveUnitOwner))
                     or owner.enrollment_revision != intent.enrollment_revision):
                 raise AccountsError(f"{intent.name}: enrollment changed after the launch intent")
             if Path.cwd().resolve() != intent.checkout.resolve():
@@ -2742,17 +2743,22 @@ def select_unit_codex_account(requested: str = "", *, test_role: bool = False) -
         _ = numbered_account_label(requested, "codex")
     label = profile_preview_account(read_authoritative_role_map(), "codex", "units", requested=requested,
                                     test_role=test_role)
-    selected = check_codex_target(label.label, accounts_home() / ".codex", repair=False)
-    problems = check(label.label)
+    return checked_codex_account(label.label)
+
+
+def checked_codex_account(label: str) -> SelectableCodexAccount:
+    """Check the local home and login of a Codex account."""
+    selected = check_codex_target(label, accounts_home() / ".codex", repair=False)
+    problems = check(label)
     if problems:
-        raise AccountsError(f"unit account {label.label}: {problems[0]}")
+        raise AccountsError(f"unit account {label}: {problems[0]}")
     return selected
 
 
 def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
                                  record: staff.StaffSnapshot | None = None,
-                                 member: staff.StaffRow | None = None) -> None:
-    """Check that current authority and local login still permit this launch."""
+                                 member: staff.StaffRow | None = None) -> bool:
+    """Check that the account still permits this launch. Return whether a test member starts."""
     from scripts.production import development_roles, staff
 
     label = intent.account.label
@@ -2765,7 +2771,8 @@ def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
             member = record.by_id(parent_id)
     test_role = member is not None and development_roles.is_test_kind(member.kind)
     if intent.account.tool == "codex":
-        selected_codex = select_unit_codex_account(label, test_role=True) if test_role else select_unit_codex_account(label)
+        # A live start keeps its saved account when the workers account changes.
+        selected_codex = select_unit_codex_account(label, test_role=True) if test_role else checked_codex_account(label)
         home, login = selected_codex.home, selected_codex.login
     else:
         selected = profile_preview_account(read_authoritative_role_map(), "claude", "units", requested=label,
@@ -2777,6 +2784,7 @@ def validate_unit_launch_account(intent: member_launch.UnitLaunchIntent, *,
         login = claude_login(home)
     if home.resolve() != intent.home.resolve() or not login or login.casefold() != intent.login.casefold():
         raise AccountsError(f"{intent.name}: the launch home or login for {label} changed")
+    return test_role
 
 
 def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange | role_map.TestAccountRouteChange, *,

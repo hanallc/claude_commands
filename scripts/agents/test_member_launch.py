@@ -1548,7 +1548,7 @@ gpt-test=medium,high
                   patch.object(accounts, "claude_account_dir", return_value=intent.home),
                   patch.object(accounts, "check", return_value=[]),
                   patch.object(accounts, "claude_login", return_value=intent.login)):
-                accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
+                _ = accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
                 select.assert_called_once_with(routes, "claude", "units", requested="claude2", test_role=test)
 
     def test_named_producer_launch_uses_the_enrolled_kind(self) -> None:

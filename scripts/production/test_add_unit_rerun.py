@@ -65,8 +65,11 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
     def test_live_codex_showrunner_continues_its_first_start(self) -> None:
         self.check_pending_codex_showrunner("live-showrunner")
 
-    def check_pending_codex_showrunner(self, prefix: str) -> None:
-        cases = {
+    def test_live_codex_showrunner_drops_an_empty_start_and_uses_the_current_role(self) -> None:
+        self.check_pending_codex_showrunner("live-dropped", {"empty-start": ("pilot-terminal", False)})
+
+    def check_pending_codex_showrunner(self, prefix: str, cases: dict[str, tuple[str, bool]] | None = None) -> None:
+        cases = cases or {
             "same-foreground": ("pilot-terminal", False),
             "stopped-after-opening": ("pilot-terminal", False),
             "replacement-foreground": ("", True),
@@ -82,7 +85,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         registry = self.root / "pilot-models.conf"
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
-                                                     "supported_reasoning_levels": [{"effort": "xhigh"}]}]}) + "\n")
+                                                     "supported_reasoning_levels": [{"effort": "xhigh"}, {"effort": "high"}]}]}) + "\n")
         self.env.update(MODELS_CONFIG_FILE=str(registry), MODELS_LAUNCH_CONFIGURATION="", MODELS_CONFIG_TIER_ONLY="1")
         self.env["CODEX_MODELS_CACHE_FILE"] = str(cache)
         for case, (saved_terminal, replacement_foreground) in cases.items():
@@ -155,7 +158,10 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as started,
               patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
               patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
-              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": pane, "terminal_id": "pilot-terminal"}]),
+              patch.object(herdr, "codex_processes_for_launch", return_value=()),
+              patch.object(herdr, "close_agent") as closed,
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))) as activity,
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr.Herdr, "native_session", return_value=identity),
               patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)) as locate,
@@ -176,14 +182,29 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             submitted.assert_not_called()
             claim_before = claim.read_bytes()
             staff_before = self.staff.staff_file.read_bytes()
+            if name.endswith("-empty-start"):
+                activity.return_value = herdr.PaneAtShell()
+                current = PILOT_PROFILE.replace(":xhigh", ":high")
+                _ = write_registry(registry, {"roles": {role: current}})
+                again = self.run_command(name)
+                self.assertIn(add_unit.dropped_start(name), again.stdout, again.stderr)
+                self.assertIn("identity is unavailable", again.stderr)
+                closed.assert_called_once_with("agents", pane)
+                self.assertEqual(started.call_count, 2)
+                self.assertEqual(add_unit.read_opening(claim)["profile"], current)
+                return
             starting = False
             if replacement_foreground:
                 foreground_identity = fixture_runtime_id(name + "-replacement")
                 foreground_pid = pid + 1
                 foreground_started = "replacement-start"
-            # The role can change to Claude while the Codex process runs.
-            _ = write_registry(registry, {"roles": {role: f"claude:opus:high, {PILOT_PROFILE}"}})
-            retry = self.run_command(name)
+            # The role can change to Claude while the Codex process runs. A live start also keeps its account.
+            live = name.startswith("live-")
+            changed = "claude:opus:high" if live else f"claude:opus:high, {PILOT_PROFILE}"
+            _ = write_registry(registry, {"roles": {role: changed}})
+            with patch.object(accounts, "select_unit_codex_account", side_effect=accounts.AccountsError("the account changed")
+                              ) if live else nullcontext():
+                retry = self.run_command(name)
             _ = write_registry(registry, {"roles": {role: PILOT_PROFILE}})
             started.assert_called_once()
             if replacement_foreground:
