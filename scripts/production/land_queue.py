@@ -230,10 +230,12 @@ def read_items() -> list[LineItem] | NoLine:
         text = line_path().read_text(encoding="utf-8")
     except FileNotFoundError:
         return NoLine()
-    rows = cast(list[dict[str, object]], json.loads(text))
+    rows = cast(list[object], json.loads(text))
     for saved in rows:
+        if not isinstance(saved, dict):
+            raise ValueError("invalid land queue row")
         row = cast(LineItem, cast(object, saved))
-        if saved.pop("bump", False) and row.get("invocation"):
+        if cast(dict[str, object], saved).pop("bump", False) and row.get("invocation"):
             row["invocation"] = shlex.join(_ordinary_words(row))
     return cast(list[LineItem], cast(object, rows))
 
