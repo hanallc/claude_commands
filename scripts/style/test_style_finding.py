@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
 
-from scripts.lib import conf
 from scripts.style import _rule_request, style_config, style_finding, style_ledger
 from scripts.style.ledger_test_support import LedgerTestCase, PARENT, PARENT_FILE
 
@@ -112,7 +111,7 @@ class ProofRetries(LedgerTestCase):
                 return False
 
             if always:
-                attempts = conf.read("style_ledger").whole("write.lock_attempts")
+                attempts = 3  # The write.lock_attempts value in the configuration of LedgerTestCase.
                 with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "^the ledger changed between approval rounds; rerun$"):
                     _ = ledger.declaration_reading([identity], approve)
             else:
