@@ -27,7 +27,7 @@ from scripts.review_links import list_question_delivery
 from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
-from scripts.review_links import page_frame, picture_links, question_path, question_record, reply_tokens, review_events
+from scripts.review_links import page_frame, picture_links, question_path, question_record, receipt_alert, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 from scripts.production.development_roles import base_kind
 
@@ -559,6 +559,74 @@ def replay_list_question_action(root: Path, key: str, action: str, words: str, r
     return _saved_question_action(row.keeper, row.item, prior, status)
 
 
+def _question_answer(record: update_registration.QuestionRecord, row: list_records.ScannedListRow | None) -> str | None:
+    """Read nate's last saved answer to a closed question."""
+    if row is not None and row.item.conversation is not None:
+        for message in reversed(row.item.conversation.messages):
+            if message.sender is list_exchange.Nate.USER and message.action is list_exchange.ConversationAction.ANSWER:
+                return message.words
+    for event in reversed(review_events.decode(record.item.get('review_log', ''))):
+        if event.who == 'nate' and event.words.startswith('answer: '):
+            return event.words.removeprefix('answer: ')
+    return None
+
+
+def save_later_question_words(root: Path, key: str, action: str, words: str, request: str,
+                              status: change_page.DeliveryStatus
+                              ) -> tuple[ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
+    """Accept words for a question that already has nate's answer (List 5988).
+
+    The same answer gives the saved result. Other words stay on the List item and go to the asker.
+    """
+    from scripts.review_links.answer_sources import file_saved_review, filed_question_row
+
+    if not key.startswith('question/') or action not in ('answer', 'feedback', 'question') or not words.strip():
+        return None
+    members = staff.snapshot()
+    try:
+        item = review_items.read_reply_target(root, key, members)
+    except review_items.ReviewRecordMissing:
+        return None
+    if not isinstance(source := item.source, review_items.QuestionSource):
+        return None
+    record = source.record
+    if 'review_submission' in record.item:
+        return None
+
+    def closed_on_list() -> bool:
+        return (row is not None and row.item.conversation is not None
+                and row.item.conversation.membership() is list_exchange.ConversationMembership.CLOSED)
+
+    # A question on the List keeps its answer there. The record of another question closes itself.
+    row = filed_question_row(record)
+    if record.status != 'closed' and not closed_on_list():
+        return None
+    answer = _question_answer(record, row)
+    if answer is None:
+        return None
+    if not closed_on_list():
+        # A server stop or a List fault can leave a saved answer that the List does not show.
+        file_saved_review(item, members, root)
+        row = filed_question_row(record)
+    if action != 'question' and words.strip() == answer.strip():
+        return change_page.NoMessageDelivery(), answer
+    if row is None:
+        raise OSError('The List item of this question is unavailable.')
+    route = change_browser.shown_question_route(record, members)
+    known = isinstance(route, change_browser.QuestionRoute)
+    recipient = change_browser.question_receiver(route.owner, 'answer', route.relay) if known else record.asker
+    unit = route.relay.unit if known else ''
+    lead = (change_page.review_ask_text(item.title, unit, words) if action == 'question' else
+            change_browser.question_message('feedback' if action == 'feedback' else 'answer',
+                                            route.production.name if known else '', item.title, unit, words.strip(), item.key))
+    message = (lead + '\nThese words came after the saved answer: ' + answer.strip())
+    digest = hashlib.sha256('\0'.join((key, action, request or words.strip())).encode()).hexdigest()
+    notice = list_records.PageFeedback(f'later-words-{digest}', message, action='action-words', recipient=recipient,
+                                       origin=list_records.PageNoticeOrigin.CLI, carries_action_words=True)
+    saved = the_list.save_feedback(row.keeper, row.item.id, notice)
+    return StudioNoticeDelivery(row.keeper, row.item.id, saved.request, status), words
+
+
 @dataclass(frozen=True)
 class ListFeedbackDelivery:
     keeper: staff.StaffId
@@ -571,11 +639,6 @@ class StudioNoticeDelivery(ListFeedbackDelivery):
     """Deliver words from a Studio Later or Mark read save."""
 
     alert_status: change_page.DeliveryStatus = field(compare=False, repr=False)
-
-
-@dataclass(frozen=True)
-class UnappliedDelivery(ListFeedbackDelivery):
-    """Tell the producer about an action that was not applied. The server repeats it until the producer has it."""
 
 
 def sent_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
@@ -1457,9 +1520,10 @@ def retry_submission_deliveries(status: change_page.DeliveryStatus, review_path:
     if not scan and not paths:
         return
 
-    def keep_error(path: Path, error: Exception) -> None:
+    def keep_error(path: Path, error: Exception, request_id: str = "") -> None:
         status.keep_first_message(path)
-        status.report_delivery_error(path, error)
+        # Each marker has the same file name, so the line names the item.
+        status.report_delivery_error(path, error, label=f"Review first message {request_id or path}")
 
     try:
         messages = tuple(review_submissions.pending_initial_deliveries(
@@ -1482,7 +1546,12 @@ def retry_submission_deliveries(status: change_page.DeliveryStatus, review_path:
                     copy = claim_saved_assignee_copy(deliveries.assignee, status, claims=claims)
                     change_page.deliver(copy, status)
         except Exception as error:
-            keep_error(review_submissions.initial_marker(pending.address), error)
+            marker = review_submissions.initial_marker(pending.address)
+            keep_error(marker, error, pending.address.request_id)
+            try:
+                receipt_alert.check_first_message(status, marker, pending.address.recipient_id)
+            except Exception as failure:
+                status.report_delivery_error(marker, failure)
 
 
 def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestionPage, owner: staff.StaffId,

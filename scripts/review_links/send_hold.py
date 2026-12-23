@@ -93,7 +93,8 @@ class PendingFile(TypedDict):
     body: str
     due: float
     received: NotRequired[float]
-    approval_since: NotRequired[float | Literal["stopped"]]
+    # The end of the last List stop, or of a failed alert. The time limit starts again there.
+    approval_since: NotRequired[float]
     approval_alert: NotRequired[str]
     approval_route: NotRequired[AlertRoute]
     accepted_list: NotRequired[Literal[True]]
@@ -310,6 +311,10 @@ class Holds:
         self._retry_delays: dict[str, float] = {}
         self._targets: dict[str, save_log.Target] = {}
         self._order: dict[str, frozenset[str]] = {}
+        # A save that waited behind another save starts its alert time when it comes first.
+        self._behind: set[str] = set()
+        self._first_since: dict[str, float] = {}
+        self.list_stopped: bool = False
         self._unwritten: dict[str, ReleasedFile] = {}
         self._confirmed_during_release: set[str] = set()
         self._record_outcome: RecordHoldReplay = record_replay
@@ -345,20 +350,21 @@ class Holds:
             if saved["state"] == "released" and hold_id in self._confirmed_during_release:
                 return
             if saved["state"] == "pending" or saved["state"] == "applying":
+                kept: PendingFile = saved
                 active = self._active.get(hold_id)
                 if saved["state"] == "applying" and active is not None and active["state"] == "pending":
                     # Preserve approval changes that arrived while the replay waited for the fixture.
-                    saved = {**active, "state": "applying", "request_id": hold_id}
-                elif "approval_since" in saved and saved is not active:
+                    kept = {**active, "state": "applying", "request_id": hold_id}
+                elif ("approval_since" in saved or "approval_route" in saved) and saved is not active:
                     if active is None or not self._unfinished(hold_id):
                         return
                     current = self._read_hold(self._file(hold_id))
                     if current is BadFile.UNREADABLE or current["state"] not in ("pending", "applying"):
                         return
-                    saved = {**saved, "due": active["due"], "state": active["state"]}
-                write_text_atomic(self._file(hold_id), json.dumps(saved), new_file_mode=0o600)
+                    kept = {**kept, "due": active["due"], "state": active["state"]}
+                write_text_atomic(self._file(hold_id), json.dumps(kept), new_file_mode=0o600)
                 if active is not None:
-                    self._active[hold_id] = saved
+                    self._active[hold_id] = kept
                 return
             write_text_atomic(self._file(hold_id), json.dumps(saved), new_file_mode=0o600)
 
@@ -591,6 +597,26 @@ class Holds:
         with self._lock:
             return {key: saved.copy() for key, saved in self._active.items()
                     if self._unfinished(key)}
+
+    def first_saves(self) -> dict[str, tuple[float, PendingFile]]:
+        """Return the oldest open save of each order group and the start of its alert time."""
+        with self._lock:
+            keys = sorted((key for key in self._active if self._unfinished(key)), key=lambda key: self._active[key]["due"])
+            first = [key for number, key in enumerate(keys)
+                     if not any(self._shares_order(key, earlier) for earlier in keys[:number])]
+            now = time.time()
+            self._first_since = {key: self._first_since.get(key, now if key in self._behind else self.received(key))
+                                 for key in first}
+            self._behind = set(keys) - set(first)
+            return {key: (max(self._first_since[key], self._active[key].get("approval_since", 0.0)), self._active[key].copy())
+                    for key in first}
+
+    def _shares_order(self, key: str, other: str) -> bool:
+        """An order value that ends with `*` stands for each value with its prefix until its owner can be read."""
+        return self._outside_list(key) == self._outside_list(other) and any(
+            mine == theirs or (mine.endswith("/*") and theirs.startswith(mine[:-1]))
+            or (theirs.endswith("/*") and mine.startswith(theirs[:-1]))
+            for mine in self._order[key] for theirs in self._order[other])
 
     def update_approval(self, key: str, snapshot: PendingFile) -> bool:
         """Keep the alert with the open press. A result always takes precedence."""

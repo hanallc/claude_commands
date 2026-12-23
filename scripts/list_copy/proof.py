@@ -188,6 +188,7 @@ class Operations:
                 self.held_restart(page)
                 self.failed_send(page)
                 self.unpause(page)
+                self.timer_retry(page)
                 self.question(page)
                 self.go(page)
                 self.queue(page)
@@ -278,6 +279,35 @@ class Operations:
                 page.press_action(item, "unpause")
                 wait_for("the item is still Paused",
                          lambda: list_records.ItemMark.PAUSED not in item.record.marks)
+
+    def timer_retry(self, page: Page) -> None:
+        with self.checks.step("page: a failed send goes again without a server start"):
+            item, words = self.add("Timer"), f"Timer retry {self.marker}"
+
+            def requests() -> list[tuple[str, str, str]]:
+                sends: list[tuple[str, str, str]] = []
+                for line in outbox():
+                    args = line["arguments"]
+                    if line["program"] != "send" or "--to" not in args:
+                        continue
+                    text = args[args.index("--text") + 1] if "--text" in args else line["text"]
+                    if words in text:
+                        sends.append((args[args.index("--to") + 1], text, line["answer"]))
+                return sends
+
+            answer_sends("failed 3")
+            try:
+                with page.item(item):
+                    page.type(item, words)
+                    page.press_action(item, "tell")
+                    wait_for("no send reached the outbox", lambda: bool(requests()))
+                    recipient, message, answer = requests()[0]
+                    need(answer.startswith("FAILED"), "the first send did not fail")
+            finally:
+                answer_sends("")
+            wait_for("the timer did not deliver the same words to the same person",
+                     lambda: any(person == recipient and text == message and result.startswith("SENT")
+                                 for person, text, result in requests()))
 
     def question(self, page: Page) -> None:
         with self.checks.step("page: a question, its answer and a reply"):

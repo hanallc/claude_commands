@@ -1616,7 +1616,11 @@ class PendingInitialDelivery:
 
 
 def initial_marker(address: SubmissionAddress) -> Path:
-    return _request_folder(address.request_id) / "first-message.json"
+    return first_message_marker(address.request_id)
+
+
+def first_message_marker(request_id: str) -> Path:
+    return _request_folder(request_id) / "first-message.json"
 
 
 def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False,

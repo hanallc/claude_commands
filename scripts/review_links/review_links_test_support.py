@@ -98,6 +98,11 @@ ROLE_COLOR_CONFIG = (
 )
 
 
+def old_review_place(key: str) -> str:
+    """Return the address that older messages used for one Review record."""
+    return review_page.PAGE_PATH + "?" + urlencode({"type": "for-you", "show": "open", "item": key})
+
+
 def console_probe(actions: bytes) -> bytes:
     return br"""<script>
 (async()=>{
@@ -240,7 +245,7 @@ def setUpModule() -> None:
 @contextmanager
 def capture_sender(name: str) -> Generator[ThreadingMock]:
     """Capture the recipient, sender, and message of a keyed send."""
-    send = ThreadingMock()
+    send = ThreadingMock(timeout=TEST_HANG_GUARD_SECS)
 
     def capture(recipient: str, sender: str, message: str, **_options: str) -> None:
         _ = cast(object, send(recipient, sender, message))
@@ -282,7 +287,7 @@ print("SENT: recorded by the fixture")
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
                     recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
-                    ) -> Literal["skipped", "pending", "kept"] | None:
+                    ) -> change_page.DeliveryUnconfirmed | Literal["skipped", "pending", "kept"] | None:
         try:
             return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
@@ -361,7 +366,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.review_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
+        self.go_posts: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
+        self.held_new_items: dict[bytes, str] = {}
 
     @property
     def server(self) -> serve.ReviewLinksServer:
@@ -374,6 +381,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
         for delivery in self.new_item_deliveries:
             delivery.join(TEST_HANG_GUARD_SECS)
             self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
@@ -451,6 +459,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
+            "REVIEW_LINKS_ROOT": str(self.root),
             "MODELS_CONFIG_FILE": str(configuration / "models.conf"),
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
@@ -473,7 +482,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
         review_posts = self.review_posts
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
+        go_posts = self.go_posts
         self.new_item_deliveries.clear()
+        self.held_new_items.clear()
         start_delivery = server.start_new_item_delivery
 
         def track_delivery(deliver: Callable[[], object], *,
@@ -520,6 +531,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
             def new_item_post(self) -> None:
                 with new_item_posts.running():
                     super().new_item_post()
+
+            @override
+            def go_post(self) -> None:
+                with go_posts.running():
+                    super().go_post()
 
         server.RequestHandlerClass = ReviewFixtureHandler
         self.port = server.server_port
@@ -605,6 +621,67 @@ class ReviewLinksServerFixture(unittest.TestCase):
             if finished:
                 self.finish_new_item_posts()
 
+    def failed_new_item(self, body: bytes) -> HttpReply:
+        """Send an item that the server cannot save now. Return the failure that the server keeps from the page.
+
+        The page gets "held". The save waits for repeat_new_item, so a test can read the state between the two.
+        """
+        holds = self.server.send_holds
+        failures: list[send_hold.HeldResponse] = []
+        defer = send_hold.DirectSave.defer_reply
+
+        def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+            failures.append(response)
+            return defer(save, response)
+
+        with patch.object(send_hold.DirectSave, "defer_reply", record), self.new_item_repeats_wait():
+            status, header, held = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
+        self.assertEqual((status, header, set(held)), (202, "held", {"hold", "seconds"}))
+        hold = str(held["hold"])
+        self.assertIn(hold, holds.open_saves())
+        self.held_new_items[body] = hold
+        failure, = failures
+        return HttpReply(failure.status, failure.content_type, failure.body)
+
+    def repeat_new_item(self, body: bytes) -> HttpReply:
+        """Let the server repeat the kept save of failed_new_item one time, and return the answer of that repeat."""
+        holds = self.server.send_holds
+        hold = self.held_new_items[body]
+        answers: list[send_hold.HoldReplayOutcome] = []
+        repeated = threading.Event()
+        replay = holds._replay  # pyright: ignore[reportPrivateUsage]
+        finish = holds._finish_release  # pyright: ignore[reportPrivateUsage]
+
+        def record(path: str, headers: Mapping[str, str], data: bytes) -> send_hold.HoldReplayOutcome:
+            answers.append(replay(path, headers, data))
+            return answers[-1]
+
+        def finish_and_report(key: str) -> None:
+            finish(key)
+            if key == hold:
+                repeated.set()
+
+        with (patch.object(holds, "_replay", record), patch.object(holds, "_finish_release", finish_and_report),
+              self.new_item_repeats_wait()):
+            self.assertTrue(holds.send_now(hold))
+            self.assertTrue(repeated.wait(TEST_HANG_GUARD_SECS), "The server did not repeat the save.")
+        self.finish_new_item_posts()
+        answer = answers[-1] if hold in holds.open_saves() else holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(answer, send_hold.HeldResponse)
+        return HttpReply(answer.status, answer.content_type, answer.body)
+
+    @contextmanager
+    def new_item_repeats_wait(self) -> Generator[None]:
+        """Give each new timer of a held save a time that a test does not reach."""
+        holds = self.server.send_holds
+        start = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def start_late(hold: str, _seconds: float) -> None:
+            start(hold, 3600)
+
+        with patch.object(holds, "_start_timer", start_late):
+            yield
+
     def finish_new_item_posts(self) -> None:
         self.assertTrue(self.new_item_posts.wait_until_none_run())
         for thread in self.new_item_deliveries:
@@ -640,18 +717,27 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "".join(f"{owner} = {keeper.id}\n" for owner in owners), encoding="utf-8")
         return keeper
 
+    def lose_reply(self, active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        """Record the result as the server does, then close the connection before the page gets it."""
+        active.close_connection = True
+        if active.direct_save is not None:
+            active.direct_save.result = send_hold.HeldResponse(
+                status, "application/json; charset=utf-8", json.dumps(fields).encode())
+            active.direct_save.reply_started = True
+
     @contextmanager
     def lose_list_send_response(self) -> Generator[list[Mapping[str, object]]]:
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         respond = handler.json_response
         saved: list[Mapping[str, object]] = []
 
-        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                       hold: send_hold.HoldHeader | None = None) -> None:
             if active.path == review_page.NEW_ITEM_PATH and status == 200 and not saved:
                 saved.append(fields)
-                active.close_connection = True
+                self.lose_reply(active, status, fields)
             else:
-                respond(active, status, fields)
+                respond(active, status, fields, hold=hold)
 
         with patch.object(handler, "json_response", lose_first):
             yield saved
@@ -1133,7 +1219,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 # Keep coverage for a filing staged before investigations moved to List reports.
                 _ = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
             with stop:
-                response = self.new_item_http(body, finished=True)
+                response = self.failed_new_item(body) if stop_before_row else self.new_item_http(body, finished=True)
             self.assertEqual(response.status, 503 if stop_before_row else 200, response.body)
             before = the_list.records(morty.id, include_closed=True)
             if not stop_before_row:
@@ -1172,7 +1258,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                       patch.object(restarted, "locked", wraps=restarted.locked) as delivery_lock):
                     review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
                 read_staff.assert_called_once_with()
-                self.assertEqual(delivery_lock.call_count, int(answered_marker))
+                # The failed marker takes no claim. The check of its alert reads the state one time.
+                self.assertEqual(delivery_lock.call_count, int(answered_marker) + 1)
                 self.assertIn(str(failure), errors.getvalue())
                 self.assertEqual([item.address.request_id for item in
                                   review_submissions.pending_initial_deliveries(case.root)], [pending_request_id])
@@ -1187,6 +1274,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
             notice, = read_new_item_notices(log)
             self.assertEqual(notice["rows"], [row.id for row in rows])
             self.assertIn(request.words, notice["words"])
+            if stop_before_row:
+                self.assertIn(self.repeat_new_item(body).status, (200, 409))
+                self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
+                self.assertEqual(read_new_item_notices(log), [notice])
 
             if retire_producer:
                 _ = legacy_producer_fixture(owner.id, "")
@@ -2024,7 +2115,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return
         self.assertEqual(log, source[1])
         current = list_records.load(note.keeper, note.identity)
-        self.assertEqual(current.log[-1].what, replace(note.feedback(), state='sent'))
+        sent = note.feedback()
+        self.assertEqual(current.log[-1].what, replace(
+            sent, state='sent', confirmed_recipients=(sent.recipient_id(note.keeper),)))
         if isinstance(listed, list_records.ListItem):
             self.assertEqual(replace(current, updated=listed.updated, log=current.log[:-1]), listed)
 
@@ -2214,7 +2307,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
     @staticmethod
     def for_you_fixture_row(key: str = "action/fixture", reason: str = "The release is waiting.") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore access", "github-warmup", "mac", "/fixture", "release",
-                                 reason, "The release", "", "open", "manual", "")
+                                 reason, "The release", "", "open", "manual")
 
     def check_for_you_refusal_answer_reads(self, *, legacy: bool) -> None:
         case = self.review_fixture()
@@ -2604,13 +2697,27 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                 recover(ledger, stopping=stopping)
             finally:
                 recovered.set()
+        replay_to = send_hold.replay_to
+        def replay_from_the_new_port(address: str, port: int) -> send_hold.Replay:
+            # The live server starts again on its old port. This one has a new port, so each stored origin must name it.
+            replay = replay_to(address, port)
+            return lambda path, headers, data: replay(path, {
+                name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
+              patch.object(send_hold, "replay_to", replay_from_the_new_port),
               patch.object(list_page, "recover_goes", side_effect=recover_and_finish)):
             restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
+            # The start repeats each stored save through a request to this server.
+            requests = threading.Thread(target=restarted.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            requests.start()
             try:
+                for hold in restarted.send_holds.open_saves():
+                    self.assertIsInstance(restarted.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
                 self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
             finally:
+                restarted.shutdown()
+                requests.join(TEST_HANG_GUARD_SECS)
                 restarted.server_close()
         return [cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list]
 
@@ -3006,8 +3113,6 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
             entry['waitingWhy'] = why
         if len(row) > 13 and row[13] is True:
             entry['type'] = review_items.ReviewType.RESPONSE
-        if len(row) > 14 and isinstance(action_status := row[14], str):
-            entry['actionStatus'] = action_status
         if len(row) > 15 and row[15] is True:
             entry['unreadAnswer'] = True
         if len(row) > 16 and row[16] is True:
@@ -3304,7 +3409,7 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
                 self._stop.set()
             return False
 
-        with patch.object(self._wake, 'wait', side_effect=wait):
+        with patch.object(self.readers.review.ready, 'wait', side_effect=wait):
             self._update()
         self._stop.clear()
 
@@ -3746,7 +3851,6 @@ class ReviewPageFixture(unittest.TestCase):
         with self.subTest(key=key, boundary='table'):
             self.assertNotIn(key, {entry['key'] for entry in snapshot.entries})
             self.assertNotIn(key.encode(), snapshot.full_index.body)
-            self.assertNotIn(key.encode(), snapshot.legacy_index.body)
         with self.subTest(key=key, boundary='body'):
             with self.assertRaises(review_page.OpenStudioReport) as body:
                 _ = snapshot.body(key)

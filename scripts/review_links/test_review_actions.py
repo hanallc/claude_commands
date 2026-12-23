@@ -80,9 +80,9 @@ class MovedSubmissionTests(ReviewLinksServerFixture):
                     self.assertTrue(pending)
                 else:
                     self.assertEqual(pending, [])
-                self.server.retry_studio_notices()
+                self.server.retry_review_words()
                 sent.assert_called_once()
-                self.server.retry_studio_notices()
+                self.server.retry_review_words()
                 sent.assert_called_once()
                 self.assertIn(request.words, cast(str, sent.call_args.args[2]))
                 self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
@@ -107,11 +107,11 @@ class MovedSubmissionTests(ReviewLinksServerFixture):
         case.status.keep_first_message(review_submissions.initial_marker(pending.address))
         with (patch.object(self.server, "delivery_status", case.status), redirect_stderr(StringIO()) as errors,
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
-            self.server.retry_studio_notices()
+            self.server.retry_review_words()
             self.assertIn(path.name, errors.getvalue())
             sent.assert_called_once()
             self.assertIn(other.words, cast(str, sent.call_args.args[2]))
-            self.server.retry_studio_notices()
+            self.server.retry_review_words()
             sent.assert_called_once()
 
     def test_bad_delivery_file_reports_once_and_sends_after_repair(self) -> None:
