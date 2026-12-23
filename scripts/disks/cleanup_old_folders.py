@@ -3086,7 +3086,7 @@ def remote_list(run_ssh: SshRunner) -> HostList | MacListUnavailable:
         if isinstance(answer, mac_transport.MacCommandExited) and answer.status == 0:
             detail = answer.stderr
             return parse_mac_list(answer.output)
-        detail = mac_transport.failure_line(answer)
+        detail = answer.stderr or mac_transport.failure_line(answer)
     except subprocess.TimeoutExpired as error:
         detail = ssh_timeout_detail(error)
     except (OSError, subprocess.SubprocessError, ValueError) as error:

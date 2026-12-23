@@ -94,9 +94,8 @@ class CleanupTests(unittest.TestCase):
         return path
 
     def unreachable(self, arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        self.assertEqual(tuple(arguments), (
-            "ssh", "-o", "BatchMode=yes", "mac", cleanup_old_folders.REMOTE_COMMAND + " --json",
-        ))
+        self.assertEqual(tuple(arguments[:-1]), ("ssh", "-o", "BatchMode=yes", "mac"))
+        self.assertEqual(arguments[-1].splitlines()[1], cleanup_old_folders.REMOTE_COMMAND + " --json")
         return subprocess.CompletedProcess(arguments, 255, "", "connection refused\nssh debug detail\n")
 
     def command(self, *arguments: str,
