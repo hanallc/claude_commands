@@ -2381,10 +2381,6 @@ class RepositoryTip:
     read_objects: tuple[str, ...]
 
     @cached_property
-    def _inventory_source(self) -> style_config.ReaderSource:
-        return style_config.ticket_source()
-
-    @cached_property
     def _crate_owners(self) -> dict[str, str]:
         paths = (*self.rust_files, *self.crate_dirs)
         owners = cast(list[str], _decision(_inventory_writer(), "rule-tree-owners", self.crate_dirs, paths))
@@ -2392,11 +2388,9 @@ class RepositoryTip:
 
     def crate(self, path: str) -> str:
         """The innermost crate directory that holds path, as a decision's crate is."""
-        if self._inventory_source is style_config.ReaderSource.RUST:
-            if path in self._crate_owners:
-                return self._crate_owners[path]
-            return _inventory_owner(self.crate_dirs, path)
-        return next((directory for directory in self.crate_dirs if _under(path, directory)), ".")
+        if path in self._crate_owners:
+            return self._crate_owners[path]
+        return _inventory_owner(self.crate_dirs, path)
 
 
 def _git_bytes(repo: Path, *arguments: str, input: bytes = b"",
@@ -2467,12 +2461,6 @@ def _table(value: object) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
 
 
-def _strings(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        return ()
-    return tuple(item for item in cast(list[object], value) if isinstance(item, str))
-
-
 @lru_cache(maxsize=1)
 def _inventory_writer() -> style_reader.TicketWriter:
     """Use a separate connection for Git inventories that have no ledger."""
@@ -2510,16 +2498,8 @@ def _inventory_table(data: dict[str, object]) -> dict[str, object]:
 
 
 def _ignored_paths(data: dict[str, object]) -> tuple[str, ...]:
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        items = list(_table_items(_inventory_table(data)))
-        return tuple(cast(list[str], _decision(_inventory_writer(), "rule-tree-ignore", items)))
-    paths: list[str] = []
-    for key, value in data.items():
-        if key in ("ignore", "ignored", "exclude", "excludes", "ignored_paths", "ignore_paths"):
-            paths.extend(_strings(value))
-        if isinstance(value, dict):
-            paths.extend(_ignored_paths(cast(dict[str, object], value)))
-    return tuple(paths)
+    items = list(_table_items(_inventory_table(data)))
+    return tuple(cast(list[str], _decision(_inventory_writer(), "rule-tree-ignore", items)))
 
 
 def _is_ignored(path: str, patterns: tuple[str, ...]) -> bool:
@@ -2562,11 +2542,8 @@ TIP_CONFIG_PATHS = (".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"
 
 def _tip_input_blobs(blobs: dict[str, str]) -> dict[str, str]:
     """Select every blob read to construct a repository tip."""
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        selected = cast(list[str], _decision(_inventory_writer(), "rule-tree-inputs", list(blobs)))
-        return {path: blobs[path] for path in selected}
-    return {path: blob for path, blob in blobs.items()
-            if PurePosixPath(path).name == "Cargo.toml" or path in TIP_CONFIG_PATHS}
+    selected = cast(list[str], _decision(_inventory_writer(), "rule-tree-inputs", list(blobs)))
+    return {path: blobs[path] for path in selected}
 
 
 def _check_ref_format(repo: Path, name: str) -> None:
@@ -2616,16 +2593,7 @@ def _tip(repo: Path, commit: str, *,
     blobs = {path: entry.object for path, entry in entries.items() if entry.kind == "blob"}
     inputs = _tip_input_blobs(blobs)
     contents = {path: content.decode(errors="replace") for path, content in blob_contents(repo, inputs)}
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        directories, files = _inventory_members(contents, blobs)
-    else:
-        manifests = {path: text for path, text in contents.items() if PurePosixPath(path).name == "Cargo.toml"}
-        directories = tuple(member.directory for member in rule_catalog.workspace_members(manifests))
-        ignored: list[str] = []
-        for config in TIP_CONFIG_PATHS:
-            if config in blobs:
-                ignored.extend(_ignored_paths(_table(tomllib.loads(contents[config]))))
-        files = tuple(sorted(path for path in blobs if path.endswith(".rs") and not _python_ignored(path, tuple(ignored))))
+    directories, files = _inventory_members(contents, blobs)
     read_objects = (commit, tree, *(sys.intern(entry.object) for entry in inventory.values() if entry.kind == "tree"),
                     *(sys.intern(blob) for blob in inputs.values()))
     return RepositoryTip(commit, tree, blobs, directories, files, entries, read_objects)
@@ -2689,25 +2657,6 @@ class NotTokenized:
 NOT_TOKENIZED = NotTokenized()
 
 
-def _rust_code(content: bytes) -> RustCode | NotTokenized:
-    try:
-        text = content.decode()
-    except UnicodeDecodeError:
-        return NOT_TOKENIZED
-    try:
-        spans = declarations.source_spans(text)
-    except style_footprint.UnreadableTokenSpans:
-        return NOT_TOKENIZED
-    code = tuple(span.token for span in spans)
-    # Only whitespace and comments lie between two code tokens, so each gap holds the comments at one code position.
-    gaps = (text[start:end] for start, end in zip((0, *(span.end for span in spans)), (*(span.start for span in spans), len(text))))
-    # Module docs count toward a facade (when-to-split-a-module.md), so `//!` and `/*!` text is read as code.
-    docs = tuple((position, doc) for position, gap in enumerate(gaps)
-                 for doc in style_footprint.documented_text(gap) if doc.startswith(("//!", "/*!")))
-    identity = (tuple((token.value, token.kind) for token in code), docs)
-    return RustCode(hashlib.sha256(json.dumps(identity, separators=(",", ":"), ensure_ascii=True).encode()).digest())
-
-
 def _read_rust_code(repo: Path, blob: str) -> RustCode | NotTokenized:
     """Request only the code identity used to compare comments."""
     with _reader_prerequisite():
@@ -2717,21 +2666,6 @@ def _read_rust_code(repo: Path, blob: str) -> RustCode | NotTokenized:
     if code.reason == style_reader.UnreadableReason.MISSING_BLOB:
         raise CheckCouldNotRun(f"reader blob {blob}: {code.reason.value}")
     return NOT_TOKENIZED
-
-
-def _only_comments_changed(before: dict[str, TreeEntry], after: dict[str, TreeEntry],
-                           code: Callable[[str], RustCode | NotTokenized]) -> bool:
-    """Whether two input sets hold the same paths and each changed entry is a Rust file with the same code and inner docs.
-
-    code reads a blob. A changed mode, a changed submodule, a changed file that is not Rust or does not tokenize, and
-    a fingerprint change with no changed entry do not match.
-    """
-    changed = tuple(name for name, entry in before.items() if after.get(name) != entry)
-    if before.keys() != after.keys() or not changed:
-        return False
-    return all(name.endswith(".rs") and before[name].mode == after[name].mode and before[name].mode in REGULAR_FILE_MODES
-               and isinstance(old := code(before[name].object), RustCode) and old == code(after[name].object)
-               for name in changed)
 
 
 def _read_files(serialized: str) -> ReadFiles | NoReadFiles:
@@ -3525,7 +3459,7 @@ class Ledger:
         self._reader_source: style_config.ReaderSource = style_config.refill_reader()
         self._membership_source: style_config.ReaderSource = style_config.refill_membership()
         self._finding_source: style_config.ReaderSource = style_config.finding_source()
-        self._ticket_source: style_config.ReaderSource = style_config.ticket_source()
+        self._ticket_source: style_config.ReaderSource = style_config.ReaderSource.RUST
         self._ticket_writer: style_reader.TicketWriter | None = None
         self._reader_word_class: style_reader.NameWordClass = style_reader.names_word_class(self._search_locale())
         self._maintain_judgments: bool = access == LedgerAccess.READ_WRITE
@@ -3647,19 +3581,11 @@ class Ledger:
             if access != LedgerAccess.READ_WRITE else sqlite3.connect(database, timeout=BUSY_TIMEOUT_SECONDS))
         if access != LedgerAccess.READ_WRITE:
             try:
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    try:
-                        self._ticket_writer = style_reader.TicketWriter(self._connection)
-                        _ = _decision(self._ticket_writer, "rule-schema", access == LedgerAccess.HELD_CORRECTION_PREVIEW)
-                    except (OSError, style_reader.ReaderError, ValueError) as error:
-                        raise LedgerError(str(error)) from error
-                else:
-                    versions = cast(list[tuple[int]], self._connection.execute("SELECT version FROM schema_version").fetchall())
-                    supported = {max(MIGRATIONS)}
-                    if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
-                        supported.update(range(32, max(MIGRATIONS)))
-                    if len(versions) != 1 or versions[0][0] not in supported:
-                        raise LedgerError("read-only admission requires the current ledger schema; migrate separately")
+                try:
+                    self._ticket_writer = style_reader.TicketWriter(self._connection)
+                    _ = _decision(self._ticket_writer, "rule-schema", access == LedgerAccess.HELD_CORRECTION_PREVIEW)
+                except (OSError, style_reader.ReaderError, ValueError) as error:
+                    raise LedgerError(str(error)) from error
                 if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
                     # Apply normal migrations to a memory copy. Keep the source connection read-only.
                     preview = sqlite3.connect(":memory:", timeout=BUSY_TIMEOUT_SECONDS)
@@ -3678,17 +3604,14 @@ class Ledger:
         try:
             _ = self._connection.execute("PRAGMA foreign_keys=ON")
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                try:
-                    self._ticket_writer = style_reader.TicketWriter(self._connection, migrate=True)
-                except sqlite3.OperationalError as error:
-                    if re.fullmatch(r"unsupported ledger schema version [0-9]+", str(error)):
-                        raise CheckCouldNotRun(str(error)) from error
-                    raise
-                except (OSError, style_reader.ReaderError, ValueError) as error:
-                    raise LedgerError(str(error)) from error
-            else:
-                self._open_schema()
+            try:
+                self._ticket_writer = style_reader.TicketWriter(self._connection, migrate=True)
+            except sqlite3.OperationalError as error:
+                if re.fullmatch(r"unsupported ledger schema version [0-9]+", str(error)):
+                    raise CheckCouldNotRun(str(error)) from error
+                raise
+            except (OSError, style_reader.ReaderError, ValueError) as error:
+                raise LedgerError(str(error)) from error
             self._connection.commit()
             if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
                 _ = self._connection.execute("PRAGMA query_only=ON")
@@ -3778,17 +3701,8 @@ class Ledger:
 
     def selection_revision(self) -> int | None:
         """Read the revision on the connection that publishes the selection."""
-        if self._ticket_writer is not None:
-            return cast(int | None, _decision(self._ticket_writer, "revision", True))
-        if self._connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_revision'"
-        ).fetchone() is None:
-            return None
-        row = cast(tuple[int] | None, self._connection.execute(
-            "SELECT revision FROM ledger_revision WHERE id=1").fetchone())
-        if row is None:
-            raise LedgerError("ledger_revision: missing row 1")
-        return row[0]
+        assert self._ticket_writer is not None
+        return cast(int | None, _decision(self._ticket_writer, "revision", True))
 
     @contextmanager
     def git_operation(self, context: str) -> Generator[None]:
@@ -3816,11 +3730,9 @@ class Ledger:
         self._loaded_catalog = catalog
 
     def _load_rules(self) -> tuple[Rule, ...]:
-        if self._ticket_writer is not None:
-            selected = _decision(self._ticket_writer, "rule-checkout", str(self.repo), list(map(str, self._rule_checkouts)))
-            return rule_catalog.load_rules(Path(str(selected)))
-        checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
-        return rule_catalog.load_rules(checkout)
+        assert self._ticket_writer is not None
+        selected = _decision(self._ticket_writer, "rule-checkout", str(self.repo), list(map(str, self._rule_checkouts)))
+        return rule_catalog.load_rules(Path(str(selected)))
 
     @contextmanager
     def rules_from_checkout(self, checkout: Path) -> Generator[None]:
@@ -3856,13 +3768,8 @@ class Ledger:
 
     def revision(self) -> int:
         """Read the current revision of the ledger."""
-        if self._ticket_writer is not None:
-            return cast(int, _decision(self._ticket_writer, "revision", False))
-        row = cast(tuple[int] | None, self._connection.execute(
-            "SELECT revision FROM ledger_revision WHERE id=1").fetchone())
-        if row is None:
-            raise LedgerError("the ledger has no revision")
-        return row[0]
+        assert self._ticket_writer is not None
+        return cast(int, _decision(self._ticket_writer, "revision", False))
 
     @property
     def reader_source(self) -> style_config.ReaderSource:
@@ -3988,7 +3895,7 @@ class Ledger:
         status = objects.stat()
         store = input_identity((str(common), status.st_dev, status.st_ino))
         writes = self._refill_write_batches[-1] if self._refill_write_batches else ImmediateRefillWrites()
-        return RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None,
+        return RefillFacts(self._connection, store, "", rust=True,
                            on_derived_write=self._note_refill_changes, writes=writes)
 
     def _note_refill_changes(self, changes: int) -> None:
@@ -4032,13 +3939,10 @@ class Ledger:
 
     def footprint_roots(self, commits: tuple[str, ...]) -> tuple[str, ...]:
         """Return local root candidates used by the existing footprint readers, once for each commit set."""
+        assert self._ticket_writer is not None
         if commits not in self._footprint_roots:
-            if self._ticket_writer is not None:
-                paths = [path for commit in commits for path in self._tip(commit).blobs]
-                self._footprint_roots[commits] = tuple(cast(list[str], _decision(self._ticket_writer, "search-roots", paths)))
-            else:
-                self._footprint_roots[commits] = tuple(sorted({str(parent) for commit in commits for path in self._tip(commit).blobs
-                                                               if path.endswith(".rs") for parent in PurePosixPath(path).parents}))
+            paths = [path for commit in commits for path in self._tip(commit).blobs]
+            self._footprint_roots[commits] = tuple(cast(list[str], _decision(self._ticket_writer, "search-roots", paths)))
         return self._footprint_roots[commits]
 
     def record_finding_sources(self, commits: tuple[str, ...], blobs: tuple[str, ...]) -> None:
@@ -4058,40 +3962,25 @@ class Ledger:
         return self._finding_results().source_fact(kind, blob, calculate, decode)
 
     def _finding_edges(self, finding: HeldFinding, *, built: bool = False) -> tuple[tuple[str, str, str], ...]:
-        if self._ticket_writer is not None:
-            return self._search_edges([{
-                "finding": finding.finding_id, "ticket": finding.ticket, "rule_blob": finding.rule_blob,
-                "build_tickets": [finding.build_ticket.ticket] if isinstance(finding.build_ticket, BuildTicket) else [],
-                "built": built, "rule": finding.rule}])
-        edges = [("held_findings", finding.finding_id, ""), ("tickets", finding.ticket, ""),
-                 ("rule_texts", finding.rule_blob, "")]
-        if isinstance(finding.build_ticket, BuildTicket):
-            edges.append(("tickets", finding.build_ticket.ticket, ""))
-        if not built:
-            edges.extend((("judgment_rule", finding.rule, ""), ("judgment_rule", base_rule(finding.rule), ""),
-                          ("built_membership", "built", "")))
-        edges.extend(self._search_edges())
-        return tuple(dict.fromkeys(edges))
+        return self._search_edges([{
+            "finding": finding.finding_id, "ticket": finding.ticket, "rule_blob": finding.rule_blob,
+            "build_tickets": [finding.build_ticket.ticket] if isinstance(finding.build_ticket, BuildTicket) else [],
+            "built": built, "rule": finding.rule}])
 
     def _search_edges(self, sources: Sequence[dict[str, object]] = ()) -> tuple[tuple[str, str, str], ...]:
         """One reference to each search domain that the current finding read."""
-        if self._ticket_writer is not None:
-            request = self._finding_results().facts.rust
-            assert request is not None
-            rows = cast(list[tuple[str, str, str]], request("lookup-footprint-edges", sources, tuple(self._finding_searches)))
-            return tuple((kind, key, version) for kind, key, version in rows)
-        return tuple(("search_domain", group, commit) for group, commit in sorted(self._finding_searches))
+        request = self._finding_results().facts.rust
+        assert request is not None
+        rows = cast(list[tuple[str, str, str]], request("lookup-footprint-edges", sources, tuple(self._finding_searches)))
+        return tuple((kind, key, version) for kind, key, version in rows)
 
     @contextmanager
     def _finding_observation(self, *, refresh_objects: bool = True) -> Generator[None]:
         """Maintain read results without changing ticket mutation proofs."""
+        assert self._ticket_writer is not None
         previous = self._maintaining_findings
-        if self._ticket_writer is not None:
-            self._maintaining_findings = bool(_decision(self._ticket_writer, "search-maintain", self._maintain_findings,
-                                                        self._connection.in_transaction, self._git_operation_depth))
-        else:
-            self._maintaining_findings = (self._maintain_findings and not self._connection.in_transaction
-                                           and not self._git_operation_depth)
+        self._maintaining_findings = bool(_decision(self._ticket_writer, "search-maintain", self._maintain_findings,
+                                                    self._connection.in_transaction, self._git_operation_depth))
         if not previous:
             # A selection checks each Git object once; the objects of a refill do not leave the object store.
             if refresh_objects and not self._finding_reads:
@@ -4126,11 +4015,9 @@ class Ledger:
                     if isinstance(stored, StoredFindingProof) else UnstoredFact())
 
     def _footprint_identity(self, finding: HeldFinding, inputs: object) -> object:
-        if self._ticket_writer is not None:
-            return _decision(self._ticket_writer, "search-identity", (finding.finding_id, finding.path, finding.kind,
-                             finding.before, finding.after, encode_proof(inputs)), self._search_locale())
-        return (finding.path, finding.kind, finding.before, finding.after,
-                self.finding_needs(finding.finding_id), encode_proof(inputs), self._search_locale())
+        assert self._ticket_writer is not None
+        return _decision(self._ticket_writer, "search-identity", (finding.finding_id, finding.path, finding.kind,
+                         finding.before, finding.after, encode_proof(inputs)), self._search_locale())
 
     def finding_footprint(self, finding: HeldFinding, view: str, inputs: object,
                           calculate: Callable[[], FindingFootprint]) -> FindingFootprint:
@@ -4200,12 +4087,11 @@ class Ledger:
         return stored
 
     def _judgment_rule_matches(self, blob: str, rule: Rule) -> bool:
+        assert self._ticket_writer is not None
         repository = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
         if repository is not None and blob != rule.blob:
             self._judgment_reads.add("rule:" + json.dumps((str(repository), blob), separators=(",", ":")))
-        if self._ticket_writer is not None:
-            return self._pin_matches(self._ticket_writer, rule, blob, "")
-        return rule_catalog.judged_text_unchanged(blob, rule)
+        return self._pin_matches(self._ticket_writer, rule, blob, "")
 
     @staticmethod
     def _pin_matches(writer: style_reader.TicketWriter, rule: Rule, blob: str, compared: str) -> bool:
@@ -4213,13 +4099,12 @@ class Ledger:
         return bool(_decision(writer, "rule-pin", blob, compared, rule.blob, identities))
 
     def _finding_rule_matches(self, blob: str, rule: Rule, *, compared_blob: str = "") -> bool:
+        assert self._ticket_writer is not None
         if self._maintaining_findings:
             repository = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
             if repository is not None and blob != rule.blob:
                 self._finding_objects.add("rule:" + json.dumps((str(repository), blob), separators=(",", ":")))
-        if self._ticket_writer is not None:
-            return self._pin_matches(self._ticket_writer, rule, blob, compared_blob)
-        return rule_catalog.judged_text_unchanged(blob, rule, compared_blob=compared_blob)
+        return self._pin_matches(self._ticket_writer, rule, blob, compared_blob)
 
     def _rust_code(self, blob: str) -> RustCode | NotTokenized:
         """What _rust_code reads in a blob, read once."""
@@ -4234,34 +4119,15 @@ class Ledger:
                 return self._rust_codes[blob]
             code = self.blob_facts(blob).code
             return RustCode(code.digest) if isinstance(code, style_reader.CodeIdentity) else NOT_TOKENIZED
-        if self._ticket_writer is not None:
-            if blob not in self._rust_codes:
-                self._rust_codes[blob] = _read_rust_code(self.repo, blob)
-            return self._rust_codes[blob]
-        facts = self._judgment_facts() if self._maintaining_cell else None
-        if facts is not None and self._judgment_objects_available((blob,)):
-            stored = facts.input_fact("rust_code", blob, JUDGMENT_READER_VERSION)
-            if not isinstance(stored, UnstoredFact):
-                return RustCode(bytes.fromhex(stored)) if stored else NOT_TOKENIZED
         if blob not in self._rust_codes:
-            if isinstance(self.git_cache, GitReadCache):
-                self.git_cache.read_blobs((blob,))
-                self._rust_codes[blob] = _rust_code(self.git_cache.contents[blob])
-            else:
-                result = _git_bytes(self.repo, "cat-file", "blob", blob)
-                self._rust_codes[blob] = _rust_code(result.stdout)
-        if facts is not None:
-            code = self._rust_codes[blob]
-            facts.publish_input("rust_code", blob, JUDGMENT_READER_VERSION,
-                                code.digest.hex() if isinstance(code, RustCode) else "")
+            self._rust_codes[blob] = _read_rust_code(self.repo, blob)
         return self._rust_codes[blob]
 
     def _judged_commit_missing(self, commit: str) -> bool:
         """A missing historical judgment cannot judge current inputs; a failed lookup still refuses."""
+        assert self._ticket_writer is not None
         result = _git_bytes(self.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", answers=GitExitAnswers(frozenset({0, 1})))
-        if self._ticket_writer is not None:
-            return bool(_decision(self._ticket_writer, "rule-missing", result.returncode))
-        return result.returncode == 1
+        return bool(_decision(self._ticket_writer, "rule-missing", result.returncode))
 
     @staticmethod
     def _scope_plan(writer: style_reader.TicketWriter, row: Judgment, scope: CellInputScope) -> tuple[CellInputScope, str]:
@@ -4272,14 +4138,11 @@ class Ledger:
     def _judgment_inputs_match(self, row: Judgment, tip: RepositoryTip, scope: CellInputScope, path: str,
                                family: Family | None, *, synced: bool = False) -> bool:
         """Reuse only comparisons with the same immutable inputs and policy."""
+        assert self._ticket_writer is not None
         if not self._maintaining_cell:
             return self._compare_judgment_inputs(row, tip, scope, path, family)
-        if self._ticket_writer is not None:
-            effective, read = self._scope_plan(self._ticket_writer, row, scope)
-            member = path if read == "files" else _input_key(tip, effective, path)[2]
-        else:
-            effective = _comparison_scope(row.declared_scope, scope)
-            member = (path if isinstance(row.reads, ReadFiles) else _input_key(tip, effective, path)[2])
+        effective, read = self._scope_plan(self._ticket_writer, row, scope)
+        member = path if read == "files" else _input_key(tip, effective, path)[2]
         key = (row.commit, row.input_fingerprint, row.input_scope, row.declared_scope,
                asdict(row.reads), tip.commit, effective, member, family)
         facts = self._judgment_facts()
@@ -4346,25 +4209,9 @@ class Ledger:
         comments other than inner docs changed; that check reads the inputs at the judged commit, so it runs only
         after the fingerprints differ.
         """
+        assert self._ticket_writer is not None
         try:
-            if self._ticket_writer is not None:
-                return self._compare_inputs_in_rust(self._ticket_writer, row, tip, scope, path, family)
-            if isinstance(row.reads, ReadFiles):
-                if row.input_fingerprint == _read_fingerprint(tip, path, row.reads):
-                    return True
-                if family != "modules":
-                    return False
-                return _only_comments_changed(_read_inputs(self._tip(row.commit), path, row.reads),
-                                              _read_inputs(tip, path, row.reads), self._rust_code)
-            scope = _comparison_scope(row.declared_scope, scope)
-            previous = (row.input_fingerprint if row.input_scope == scope
-                        else self._fingerprint(self._tip(row.commit), scope, path))
-            if previous == self._fingerprint(tip, scope, path):
-                return True
-            if family != "modules":
-                return False
-            return _only_comments_changed(self._scope_inputs(self._tip(row.commit), scope, path),
-                                          self._scope_inputs(tip, scope, path), self._rust_code)
+            return self._compare_inputs_in_rust(self._ticket_writer, row, tip, scope, path, family)
         except GitReadFailed:
             self._judgment_read_failures += 1
             if self._judged_commit_missing(row.commit):
