@@ -1776,6 +1776,7 @@ class UnitFolderRename:
                     raise ValueError(f"{entry}: cannot verify the output for the unit rename")
                 names.add(name)
         fields, identities = self._output_move_evidence(journal)
+        former = self._former_folders(journal, fields)
         names.update(identities)
         old_leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
         destinations: dict[str, build_folders.HeldFolderRemovalLease] = {}
@@ -1815,8 +1816,34 @@ class UnitFolderRename:
                     _check_moved_output(destinations[name], identities[name])
                     if name in observed:
                         lease.release_moved_sidecars(sidecars)
-            if old.is_dir():
-                report_retained_folder(old, "the unit name changed")
+        for folder in (old, self.source):
+            self._remove_former_folder(folder, former.get(str(folder)))
+
+    def _former_folders(self, journal: Path | None, fields: dict[str, object]) -> dict[str, FolderIdentity]:
+        """Return the identity of each old unit folder at the first try of this rename."""
+        saved = fields.get("folders")
+        if saved is None:
+            found = {str(folder): FolderIdentity.read(folder)
+                     for folder in (self.old_build, self.source) if os.path.lexists(folder)}
+            if journal is not None:
+                fields["folders"] = {name: [identity.device, identity.inode] for name, identity in found.items()}
+                write_text_atomic(journal, json.dumps(fields, indent=2, sort_keys=True) + "\n")
+            return found
+        if not isinstance(saved, dict):
+            raise ValueError(f"{journal}: invalid unit rename journal")
+        return {str(name): _journal_identity(value, f"{journal}: invalid former unit folder")
+                for name, value in cast(dict[object, object], saved).items()}
+
+    @staticmethod
+    def _remove_former_folder(folder: Path, moved: FolderIdentity | None) -> None:
+        """Remove the empty folder that this rename moved. Keep and report every other folder."""
+        if not folder.is_dir():
+            return
+        if moved is not None and moved.matches(folder):
+            with suppress(OSError):
+                os.rmdir(folder)
+                return
+        report_retained_folder(folder, "the unit name changed")
 
     def _output_move_evidence(self, journal: Path | None) -> tuple[dict[str, object], dict[str, FolderIdentity]]:
         if journal is None:
@@ -1833,14 +1860,12 @@ class UnitFolderRename:
             raise ValueError(f"{journal}: invalid unit rename journal")
         identities: dict[str, FolderIdentity] = {}
         for name, value in cast(dict[object, object], outputs).items():
-            if not isinstance(name, str) or not isinstance(value, list):
+            if not isinstance(name, str):
                 raise ValueError(f"{journal}: invalid moved output")
-            pair = cast(list[object], value)
             path = self.new_build / name
-            if (path.parent != self.new_build or path.name != name or name in (".", "..")
-                    or len(pair) != 2 or type(pair[0]) is not int or type(pair[1]) is not int):
+            if path.parent != self.new_build or path.name != name or name in (".", ".."):
                 raise ValueError(f"{journal}: invalid moved output")
-            identities[name] = FolderIdentity(pair[0], pair[1])
+            identities[name] = _journal_identity(value, f"{journal}: invalid moved output")
         return record, identities
 
     def _checkout_names(self, sources: tuple[Path, ...]) -> set[str]:
@@ -1933,8 +1958,6 @@ class UnitFolderRename:
                     old.unlink()
                 elif os.path.lexists(old):
                     raise ValueError(f"{old}: the legacy worktree link changed")
-            if self.source.is_dir():
-                report_retained_folder(self.source, "the unit name changed")
 
     def _move_build_folder(self) -> None:
         from scripts.lib.session_move import rename_exclusive
@@ -2001,6 +2024,13 @@ class UnitFolderRename:
             if os.path.lexists(old) or not journal.destination.matches(new):
                 raise ValueError(f"{old}: cannot verify the unit rename to {new}")
             _ = _advance_move(journal, MoveStage.FINISHED)
+
+
+def _journal_identity(value: object, problem: str) -> FolderIdentity:
+    pair = cast(list[object], value) if isinstance(value, list) else []
+    if len(pair) != 2 or type(pair[0]) is not int or type(pair[1]) is not int:
+        raise ValueError(problem)
+    return FolderIdentity(pair[0], pair[1])
 
 
 def _check_moved_output(lease: build_folders.HeldFolderRemovalLease, identity: FolderIdentity) -> None:

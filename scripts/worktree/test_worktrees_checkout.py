@@ -993,6 +993,98 @@ raise SystemExit(2)
                 leftover.touch()
             self.assertTrue(leftover.is_file())
 
+    def rename_fixture(self) -> worktrees.UnitFolderRename:
+        self.layout_fixture()
+        _ = self.make_layout("demo", "probe")
+        # The build paths of the rename read the build root from the environment at each use.
+        environment = patch.dict(os.environ, self.environment, clear=True)
+        _ = environment.start()
+        self.addCleanup(environment.stop)
+        source = self.trees / "origin/demo"
+        return worktrees.UnitFolderRename("origin", "demo", "renamed", source, source.with_name("renamed"))
+
+    def run_rename(self, move: worktrees.UnitFolderRename, *, journal: Path | None = None,
+                   before_end: Callable[[], None] = lambda: None) -> str:
+        printed = StringIO()
+        with (redirect_stderr(printed), move.hold_copy_allocations(),
+              move.hold_outputs(journal=journal)):
+            move.finish()
+            before_end()
+        return printed.getvalue()
+
+    def rename_journal(self, move: worktrees.UnitFolderRename) -> Path:
+        journal = self.root / "rename.json"
+        _ = journal.write_text(json.dumps({
+            "kind": "rename", "source": str(move.source / "probe"), "destination": str(move.destination / "probe")}))
+        return journal
+
+    def test_rename_removes_both_empty_old_folders(self) -> None:
+        move = self.rename_fixture()
+        self.assertTrue(move.old_build.is_dir())
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move))
+        self.assertFalse(os.path.lexists(move.source))
+        self.assertFalse(os.path.lexists(move.old_build))
+        self.assertTrue((move.destination / "probe/.git").is_file())
+        self.assertTrue((move.new_build / "probe").is_dir())
+
+    def test_rename_keeps_old_folders_with_one_file(self) -> None:
+        move = self.rename_fixture()
+        leftovers = [folder / "leftover" for folder in (move.source, move.old_build)]
+
+        def add_files() -> None:
+            for leftover in leftovers:
+                leftover.touch()
+
+        printed = self.run_rename(move, before_end=add_files)
+        for leftover in leftovers:
+            self.assertTrue(leftover.is_file())
+            self.assertIn(f"kept for a manual removal list: {leftover.parent} (worktrees, the unit name changed)", printed)
+
+    def test_rename_keeps_empty_folders_that_it_did_not_move(self) -> None:
+        move = self.rename_fixture()
+
+        def replace_folders() -> None:
+            for folder in (move.source, move.old_build):
+                _ = folder.rename(folder.with_name(folder.name + "-former"))
+                folder.mkdir()
+
+        printed = self.run_rename(move, before_end=replace_folders)
+        for folder in (move.source, move.old_build):
+            self.assertTrue(folder.is_dir())
+            self.assertTrue(folder.with_name(folder.name + "-former").is_dir())
+            self.assertIn(f"kept for a manual removal list: {folder} (worktrees, the unit name changed)", printed)
+
+    def test_rename_retry_removes_the_folders_of_the_first_try(self) -> None:
+        move = self.rename_fixture()
+        journal = self.rename_journal(move)
+
+        def stop() -> None:
+            raise InterruptedError("stop after the move")
+
+        with self.assertRaisesRegex(InterruptedError, "stop after the move"):
+            _ = self.run_rename(move, journal=journal, before_end=stop)
+        self.assertTrue(move.source.is_dir())
+        self.assertTrue(move.old_build.is_dir())
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move, journal=journal))
+        self.assertFalse(os.path.lexists(move.source))
+        self.assertFalse(os.path.lexists(move.old_build))
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move, journal=journal))
+
+    def test_rename_retry_keeps_a_folder_made_after_the_first_try(self) -> None:
+        move = self.rename_fixture()
+        journal = self.rename_journal(move)
+        _ = self.run_rename(move, journal=journal)
+        for folder in (move.source, move.old_build):
+            folder.mkdir()
+            # A new folder can get the inode of the removed folder, so record another one.
+            fields = cast(dict[str, dict[str, list[int]]], json.loads(journal.read_text()))
+            fields["folders"][str(folder)][1] = folder.stat().st_ino + 1
+            _ = journal.write_text(json.dumps(fields))
+        printed = self.run_rename(move, journal=journal)
+        for folder in (move.source, move.old_build):
+            self.assertTrue(folder.is_dir())
+            self.assertIn(f"kept for a manual removal list: {folder} (worktrees, the unit name changed)", printed)
+
     def test_row_124_unit_rename_refuses_a_former_fixed_folder(self) -> None:
         self.layout_fixture()
         source = self.trees / "origin/demo"
