@@ -34,6 +34,7 @@ from scripts.production import list_design, list_destination
 from scripts.review_links import console_paths, settings_page
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
+from scripts.list_stop import admission
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
@@ -561,7 +562,8 @@ class TheListTests(unittest.TestCase):
             (8, "copy", 0), (6, "copy", 0), (6, "same", 0),
             (6, "design", 1), (6, "later_reports", 1), (8, "title", 1),
             (7, "same", 0), (7, "step", 1), (7, "approval", 1), (7, "part_of", 1), (7, "closed_plan", 1),
-            (8, "same", 0),
+            (8, "same", 0), (8, "design", 1), (8, "not_before", 1), (8, "keyless", 1),
+            (8, "step", 0), (9, "copy", 0), (9, "title", 1),
         ):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -569,6 +571,15 @@ class TheListTests(unittest.TestCase):
                                              "state": ItemState.WORKING if change == "step" else ItemState.NEW},
                                     mockup=list_design.MockupChoice.FIRST if change == "design"
                                     else list_records.NoDesign.ABSENT)
+                if change in ("not_before", "keyless"):
+                    if change == "not_before":
+                        item = replace(item, not_before=START + timedelta(hours=3))
+                    else:
+                        item = replace(item, item_type=list_records.NoItemType.ABSENT,
+                                       keyless_question_kind=list_records.QuestionItemKind.TO_NATE)
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
                 if change == "approval":
                     item = the_list.record_plan_approval(MORTY.id, item.id, list_records.PlanApproved("v7", "Add to queue"))
                 if change == "closed_plan":
@@ -587,10 +598,14 @@ class TheListTests(unittest.TestCase):
                     item = list_records.load(MORTY.id, item.id)
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version in (6, 7):
+                if version in (6, 7, 8):
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
-                    del data["work"]
+                    if version == 8:
+                        work = cast(dict[str, object], data["work"])
+                        del work["not_before"], work["is_question"]
+                    else:
+                        del data["work"]
                     if version == 6:
                         fields = cast(dict[str, str], data["studio_fields"])
                         _ = fields.pop("design", None)
@@ -606,6 +621,9 @@ class TheListTests(unittest.TestCase):
                         row, = (row for row in scan.rows if row.number == item.number)
                         self.assertEqual(row.summary.title, expected)
                         self.assertEqual(row.studio.display.design, item.design)
+                        self.assertEqual(row.summary.design, item.design)
+                        self.assertEqual(row.summary.not_before, item.not_before)
+                        self.assertEqual(list_records.is_question_type(row.summary), change == "keyless")
                         self.assertEqual(shown_step(row.summary), WorkStep.WRITING if change == "step" else NoStep.ABSENT)
                         self.assertEqual(row.summary.plan_approved, change in ("approval", "closed_plan"))
                         self.assertEqual(row.summary.part_of, plan.number if change == "part_of" else list_records.NoPlan.ABSENT)
@@ -617,7 +635,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 8)
+                self.assertEqual(repaired["version"], 9)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -1176,8 +1194,10 @@ class TheListTests(unittest.TestCase):
                     (follower.id, 24, 48, "The wait changed. Open the item again."),
                     (follower.id, 0, -1, "Use the wait shown on this page."))
         for identity, shown, hours, message in refusals:
-            with self.subTest(message=message), self.assertRaisesRegex(list_records.ListError, re.escape(message)):
+            with self.subTest(message=message), self.assertRaisesRegex(list_records.ListError, re.escape(message)) as refusal:
                 _ = wait(identity, shown, hours)
+            if hours >= 0:
+                self.assertIsInstance(refusal.exception, the_list.ActionChanged)
         blocked = wait(follower.id, 0, 48)
         self.assertEqual((blocked.state, blocked.marks, blocked.start_delay_hours, blocked.schedule),
                          (follower.state, {list_records.ItemMark.BLOCKED}, 48, list_records.NoSchedule.UNSET))
@@ -2391,9 +2411,10 @@ log = Path(__file__).with_name("sent.jsonl")
 attempted = log.with_name("attempted.jsonl")
 key = args[args.index("--key") + 1]
 to = args[args.index("--to") + 1]
+text = args[args.index("--text") + 1]
 with attempted.open("a") as stream:
     stream.write(json.dumps(args) + "\n")
-if ("Slow notice" in args[-1] or "Accepted notice" in args[-1]) and key.endswith(":owner_start"):
+if ("Slow notice" in text or "Accepted notice" in text) and key.endswith(":owner_start"):
     lock = log.with_name("sender-child.lock")
     program = (
         "import fcntl, sys, time\n"
@@ -2407,9 +2428,9 @@ if ("Slow notice" in args[-1] or "Accepted notice" in args[-1]) and key.endswith
                              start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1")
     assert child.stdout.readline() == b"ready\n"
     child.stdout.close()
-    if "Slow notice" in args[-1]:
+    if "Slow notice" in text:
         child.wait()
-if ("Orphan sender" in args[-1] or "Exited sender" in args[-1]) and key.endswith(":owner_start"):
+if ("Orphan sender" in text or "Exited sender" in text) and key.endswith(":owner_start"):
     program = (
         "import os, signal, socket, sys\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -2421,7 +2442,7 @@ if ("Orphan sender" in args[-1] or "Exited sender" in args[-1]) and key.endswith
         "        connection.recv(1)\n"
     )
     command = [sys.executable, "-c", program, os.environ["SCHEDFIRE_TEST_READY_PORT"]]
-    if "Exited sender" in args[-1]:
+    if "Exited sender" in text:
         child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert child.stdout.readline() == b"release\n"
         child.stdout.close()
@@ -2434,13 +2455,10 @@ if any(key in json.loads(row) for row in rows):
     sys.exit(0)
 with log.open("a") as stream:
     stream.write(json.dumps(args) + "\n")
-if "Lose receipt" in args[-1] and key.endswith(":producer_start"):
+if "Lose receipt" in text and key.endswith(":producer_start"):
     sys.exit(3)
 if to == "user":
     print("KEPT: held during silence")
-elif key.endswith(":owner_start") and "Accepted notice" not in args[-1]:
-    print("QUEUED: owner is offline")
-    sys.exit(1)
 else:
     print("SENT: delivered")
 """
@@ -2537,7 +2555,8 @@ else:
                         self.assertIn("No confirmation", str(result_entry.what))
                         self.assertEqual([args[args.index("--to") + 1] for args in rows],
                                          [f"staff:{RUNNER.id}", f"staff:{BOB.id}", f"staff:{BOB.id}"])
-                        self.assertIn("has no confirmation", rows[2][-1])
+                        self.assertIn("has no confirmation", rows[2][rows[2].index("--text") + 1])
+                        self.assertEqual(["--urgent" in args for args in rows], [True, False, False])
                     else:
                         self.assertIn("Confirmed", str(result_entry.what))
                         self.assertEqual(rows, starts)
@@ -2702,6 +2721,28 @@ else:
                 list_records.ScheduledNotice(producer, list_records.NoticeState.ACCEPTED),
             ))
 
+    def test_an_owner_who_is_the_producer_gets_one_start_message(self) -> None:
+        schedule = list_records.ScheduledRun(START, "Check the figures.")
+        item = self.add("One person", changes={"state": list_records.ItemState.SCHEDULED, "schedule": schedule,
+                                               "owner": MORTY.id, "producer": MORTY.id})
+        start, timeout = list_records.RunNotice.OWNER_START, list_records.RunNotice.PRODUCER_TIMEOUT
+        sends: list[list_records.RunNotice] = []
+        with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
+              accept_scheduled_sends(lambda _identity, notice: sends.append(notice))):
+            for _ in range(2):
+                the_list.fire_scheduled(UPKEEP_INTERVAL)
+            self.assertEqual(sends, [start])
+            started = list_records.load(MORTY.id, item.id)
+            run = started.run_deliveries[0]
+            self.assertEqual(run.notices, (list_records.ScheduledNotice(start, list_records.NoticeState.ACCEPTED),))
+            older = replace(run, notices=(*run.notices, list_records.ScheduledNotice(list_records.RunNotice.PRODUCER_START)))
+            list_records.validate_item(replace(started, run_deliveries=(older,)))
+            with self.assertRaisesRegex(list_records.ListError, "invalid scheduled run delivery"):
+                list_records.validate_item(replace(started, run_deliveries=(replace(run, producer=BOB.id),)))
+            with patch.object(the_list, "now", return_value=START + timedelta(hours=1)):
+                the_list.fire_scheduled(UPKEEP_INTERVAL)
+        self.assertEqual(sends, [start, timeout])
+
     def test_deadline_before_sender_start_restores_ready(self) -> None:
         schedule = list_records.ScheduledRun(START, "Check the figures.")
         item = self.add("Restore ready", changes={"state": list_records.ItemState.SCHEDULED, "schedule": schedule})
@@ -2804,7 +2845,7 @@ else:
         with sent.with_name("sender-child.lock").open("r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
-        self.assertEqual(sum(later.title in args[-1] for args in rows), 2)
+        self.assertEqual(sum(later.title in args[args.index("--text") + 1] for args in rows), 2)
         done = list_records.load(MORTY.id, slow.id)
         if accepted:
             self.assertIn("sender group timed out after the sender exited", errors.getvalue())
@@ -2820,7 +2861,7 @@ else:
             self.assertEqual(self.command("confirm", "--id", item.id), (0, f"confirmed {item.id}\n", ""))
         the_list.fire_scheduled(UPKEEP_INTERVAL)
         rows = [cast(list[str], json.loads(row)) for row in attempted.read_text().splitlines()]
-        self.assertEqual(sum(slow.title in args[-1] and args[args.index("--key") + 1].endswith(":owner_start")
+        self.assertEqual(sum(slow.title in args[args.index("--text") + 1] and args[args.index("--key") + 1].endswith(":owner_start")
                              for args in rows), 1)
 
     def check_scheduled_sender_stops_after_upkeep_dies(self, sender: Path, *, sender_exits: bool) -> None:
@@ -2883,7 +2924,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             with fixed_scheduled_clock():
                 the_list.fire_scheduled(UPKEEP_INTERVAL)
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
-        self.assertEqual(sum(later.title in args[-1] for args in rows), 2)
+        self.assertEqual(sum(later.title in args[args.index("--text") + 1] for args in rows), 2)
         for item in (slow, later):
             self.assertEqual(self.command("confirm", "--id", item.id), (0, f"confirmed {item.id}\n", ""))
 
@@ -2940,7 +2981,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
         self.assertEqual(len(rows), 4)
         for args, due in zip(rows, (second, second, moved, moved), strict=True):
-            self.assertIn(due.isoformat(), args[-1])
+            self.assertIn(due.isoformat(), args[args.index("--text") + 1])
         self.assertIs(list_records.load(MORTY.id, item.id).schedule, list_records.NoSchedule.UNSET)
 
     def check_manual_run_settlement(self, attempted: Path, *, pending_instruction: bool) -> None:
@@ -3487,6 +3528,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 assert isinstance(event, list_records.FieldChange)
                 self.assertEqual(event.fields.get("schedule"), item.schedule)
 
+    def test_schedule_actions_after_the_run_started(self) -> None:
+        run = list_records.ScheduledRun(START + timedelta(hours=1), "Check the page.")
+        item = self.add(changes={"state": list_records.ItemState.SCHEDULED, "schedule": run})
+        expected = the_list.ScheduleExpectation(list_records.schedule_revision(run), repeat_rule.NoNextRun.REMAINING)
+        started = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.WORKING}, source="nate")
+        for operation in (the_list.ScheduleOperation.REMOVE, the_list.ScheduleOperation.START_NOW):
+            with self.subTest(operation=operation), self.assertRaises(the_list.ActionChanged):
+                _ = the_list.save_page_schedule(
+                    MORTY.id, item.id, operation, {}, scope=the_list.ScheduleScope.UNSPECIFIED,
+                    expected=expected, repeat_zone=ZoneInfo("UTC"),
+                    receipt=list_records.PageRequest(uuid4().hex, "park", operation.value))
+        self.assertEqual(list_records.load(MORTY.id, item.id), started)
+
     def test_repeated_item_refuses_an_invalid_scope_without_writing(self) -> None:
         start = datetime(2026, 11, 30, 17, tzinfo=UTC)
         second = start + timedelta(days=1)
@@ -3956,6 +4010,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         request = uuid4().hex
         with self.assertRaisesRegex(list_records.ListError, "201 characters.*limit is 200.*work to do"):
             _ = the_list.save_title(MORTY.id, item.id, request, item.title, title + "x")
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        settings = self.list_config.read_text()
+        with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):
+            _ = self.list_config.write_text(settings.replace("max_chars.title=200", "max_chars.title=invalid"))
+            with self.assertRaises(conf.Unusable):
+                _ = the_list.save_title(MORTY.id, item.id, request, item.title, title)
+            _ = self.list_config.write_text(settings)
         self.assertEqual(list_records.load(MORTY.id, item.id), item)
         saved = the_list.save_title(MORTY.id, item.id, request, item.title, title)
         self.assertEqual(saved.title, title)
@@ -5277,6 +5338,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertNotIn("| 70 |", self.command("list")[1])
         self.assertIn("| 70 |", self.command("list", "--all")[1])
         before = path.read_bytes(), path.stat().st_mtime_ns
+        notice = the_list.PageItemNotice("late", "Different words", "remove")
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.close(MORTY.id, item.id, notice.words, source=list_records.PAGE_SOURCE, notice=notice)
         _ = the_list.close(MORTY.id, item.id, "Stop tracking this item", source="nate")
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertEqual(self.add().number, 71)
@@ -6356,6 +6420,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
         closed = the_list.close(MORTY.id, item.id, "The merge is complete.", source="morty")
         self.assertEqual(the_list.open_asks(closed), (ask,))
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, uuid4().hex, source=list_records.PAGE_SOURCE)
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.close_go_no(MORTY.id, item.id, ask.ask_id, source=list_records.PAGE_SOURCE)
+        self.assertEqual(list_records.load(MORTY.id, item.id), closed)
         with patch.object(staff, "runtime_id", return_value=MORTY.current_session):
             self.assertEqual(self.command("withdraw-ask", item.id, "--ask", ask.ask_id, "--reason", "The merge is complete."),
                              (0, f"withdrew {item.id} {ask.ask_id}\n", ""))
@@ -6948,6 +7017,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 item = self.add(changes=changes)
                 status = change_page.DeliveryStatus(self.root / "reviews")
                 request = list_records.PageRequest("ask", "question", "Which check passed?")
+                shown = the_list.ListQuestionReceiver(BOB.id, BOB.name).signature
+                with self.assertRaises(the_list.ActionChanged):
+                    _ = list_question_delivery.ask_question(MORTY.id, item.id, request, status, shown=shown)
                 sent = list_question_delivery.ask_question(MORTY.id, item.id, request, status)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
                                  (0, f"answered {item.id}\n", ""))
@@ -6982,8 +7054,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                  (1, "", "the_list: This item has no open question.\n"))
                 self.assertIsInstance(list_question_delivery.ask_question(MORTY.id, item.id, pending, status),
                                       change_page.NoMessageDelivery)
-                with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
+                with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed") as refusal:
                     _ = list_question_delivery.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
+                self.assertIsInstance(refusal.exception, the_list.ActionChanged)
+                with self.assertRaises(the_list.ActionChanged):
+                    _ = list_question_delivery.ask_work(MORTY.id, item.id, "card", RUNNER.id, "Which file?", status)
                 assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
                 with patch.object(change_page, "send_question") as send:
                     list_page.deliver(list_page.ListQuestionDelivery(sent, status))
@@ -8926,6 +9001,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             delivered = list_records.load(MORTY.id, item.id)
             self.assertIs(delivered.state, list_records.ItemState.DELIVERED)
             self.assertIs(delivered.parked_until, list_records.NoTimestamp.UNSET)
+            notice = the_list.PageItemNotice("late", "Wait for delivery.", "park")
+            with self.assertRaises(the_list.ActionChanged):
+                _ = the_list.park(MORTY.id, item.id, list_records.ParkUntilDelivered.DELIVERED,
+                                  source=list_records.PAGE_SOURCE, notice=notice)
             self.assertEqual(delivered.unread_since, START + timedelta(days=30))
             self.assertEqual(delivered.log[-1].what, list_records.UnparkedForDelivery(list_records.ItemDelivered.RECORDED))
             self.assertIn(item.title, self.command("list")[1])
@@ -9650,6 +9729,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
              "mark": None, "top": True}]})
         self.assertEqual(self.command("queue", "--owner", OWNER.id), (0, "The queue is empty.\n", ""))
 
+    def test_queue_read_uses_the_model_after_admission(self) -> None:
+        item = self.add()
+        _ = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+
+        @contextmanager
+        def switch_before_entry() -> Generator[admission.Admission]:
+            list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+            yield admission.Admission.ADMITTED
+
+        with patch.object(admission, "operation", switch_before_entry):
+            code, output, errors = self.command("queue", "--owner", RUNNER.id, "--json")
+        self.assertEqual((code, errors), (0, ""))
+        result = cast(dict[str, list[dict[str, str]]], json.loads(output))
+        self.assertEqual([(row["id"], row["action"]) for row in result["items"]], [(item.id, "take")])
+
     def test_queue_read_leaves_out_question_items(self) -> None:
         task = self.add("A task")
         _ = self.add("Question: why is a unit paused", changes={"item_type": list_records.ItemType.QUESTION})
@@ -9771,6 +9865,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")
         with self.assertRaisesRegex(list_records.ListError, f"Both items must be Queued for {RUNNER.id}. {fresh.id} is New"):
             the_list.move_before(MORTY.id, queued.id, fresh.id)
+        move = list_records.PageRequest(uuid4().hex, "queue-move", fresh.id)
+        with self.assertRaises(the_list.ActionChanged):
+            the_list.move_before(MORTY.id, queued.id, fresh.id, request=move)
         code, _, errors = self.command("update", "--id", fresh.id, "--state", "Queued", "--source", "morty")
         self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.QUEUE_COMMAND))
         with self.assertRaisesRegex(list_records.ListError, "A Working item needs an owner and an ETA"):

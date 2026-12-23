@@ -6,9 +6,10 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from dataclasses import replace
 import io
 from pathlib import Path
@@ -361,6 +362,20 @@ class OffloadCommandTests(MacCommandFixture):
         self.config["linux_only.hana"] = "portable"
         self.sync_config()
         self.assert_declined(self.command("--workspace", package=""), "linux_only")
+
+        nested = self.repository / "nested"
+        nested.mkdir()
+        _ = (nested / "Cargo.toml").write_text('[workspace]\n[package]\nname="inner"\nversion="0.1.0"\n')
+        self.config["linux_only.hana"] = "inner"
+        self.sync_config()
+        assignment = self.assignment_options(self.repository, "nextest", self.config_path, ())
+        result = invoke_cli(offload, offload.main, [
+            "run", "--repo-root", str(self.repository), "--call-id", "nested", "--result", str(self.result_path),
+            *assignment, "--", "--workspace",
+        ], self.environment, nested, combined_output=True,
+            environment_lock=caller_admission(self, self.root, self.environment).loop_access)
+        self.end_fixture_placements()
+        self.assert_declined(result, "linux_only")
         self.assertEqual(self.events_for("ssh"), [])
         self.assertEqual(self.events_for("rsync"), [])
 
@@ -471,6 +486,81 @@ class OffloadCommandTests(MacCommandFixture):
                 remote, _ = split_mac_run_command(self.remote_lint_event()["args"][-1])
                 for name in ("NO_COLOR", "TERM", "TERM_PROGRAM"):
                     self.assertIn(name + "=" + self.environment[name], remote)
+
+    def test_remote_nextest_starts_in_the_nested_workspace(self) -> None:
+        self.check_nextest_folder(Path("crates/cargo-style/src/ticket/extension"), "cargo-style-ticket")
+
+    def test_remote_nextest_keeps_the_root_command(self) -> None:
+        self.check_nextest_folder(Path("."), "hana")
+
+    def check_nextest_folder(self, relative: Path, package: str) -> None:
+        mirror = self.root / "build/hana/mac"
+        folder = offload.HeldOffloadFolder(mirror)
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
+        for tree in (self.repository, mirror):
+            (tree / relative).mkdir(parents=True, exist_ok=True)
+            _ = (tree / "Cargo.toml").write_text("[workspace]\n")
+            _ = (tree / relative / "Cargo.toml").write_text(
+                f'[workspace]\n[package]\nname = "{package}"\nversion = "0.1.0"\n')
+        words = ["--workspace", "--lib", "-E", f"package({package})"]
+        arguments = offload.parser().parse_args([
+            "run", "--repo-root", str(self.repository), "--call-id", "call", "--package", package,
+            "--fetch", "output", "--", *words,
+        ], namespace=offload.CliArguments())
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            with chdir(self.repository / relative):
+                request = offload.request_from_arguments(arguments)
+            self.assertEqual(request.source_root, self.repository.resolve())
+            config = eligibility.read_config(self.config_path)
+            repository = eligibility.KnownRepository("hana")
+            remote = offload.remote_test_command(config, request, repository, fetch_prepared_by_mirror=True)
+            if relative == Path("."):
+                self.assertTrue(remote.startswith(f"cd {shlex.quote(str(mirror))} && "))
+                self.assertNotIn("cd ./", remote)
+        _ = install_nextest_log_writer(self.root)
+        lint = self.root / ".claude/scripts/lint/lint"
+        lint.parent.mkdir(parents=True, exist_ok=True)
+        capture = self.root / "received.json"
+        self.write_executable(lint, "import json, os, sys\nfrom pathlib import Path\n"
+                              + f"Path({str(capture)!r}).write_text(json.dumps([os.getcwd(), *sys.argv[1:]]))\n")
+        result = subprocess.run(["bash", "-c", remote], cwd=self.root, env={
+            **self.environment, "HOME": str(self.root), "PATH": os.environ["PATH"],
+        }, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(capture.read_text()), [str((mirror / relative).resolve()), "nextest", *words])
+
+    def test_remote_compile_reports_setup_and_uses_the_member_target(self) -> None:
+        mirror = self.root / "build/hana/mac"
+        mirror.mkdir(parents=True)
+        hold_fixture_offload_folder(self, mirror)
+        scripts = self.root / ".claude/scripts"
+        (scripts / "lib").mkdir(parents=True)
+        (scripts / "lib/py").symlink_to(sys.executable)
+        (scripts / "lint").mkdir()
+        self.write_executable(scripts / "lint/lint", 'import os, sys\n'
+                              + 'print(os.environ["CARGO_TARGET_DIR"], os.environ["CARGO_BUILD_BUILD_DIR"])\n'
+                              + 'sys.exit(42)\n')
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            config = eligibility.read_config(self.config_path)
+            for verb in ("check", "doc"):
+                with self.subTest(verb=verb):
+                    member = mirror / verb
+                    request = offload.OffloadRequest(self.repository, "", "call", offload.NO_RESULT_FILE,
+                        ("--target-dir", "out"), owner="verify", holder_session="fixture", verb=verb,
+                        start_folder=Path(verb))
+                    remote = offload.remote_test_command(config, request, HANA)
+                    environment = {**self.environment, "HOME": str(self.root), "PATH": os.defpath,
+                                   "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+                    missing = subprocess.run(["sh", "-c", remote], cwd=self.root, env=environment,
+                                             capture_output=True, text=True, check=True)
+                    self.assertEqual(missing.stdout.splitlines(),
+                                     [offload.MAC_NEXTTEST_SETUP_FAILURE, "mac_cleanup=skipped"])
+                    member.mkdir()
+                    result = subprocess.run(["sh", "-c", remote], cwd=self.root, env=environment,
+                                            capture_output=True, text=True, check=True)
+                    target = member.resolve() / "out"
+                    self.assertEqual(result.stdout.splitlines(),
+                                     [f"{target} {target}", "mac_exit=42", "mac_cleanup=skipped"], result.stderr)
 
     def test_mac_nextest_clears_target_values_before_applying_call_values(self) -> None:
         request = offload.OffloadRequest(

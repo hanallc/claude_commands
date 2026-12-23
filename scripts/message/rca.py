@@ -69,7 +69,7 @@ from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, prompt_ob
 from scripts.production.development_roles import base_kind
 
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message" / "rca"
-SEND = Path(os.environ.get("RCA_SEND") or session_send.SEND_SCRIPT)
+SEND = session_send.sender_override("RCA_SEND")
 CALL = "~/.claude/scripts/lib/py ~/.claude/scripts/message/rca.py"
 PROJECTS = Path.home() / ".claude" / "projects"
 SENDER = "rca"
