@@ -10,6 +10,7 @@ import tempfile
 import socket
 import subprocess
 import sys
+import time
 from typing import cast
 import unittest
 from unittest.mock import patch
@@ -265,6 +266,65 @@ with patch("time.time_ns", return_value=1_700_000_000_123_456_789), \
                 self.assertIn('"package": null', (root / "steps/c1.json").read_text())
                 steps.record_path("c1").unlink()
                 self.assertEqual(steps.read("c1"), steps.MissingRecord("c1"))
+
+    def test_saved_reads_read_a_record_once_and_again_only_after_a_change(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            steps_folder = root / "steps"
+            process = root / "proc/42"
+            process.mkdir(parents=True)
+            _ = (process / "stat").write_text("42 (verify) S " + "0 " * 18 + "123 0\n")
+            saved = root / "reads.json"
+
+            def settle() -> None:
+                past = time.time_ns() - 60_000_000_000
+                for path in steps_folder.iterdir():
+                    os.utime(path, ns=(past, past))
+
+            def lock(mode: int) -> None:
+                for path in steps_folder.iterdir():
+                    path.chmod(mode)
+
+            with patch.dict(os.environ, {"VERIFY_STEPS_DIR": str(steps_folder), "VERIFY_PROC_ROOT": str(root / "proc")}):
+                record = steps.StepRecord("live", 42, "123", root, "check", steps.WorkspacePackages(),
+                                          steps.AnyTarget(("mac", "natedev"), ("mac",)), steps.StepState.WAITING_HOLD, "now")
+                steps.write(record)
+                steps.write(replace(record, call_id="ended", pid=43))
+                settle()
+                with steps.saved_reads(saved):
+                    first = steps.read("live")
+                    self.assertIsInstance(first, steps.StepRecord)
+                    self.assertEqual(steps.live_records(), [first])
+                    self.assertEqual(steps.read("ended"), steps.StaleRecord("ended"))
+                # Unchanged files are not read again: a record that cannot be read keeps its saved result.
+                lock(0)
+                try:
+                    with steps.saved_reads(saved):
+                        self.assertEqual(steps.read("live"), first)
+                        self.assertEqual(steps.read("ended"), steps.StaleRecord("ended"))
+                finally:
+                    lock(0o600)
+                steps.write(replace(record, state=steps.StepState.ON_MAC, selected_target="mac"))
+                with steps.saved_reads(saved):
+                    changed = steps.read("live")
+                    self.assertIsInstance(changed, steps.StepRecord)
+                    assert isinstance(changed, steps.StepRecord)
+                    self.assertEqual(changed.state, steps.StepState.ON_MAC)
+                # A file changed just before its read can change again in the same clock tick, so it is read again.
+                lock(0)
+                try:
+                    with steps.saved_reads(saved):
+                        self.assertIsInstance(steps.read("live"), steps.UnreadableRecord)
+                finally:
+                    lock(0o600)
+                settle()
+                with steps.saved_reads(saved):
+                    self.assertEqual(steps.read("live"), changed)
+                # Each pass checks the writer again.
+                (process / "stat").unlink()
+                process.rmdir()
+                with steps.saved_reads(saved):
+                    self.assertEqual(steps.read("live"), steps.StaleRecord("live"))
 
     def test_dead_or_reused_process_is_stale_and_excluded(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

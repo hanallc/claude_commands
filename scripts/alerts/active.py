@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
 from scripts.lib.atomic_file import write_text_atomic
+
+
+# A sender writes a time in a text as this mark. The page shows it in the zone that the user has at the render.
+TIME_MARK = re.compile(r"\[time:(\d{1,10})\]")
 
 
 class ActiveFields(TypedDict):
@@ -32,6 +37,11 @@ class ActiveAlert:
     clears: str
     # The record ends by itself at this time; None keeps it until clear().
     until: float | None = None
+
+
+def time_mark(moment: float) -> str:
+    """Write a time for the text of an active alert."""
+    return f"[time:{int(moment)}]"
 
 
 def folder() -> Path:
@@ -64,6 +74,12 @@ def _read(path: Path) -> ActiveAlert | None:
                            None if fields.get("until") is None else float(cast(float, fields["until"])))
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def current(number: int, now: float) -> ActiveAlert | None:
+    """Read one active alert without scanning the alert folder."""
+    alert = _read(_path(number))
+    return alert if alert is not None and (alert.until is None or now < alert.until) else None
 
 
 def active(now: float | None = None) -> dict[int, ActiveAlert]:

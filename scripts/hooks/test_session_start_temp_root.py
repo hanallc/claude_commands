@@ -59,11 +59,11 @@ class SessionStartTempRootTests(unittest.TestCase):
                                  "session temp root: timed out waiting for the session root lock\n")
             self.assertIsNone(session_folder.folder_for(prepared_root, "cleared"))
             self.assertEqual(session_start("cleared", "clear"), "")
-            self.assertEqual(Path(claude["TMPDIR"]), folder)
+            self.assertEqual(Path(claude["TMPDIR"]), session_folder.temp_folder(folder))
             self.assertEqual(session_folder.folder_for(prepared_root, "cleared"), folder)
             self.assertEqual(session_folder.read_record(folder), {"owner": "worker-id", "session_id": "cleared"})
             self.assertFalse(exports.exists())
             other = session_folder.claude_launch(["--resume", "cleared"])
             with session_folder.prepare_launch(other, environment, cwd,
                                                member=session_folder.Member("worker-id", "worker")) as next_launch:
-                self.assertEqual(Path(next_launch["TMPDIR"]), prepared_root / "worker-2")
+                self.assertEqual(Path(next_launch["TMPDIR"]), session_folder.temp_folder(prepared_root / "worker-2"))

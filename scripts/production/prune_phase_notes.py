@@ -14,6 +14,7 @@ import sys
 
 from scripts.direct import phase_table
 from scripts.production import showrunners, staff
+from scripts.production.development_roles import base_kind
 from scripts.production.production_doc import Refusal
 
 from scripts.agents import remote
@@ -32,7 +33,7 @@ def prune_all() -> list[str]:
             continue
         owner_id = staff.StaffId(instance.name.removeprefix("showrunner-"))
         owner = record.by_id(owner_id)
-        if owner is None or owner.kind != "showrunner":
+        if owner is None or base_kind(owner.kind) != "showrunner":
             failures.append(f"{owner_id}: no showrunner staff row")
             continue
         if (not isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))

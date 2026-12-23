@@ -657,6 +657,27 @@ raise SystemExit(23)
             waiter.join(TEST_HANG_GUARD_SECS)
             self.assertEqual(results, [0])
 
+    def test_close_keeps_descriptors_open_only_after_keyboard_interrupt(self) -> None:
+        command = [sys.executable, "-c", PAUSE]
+        for failure in (KeyboardInterrupt(), subprocess.TimeoutExpired(command, 0)):
+            with self.subTest(error=type(failure).__name__), launch(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as workload:
+                guardian = workload._guardian  # pyright: ignore[reportPrivateUsage]
+                status = workload.status_descriptor
+                streams = (workload.stdin, workload.stdout, workload.stderr)
+                with patch.object(guardian, "wait", side_effect=failure):
+                    with self.assertRaises(type(failure)):
+                        workload.close()
+                if isinstance(failure, KeyboardInterrupt):
+                    _ = os.fstat(status)
+                    self.assertTrue(all(stream is not None and not stream.closed for stream in streams))
+                    workload.close()
+                with self.assertRaises(OSError):
+                    _ = os.fstat(status)
+                self.assertTrue(all(stream is not None and stream.closed for stream in streams))
+                _ = guardian.wait(timeout=TEST_HANG_GUARD_SECS)
+
     def test_startup_failure_reports_the_failed_executable(self) -> None:
         with self.assertRaises(FileNotFoundError) as failure:
             _ = process_supervisor.launch(["/nonexistent/workload-fixture"])

@@ -69,6 +69,7 @@ except FileNotFoundError:
 
 import argparse
 import fcntl
+import functools
 import json
 import os
 import re
@@ -80,6 +81,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -91,10 +93,13 @@ from threading import Thread, get_ident
 from typing import Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
-from scripts.direct import recorder_state  # noqa: E402
+from scripts.lib import recorder_snapshot  # noqa: E402
+from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
+from scripts.lib.session_folder import in_session_folder as in_session_folder
 
 from scripts.lib.build_folders import (  # noqa: E402
     BuildFolderSpec, FolderRemovalLease, HeldFolderRemovalLease, build_folder_path, collector_lease,
@@ -133,6 +138,8 @@ class _HeldRemovalLock:
     thread: int
     lease: FolderRemovalLease
     marks: BusyMarkScope
+    recovery_stage: Path | None
+    next_stage: Path
     active: bool = True
     staged: build_folders.CheckedRemovalTree | None = None
     source: build_folders.AuthorizedRemovalParent | None = None
@@ -145,10 +152,7 @@ class _HeldRemovalLock:
 
 _REMOVAL_LOCKS: ContextVar[tuple[_HeldRemovalLock, ...]] = ContextVar("scratch_removal_locks", default=())
 USE_STAMP = ".lint-sweep-used"
-CACHE_TAG = "CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
-CARGO_TAG_LINE = "# This file is a cache directory tag created by cargo."
-STYLE_TARGET_NAME = "style-sync-target"
 STYLE_LOCK_NAME = "sync.lock"
 
 
@@ -182,7 +186,7 @@ def mark_cargo_cache(target: Path) -> None:
     """Tag a lasting Cargo cache and refresh its one use stamp."""
     from scripts.lib.atomic_file import write_text_atomic
 
-    with build_folders.build_folder_creation(target):
+    with build_folders.hold_path_changes((target,)), build_folders.build_folder_creation(target):
         target.mkdir(parents=True, exist_ok=True)
         tag = target / CACHE_TAG
         if not tag.exists():
@@ -410,7 +414,8 @@ def copy_record_lock(path: Path, *,
     if (copy_record.is_numbered_copy_path(path) if parent is None
             else isinstance(parent.form(path), build_folders.BuildCopy)):
         raise ScratchError(f"{path}: the copy lease owns this record")
-    with directory_record_lock(path, wait=True, scratch_settings=scratch_settings):
+    with (build_folders.hold_path_changes((path,)),
+          directory_record_lock(path, wait=True, scratch_settings=scratch_settings)):
         yield
 
 
@@ -603,9 +608,18 @@ def _checked_source_record(path: Path, parent: build_folders.AuthorizedRemovalPa
         return read_checked_task_record(tree, copy_record.RECORD)
 
 
+def saved_removal_stage(path: Path, parent: build_folders.AuthorizedRemovalParent) -> Path | None:
+    pending = read_checked_task_record(parent, removal_mark(path).name)
+    if not isinstance(pending, copy_record.Registered):
+        return None
+    stage = build_folders.StagedRemoval.read(pending.fields)
+    return stage.path_for(path) if stage is not None else None
+
+
 @contextmanager
 def removal_lock(path: Path, *, reserve_name: bool = False,
-                 parent: build_folders.AuthorizedRemovalParent | None = None) -> Generator[bool]:
+                 parent: build_folders.AuthorizedRemovalParent | None = None,
+                 saved_stage: Path | None = None, reserved_stage: Path | None = None) -> Generator[bool]:
     """Claim the lease locks and the busy mark, even when absent, and hold them through removal.
     A held lease on the folder or on any folder below it is busy, and the busy mark is then
     not created."""
@@ -614,21 +628,40 @@ def removal_lock(path: Path, *, reserve_name: bool = False,
         yield False
         return
     if held := _held_removal_lock(key):
-        yield isinstance(held.lease, build_folders.AuthorizedFolderRemovalLease)
+        yield (isinstance(held.lease, build_folders.AuthorizedFolderRemovalLease)
+               and (saved_stage is None or saved_stage in (held.recovery_stage, held.next_stage))
+               and (reserved_stage is None or reserved_stage == held.next_stage))
         return
-    waiting = not (removal_mark(path).is_file() if parent is None else parent.contains(removal_mark(path).name))
-    with folder_removal_lease(path, children=True, wait=waiting, create=True,
-                              transient_lock=not reserve_name, authorize_removal=True, parent=parent) as lease:
-        free = isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
-        marks = BusyMarkScope()
-        held = _HeldRemovalLock(key, os.getpid(), get_ident(), lease, marks)
-        token = _REMOVAL_LOCKS.set((*_REMOVAL_LOCKS.get(), held))
+    with ExitStack() as scope:
         try:
-            with busy_locks(path, create=free, scope=marks) as idle:
-                yield free and idle
-        finally:
-            held.active = False
-            _REMOVAL_LOCKS.reset(token)
+            if parent is None:
+                parent = scope.enter_context(build_folders.authorized_removal_parent(path))
+            stage = saved_removal_stage(path, parent)
+            recovery = saved_stage if saved_stage is not None else stage
+            next_stage = reserved_stage if reserved_stage is not None else build_folders.removal_stage_path(path)
+            paths = (path, next_stage) if recovery is None else (path, next_stage, recovery)
+            names = build_folders.removal_publication_names(parent, *paths)
+            _ = scope.enter_context(build_folders.hold_publication_names(names, extend=True))
+            if names:
+                parent.recheck(path)
+            if saved_removal_stage(path, parent) != stage:
+                raise ScratchError(f"{path}: the saved removal stage changed")
+        except (OSError, ValueError, ScratchError):
+            yield False
+            return
+        waiting = not parent.contains(removal_mark(path).name)
+        with folder_removal_lease(path, children=True, wait=waiting, create=True,
+                                  transient_lock=not reserve_name, authorize_removal=True, parent=parent) as lease:
+            free = isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
+            marks = BusyMarkScope()
+            held = _HeldRemovalLock(key, os.getpid(), get_ident(), lease, marks, recovery, next_stage)
+            token = _REMOVAL_LOCKS.set((*_REMOVAL_LOCKS.get(), held))
+            try:
+                with busy_locks(path, create=free, scope=marks) as idle:
+                    yield free and idle
+            finally:
+                held.active = False
+                _REMOVAL_LOCKS.reset(token)
 
 
 @contextmanager
@@ -794,7 +827,8 @@ def hand_over(path: Path, owner: str, task: str, *, run_dir: str = "", land_targ
 
     try:
         staff.precheck_copy_owner(owner)
-        with (locked_holds(scratch_settings=scratch_settings) as found,
+        with (build_folders.hold_path_changes((path,)),
+              locked_holds(scratch_settings=scratch_settings) as found,
               copy_lock(path, scratch_settings=scratch_settings),
               copy_record_lock(path, scratch_settings=scratch_settings)):
             current = task_of(path, scratch_settings=scratch_settings)
@@ -957,7 +991,7 @@ def checked_task(task: str) -> re.Match[str]:
 def registered_plan(unit: str) -> Path:
     """Resolve the plan from the unit's staff parent and production record."""
     from scripts.direct import phase_table
-    from scripts.production import proposals_table, staff, unit_lookup
+    from scripts.production import staff, unit_lookup
     from scripts.production.production_doc import Refusal
 
     try:
@@ -968,13 +1002,13 @@ def registered_plan(unit: str) -> Path:
     if not isinstance(value, dict):
         raise ScratchError(f"{unit}: production plan records are not an object")
     records = cast(dict[str, object], value)
-    plans = proposals_table.unit_plan_paths(records)
-    if unit not in plans:
-        record = records.get(unit)
-        cause = cast(dict[str, object], record).get("unavailable") if isinstance(record, dict) else None
-        raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
-                           + (str(cause) if cause else "no staff row or plan"))
-    return plans[unit]
+    record = records.get(unit)
+    fields: dict[str, object] = cast(dict[str, object], record) if isinstance(record, dict) else {}
+    if isinstance(plan := fields.get("plan"), str):
+        return Path(plan)
+    cause = fields.get("unavailable")
+    raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
+                       + (str(cause) if cause else "no staff row or plan"))
 
 
 def validate_phase_task(match: re.Match[str]) -> None:
@@ -999,40 +1033,46 @@ def validate_phase_task(match: re.Match[str]) -> None:
         raise ScratchError(f"{match[0]!r}: phase {phase!r} is not in registered plan {plan}; {hint}")
 
 
+def task_slug(task: str, word: str) -> str:
+    match = checked_task(task)
+    validate_phase_task(match)
+    if word and not WORD.fullmatch(word):
+        raise ScratchError(f"{word!r}: a name is letters, digits, - and _")
+    # The record keeps an until: task's time, so its folder name holds only the word.
+    return "" if match["kind"] == "until" else f"{match['kind']}-{match['name'].replace('/', '-')}"
+
+
+def task_spec(parent: Path, slug: str, word: str, settings: conf.ConfigRead, *,
+              prefix: str = "", owner: str = "") -> BuildFolderSpec:
+    suffix = random_suffix(settings)
+    purpose = "-".join(part for part in (slug, word) if part) or "scratch"
+    return BuildFolderSpec(kind="scratch", parent=parent, suffix_length=len(suffix),
+                           purpose=prefix + purpose, suffix=suffix, owner=owner)
+
+
 def target(task: str, word: str, *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Path:
     """The new folder's path for the task; never one that exists."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    match = checked_task(task)
-    validate_phase_task(match)
-    if word and not WORD.fullmatch(word):
-        raise ScratchError(f"{word!r}: a name is letters, digits, - and _")
-    # The record keeps an until: task's time, so its folder name holds only the word.
-    slug = "" if match["kind"] == "until" else f"{match['kind']}-{match['name'].replace('/', '-')}"
+    slug = task_slug(task, word)
     folder = session_folder.caller_folder()
     if folder is not None:
         return free_name(folder, word or slug or "scratch")
-    suffix = random_suffix(scratch_settings)
-    purpose = "-".join(part for part in (slug, word) if part) or "scratch"
-    return build_folder_path(BuildFolderSpec(kind="scratch", parent=copy_record.root(), suffix_length=len(suffix),
-                                            purpose=purpose, suffix=suffix))
+    return build_folder_path(task_spec(copy_record.root(), slug, word, scratch_settings))
 
 
 def free_name(folder: Path, name: str) -> Path:
-    """The first of `name`, `name-2`, `name-3` ... that is free in the session folder; `run` is never free."""
+    """The first of `name`, `name-2`, `name-3` ... that is free in the session folder.
+
+    The run folder names `run` and `unit` are never free."""
     number = 1
     while True:
         path = folder / (name if number == 1 else f"{name}-{number}")
-        if path.name != session_folder.RUN and not os.path.lexists(path):
+        if path.name not in (session_folder.RUN, session_folder.UNIT) and not os.path.lexists(path):
             return path
         number += 1
-
-
-def in_session_folder(path: Path) -> bool:
-    root = session_folder.session_root()
-    return root is not None and path.parent.parent == root
 
 
 def held_in_session(path: Path, task: str) -> bool:
@@ -1085,7 +1125,8 @@ def new(task: str = "", word: str = "", now: float | None = None, *,
     task = task_or_default(task, moment, scratch_settings=scratch_settings)
     while True:
         path = target(task, word, scratch_settings=scratch_settings)
-        with build_folders.build_folder_creation(path):
+        stage = build_folders.removal_stage_path(path)
+        with build_folders.hold_path_changes((path, stage)), build_folders.build_folder_creation(path):
             path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 path.mkdir()
@@ -1098,7 +1139,7 @@ def new(task: str = "", word: str = "", now: float | None = None, *,
                 index_in_session(path, task, scratch_settings=scratch_settings)
             except BaseException:
                 with suppress(OSError):
-                    _ = build_folders.remove_build_folder(path, wait=False)
+                    _ = build_folders.remove_build_folder(path, wait=False, reserved_stage=stage)
                 raise
             return path
 
@@ -1129,10 +1170,10 @@ def new_worker(word: str = "", *,
         scratch_settings = conf.read("scratch")
     record = staff.snapshot()
     worker = record.by_current_session(staff.runtime_id())
-    if worker is None or worker.kind != "worker" or not isinstance(worker.parent, staff.ReportsTo):
+    if worker is None or base_kind(worker.kind) != "worker" or not isinstance(worker.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the caller's worker staff row")
     unit = record.by_id(worker.parent.id)
-    if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
+    if unit is None or base_kind(unit.kind) != "unit" or not isinstance(unit.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the worker's unit staff row")
     showrunner = record.by_id(unit.parent.id)
     if showrunner is None or showrunner.kind != "showrunner":
@@ -1142,7 +1183,8 @@ def new_worker(word: str = "", *,
         raise ScratchError("--worker names must contain letters, digits, - and _")
     parent = inherited_temporary_parent().resolve()
     path = parent / "-".join((*parts, random_suffix(scratch_settings), *([word] if word else [])))
-    with build_folders.build_folder_creation(path):
+    stage = build_folders.removal_stage_path(path)
+    with build_folders.hold_path_changes((path, stage)), build_folders.build_folder_creation(path):
         parent.mkdir(parents=True, exist_ok=True)
         path.mkdir()
         try:
@@ -1150,7 +1192,7 @@ def new_worker(word: str = "", *,
             write_record(path, task, time.time(), throwaway=True, scratch_settings=scratch_settings)
             _ = hold(path, task, "worker assignment folder", scratch_settings=scratch_settings)
         except BaseException:
-            _ = build_folders.remove_build_folder(path, wait=False)
+            _ = build_folders.remove_build_folder(path, wait=False, reserved_stage=stage)
             raise
     return path
 
@@ -1161,7 +1203,12 @@ def adopt(source: Path, task: str, word: str = "", now: float | None = None, *,
     """Move a loose folder into a scratch root and record its task."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    if source.is_symlink() or not source.is_dir():
+    source = source.absolute()
+    try:
+        observed = source.lstat()
+    except FileNotFoundError:
+        raise ScratchError(f"{source} is no folder") from None
+    if not stat.S_ISDIR(observed.st_mode):
         raise ScratchError(f"{source} is no folder")
     if protected_build_path(source) or os.path.lexists(source / ".git"):
         raise ScratchError(f"{source}: use worktrees.py make <repo> <unit> <short-name> for editable work")
@@ -1172,9 +1219,12 @@ def adopt(source: Path, task: str, word: str = "", now: float | None = None, *,
     moment = time.time() if now is None else now
     task = task_or_default(task, moment, scratch_settings=scratch_settings)
     path = target(task, word, scratch_settings=scratch_settings)
-    with build_folders.build_folder_creation(path):
+    stage = build_folders.removal_stage_path(path)
+    with build_folders.hold_path_changes((source, path, stage)), build_folders.build_folder_creation(path):
+        if source.is_symlink() or not source.is_dir() or os.path.lexists(source / ".git"):
+            raise ScratchError(f"{source}: the folder changed during hold acquisition")
         path.parent.mkdir(parents=True, exist_ok=True)
-        _ = shutil.move(str(source), str(path))
+        build_folders.rename_checked(source, path, (observed.st_dev, observed.st_ino), stage=stage)
         write_record(path, task, moment, scratch_settings=scratch_settings)
         index_in_session(path, task, scratch_settings=scratch_settings)
     return path
@@ -1295,7 +1345,16 @@ def is_throwaway(path: Path, *, intent: RemovalIntentAccess = RemovalIntentAcces
     return isinstance(record, copy_record.Registered) and record.fields.get("throwaway") is True
 
 
-def protected_build_path(path: Path) -> bool:
+def pending_build_clone(path: Path) -> bool:
+    """Check the external task record after a removal moves the clone."""
+    pending = checked_removal(path)
+    return (isinstance(pending, copy_record.Registered)
+            and pending.fields.get("removal_version") == REMOVAL_VERSION
+            and copy_record.is_build_clone(path, removal=pending))
+
+
+def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, *,
+                         recover_removal: bool = False) -> bool:
     """Keep managed build and source paths outside legacy scratch removal."""
     try:
         locations = (path.parent.resolve() / path.name, path.resolve())
@@ -1303,12 +1362,19 @@ def protected_build_path(path: Path) -> bool:
         return True
     build = copy_record.build_root()
     workspace = copy_record.worktree_root()
+    if isinstance(archive, UseConfiguredValue):
+        archive = build_folders.archive_root()
     for location in locations:
+        if build_folders.archive_path(location, build, archive):
+            return True
         if location.is_relative_to(build):
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)
-                    or location.is_relative_to(build / "session")):
-                return True
+                    or location.is_relative_to(build / "session") or copy_record.is_build_clone(location)):
+                if not recover_removal or location.parent != build:
+                    return True
+                if not pending_build_clone(location):
+                    return True
         if location.is_relative_to(workspace):
             parts = location.relative_to(workspace).parts
             if len(parts) < 2 or copy_record.copy_folder(workspace.joinpath(*parts[:2])) is None:
@@ -1552,11 +1618,127 @@ def _missing_alternate_change(paths: Collection[Path]) -> str:
 
 
 @dataclass(frozen=True)
+class TemporaryRepositories:
+    """The repositories in the session and scratch roots that can borrow, and each folder the scan did not read."""
+
+    paths: frozenset[Path]
+    unreadable: tuple[_Borrower, ...]
+    started: float
+
+
+_temporary_repositories: dict[tuple[Path, ...], TemporaryRepositories] = {}
+
+
+def _temporary_roots() -> tuple[Path, ...]:
+    """Give the existing roots where a session can make a repository without a copy record."""
+    roots = {folder.resolve() for folder in (
+        session_folder.configured_root(), session_folder.former_root(), copy_record.root())}
+    return tuple(sorted(root for root in roots if root.is_dir()
+                        and not any(root != other and root.is_relative_to(other) for other in roots)))
+
+
+def _can_borrow(git: Path) -> bool:
+    """Check whether Git can open this `.git` entry or bare repository and use objects from another folder."""
+    try:
+        mode = git.lstat().st_mode
+        if stat.S_ISREG(mode):
+            entry = git.read_text(errors="surrogateescape")
+            if not entry.startswith("gitdir:"):
+                return False
+            target = git_files.linked_registration_path(git.parent, entry)
+            return _entry_exists(target / "commondir") or _entry_exists(target / "objects")
+        if not stat.S_ISDIR(mode):
+            return os.path.lexists(git)
+        objects = git / "objects"
+        return (_entry_exists(git / "commondir") or _entry_exists(objects)
+                and (objects.is_symlink() or (objects / "info").is_symlink() or _entry_exists(objects / "info/alternates")))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        # The borrower check reads the entry again and reports the reason.
+        return True
+
+
+def _has_no_child_folder(folder: str) -> bool:
+    """Use the link count to prove that a folder without read permission holds no repository."""
+    try:
+        return os.lstat(folder).st_nlink == 2
+    except OSError:
+        return False
+
+
+def _walk_repositories(roots: tuple[Path, ...], deadline: float) -> TemporaryRepositories:
+    """Find each possible borrower at any depth. Threads share each level because the walk waits for the disk."""
+    started = time.monotonic()
+    paths: list[Path] = []
+    unreadable: list[_Borrower] = []
+
+    def children(folder: str) -> list[str]:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the search for Git borrowers passed its time limit")
+        with os.scandir(folder) as listing:
+            entries = list(listing)
+        names = {entry.name for entry in entries}
+        if ".git" in names and _can_borrow(Path(folder, ".git")) or "objects" in names and _can_borrow(Path(folder)):
+            paths.append(Path(folder))
+        if "objects" in names and "HEAD" in names:
+            return []
+        return [entry.path for entry in entries if entry.name != ".git" and entry.is_dir(follow_symlinks=False)]
+
+    def read(folders: list[str]) -> list[str]:
+        found: list[str] = []
+        for folder in folders:
+            try:
+                found.extend(children(folder))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as error:
+                if not (isinstance(error, PermissionError) and _has_no_child_folder(folder)):
+                    unreadable.append(_Borrower(Path(folder), frozenset(), frozenset(), f"{folder}: {error}"))
+        return found
+
+    level = [str(root) for root in roots]
+    shares = 4 * (os.cpu_count() or 1)
+    with ThreadPoolExecutor() as workers:
+        while level:
+            level = [folder for found in workers.map(read, [level[share::shares] for share in range(min(shares, len(level)))])
+                     for folder in found]
+    return TemporaryRepositories(frozenset(paths), tuple(unreadable), started)
+
+
+def temporary_repositories() -> TemporaryRepositories:
+    """List the possible borrowers in the temporary roots.
+
+    One command uses one walk for all its folders. The walk is repeated when it is older than the time limit of a walk.
+    """
+    roots = _temporary_roots()
+    limit = build_folders.repository_git_timeout()
+    known = _temporary_repositories.get(roots)
+    if known is None or time.monotonic() - known.started >= limit:
+        known = _temporary_repositories[roots] = _walk_repositories(roots, time.monotonic() + limit)
+    return known
+
+
+@dataclass(frozen=True)
 class BorrowerIndex:
-    """The object stores and unreadable evidence from one borrower scan."""
+    """The object stores and unreadable evidence from one borrower scan.
+
+    `temporary` reads the repositories of the temporary roots. It runs only for a folder that can hold Git objects
+    and has no borrower in the records.
+    """
 
     borrowers: tuple[_Borrower, ...]
     unreadable: str
+    temporary: Callable[[], Iterable[_Borrower]] = tuple
+
+    def _candidates(self, roots: tuple[Path, ...]) -> Iterator[_Borrower]:
+        yield from self.borrowers
+        try:
+            borrowable = _borrowable_objects(roots, check_descendants=True)
+        except OSError:
+            borrowable = True
+        if borrowable:
+            yield from self.temporary()
 
     def lifetime(
         self, path: Path, *, object_roots: tuple[Path, ...] = (),
@@ -1569,7 +1751,7 @@ class BorrowerIndex:
         unreadable = self.unreadable
         unreadable_numbered = ""
         missing_alternates: set[Path] = set()
-        for borrower in self.borrowers:
+        for borrower in self._candidates(roots):
             if any(borrower.path.is_relative_to(folder) for folder in roots):
                 continue
             if any(link.is_relative_to(folder) for link in borrower.git_links for folder in roots):
@@ -1629,7 +1811,7 @@ def borrower_index(*, scratch_settings: conf.ConfigRead,
     cache: dict[Path, git_files.AlternateEvidence] = {}
     deadline = time.monotonic() + build_folders.repository_git_timeout()
 
-    def inspect(child: Path) -> _Borrower:
+    def inspect(child: Path, intent: RemovalIntentAccess) -> _Borrower:
         unreadable = ""
         stores: set[Path] = set()
         files: frozenset[Path] = frozenset()
@@ -1674,28 +1856,47 @@ def borrower_index(*, scratch_settings: conf.ConfigRead,
                          git_links=frozenset(links), git_directory=git_directory,
                          missing_alternates=missing_alternates)
 
+    def inspect_all(paths: Iterable[Path], intent: RemovalIntentAccess) -> Iterator[_Borrower]:
+        for path in sorted(paths):
+            if any(path.is_relative_to(folder) for folder in exclude):
+                continue
+            evidence = inspect(path, intent)
+            if evidence.stores or evidence.git_links or evidence.git_directory is not None or evidence.unreadable:
+                yield evidence
+
+    @functools.cache
+    def temporary() -> tuple[_Borrower, ...]:
+        found = temporary_repositories()
+        return (*inspect_all(found.paths, RemovalIntentAccess.READ_ONLY), *found.unreadable)
+
     unreadable = ""
     try:
         paths = set(copy_paths(scan=LegacyPairScan.BORROWERS))
         paths.update(path for path in _legacy_copy_entries(copy_record.root().resolve())
                      if _legacy_pair_entry(path, LegacyPairScan.BORROWERS))
         paths.update(Path(held) for held in holds(scratch_settings=scratch_settings))
-        for path in sorted(paths):
-            if any(path.is_relative_to(folder) for folder in exclude):
-                continue
-            evidence = inspect(path)
-            if evidence.stores or evidence.git_links or evidence.git_directory is not None or evidence.unreadable:
-                borrowers.append(evidence)
+        borrowers.extend(inspect_all(paths, intent))
     except (OSError, ValueError, RuntimeError) as error:
         unreadable = f"repair copies registry {registry}: {error}"
     if include_numbered:
         borrowers.extend(_numbered_borrowers(cache, deadline))
-    return BorrowerIndex(tuple(borrowers), unreadable)
+    return BorrowerIndex(tuple(borrowers), unreadable, temporary)
 
 
 def build_folder_borrowers() -> BorrowerIndex:
-    """Read the scratch and numbered copies that can borrow from build folders."""
+    """Read the temporary, scratch and numbered copies that can borrow from build folders."""
     return borrower_index(scratch_settings=conf.read("scratch"), include_numbered=True)
+
+
+def borrower_reason(path: Path) -> str:
+    """Say which repository outside the folder uses its Git objects, or what the check cannot read."""
+    try:
+        state = build_folder_borrowers().lifetime(path, object_roots=(path,))
+    except (OSError, ValueError) as error:
+        state = Unknown(f"{path}: {error}")
+    if isinstance(state, Ended):
+        return ""
+    return " ".join((state.why if isinstance(state, Live) else state.reason).split())
 
 
 def build_folder_has_borrowers(path: Path) -> bool:
@@ -1802,9 +2003,9 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
         run, phase = record.fields.get("run_dir"), record.fields.get("phase_id")
         if not isinstance(run, str) or not run or not isinstance(phase, str) or not phase:
             return Unknown(f"repair record {path / copy_record.RECORD}: phase needs run_dir and phase_id")
-        progress = Path(run) / recorder_state.STATE_FILENAME
+        progress = Path(run) / recorder_snapshot.STATE_FILENAME
         try:
-            state = recorder_state.read_state(progress)
+            state = recorder_snapshot.read_state(progress)
             current = state.get("phase")
             opened = state.get("open_phases", [])
             if (current is not None and not isinstance(current, dict)) or not isinstance(opened, list):
@@ -1823,7 +2024,7 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
             if record.task == ending_task or task_has_end_evidence(record):
                 return Ended(f"task {record.task} ended; phase is no longer open in {progress}") if isinstance(protection, Ended) else protection
             raise ValueError(f"phase {phase} has no end record")
-        except recorder_state.OldRecorderState as error:
+        except recorder_snapshot.OldRecorderState as error:
             return Unknown(str(error))
         except (OSError, ValueError, UnicodeError) as error:
             return Unknown(f"repair progress file {progress}: {error}")
@@ -1890,7 +2091,7 @@ def folders(*, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfi
     candidates.update(dict.fromkeys(sorted(listed)))
     candidates.update(dict.fromkeys((*copy_paths(), *pending_copy_paths(copy_record.copies_root()))))
     candidates.update(dict.fromkeys(Path(path) for path, held in holds(scratch_settings=scratch_settings).items()
-                                    if held["task"].startswith("gate:worker-")))
+                                    if held["task"].startswith("gate:worker-") or copy_record.is_build_clone(Path(path))))
     found: list[Folder] = []
     for path in candidates:
         record = task_of(path, scratch_settings=scratch_settings) if not path.is_symlink() else copy_record.NotRegistered()
@@ -2176,8 +2377,6 @@ class _SweepGitWork(Protocol):
 
 class _SweepRemoval(Protocol):
     """Use the sweep's saved-work check."""
-    @property
-    def GIT_DEPTH(self) -> int: ...
     @property
     def GIT_TIMEOUT_SECONDS(self) -> float: ...
     def git_work(self, path: Path, *, verified_repos: tuple[Path, ...]) -> _GitWorkAssessment: ...
@@ -2529,18 +2728,76 @@ class RemovalWorkCheck(Enum):
     LANDED = "landed"
 
 
-def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, timeout: float) -> bool:
+@dataclass(frozen=True)
+class _RemoteEvidence:
+    """Git arguments for tracking refs and source URLs outside the removal tree."""
+
+    tracking: list[str]
+    sources: list[str]
+
+
+def _remote_evidence(root: Path, repo: Path, remotes: list[str], timeout: float,
+                     query: Callable[..., subprocess.CompletedProcess[str]], *, require_source: bool
+                     ) -> _RemoteEvidence | LocalRemoteKeptFolder:
+    inside: list[str] = []
+    outside: list[str] = []
+    sources: list[str] = []
+    for remote in remotes:
+        fetch = query("remote", "get-url", "--all", remote)
+        push = query("remote", "get-url", "--push", "--all", remote)
+        if fetch.returncode or push.returncode or not fetch.stdout or not push.stdout:
+            return RemoteStorageUnproven(root, f"{repo}: cannot resolve URLs for remote {remote!r}")
+        urls = fetch.stdout.splitlines()
+        internal = False
+        for url in dict.fromkeys([*urls, *push.stdout.splitlines()]):
+            storage = remote_storage(root, repo, remote, url, time.monotonic() + timeout)
+            if isinstance(storage, RemoteInsideRemovalTree):
+                internal = True
+            elif isinstance(storage, LocalRemoteKeptFolder):
+                return storage
+            elif require_source and url == urls[0] and storage is RemoteStorage.ABSENT:
+                return RemoteStorageUnproven(root, f"{repo}: missing local source for remote {remote!r}")
+        if internal:
+            inside.append(remote)
+        else:
+            outside.append(remote)
+            sources.append(urls[0])
+
+    if not inside:
+        return _RemoteEvidence(["--remotes"], sources)
+    for remote in inside:
+        rules = query("config", "--get-all", f"remote.{remote}.fetch")
+        if rules.returncode not in (0, 1):
+            return RemoteStorageUnproven(root, f"{repo}: cannot read fetch rules for remote {remote!r}")
+        for rule in rules.stdout.splitlines():
+            destination = rule.partition(":")[2]
+            if destination and not destination.startswith(f"refs/remotes/{remote}/"):
+                return _RemoteEvidence([], sources)
+
+    # Each --remotes consumes the exclusions. Remote names can overlap.
+    exclusions = [f"--exclude={name}/*" for name in inside]
+    tracking: list[str] = []
+    for name in outside:
+        tracking.extend([*exclusions, f"--remotes={name}/*"])
+    return _RemoteEvidence(tracking, sources)
+
+
+def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, root: Path, timeout: float) -> bool:
+    """Check expired work against branches, tags and alternate stores outside the folder."""
     environment = _git_read_environment()
     with held_git_checkout(repo) as held:
         paths = held.child_paths()
 
-        def query(*arguments: str, source: Path = repo.path) -> str:
+        def run(*arguments: str, source: Path = repo.path) -> subprocess.CompletedProcess[str]:
             checked = source == repo.path
             cwd, env, descriptors = ((paths.work_tree, {**environment, **paths.environment()}, held.descriptors)
                                      if checked else (source, environment, ()))
             with paths.checked():
-                result = subprocess.run(["git", "-C", str(cwd), *arguments], env=env, pass_fds=descriptors,
-                                        capture_output=True, text=True, check=False, timeout=timeout)
+                return subprocess.run(["git", "-C", str(cwd), *arguments], env=env, pass_fds=descriptors,
+                                      capture_output=True, text=True, check=False, timeout=timeout)
+
+        def query(*arguments: str, source: Path = repo.path) -> str:
+            result = run(*arguments, source=source)
             if result.returncode:
                 raise ValueError(f"{source}: git {arguments[0]} failed")
             return result.stdout
@@ -2548,7 +2805,9 @@ def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, 
         if query("status", "--porcelain", "--untracked-files=all").strip():
             return False
         refs = query("for-each-ref", "--format=%(refname) %(objectname)").splitlines()
-        linked = stat.S_ISREG(repo.check_entry(".git").st_mode)
+        boundary = _review_path(root)
+        common = git_files.directory_path(held.common)
+        linked = stat.S_ISREG(repo.check_entry(".git").st_mode) and not common.is_relative_to(boundary)
         if not linked and any(line.split(" ", 1)[0] == "refs/stash" for line in refs):
             return False
         if not refs:
@@ -2557,8 +2816,10 @@ def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, 
                     return True
         sources: list[str] = []
         source_tags: set[str] = set()
-        for remote in query("remote").splitlines():
-            url = query("remote", "get-url", remote).strip()
+        evidence = _remote_evidence(root, repo.path, query("remote").splitlines(), timeout, run, require_source=True)
+        if isinstance(evidence, LocalRemoteKeptFolder):
+            raise ValueError(evidence.reason)
+        for url in evidence.sources:
             if url.startswith("file://"):
                 parsed = urlsplit(url)
                 if parsed.netloc not in ("", "localhost"):
@@ -2575,8 +2836,15 @@ def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, 
         own_tags = [line.split(" ", 1)[0] for line in refs
                     if line.startswith("refs/tags/") and line not in source_tags]
         tips = ["HEAD"] if linked else ["HEAD", "--branches", *own_tags]
+        deadline = time.monotonic() + timeout
+        alternates = ["--alternate-refs"]
+        try:
+            for store in git_files.direct_alternates(common / "objects", deadline):
+                _check_remote_objects(store, boundary, deadline)
+        except _RemovalTreeDependency:
+            alternates.clear()
         return not query("-c", "core.alternateRefsPrefixes=refs/heads/", "rev-list", "-n1",
-                         *tips, "--not", "--remotes", "--alternate-refs", *sources).strip()
+                         *tips, "--not", *evidence.tracking, *alternates, *sources).strip()
 
 
 def check_removal_work(path: Path, request: TaskRemoval | SelectedCopyRemoval | FolderRemoval | ExpiredFolderRemoval,
@@ -2597,14 +2865,14 @@ def check_removal_work(path: Path, request: TaskRemoval | SelectedCopyRemoval | 
             if tree is None:
                 work = sweep.git_work(path, verified_repos=verified_repos)
                 return RemovalWorkSaved() if work.name == "SAVED" else KeptFolder(path, work.value)
-            for repo in _checked_repos(path, tree, sweep.GIT_DEPTH, ()):
+            for repo in _checked_repos(path, tree, RepositoryDepth.ALL, ()):
                 if repo not in verified_repos:
                     with _open_review_folder(repo) as checkout:
                         if checkout is None:
                             return KeptFolder(path, f"{repo}: no checked checkout")
-                        if not _expired_checked_repo_is_saved(checkout, sweep.GIT_TIMEOUT_SECONDS):
+                        if not _expired_checked_repo_is_saved(checkout, path, sweep.GIT_TIMEOUT_SECONDS):
                             return KeptFolder(path, sweep.GitWork.UNSAVED.value)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, RecursionError, ValueError, subprocess.TimeoutExpired) as error:
         return KeptFolder(path, f"cannot inspect saved work: {error}")
     return RemovalWorkSaved()
 
@@ -2736,7 +3004,10 @@ def recover_removal_stage(path: Path, stage: build_folders.StagedRemoval,
                           scratch_settings: conf.ConfigRead, parent: build_folders.AuthorizedRemovalParent, *,
                           prepare_staged: Callable[[], None] | None = None) -> bool:
     """Check for borrowers with the source, stage and child leases held."""
-    with removal_lock(path, parent=parent) as idle:
+    stage_path = stage.path_for(path)
+    if stage_path is None:
+        return False
+    with removal_lock(path, parent=parent, saved_stage=stage_path) as idle:
         if not idle:
             return False
         def delete(tree: build_folders.CheckedRemovalTree) -> None:
@@ -2753,8 +3024,11 @@ def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: 
                    prepare_staged: Callable[[], None] | None = None) -> None:
     """Finish staged source, Git and Cargo cleanup before clearing the intent."""
     task_mark, cargo_mark = removal_mark(path), cargo_removal_mark(path)
-    held = _held_removal_parent(path)
-    with (nullcontext(held) if held is not None else build_folders.authorized_removal_parent(path)) as parent:
+    held_parent = _held_removal_parent(path)
+    with (nullcontext(held_parent) if held_parent is not None else
+          build_folders.authorized_removal_parent(path)) as parent, removal_lock(path, parent=parent) as idle:
+        if not idle:
+            raise ScratchError(f"{path}: {BUSY_REASON}")
         if not source_replaced and parent.contains(path.name):
             raise ScratchError(f"{path}: source still exists; removal completion refused")
         pending = read_checked_task_record(parent, task_mark.name)
@@ -2766,7 +3040,12 @@ def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: 
             except ValueError as error:
                 raise ScratchError(f"{path}: {error}") from error
             registration = WorktreeRemoval.read(pending.fields)
-            if stage is not None:
+            held = _held_removal_lock(path)
+            stage_path = stage.path_for(path) if stage is not None else None
+            removed_here = (held is not None and stage_path is not None and stage_path == held.next_stage
+                            and not any(parent.contains(stage_path.name + suffix)
+                                        for suffix in ("", ".lock", ".lease.json")))
+            if stage is not None and not removed_here:
                 if isinstance(scratch_settings, UseConfiguredValue):
                     scratch_settings = conf.read("scratch")
                 prepare = prepare_staged if registration is None else None
@@ -2823,6 +3102,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                   prepare_staged: Callable[[], None] | None = None,
                   removal_parent: build_folders.AuthorizedRemovalParent | None = None,
                   expected_source: os.stat_result | None = None,
+                  reserved_stage: Path | None = None,
 ) -> RemovedCopy | KeptFolder:
     """Own removal locks, safety checks, preparation, deletion intent, source deletion, and completion."""
     if isinstance(scratch_settings, UseConfiguredValue):
@@ -2837,10 +3117,11 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 or isinstance(request, (SelectedCopyRemoval, ExpiredFolderRemoval))):
             return KeptFolder(path, "the numbered copy owner handles removal")
         return remove_numbered_folder(numbered, dry_run=dry_run)
-    if removal_parent is None and protected_build_path(path):
+    if removal_parent is None and protected_build_path(path, recover_removal=True):
         return KeptFolder(path, "the build folder owner handles removal")
     scope = BusyMarkScope()
-    lock = judgment_lock(path, scope=scope) if dry_run else removal_lock(path, parent=removal_parent)
+    lock = (judgment_lock(path, scope=scope) if dry_run else
+            removal_lock(path, parent=removal_parent, reserved_stage=reserved_stage))
     with lock as idle:
         if not idle:
             if removal_parent is not None:
@@ -2856,7 +3137,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
             if isinstance(git, git_files.MissingReferencedGitDirectory):
                 return KeptFolder(path, f"ambiguous source: Git metadata is incomplete in {path}")
             if isinstance(request, TaskRemoval) and not dry_run and path.is_dir() and isinstance(pending, copy_record.NotRegistered):
-                with copy_record_lock(path, scratch_settings=scratch_settings):
+                with suppress(build_folders.PublicationNameHeld), copy_record_lock(path, scratch_settings=scratch_settings):
                     record = task_of(path, scratch_settings=scratch_settings)
                     if (isinstance(record, copy_record.Registered) and record.task == request.task
                             and not task_has_end_evidence(record)
@@ -2884,6 +3165,8 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
             if checked_source is not None and directory_source and parent is not None and held is not None:
                 held.source = descendants.enter_context(parent.open_child(path.name, checked_source))
                 _ = descendants.callback(setattr, held, "source", None)
+            if removal_parent is None and protected_build_path(path, recover_removal=True):
+                return KeptFolder(path, "the build folder owner handles removal")
             if isinstance(request, FinishAbsentRemoval) and present:
                 return KeptFolder(path, "source exists again")
             pending = pending_removal(path, scratch_settings=scratch_settings)
@@ -3003,6 +3286,11 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 return recovery
             if dry_run:
                 return RemovedCopy()
+            if isinstance(git, GitDirectory) and git.checkout.git_dir.parent == git.checkout.common_dir / "worktrees":
+                try:
+                    _release_worktree(path)
+                except ScratchError as error:
+                    return KeptFolder(path, str(error))
             if isinstance(record, copy_record.Registered):
                 trust_folder = record.fields.get("claude_trust_folder")
                 if isinstance(trust_folder, str):
@@ -3121,7 +3409,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 return KeptFolder(path, "source identity changed before removal")
             try:
                 if not held.lease.remove_tree(path, expected, wait=False, repair_access=True,
-                                              delete=delete, before_stage=record_stage):
+                                              delete=delete, before_stage=record_stage, reserved_stage=held.next_stage):
                     return KeptFolder(path, alternate_change or BUSY_REASON)
             except WorktreeRegistrationMoved as error:
                 return KeptFolder(path, str(error))
@@ -3136,9 +3424,26 @@ def remove_with_cargo_output(path: Path, *, prepare_staged: Callable[[], None] |
     remove_marked(path, prepare_staged=prepare_staged)
 
 
-def _remove_worktree_registration(path: Path, registration: Path) -> None:
-    _ = subprocess.run(["git", "--git-dir", str(registration), "worktree", "remove",
-                        "--force", "--force", str(path)], capture_output=True, check=False)
+def _release_worktree(path: Path) -> None:
+    """Berth needs the original checkout before staging or deletion."""
+    from scripts.direct import phase_reservation
+    from scripts.production import staff
+
+    try:
+        try:
+            snapshot = staff.snapshot()
+        except staff.StaffAbsent:
+            snapshot = staff.StaffSnapshot(())
+        _ = phase_reservation.release_before_removal(path, path, snapshot)
+    except phase_reservation.StateRefused as error:
+        raise ScratchError(str(error)) from error
+
+
+def _remove_worktree_registration(path: Path, checkout: git_files.Checkout) -> None:
+    with build_folders.child_publication_descriptors((path, checkout.git_dir)) as descriptors:
+        _ = subprocess.run(["git", "--git-dir", str(checkout.common_dir), "worktree", "remove",
+                            "--force", "--force", str(path)], capture_output=True, check=False,
+                           pass_fds=descriptors)
 
 
 def remove(source: Path) -> None:
@@ -3155,23 +3460,32 @@ def remove(source: Path) -> None:
             info = parent.check_entry(source.name)
         except FileNotFoundError:
             return
-        if not stat.S_ISDIR(info.st_mode):
-            os.unlink(source.name, dir_fd=parent.directory)
-            return
-        git = git_directory(source) if (source / ".git").is_file() else NoGitDirectory()
-        build_folders.CheckedRemovalTree(source, parent, info).remove(metadata_last=(copy_record.RECORD,))
-        if isinstance(git, GitDirectory) and not os.path.lexists(source):
-            _remove_worktree_registration(source, git.checkout.common_dir)
+        directory = stat.S_ISDIR(info.st_mode)
+        git = git_directory(source) if directory and (source / ".git").is_file() else NoGitDirectory()
+        names = build_folders.path_change_names((git.checkout.git_dir,)) if isinstance(git, GitDirectory) else ()
+        with (build_folders.hold_publication_names(names, extend=True),
+              build_folders.hold_removal_names(source, parent)):
+            if not os.path.samestat(info, parent.check_entry(source.name)):
+                raise ScratchError(f"{source}: the folder changed during hold acquisition")
+            if not directory:
+                os.unlink(source.name, dir_fd=parent.directory)
+                return
+            if isinstance(git, GitDirectory):
+                _release_worktree(source)
+            build_folders.CheckedRemovalTree(source, parent, info).remove(metadata_last=(copy_record.RECORD,))
+            if isinstance(git, GitDirectory) and not os.path.lexists(source):
+                _remove_worktree_registration(source, git.checkout)
 
 
 def remove_marked(path: Path, *, source_deletion: SourceDeletion = SourceDeletion.STANDARD,
                   scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
                   prepare_staged: Callable[[], None] | None = None,
                   removal_parent: build_folders.AuthorizedRemovalParent | None = None,
-                  expected_source: os.stat_result | None = None) -> None:
+                  expected_source: os.stat_result | None = None, reserved_stage: Path | None = None) -> None:
     """Remove one folder through the coordinator or report why the folder stays."""
     result = remove_folder(path, source_deletion=source_deletion, scratch_settings=scratch_settings,
-                           prepare_staged=prepare_staged, removal_parent=removal_parent, expected_source=expected_source)
+                           prepare_staged=prepare_staged, removal_parent=removal_parent, expected_source=expected_source,
+                           reserved_stage=reserved_stage)
     if isinstance(result, KeptFolder):
         raise ScratchError(f"{path}: kept: {result.reason}")
 
@@ -3299,11 +3613,18 @@ def _run_git(cwd: Path, arguments: tuple[str, ...], *, input: str | None = None,
                           errors="surrogateescape", check=False, env=_git_read_environment(), timeout=timeout)
 
 
+class RepositoryDepth(Enum):
+    ALL = "all"
+
+
 def repos(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[Path]:
     """Find repositories to the configured depth. Exclude configured folder names and symbolic links."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    depth, skipped = scratch_settings.whole("repo_depth"), scratch_settings.words("repo_skip")
+    return _find_repos(path, scratch_settings.whole("repo_depth"), scratch_settings.words("repo_skip"))
+
+
+def _find_repos(path: Path, depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     with _open_review_folder(path) as tree:
         if tree is not None:
             return _checked_repos(path, tree, depth, skipped)
@@ -3311,34 +3632,69 @@ def repos(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue 
 
 
 def _checked_repos(path: Path, tree: build_folders.AuthorizedRemovalParent,
-                   depth: int, skipped: tuple[str, ...]) -> list[Path]:
+                   depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     if tree.contains(".git"):
         return [path]
     found: list[Path] = []
     if depth:
+        remaining = depth - 1 if isinstance(depth, int) else depth
         for name in sorted(os.listdir(tree.directory)):
             if name in skipped:
                 continue
             info = tree.check_entry(name)
             if stat.S_ISDIR(info.st_mode):
                 with tree.open_child(name, info) as child:
-                    found.extend(_checked_repos(path / name, child, depth - 1, skipped))
+                    found.extend(_checked_repos(path / name, child, remaining, skipped))
     return found
 
 
-def _repos(path: Path, depth: int, skipped: tuple[str, ...]) -> list[Path]:
-    if os.path.lexists(path / ".git"):
-        return [path]
-    if depth == 0:
-        return []
-    found: list[Path] = []
+@contextmanager
+def open_repository_folder(folder: Path) -> Generator[int]:
+    """Refuse a link that replaced a folder after the parent scan."""
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        entries = sorted(path.iterdir())
-    except OSError:
-        return []
-    for entry in entries:
-        if entry.name not in skipped and entry.is_dir() and not entry.is_symlink():
-            found.extend(_repos(entry, depth - 1, skipped))
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _repos(path: Path, depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
+    found: list[Path] = []
+    pending = [(path, depth)]
+    while pending:
+        folder, limit = pending.pop()
+        try:
+            location = folder
+            if folder == path:
+                # Only the caller's top path can name a folder through a link.
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    try:
+                        location = path.resolve(strict=True)
+                    except (FileNotFoundError, NotADirectoryError):
+                        return []
+                    info = location.stat()
+                if not stat.S_ISDIR(info.st_mode):
+                    return []
+            with open_repository_folder(location) as directory:
+                try:
+                    _ = os.lstat(".git", dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+                else:
+                    found.append(folder)
+                    continue
+                if limit == 0:
+                    continue
+                remaining = limit - 1 if isinstance(limit, int) else limit
+                with os.scandir(directory) as entries:
+                    children = [folder / entry.name for entry in entries
+                                if entry.name not in skipped and entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            if depth is RepositoryDepth.ALL:
+                raise
+            continue
+        pending.extend((child, remaining) for child in sorted(children, reverse=True))
     return found
 
 
@@ -3364,6 +3720,14 @@ def verified_mirror_metadata(repo: Path) -> tuple[str, ...]:
     except (OSError, ValueError):
         return ()
     return floor_claims.MIRROR_METADATA
+
+
+def copy_record_files(repo: Path, record: copy_record.Registered) -> tuple[str, ...]:
+    """Return the names of the record files that the copy tool wrote in a registered copy."""
+    if record.fields.get("test_hana_clone") is not True:
+        return (copy_record.RECORD,)
+    with _open_review_folder(repo) as tree:
+        return (copy_record.RECORD, *verified_mirror_metadata(repo if tree is None else _descriptor_path(tree)))
 
 
 class RemoteInspection(Enum):
@@ -3554,14 +3918,40 @@ def _capture_checked_git(held: git_files.HeldGitCheckout, arguments: tuple[str, 
                 Thread(target=runner.wait, daemon=True).start()
 
 
+def _review_path(folder: Path) -> Path:
+    with _open_review_folder(folder) as tree:
+        return folder.resolve(strict=True) if tree is None else git_files.directory_path(tree.directory)
+
+
+def remote_storage(root: Path, repo: Path, remote: str, url: str, deadline: float, *,
+                   limit: float | None = None) -> RemoteStorage | LocalRemoteKeptFolder:
+    """Check whether the URL depends on storage in the folder under review. Use only local Git data."""
+    try:
+        if not url:
+            raise ValueError("cannot resolve its URL")
+        locations = tuple(_local_remote_paths(repo, url))
+        if not locations:
+            return RemoteStorage.INDEPENDENT
+        if any(os.environ.get(key) for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                                               "GIT_ALTERNATE_OBJECT_DIRECTORIES")):
+            raise ValueError("Git environment overrides local repository storage")
+        return _check_local_remote(repo, locations, _review_path(root), deadline)
+    except _RemovalTreeDependency as error:
+        return RemoteInsideRemovalTree(root, f"{repo}: local remote {remote!r} points inside the removal tree: {error}")
+    except subprocess.TimeoutExpired as error:
+        seconds = error.timeout if limit is None else limit
+        reason = f"{repo}: cannot verify local remote {remote!r} storage: inspection timed out (limit {seconds} s)"
+        return RemoteStorageUnproven(root, reason)
+    except (OSError, RuntimeError, ValueError) as error:
+        return RemoteStorageUnproven(root, f"{repo}: cannot verify local remote {remote!r} storage: {error}")
+
+
 def _read_advertisements(root: Path, repo: Path, remotes: list[str], timeout: int
                         ) -> AdvertisedIds | RemotePublicationUnproven | LocalRemoteKeptFolder:
     """Read all named remotes under one deadline."""
     deadline = time.monotonic() + timeout
     env = _git_read_environment()
     env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="false", SSH_ASKPASS="false", SSH_ASKPASS_REQUIRE="never")
-    with _open_review_folder(root) as tree:
-        removal_root = root.resolve() if tree is None else _descriptor_path(tree).resolve()
     absent: set[str] = set()
     ids: set[str] = set()
     for remote in remotes:
@@ -3580,18 +3970,13 @@ def _read_advertisements(root: Path, repo: Path, remotes: list[str], timeout: in
             url = configured.stdout.removesuffix("\n")
             if configured.returncode or not url:
                 return RemoteStorageUnproven(root, f"{unverified}: cannot resolve its URL")
-            locations = tuple(_local_remote_paths(repo, url))
-            if locations:
-                if any(env.get(key) for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-                                                "GIT_ALTERNATE_OBJECT_DIRECTORIES")):
-                    raise ValueError("Git environment overrides local repository storage")
-                storage = _check_local_remote(repo, locations, removal_root, deadline)
-                if storage is RemoteStorage.ABSENT:
-                    absent.add(remote)
+            storage = remote_storage(root, repo, remote, url, deadline, limit=timeout)
+            if isinstance(storage, LocalRemoteKeptFolder):
+                return storage
+            if storage is RemoteStorage.ABSENT:
+                absent.add(remote)
         except subprocess.TimeoutExpired:
             return RemoteStorageUnproven(root, f"{unverified}: inspection timed out (limit {timeout} s)")
-        except _RemovalTreeDependency as error:
-            return RemoteInsideRemovalTree(root, f"{repo}: local remote {remote!r} points inside the removal tree: {error}")
         except (OSError, RuntimeError, ValueError) as error:
             return RemoteStorageUnproven(root, f"{unverified}: {error}")
     for remote in remotes:
@@ -3623,7 +4008,8 @@ def _read_advertisements(root: Path, repo: Path, remotes: list[str], timeout: in
     return AdvertisedIds(frozenset(ids))
 
 
-def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds) -> RemovalWorkSaved | RemotePublicationUnproven:
+def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds, tips: tuple[str, ...],
+                             ) -> RemovalWorkSaved | RemotePublicationUnproven:
     """Check current refs against advertised IDs that exist locally."""
     object_ids = sorted(advertised.ids)
     objects = _git(repo, "cat-file", "--batch-check=%(objecttype)", input="".join(f"{oid}\n" for oid in object_ids))
@@ -3639,7 +4025,7 @@ def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds) -> RemovalWo
             missing = True
         else:
             return RemotePublicationUnproven("git cannot check which advertised objects exist locally")
-    remaining = _git(repo, "rev-list", "-n1", "HEAD", "--branches", "--tags", "--stdin", input="".join(excluded))
+    remaining = _git(repo, "rev-list", "-n1", *tips, "--stdin", input="".join(excluded))
     if remaining.returncode:
         return RemotePublicationUnproven("git cannot check its commits against the advertised tips")
     if not remaining.stdout.strip():
@@ -3650,10 +4036,13 @@ def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds) -> RemovalWo
     return RemotePublicationUnproven(reason)
 
 
-def _repo_problem(repo: Path, *, publication: PublicationCheck,
+def _repo_problem(repo: Path, root: Path, *, publication: PublicationCheck,
                   checked: build_folders.AuthorizedRemovalParent | None = None
                   ) -> RemovalWorkSaved | RepositoryWorkKept | RemotePublicationUnproven | LocalRemoteKeptFolder:
-    """Find work that removal could lose. Check only the linked worktree's files and HEAD."""
+    """Check all branches and tags when the common Git directory lies inside the folder.
+
+    Only branches from outside the folder can protect a linked checkout's HEAD.
+    """
     def query(*arguments: str) -> subprocess.CompletedProcess[str]:
         if checked is not None:
             return _git_from_checked_folder(checked, arguments, _git_read_environment())
@@ -3661,74 +4050,101 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
 
     with (_open_review_folder(repo) if checked is None else nullcontext(checked)) as tree:
         if tree is None:
-            linked = (repo / ".git").is_file()
+            git_file = (repo / ".git").is_file()
             record = copy_record.read_record(repo / copy_record.RECORD)
         else:
-            linked = stat.S_ISREG(tree.check_entry(".git").st_mode)
+            git_file = stat.S_ISREG(tree.check_entry(".git").st_mode)
             record = read_checked_task_record(tree, copy_record.RECORD)
+        linked = False
+        if git_file:
+            locations = query("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+            paths = locations.stdout.splitlines()
+            if locations.returncode or len(paths) != 2 or not all(os.path.isabs(path) for path in paths):
+                return RepositoryWorkKept("git cannot identify the checkout directories")
+            if paths[0] != paths[1]:
+                if tree is None:
+                    common = Path(paths[1]).resolve(strict=True)
+                else:
+                    with held_git_checkout(tree) as held:
+                        common = git_files.directory_path(held.common)
+                linked = not common.is_relative_to(_review_path(root))
     status = query("status", "--porcelain", "--untracked-files=normal")
     if status.returncode:
         return RepositoryWorkKept(f"git cannot read it ({(status.stderr.strip().splitlines() or ['no message'])[0]})")
     changes = status.stdout.splitlines()
     if isinstance(record, copy_record.Registered):
-        metadata: tuple[str, ...] = (copy_record.RECORD,)
-        if record.fields.get("test_hana_clone") is True:
-            with _open_review_folder(repo) as tree:
-                metadata += verified_mirror_metadata(repo if tree is None else _descriptor_path(tree))
-        generated = {f"?? {name}" for name in metadata}
+        generated = {f"?? {name}" for name in copy_record_files(repo, record)}
         changes = [line for line in changes if line not in generated]
     if changes:
         return RepositoryWorkKept("it has uncommitted changes")
     head = query("rev-parse", "--verify", "--quiet", "HEAD")
+    tips: tuple[str, ...] = ("HEAD",)
     if head.returncode:
-        return RemovalWorkSaved()
+        if head.returncode != 1 or head.stderr:
+            return RepositoryWorkKept("git cannot read HEAD")
+        if linked:
+            return RemovalWorkSaved()
+        # An unborn HEAD can coexist with saved refs. Git warns when it skips a damaged ref.
+        refs = query("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags", "refs/stash")
+        if refs.returncode or refs.stderr:
+            return RepositoryWorkKept("git cannot read the local refs")
+        if not refs.stdout:
+            return RemovalWorkSaved()
+        tips = ()
     if not linked and not query("rev-parse", "--verify", "--quiet", "refs/stash").returncode:
         return RepositoryWorkKept("it has a stash")
-    remotes: list[str] = []
+    configured = query("remote")
+    if configured.returncode:
+        return RepositoryWorkKept("git cannot list its remotes")
+    remotes = configured.stdout.splitlines()
     if not linked:
-        configured = query("remote")
-        if configured.returncode:
-            return RepositoryWorkKept("git cannot list its remotes")
-        remotes = configured.stdout.splitlines()
         if not remotes:
             return RepositoryWorkKept("it has commits and no remote")
-    tips = ("HEAD", "--not", "--branches", "--remotes") if linked else ("HEAD", "--branches", "--tags", "--not", "--remotes")
-    unpushed = query("rev-list", "-n1", *tips)
+        tips += ("--branches", "--tags")
+    saved = ["--branches"] if linked else []
+    timeout = conf.read("scratch").whole("removal_remote_timeout_seconds") if remotes else 0
+    evidence = _remote_evidence(root, repo, remotes, timeout, query, require_source=False)
+    if isinstance(evidence, LocalRemoteKeptFolder):
+        return evidence
+    saved.extend(evidence.tracking)
+    # Git reads tips in order. Only the exclusions may have missing objects.
+    unpushed = query("rev-list", "-n1", *tips, "--not", "--ignore-missing", *saved)
     if unpushed.returncode:
-        return RepositoryWorkKept("git cannot list its commits")
+        detail = (unpushed.stderr.strip().splitlines() or ["no message"])[0]
+        return RepositoryWorkKept(f"git cannot list its commits ({detail})")
     if not unpushed.stdout.strip():
         return RemovalWorkSaved()
-    if remotes:
+    if remotes and not linked:
         if not isinstance(publication, RemovalAdvertisements):
             return RemotePublicationUnproven("a remote check is needed to verify publication")
         advertised = publication.read(repo, remotes)
         if not isinstance(advertised, AdvertisedIds):
             return advertised
-        return _work_at_advertised_tips(repo, advertised)
+        return _work_at_advertised_tips(repo, advertised, tips)
     return RepositoryWorkKept("it has commits that are on no remote")
 
 def checked_repository_problem(tree: build_folders.AuthorizedRemovalParent) -> str | None:
     """Give the reason to keep a checked repository."""
-    problem = _repo_problem(tree.path, publication=RemoteInspection.LOCAL_ONLY, checked=tree)
+    problem = _repo_problem(tree.path, tree.path, publication=RemoteInspection.LOCAL_ONLY, checked=tree)
     return None if isinstance(problem, RemovalWorkSaved) else problem.reason
 
 
 
 def repo_problem(repo: Path) -> str | None:
     """Give the reason to keep a repository, or None when its work is saved."""
-    problem = _repo_problem(repo, publication=RemoteInspection.LOCAL_ONLY)
+    problem = _repo_problem(repo, repo, publication=RemoteInspection.LOCAL_ONLY)
     return None if isinstance(problem, RemovalWorkSaved) else problem.reason
 
 
 def _removal_work(path: Path, scratch_settings: conf.ConfigRead, *,
                   publication: PublicationCheck) -> RemovalWorkSaved | KeptFolder:
     try:
-        repositories = tuple(repos(path, scratch_settings=scratch_settings))
-    except (OSError, ValueError) as error:
+        repositories = tuple(_find_repos(path, RepositoryDepth.ALL, scratch_settings.words("repo_skip")))
+    except (OSError, RecursionError, ValueError) as error:
         return KeptFolder(path, f"cannot inspect source: {error}")
     for repo in repositories:
         try:
-            problem = _repo_problem(repo, publication=publication)
+            problem = _repo_problem(repo, path, publication=publication)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             return KeptFolder(path, f"{repo}: cannot inspect saved work: {error}")
         if isinstance(problem, RemotePublicationUnproven):
@@ -3876,6 +4292,48 @@ def remove_task_copy_locked(path: Path, task: str, now: float, *, require_task: 
     return remove_task_copy(path, task, now, require_task=require_task, scratch_settings=scratch_settings)
 
 
+RUN_VERIFY_CACHE = "verify_cache"
+# A folder holding any of these is a checkout or a cargo target.
+RUN_COPY_MARKERS = (".git", ".rustc_info.json", "CACHEDIR.TAG")
+
+
+# list_copy/box.py makes and removes this folder. An old or starting run has no lock that names it, so no scan can
+# prove that the run ended. Each scan leaves the folder out; it goes only with the whole folder of ended work.
+LIST_COPY_NAME = re.compile("list-copy-" + build_folders.MKDTEMP_SUFFIX_PATTERN)
+
+
+def is_run_copy(folder: str) -> bool:
+    return any(os.path.lexists(os.path.join(folder, marker)) for marker in RUN_COPY_MARKERS)
+
+
+def run_scratch_folders(run: Path, protected: Collection[Path]) -> list[Path]:
+    """verify_cache/ and each outermost checkout or cargo target under run, never run itself, a protected folder or
+    a sealed List copy."""
+    if run.is_symlink() or not run.is_dir():
+        return []
+    found: list[Path] = []
+    frontier = [str(run)]
+    while frontier:
+        current = frontier.pop()
+        try:
+            with os.scandir(current) as entries:
+                listed = list(entries)
+                folders = {entry.path for entry in listed if entry.is_dir(follow_symlinks=False)}
+        except OSError:
+            continue
+        for folder in sorted(folders):
+            candidate = Path(folder).resolve()
+            if candidate in protected or LIST_COPY_NAME.fullmatch(os.path.basename(folder)):
+                continue
+            if ((current == str(run) and os.path.basename(folder) == RUN_VERIFY_CACHE)
+                    or is_run_copy(folder) or removal_mark(Path(folder)).exists()):
+                if not any(candidate in cwd.parents for cwd in protected):
+                    found.append(Path(folder))
+            else:
+                frontier.append(folder)
+    return found
+
+
 def chosen_task(arguments: argparse.Namespace) -> str:
     """The --task given, the until: task of --until, or "" for the default."""
     until = cast(str, arguments.until)
@@ -3918,9 +4376,13 @@ def main(argv: list[str]) -> int:
             path = Path(cast(str, arguments.path)).resolve()
             if protected_build_path(path):
                 raise ScratchError(f"{path}: the build folder owner handles Cargo output")
-            saved = save_cargo_outputs(path)
-            if command == "cargo-clean":
-                with build_folders.authorized_removal_parent(path) as parent:
+            if command == "cargo-save":
+                with build_folders.hold_path_changes((path, cargo_removal_mark(path))):
+                    _ = save_cargo_outputs(path)
+            else:
+                with (build_folders.authorized_removal_parent(path) as parent,
+                      build_folders.hold_removal_names(path, parent, cargo_removal_mark(path))):
+                    saved = save_cargo_outputs(path)
                     clean_cargo_outputs(path, saved)
                     parent.unlink(cargo_removal_mark(path).name)
         elif command == "new":

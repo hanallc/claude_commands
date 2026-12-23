@@ -1,7 +1,7 @@
 """Check the exact lock inode for a build folder."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
@@ -15,6 +15,39 @@ from typing import Literal, Protocol, cast
 
 class _BuildFolderCreation(Protocol):
     def build_folder_creation(self, path: Path, /) -> AbstractContextManager[tuple[int, ...]]: ...
+
+
+_NO_EXTRA_NAMES: frozenset[str] = frozenset()
+
+
+class _ArchiveFolders(Protocol):
+    def archive_root(self) -> Path: ...
+
+
+def _archive_name() -> str:
+    # The folder model also uses the lock helpers in this module.
+    folders = cast(_ArchiveFolders, cast(object, import_module("scripts.lib.folder_publication")))
+    return folders.archive_root().name.casefold()
+
+
+@dataclass(frozen=True)
+class ProtectedBuildNames:
+    """Include the current archive in each tool's fixed exclusions."""
+
+    fixed: frozenset[str]
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and (name in self.fixed or name.casefold() == _archive_name())
+
+    def for_scan(self, extra: frozenset[str] = _NO_EXTRA_NAMES) -> Callable[[str], bool]:
+        """Read the archive once for this inventory."""
+        archive = _archive_name()
+        fixed = self.fixed | extra
+        return lambda name: name in fixed or name.casefold() == archive
+
+    def __rsub__(self, names: Collection[str]) -> frozenset[str]:
+        archive = _archive_name()
+        return frozenset(name for name in names if name not in self.fixed and name.casefold() != archive)
 
 
 USER_REMOVAL_ROOTS = frozenset({"slot"})

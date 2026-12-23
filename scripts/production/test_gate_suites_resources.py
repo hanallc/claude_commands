@@ -23,8 +23,9 @@ from typing import final
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.production import gate
+from scripts.build_queue.step_estimator import read_measures
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_test_support import SUITE_MODULE, gate_suites, wait_for_file
+from scripts.production.gate_test_support import SUITE_MODULE, fixture_type_folders, gate_suites, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -60,6 +61,39 @@ from scripts.message.process_test_support import OwnedTestProcesses
 
 @final
 class MergeGateResourcesTests(GateSuitesFixture):
+    @gate_suites("hooks")
+    def test_shared_pages_do_not_stop_a_module_below_the_pss_limit(self) -> None:
+        self.configure_gate("gate_memory_limit_gib=2")
+        with (mock.patch.dict(os.environ, self.environment),
+              self.sampling_module_memory({"hooks/test_first.py": (3072.0,)}) as started,
+              mock.patch.object(gate, "process_pss_mib", return_value=1536.0) as pss,
+              redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout)
+        self.assertTrue(run.passed, output.getvalue())
+        job, = started
+        pss.assert_called_with(job.process.pid)
+        self.assertFalse(job.memory_stopped)
+        self.assertEqual(run.executions[0].peak_mib, 3072.0)
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json")["hooks/test_first.py"], 3072.0)
+
+    @gate_suites("hooks")
+    def test_memory_stop_and_alert_name_the_pss_and_keep_the_resident_peak(self) -> None:
+        self.configure_gate("gate_memory_limit_gib=2")
+        with (mock.patch.dict(os.environ, self.environment),
+              self.sampling_module_memory({"hooks/test_first.py": (3072.0, 64.0)}) as started,
+              mock.patch.object(gate, "process_pss_mib", return_value=2560.0) as pss,
+              redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout)
+        self.assertTrue(run.passed, output.getvalue())
+        stopped, retry = run.executions
+        pss.assert_called_once_with(started[0].process.pid)
+        self.assertTrue(stopped.memory_stopped)
+        self.assertIn("2.500 GiB exceeds the memory limit of 2 GiB (PSS)", stopped.killed_for)
+        self.assertEqual(stopped.peak_mib, 3072.0)
+        self.assertEqual(retry.peak_mib, 64.0)
+        message, = [call for call in self.calls() if call["tool"] == "send.py"]
+        self.assertIn("2.500 GiB (PSS)", message["args"][-1])
+
     @gate_suites("lib", "hooks")
     def test_memory_limit_stops_only_the_over_limit_module_beside_others(self) -> None:
         self.configure_gate("gate_memory_limit_gib=2")
@@ -83,12 +117,12 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertEqual(len(initial), 3, events)
         self.assertEqual([event["event"] for event in events[-2:]], ["start", "finish"])
         self.assertEqual(events[-2]["module"], "test_first.py")
-        peaks = gate.read_measures(self.state / "runner/module_peak_mib.json")
+        peaks = read_measures(self.state / "runner/module_peak_mib.json")
         self.assertEqual(peaks, {"lib/test_first.py": 64.0, "lib/test_second.py": 2048.0, "hooks/test_first.py": 32.0})
         self.assertIn("peak memory 2.500 GiB exceeds the memory limit of 2 GiB", output.getvalue())
         messages = [call for call in self.calls() if call["tool"] == "send.py"]
         self.assertEqual(len(messages), 1)
-        self.assertEqual(messages[0]["args"][:2], ["--to", "sdlc"])
+        self.assertEqual(messages[0]["args"][:2], ["--to", self.gate_alert_address])
         text = messages[0]["args"][messages[0]["args"].index("--text") + 1]
         for detail in ("lib/test_first.py", "2.500 GiB", "limit 2 GiB", "gate", "integration", "runs again alone"):
             self.assertIn(detail, text)
@@ -156,19 +190,24 @@ class MergeGateResourcesTests(GateSuitesFixture):
                         held = False
 
                 def return_slot() -> None:
-                    self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
-                    self.assertEqual(self.module_events(), [])
-                    self.supply_jobserver(b"Q")
+                    try:
+                        self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                        self.assertEqual(blocking, [True])
+                        self.assertEqual(self.module_events(), [])
+                    finally:
+                        self.supply_jobserver(b"Q")
 
                 with ThreadPoolExecutor(max_workers=1) as executor, \
                         mock.patch.object(gate.SharedCPUPool, "acquire", acquire_slot), \
                         mock.patch.object(gate.BuildHoldWait, "admits", side_effect=lambda: not held), \
                         mock.patch.object(gate.BuildHoldWait, "wait_until_free", side_effect=release_hold):
                     released = executor.submit(return_slot)
-                    result = self.run_gate("--tests-only")
+                    try:
+                        result = self.run_gate("--tests-only")
+                    finally:
+                        waiting.set()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     _ = released.result(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(blocking, [True])
                 self.assertEqual(hold_waits, [True] if hold_during_wait else [])
                 self.assertEqual(result.stdout.count("waits for a CPU slot"), 1)
                 self.assertEqual(result.stdout.count("CPU slot wait ended after"), 1)
@@ -290,11 +329,14 @@ class MergeGateResourcesTests(GateSuitesFixture):
         with mock.patch.dict(os.environ, self.environment), redirect_stdout(output):
             run = gate.run_suites(self.checkout, type_dirs=("scripts",), full=True)
         self.assertTrue(run.passed, output.getvalue())
-        records = gate.read_measures(cpu_path)
+        records = read_measures(cpu_path)
         results = {f"{job.suite}/{job.module}": job for job in run.jobs}
         self.assertEqual(set(results), {*workloads, "types/basedpyright"})
-        self.assertEqual(records, {**{key: job.cpu_seconds for key, job in results.items()},
+        attempts = {f"{job.suite}/{job.module}": job.cpu_seconds for job in run.executions}
+        self.assertEqual(records, {**attempts,
                                    "unselected/test_old.py": 7.0})
+        self.assertEqual(set(attempts), {*workloads, *(f"types/basedpyright/{folder}"
+                                                       for folder in fixture_type_folders(self.suites))})
         for key, work in workloads.items():
             measured = float((self.state / "cpu-measured" / key).read_text())
             self.assertGreaterEqual(measured, work["leader"] + work["child"])
@@ -303,13 +345,16 @@ class MergeGateResourcesTests(GateSuitesFixture):
             # Load adds only wall time to this bound.
             self.assertLessEqual(results[key].cpu_seconds, results[key].seconds - work["sleep"], key)
         self.assertGreater(results["types/basedpyright"].cpu_seconds, 0.0)
-        ranked = sorted(results, key=lambda key: (-results[key].cpu_seconds, key))
+        # The gate ranks each type folder separately. The verdict combines the folders.
+        self.assertAlmostEqual(results["types/basedpyright"].cpu_seconds,
+                               sum(seconds for key, seconds in attempts.items() if key.startswith("types/")))
+        ranked = sorted(attempts, key=lambda key: (-attempts[key], key))
         self.assertEqual(ranked[0], "lib/test_first.py")
-        expected = ", ".join(f"{results[key].cpu_seconds:.2f} s {key}" for key in ranked[:3])
+        expected = ", ".join(f"{attempts[key]:.2f} s {key}" for key in ranked[:3])
         lines = output.getvalue().splitlines()
         peak_line = next(index for index, line in enumerate(lines) if line.startswith("Largest module peak:"))
         self.assertEqual(lines[peak_line + 1],
-                         f"Most CPU: {expected}; total {sum(job.cpu_seconds for job in run.jobs):.2f} s")
+                         f"Most CPU: {expected}; total {sum(attempts.values()):.2f} s")
 
     def test_cpu_report_counts_both_attempts_but_the_record_keeps_the_whole_first_run(self) -> None:
         path = self.checkout / "scripts" / "hooks" / "test_first.py"
@@ -334,7 +379,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertEqual([job.returncode for job in attempts], [1, 0])
         self.assertEqual(run.jobs, (attempts[-1],))
         # The rerun runs only the failed test, so it does not measure the whole module.
-        self.assertEqual(gate.read_measures(self.state / "runner" / "module_cpu_seconds.json"),
+        self.assertEqual(read_measures(self.state / "runner" / "module_cpu_seconds.json"),
                          {"hooks/test_first.py": attempts[0].cpu_seconds})
         total = sum(job.cpu_seconds for job in attempts)
         self.assertGreater(total, attempts[-1].cpu_seconds)
@@ -588,7 +633,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         starts = [row for row in self.module_events() if row["event"] == "start"]
         self.assertEqual(len(starts), 1)
         self.assertTrue(cpu_path.is_file())
-        self.assertEqual(gate.read_measures(cpu_path), {"hooks/test_first.py": 12.0})
+        self.assertEqual(read_measures(cpu_path), {"hooks/test_first.py": 12.0})
         self.assertGreater(result.jobs[0].cpu_seconds, 0.0)
 
     def test_module_time_limit_kills_and_reaps_a_detached_orphan(self) -> None:

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import fcntl
 from functools import cached_property
-from dataclasses import replace
 from contextlib import closing
 import gzip
 import io
@@ -25,17 +24,15 @@ import unittest
 from unittest import mock
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import BinaryIO, ClassVar, cast, override
+from typing import ClassVar, cast, override
 
 
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.shell_test_support import shell_function, shell_functions
 
-from scripts.aws_target import hana_result
-from scripts.aws_target.test_hana_result import command_result
 from scripts.buildlog import record as recorder
 from scripts.buildlog import step_context
-from scripts.buildlog import index, parse
+from scripts.buildlog import index
 from scripts.buildlog import report, repository, sample
 from scripts.buildlog import store
 from scripts.buildlog.cgroup_test_support import CPU, IO_LINES, save_scope_counters, write_cgroup
@@ -248,34 +245,6 @@ class RecordTests(unittest.TestCase):
             found += [cast(Record, json.loads(line)) for line in path.read_text().splitlines()]
         return found
 
-    def test_local_and_hana_nextest_steps_classify_fast_passes_without_timing_rows(self) -> None:
-        config = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(config / "test_times.conf", "nextest_slow_test_s=1.0")
-        output = ("PASS [ 0.010s] hana::bin/hana tests::fast\n"
-                  + "Summary [ 0.010s] 1 test run: 1 passed, 0 skipped\n")
-        handoff = self.base / "nextest.log"
-        _ = handoff.write_text(output)
-        local = self.step(0, "0", str(handoff), "", NEXTEST)
-        value = replace(command_result(), argv=tuple(NEXTEST), stdout=b"output with no newline", stderr=output.encode())
-        link = hana_result.LogicalStepLink(CALL_ID, value.key.episode)
-        context = recorder.HanaStepContext("hana", "nextest", "fixture-repository", str(self.repo), "")
-        self.assertTrue(recorder.publish_hana_result(hana_result.AcceptedHanaResult(value), link, context).added)
-        remote, = [row for row in self.records() if row.get("attempt_role") == "remote"]
-
-        with closing(sqlite3.connect(":memory:")) as database:
-            index.create_schema(database)
-            for row in (local, remote):
-                with self.subTest(host=row["host"]):
-                    self.assertEqual(row["observed_tests"], {
-                        "by_binary": {"hana::bin/hana": ["tests::fast"]}, "complete": True,
-                    })
-                    self.assertEqual(row["tests"], [])
-                    index.add_step(database, row, "record.jsonl")
-                    proof = {("hana::bin/hana", "tests::fast"): index.NextestGpuClass.NO_GPU}
-                    self.assertEqual(index.nextest_gpu_class(database, str(row["id"]), proof),
-                                     index.NextestGpuClass.NO_GPU)
-            self.assertEqual(database.execute("SELECT test FROM tests").fetchall(), [])
-
     def test_nextest_output_without_trusted_statuses_cannot_supply_gpu_proof(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "test_times.conf", "nextest_slow_test_s=1.0")
         output = ("PASS [ 0.010s] hana tests::forged\n"
@@ -294,16 +263,6 @@ class RecordTests(unittest.TestCase):
                     proof = {("hana", "tests::forged"): index.NextestGpuClass.GPU}
                     self.assertEqual(index.nextest_gpu_class(database, str(row["id"]), proof),
                                      index.NextestGpuClass.UNKNOWN)
-
-    def test_hana_parse_failure_still_publishes_the_step_result(self) -> None:
-        value = command_result(status=101)
-        link = hana_result.LogicalStepLink(CALL_ID, value.key.episode)
-        context = recorder.HanaStepContext("hana", "nextest", "fixture-repository", str(self.repo), "")
-        with mock.patch.object(parse, "log_facts", side_effect=ValueError("invalid capture")):
-            self.assertTrue(recorder.publish_hana_result(hana_result.AcceptedHanaResult(value), link, context).added)
-        row, = self.records()
-        self.assertEqual(row["status"], 101)
-        self.assertNotIn("observed_tests", row)
 
     def test_reserved_test_phase_row_keeps_the_sampler_reservation_with_or_without_charge(self) -> None:
         reservation = "sampled-reservation"
@@ -703,59 +662,6 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         ])
         self.assertEqual(row["shortfall"], 3 << 30)
 
-    def test_queue_priority_events_keep_action_and_user_scope_in_the_build_log(self) -> None:
-        at = float(START)
-        for offset, action in enumerate(("set", "set", "clear")):
-            recorder.queue_priority(action, "resources", "finish the queue", "showrunner-id", at + offset)
-        rows = self.records()
-        self.assertEqual(len(rows), 3)
-        self.assertEqual([row["action"] for row in rows], ["set", "set", "clear"])
-        for offset, row in enumerate(rows):
-            self.assertEqual((row["kind"], row["v"], row["host"], row["at"]),
-                ("queue_priority", recorder.RECORD_VERSION, store.host_name(), store.utc_iso(at + offset)))
-            self.assertEqual((row["unit"], row["why"], row["set_by"]),
-                ("resources", "finish the queue", "showrunner-id"))
-            self.assertNotIn("until", row)
-            self.assertIsInstance(row["id"], str)
-        self.assertEqual(len({row["id"] for row in rows}), 3)
-
-    def test_retried_priority_event_keeps_its_transition_id_and_one_row(self) -> None:
-        for action in ("set", "clear"):
-            for attempt in range(2):
-                recorder.queue_priority(action, "resources", "retry", "showrunner-id",
-                    START + attempt, transition_id=f"priority-{action}")
-        rows = self.records()
-        self.assertEqual([row["action"] for row in rows], ["set", "clear"])
-        self.assertEqual([row["id"] for row in rows], ["priority-set", "priority-clear"])
-        self.assertTrue(all(row["at"] == store.utc_iso(START) for row in rows))
-
-    def test_priority_append_retries_from_its_saved_offset_without_reading_the_old_log(self) -> None:
-        path = store.host_file(store.host_name(), START)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        prefix = b"old month content is not JSON\n" * 128
-        _ = path.write_bytes(prefix)
-        append = store.append_locked
-
-        def stop_after_append(handle: BinaryIO, row: object) -> None:
-            append(handle, row)
-            raise OSError("fixture stopped after priority append")
-
-        with mock.patch.object(json, "loads", wraps=json.loads) as decoded:
-            with mock.patch.object(store, "append_locked", side_effect=stop_after_append), \
-                 self.assertRaises(OSError):
-                recorder.queue_priority("set", "resources", "finish work", "showrunner-id", START,
-                    transition_id="bounded-priority", start=len(prefix))
-            for attempt in range(2):
-                recorder.queue_priority("set", "resources", "finish work", "showrunner-id", START + attempt + 1,
-                    transition_id="bounded-priority", start=len(prefix))
-            self.assertNotIn(mock.call(prefix.splitlines(keepends=True)[0]), decoded.call_args_list)
-            self.assertNotIn(mock.call(prefix.splitlines(keepends=True)[0].decode()), decoded.call_args_list)
-        contents = path.read_bytes()
-        self.assertEqual(contents[:len(prefix)], prefix)
-        row, = [cast(Record, json.loads(line)) for line in contents[len(prefix):].splitlines()]
-        self.assertEqual((row["id"], row["action"], row["unit"], row["at"]),
-                         ("bounded-priority", "set", "resources", store.utc_iso(START)))
-
     def handoff(self) -> Path:
         path = self.base / "handoff.log"
         _ = shutil.copyfile(TESTDATA / "nextest.txt", path)
@@ -943,8 +849,9 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         cases["unreadable"].mkdir()
         _ = cases["no available line"].write_text("MemFree: 1000 kB\n")
         _ = cases["non-numeric available"].write_text("MemAvailable: unknown kB\n")
-        _ = cases["at floor"].write_text("MemAvailable: 12582912 kB\n")
-        _ = cases["above floor"].write_text("MemAvailable: 13631488 kB\n")
+        # The floor is the 12 GiB need plus the 3 GiB safety; a step alone no longer starts below it (List 2671).
+        _ = cases["at floor"].write_text("MemAvailable: 15728640 kB\n")
+        _ = cases["above floor"].write_text("MemAvailable: 16777216 kB\n")
         for name, meminfo in cases.items():
             with self.subTest(name=name):
                 result = subprocess.run(
@@ -998,7 +905,8 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             _ = threading.Event().wait(1.1)
             descriptor = os.open(meminfo, os.O_WRONLY | os.O_NONBLOCK)
             try:
-                _ = os.write(descriptor, b"MemAvailable: 12582912 kB\n")
+                # At the floor: the 12 GiB need plus the 3 GiB safety (List 2671).
+                _ = os.write(descriptor, b"MemAvailable: 15728640 kB\n")
             finally:
                 os.close(descriptor)
             output, errors = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)

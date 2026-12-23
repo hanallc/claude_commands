@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import unittest
 
 from scripts.direct.verify_dev_features_test_support import (
-    DEV_ARGUMENTS, DevFeatureFixture, add_dev_features,
+    DEV_ARGUMENTS, VERIFY, DevFeatureFixture, add_dev_features,
 )
+
+CHECKOUT_VARIABLE = "PARITY_FIXTURE_CHECKOUT"
+
+
+def add_claude_checkout(root: Path, packages: str = '["sample"]') -> None:
+    with (root / "Cargo.toml").open("a") as manifest:
+        _ = manifest.write(f'\n[workspace.metadata.dev.claude_checkout]\nvariable = "{CHECKOUT_VARIABLE}"\n'
+                           + f"packages = {packages}\n")
 
 
 class VerifyDevFeatureExecutionTests(DevFeatureFixture):
@@ -33,6 +42,45 @@ class VerifyDevFeatureExecutionTests(DevFeatureFixture):
             "nextest --version",
             f"nextest run --workspace --tests --features {DEV_ARGUMENTS}",
         ])
+
+
+class VerifyClaudeCheckoutTests(DevFeatureFixture):
+    def checkout_values(self) -> list[str]:
+        values = self.calls.with_name(self.calls.name + ".env")
+        return values.read_text().splitlines() if values.exists() else []
+
+    def test_listed_package_tests_read_the_claude_checkout_of_verify(self) -> None:
+        add_claude_checkout(self.root)
+        self.environment["CARGO_ENV_PROBE"] = CHECKOUT_VARIABLE
+        result = self.verify("test", "sample")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.checkout_values(), [str(VERIFY.resolve().parents[2])])
+
+    def test_other_packages_and_caller_values_keep_their_environment(self) -> None:
+        self.environment["CARGO_ENV_PROBE"] = CHECKOUT_VARIABLE
+        for packages, caller, expected in (('["other"]', None, "unset"), ('["sample"]', "/caller", "/caller")):
+            with self.subTest(packages=packages, caller=caller):
+                self.clear_calls()
+                self.calls.with_name(self.calls.name + ".env").unlink(missing_ok=True)
+                manifest = self.root / "Cargo.toml"
+                original = manifest.read_text()
+                self.addCleanup(manifest.write_text, original)
+                add_claude_checkout(self.root, packages)
+                _ = self.environment.pop(CHECKOUT_VARIABLE, None)
+                if caller is not None:
+                    self.environment[CHECKOUT_VARIABLE] = caller
+                result = self.verify("test", "sample", "--no-cache")
+                _ = manifest.write_text(original)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.checkout_values(), [expected])
+
+    def test_malformed_claude_checkout_refuses_before_nextest(self) -> None:
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            _ = manifest.write('\n[workspace.metadata.dev]\nclaude_checkout = { variable = "1BAD", packages = ["sample"] }\n')
+        result = self.verify("test", "sample")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("workspace.metadata.dev.claude_checkout must be a table", result.stderr)
+        self.assertNotIn("nextest run", "\n".join(self.calls_made()))
 
 
 if __name__ == "__main__":

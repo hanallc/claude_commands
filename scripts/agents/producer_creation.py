@@ -12,11 +12,19 @@ from typing import cast
 from urllib.parse import quote
 
 from scripts.agents import pane_record, remote
-from scripts.lib import atomic_file, models_registry, registry_rows
+from scripts.lib import atomic_file, build_folders, models_registry, registry_rows
 from scripts.lib import names as display_names
 from scripts.production import staff
 
 SECTION = "producer_creations"
+
+
+def cast_path(name: str) -> Path:
+    return pane_record.record_directory() / f".producer-cast-{quote(name, safe='')}"
+
+
+def unit_cast_path(parent: str, name: str) -> Path:
+    return pane_record.record_directory() / f".unit-cast-{quote(parent, safe='')}+{quote(name, safe='')}"
 
 
 def record_path(name: str) -> Path:
@@ -57,8 +65,6 @@ def retry(name: str) -> str:
 
 
 def check_name(name: str) -> None:
-    if name.casefold() == "morty":
-        raise ValueError("morty: reserved producer name")
     staff.validate_name("producer", name)
     if name in {".", ".."} or any(mark in name for mark in "#[]="):
         raise ValueError(f"{name!r}: invalid producer name")
@@ -150,7 +156,9 @@ def admit_clone(name: str, identity: str, clone_of: staff.ProducerClone, folder:
         raise staff.StaffRefused(f"{name}: the session home must be absolute")
     if not staff.is_owner():
         return staff.remote_producer_clone(name, identity, clone_of, folder, home)
-    with staff.slot_operation("producer-marker-" + name.casefold(), name):
+    checkouts = (folder.path,) if staff.same_worktree_host(folder.machine, remote.local_machine()) else ()
+    with (build_folders.hold_checkout_publication(*checkouts),
+          staff.slot_operation("producer-marker-" + name.casefold(), name)):
         try:
             _ = require_record(name, {})
         except ValueError as error:

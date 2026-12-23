@@ -22,12 +22,13 @@ from typing import Literal, cast
 from unittest import mock
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.hooks.conversation_pause_test_support import ConversationPauseFixture, retain_children
 from scripts.message import send
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, recorded_unit
+from scripts.production.test_holds import write_holds_config
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
@@ -36,11 +37,15 @@ SESSION = fixture_runtime_id("wait-director")
 SHOWRUNNER_SESSION = fixture_runtime_id("wait-showrunner")
 STOP = "stop-direct-continue.py"
 PROMPT = "user-prompt-submit-conversation-pause.py"
+HOLDS_ONLY_REPLY = {"hookSpecificOutput": {
+    "hookEventName": "UserPromptSubmit",
+    "additionalContext": "Holds in force: none. A limit on workers in a message is not valid.",
+}}
 # The hook deadline forks the test process for each in-process hook call, and the forked worker
 # keeps no import. Import the hook work's modules once, so that each worker gets them at no cost.
 HOOK_WORK_MODULES = (
     "scripts.direct.progress_history", "scripts.hooks.compaction_marker", "scripts.hooks.conversation_pause",
-    "scripts.hooks.goal_card", "scripts.hooks.idle_update", "scripts.hooks.mac_files", "scripts.hooks.pause_record",
+    "scripts.hooks.goal_card", "scripts.hooks.mac_files", "scripts.hooks.pause_record",
     "scripts.hooks.review_hold_delivery", "scripts.message.review_hold",
 )
 
@@ -80,13 +85,20 @@ class DirectorWaitFixture:
                 with mock.patch.object(subprocess, "Popen", retain_children(subprocess.Popen, children)):
                     result = entry.execute_script(script, [str(HOOKS / hook)], environment, payload)
                 result.check_returncode()
+                result.stdout += (self.root / "hook.stdout").read_text()
+                result.stderr += (self.root / "hook.stderr").read_text()
             finally:
                 for child in children:
                     _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
                 _ = signal.signal(signal.SIGALRM, handler)
                 _ = signal.setitimer(signal.ITIMER_REAL, *timer)
-        if result.stderr or result.stdout:
+        if result.stderr:
             raise AssertionError(f"unexpected hook output: {result.stdout} {result.stderr}")
+        if hook == PROMPT and "agent_id" not in fields:
+            if not result.stdout or cast(object, json.loads(result.stdout)) != HOLDS_ONLY_REPLY:
+                raise AssertionError(f"unexpected prompt output: {result.stdout!r}")
+        elif result.stdout:
+            raise AssertionError(f"unexpected hook output: {result.stdout}")
 
     def events(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.history.read_text().splitlines()]
@@ -100,8 +112,14 @@ class DirectorWaitFixture:
 
 @contextmanager
 def director_wait_fixture(*, execution: Literal["direct", "process"] = "direct") -> Generator[DirectorWaitFixture]:
-    with short_socket_directory("turn-wait-") as temporary, ExitStack() as resources:
+    with shared_socket_directory() as temporary, ExitStack() as resources:
         root = Path(temporary)
+        state_home = root / "state"
+        state_home.mkdir()
+        _ = (state_home / "holds.json").write_text("[]", encoding="utf-8")
+        config = root / "config"
+        _ = shutil.copytree(HOOKS.parents[1] / "config", config)
+        write_holds_config(config)
         _ = resources.enter_context(mock.patch.object(unit_runs, "RUN_ROOT", root / "unit"))
         run = root / "unit" / "run"
         run.mkdir(parents=True)
@@ -164,12 +182,19 @@ def director_wait_fixture(*, execution: Literal["direct", "process"] = "direct")
             f"            record['messagingSocketPath'] = Path({str(root / 'current_socket')!r}).read_text()",
             "    return records",
             "sys.argv = sys.argv[1:]",
-            "with patch.object(sessions, 'live_sessions', side_effect=fixture_sessions):",
+            "from contextlib import ExitStack, redirect_stderr, redirect_stdout",
+            "with ExitStack() as stack:",
+            # The supervised child needs streams that the parent can read after the fork.
+            f"    if {execution == 'direct'}:",
+            "        for target, redirect in [('hook.stdout', redirect_stdout), ('hook.stderr', redirect_stderr)]:",
+            "            stack.enter_context(redirect(stack.enter_context(open(target, 'w'))))",
+            "    stack.enter_context(patch.object(sessions, 'live_sessions', side_effect=fixture_sessions))",
             "    runpy.run_path(sys.argv[0], run_name='__main__')",
             "",
         )))
         environment = {
-            "PATH": os.environ.get("PATH", ""), "HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
+            "PATH": os.environ.get("PATH", ""), "HOME": str(root), "XDG_STATE_HOME": str(state_home),
+            "CONF_DIR": str(config),
             "UNIT_HISTORY_DIR": str(root / "history"), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
             "CLAUDE_PROBE_SESSION": "0", "CLAUDE_CODE_SESSION_ID": SESSION,

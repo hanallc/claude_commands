@@ -71,13 +71,16 @@ class PastedImageTests(unittest.TestCase):
         self.assertEqual(pasted_image.with_assets(b"<p>fragment</p>"), b"<p>fragment</p>")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the paste behavior")
-    def test_a_paste_adds_the_image_line_and_a_preview_that_zooms_and_deletes(self) -> None:
+    def test_a_paste_shows_a_preview_and_keeps_the_image_line_out_of_the_words(self) -> None:
         path = "/srv/attachments/pasted/" + "a" * 20 + ".png"
-        setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];"
+        setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];let reply,started;"
                  + "window.fetch=(url,options)=>{if(url!=='" + pasted_image.PATH + "') return realFetch(url,options);"
                  + "posts.push(JSON.parse(options.body));"
-                 + "return Promise.resolve(new Response(JSON.stringify({path:'" + path + "'}),{status:200}));};</script>")
-        probe = r"""<textarea id="words" data-paste-image>Look at this.</textarea><textarea id="title"></textarea>
+                 + "started();return new Promise(resolve=>{reply=resolve;});};</script>")
+        probe = r"""<form id="form"><textarea id="words" name="words" data-paste-image>Look at this.</textarea></form>
+<textarea id="title"></textarea><textarea id="drawn" data-paste-image>Seen
+Image: __PATH__
+</textarea>
 <script>(async () => {
  const failures = [], check = (ok, text) => { if (!ok) failures.push(text); };
  const paste = (box, file) => {
@@ -90,9 +93,32 @@ class PastedImageTests(unittest.TestCase):
  const words = document.getElementById('words'), title = document.getElementById('title');
  const png = new File([Uint8Array.from(atob('__PNG__'), c => c.charCodeAt(0))], 'shot.png', {type: 'image/png'});
  let inputs = 0; words.addEventListener('input', () => inputs++);
- paste(words, png);
- for (let i = 0; i < 50 && !words.value.includes('Image:'); i++) await new Promise(r => setTimeout(r, 20));
- check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box gets one image line: ' + JSON.stringify(words.value));
+ const upload = async () => {
+  const request = new Promise(resolve => { started = resolve; });
+  paste(words, png);
+  const local = words.nextElementSibling.querySelector('[data-upload="pending"] img');
+  check(local?.src.startsWith('blob:') && local.getClientRects().length, 'the local image appears at the paste');
+  await request;
+ };
+ await upload();
+ const sends=[];
+ words.form.addEventListener('submit',event=>{
+  event.preventDefault();
+  sends.push(new FormData(words.form).get('words'));
+ });
+ words.form.requestSubmit();
+ check(!sends.length && !words.form.getClientRects().length,'the form leaves before the upload completes');
+ const saved = new Promise(resolve => words.addEventListener('input', resolve, {once:true}));
+ reply(Response.json({path:'__PATH__'}));
+ await saved;
+ await new Promise(requestAnimationFrame);
+ check(sends.length===1 && sends[0]===words.value,'the queued send includes the image once');
+ check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box value gets one image line: ' + JSON.stringify(words.value));
+ check(words.textLength === 'Look at this.'.length, 'the box shows only the words (List 2553)');
+ check(new FormData(document.getElementById('form')).get('words') === words.value, 'a form send takes the image line');
+ const drawn = document.getElementById('drawn');
+ check(drawn.textLength === 'Seen'.length && drawn.value === 'Seen\nImage: __PATH__\n' &&
+       !drawn.nextElementSibling.hidden, 'a box drawn with an image line shows its words and a preview');
  check(posts.length === 1 && posts[0].media_type === 'image/png' && posts[0].base64_data === '__PNG__',
        'the image goes to the server once');
  check(inputs >= 1, 'the box sends an input event');
@@ -124,11 +150,30 @@ class PastedImageTests(unittest.TestCase):
  check(deleter?.getAttribute('aria-label') === 'Delete image', 'each preview has a delete control');
  const before = inputs;
  deleter?.click();
- check(words.value === 'Look at this.\n', 'delete removes the image line: ' + JSON.stringify(words.value));
+ check(words.value === 'Look at this.', 'delete removes the image line: ' + JSON.stringify(words.value));
  check(inputs > before && previews.hidden && !previews.children.length, 'delete hides the preview');
+ await upload();
+ const failed = new Promise(resolve => {
+  const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
+  observer.observe(previews, {attributes:true, subtree:true, attributeFilter:['data-upload']});
+ });
+ reply(Response.json({error:'Upload refused.'}, {status:400}));
+ await failed;
+ check(previews.querySelector('[data-upload="failed"]')?.textContent.includes('Upload refused.') &&
+       words.value === 'Look at this.', 'a failed preview keeps the words and shows the reason');
+ words.form.requestSubmit();
+ check(sends.length===1,'the failed image prevents a text-only send');
+ const revoked=[],revoke=URL.revokeObjectURL;
+ URL.revokeObjectURL=url=>{revoked.push(url);revoke(url);};
+ const blob=previews.querySelector('img').src;
+ const failedTile=previews.querySelector('[data-upload]');
+ failedTile.remove();
+ await new Promise(requestAnimationFrame);
+ check(revoked.includes(blob),'removing the failed preview releases the object URL');
+ URL.revokeObjectURL=revoke;
  words.value = 'Again\nImage: __PATH__\n';
  words.dispatchEvent(new Event('input', {bubbles: true}));
- check(!previews.hidden, 'a typed image line shows its preview');
+ check(!previews.hidden && words.textLength === 'Again'.length, 'a set image line shows its preview, not its path');
  words.value = '';
  await new Promise(r => setTimeout(r, 1200));
  check(previews.hidden && !previews.children.length, 'a cleared box hides its previews');

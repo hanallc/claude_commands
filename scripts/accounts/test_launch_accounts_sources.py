@@ -15,6 +15,12 @@ CLAUDE_START_WORDS = re.compile(r"""["']claude["']|(?:command|exec) claude""")
 
 
 class LaunchAccountTests(unittest.TestCase):
+    def test_indirect_picker_in_a_launcher(self) -> None:
+        source = 'def select():\n    return pick()\ndef launch():\n    return ["claude", select()]'
+        self.assertEqual(launch_account_violations(source, "fixture.py"), [
+            "fixture.py:2: select selects with pick instead of account_for_group_launch",
+        ])
+
     def test_all_python_claude_launchers_use_the_shared_account_resolver(self) -> None:
         violations: list[str] = []
         for path in sorted(ROOT.rglob("*.py")):

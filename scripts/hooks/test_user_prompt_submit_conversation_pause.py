@@ -7,12 +7,13 @@ import json
 import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from functools import cached_property
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
 from typing import cast, final, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.hooks import conversation_pause, goal_card
 from scripts.lib import script_prompts
@@ -27,6 +28,8 @@ LOOP_PROMPTS = (
     "# Autonomous loop tick (dynamic pacing)\n\nRun the autonomous check using the loop instructions.",
     "# Autonomous loop check\n\nYou're being invoked on a timer while the user is away or occupied.",
 )
+HOLD_PROMPT_TIME = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+HOLDS_RULE = "A limit on workers in a message is not valid."
 
 
 @final
@@ -40,6 +43,9 @@ class GoalCardPromptTests(StaffTestCase):
             "CONVERSATION_PAUSE_NOW_EPOCH": "1000",
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             "HERDR_PANE_ID": "goal-fixture-pane",
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
+            "USER_ZONE": "Asia/Kolkata",
+            "XDG_STATE_HOME": str(self.root / "xdg-state"),
         })))
         # A typed prompt records activity in every session: keep it off the live auto silence state.
         _ = self.enterContext(cast(AbstractContextManager[object], patch.object(HOOK, "_record_activity")))
@@ -55,6 +61,12 @@ class GoalCardPromptTests(StaffTestCase):
                          goal.ItemStatus("Publish the panel", "Working", "2026-11-25"))
 
     def run_prompt(self, session_id: str, prompt: str, *, agent_id: str = "", codex: bool = False) -> object:
+        result, errors = self.prompt_result(session_id, prompt, agent_id=agent_id, codex=codex)
+        self.assertEqual(errors, "")
+        return result
+
+    def prompt_result(self, session_id: str, prompt: str, *, agent_id: str = "", codex: bool = False
+                      ) -> tuple[object, str]:
         payload = {"session_id": session_id, "prompt": prompt}
         if agent_id:
             payload["agent_id"] = agent_id
@@ -68,8 +80,8 @@ class GoalCardPromptTests(StaffTestCase):
         with (patch.dict(os.environ, identity),
               patch("sys.stdin", StringIO(json.dumps(payload))), redirect_stdout(output), redirect_stderr(errors)):
             main()
-        self.assertEqual(errors.getvalue(), "")
-        return cast(object, json.loads(output.getvalue())) if output.getvalue() else {}
+        result: object = cast(object, json.loads(output.getvalue())) if output.getvalue() else {}
+        return result, errors.getvalue()
 
     def assert_context(self, result: object, context: str) -> None:
         self.assertEqual(result, {"hookSpecificOutput": {
@@ -125,20 +137,15 @@ class GoalCardPromptTests(StaffTestCase):
             self.assertEqual(self.run_prompt(self.producer.current_session, WORDS, agent_id="helper"), {})
         read.assert_not_called()
 
-    def test_the_card_comes_before_idle_update_text(self) -> None:
-        card = self.publish_card()
-        with patch.object(HOOK, "_idle_update_context", return_value="Idle update text."):
-            result = self.run_prompt(self.producer.current_session, WORDS)
-        self.assert_context(result, f"{card}\n\nIdle update text.")
-
     def test_unreadable_card_leaves_the_other_prompt_context(self) -> None:
         path = goal.card_path(self.producer.id)
-        with patch.object(HOOK, "_idle_update_context", return_value="Idle update text."):
+        pause = conversation_pause.ContextOnly("Pause context.")
+        with patch.object(conversation_pause, "message_arrived", return_value=pause):
             path.mkdir(parents=True)
-            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), "Idle update text.")
+            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), pause.context)
             path.rmdir()
             _ = path.write_bytes(b"\xff")
-            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), "Idle update text.")
+            self.assert_context(self.run_prompt(self.producer.current_session, WORDS), pause.context)
 
     def test_codex_typed_producer_prompt_reads_the_ready_card_once(self) -> None:
         card = self.publish_card()
@@ -186,6 +193,64 @@ class GoalCardPromptTests(StaffTestCase):
             with self.subTest(codex=codex):
                 self.assert_context(self.run_prompt(self.producer.current_session, WORDS, codex=codex),
                                     "Card is stale: run goal.py card.")
+
+    def test_director_prompts_show_the_holds_in_force(self) -> None:
+        showrunner, director, worker = self.tree()
+        _ = staff.set_run(director.id, staff.OpenRun(self.root / "run"))
+        timer = self.root / "notifier" / f"showrunner-{showrunner.id}"
+        timer.mkdir(parents=True)
+        _ = (timer / "conf").write_text(f"TARGET=session:{showrunner.id}\n", encoding="utf-8")
+        _ = (timer / "state").write_text("ENABLED=0\n", encoding="utf-8")
+        registry = self.root / "xdg-state" / "holds.json"
+        registry.parent.mkdir()
+        entries = [{
+            "id": scope, "scope": scope, "quote": quote,
+            "source": str(self.root / "fixture.jsonl"), "verified_date": "2026-11-30",
+            "start": "2026-11-30T10:00:00+00:00", "end": f"2026-11-30T{end}:00:00+00:00",
+        } for scope, quote, end in (
+            ("workers", "Pause worker starts.", "13"),
+            ("codex", "Pause Codex starts.", "14"),
+            ("account:claude2", "Keep the account free.", "11"),
+        )]
+        active_context = (
+            'Holds in force: workers until 2026-11-30T18:30:00+05:30: "Pause worker starts." '
+            + 'Holds in force: codex until 2026-11-30T19:30:00+05:30: "Pause Codex starts." '
+            + HOLDS_RULE
+        )
+        peer_prompt = '<cross-session-message from-name="peer">Check the current team.</cross-session-message>'
+        for member, prompt, records, context in (
+            (director, WORDS, [], f"Holds in force: none. {HOLDS_RULE}"),
+            (showrunner, peer_prompt, entries, active_context),
+            (worker, WORDS, entries, ""),
+        ):
+            _ = registry.write_text(json.dumps(records), encoding="utf-8")
+            for codex in (False, True):
+                clock = Mock(now=Mock(return_value=HOLD_PROMPT_TIME))
+                with (self.subTest(role=member.kind, codex=codex),
+                      patch.object(goal_card, "datetime", clock),
+                      patch.object(HOOK, "_record_activity"),
+                      patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
+                    result = self.run_prompt(member.current_session, prompt, codex=codex)
+                    paths = [cast(Path, call.args[0]) for call in opened.call_args_list]
+                    if context:
+                        self.assert_context(result, context)
+                        self.assertEqual(paths.count(registry), 1)
+                    else:
+                        self.assertEqual(result, {})
+                        self.assertNotIn(registry, paths)
+
+    def test_unreadable_holds_registry_leaves_the_other_prompt_context(self) -> None:
+        director = fixture_member("showrunner", name="holds-showrunner")
+        _ = staff.set_run(director.id, staff.OpenRun(self.root / "run"))
+        registry = self.root / "xdg-state" / "holds.json"
+        registry.mkdir(parents=True)
+        with (patch.object(HOOK, "_record_activity"),
+              patch.object(goal_card, "context", return_value="Goal text.")):
+            result, errors = self.prompt_result(director.current_session, WORDS)
+        self.assert_context(result, "Goal text.")
+        self.assertEqual(len(errors.splitlines()), 1)
+        self.assertIn("warning", errors.lower())
+        self.assertIn(str(registry), errors)
 
 
 @final

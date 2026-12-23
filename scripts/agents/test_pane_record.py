@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from scripts.herdr import foreground_test_support
 from scripts.agents import remote
 
 import io
@@ -22,12 +23,12 @@ from unittest import mock
 from scripts.agents import pane_record
 from scripts.lib.models_registry import LaunchModelConfiguration, LaunchSettings
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket, codex_foreground_cases, native_process_commands
-from scripts.message import sessions
+from scripts.message import codex_daemon, sessions
 from scripts.message import sessions as runtime_sessions
 from scripts.agents.test_pane_record_recovery import FakeClient
 from scripts.whoami import account  # noqa: E402  Imported before a test sets the platform to the Mac: urllib checks it on import.
@@ -130,17 +131,18 @@ class PaneRecordTests(unittest.TestCase):
             stale = {**entry, "staff_id": owner.id, "config_dir": copied}
             self.assertEqual(pane_launch.config_home(stale), current.home)
 
-    def start(self, pane: str, session_id: str, *flags: str, source: str = "startup") -> subprocess.CompletedProcess[str]:
+    def start(self, pane: str, session_id: str, *flags: str, source: str = "startup", process_cwd: str | None = None,
+              payload_cwd: str = "/work/alpha") -> subprocess.CompletedProcess[str]:
         """The hook under a process whose argv is `claude <flags>`, as a pane's Claude runs it."""
         command = [BASH, "-c", 'exec -a claude "$0" "$@"', sys.executable, str(self.root / "runner.py"),
                    sys.executable, str(HOOK), *flags]
-        payload = json.dumps({"session_id": session_id, "cwd": "/work/alpha", "source": source})
+        payload = json.dumps({"session_id": session_id, "cwd": payload_cwd, "source": source})
         environment = {**self.env, "HERDR_PANE_ID": pane}
         if environment.get("HERDR_ENV") != "1":
             return subprocess.run(command, input=payload, env=environment,
                                   capture_output=True, text=True, check=False, timeout=60)
 
-        with (short_socket_directory("h-") as config, socket.socket(socket.AF_UNIX) as listener,
+        with (shared_socket_directory() as config, socket.socket(socket.AF_UNIX) as listener,
               ThreadPoolExecutor(max_workers=1) as executor):
             environment["XDG_CONFIG_HOME"] = config
             session = environment["HERDR_SESSION"]
@@ -148,22 +150,22 @@ class PaneRecordTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             listener.bind(str(path))
             listener.listen(1)
-            listener.settimeout(herdr.PROGRAM_TIMEOUT_SECONDS)
+            listener.settimeout(pane_reader.PROGRAM_TIMEOUT_SECONDS)
 
             def serve(proof: ClaudeForegroundSocket) -> None:
                 connection = listener.accept()[0]
                 with connection, connection.makefile("r", encoding="utf-8") as source:
-                    connection.settimeout(herdr.PROGRAM_TIMEOUT_SECONDS)
-                    request = herdr.decode_object(source.readline(), "fixture socket request")
-                    method = herdr.json_text(request.get("method"), "fixture socket method")
-                    params = herdr.json_object(request.get("params"), "fixture socket parameters")
-                    pane_id = herdr.json_text(params.get("pane_id"), "fixture socket pane")
+                    connection.settimeout(pane_reader.PROGRAM_TIMEOUT_SECONDS)
+                    request = pane_reader.decode_object(source.readline(), "fixture socket request")
+                    method = pane_reader.json_text(request.get("method"), "fixture socket method")
+                    params = pane_reader.json_object(request.get("params"), "fixture socket parameters")
+                    pane_id = pane_reader.json_text(params.get("pane_id"), "fixture socket pane")
                     result = proof.request(session, method, pane_id=pane_id)
                     connection.sendall((json.dumps({"id": request.get("id"), "result": result}) + "\n").encode())
 
             with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as child:
-                served = executor.submit(serve, ClaudeForegroundSocket(session, pane, child.pid))
+                served = executor.submit(serve, ClaudeForegroundSocket(session, pane, child.pid, process_cwd))
                 stdout, stderr = child.communicate(input=payload, timeout=60)
                 served.result()
             return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
@@ -314,18 +316,25 @@ class PaneRecordTests(unittest.TestCase):
                               "session_id": fixture_runtime_id("pane-record-codex") if kind == "codex" and rows else ""}])
         arguments = ["codex"] if kind == "codex" else ["claude", "-n", "claude-name", "--model", "opus"]
         client.process_info = {"foreground_processes": [{"pid": 4242, "argv": arguments, "cwd": str(self.root)}]}
-        write_text_atomic(process / "cmdline", "\0".join(arguments))
+        foreground_test_support.write_argv(process.parent, 4242, arguments)
+        loaded: list[codex_daemon.DaemonSession] = []
+        if kind == "codex" and rows:
+            if not (process / "cwd").is_symlink():
+                (process / "cwd").symlink_to(self.root)
+            loaded.append(codex_daemon.DaemonSession(fixture_runtime_id("pane-record-codex"), str(self.root),
+                                                     "idle", user_thread=True))
         output = io.StringIO()
         with (mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_PROC": str(process.parent),
                                           "HERDR_PLATFORM": "linux", "NOTIFIER_SESSIONS_DIR": str(registry)}),
               mock.patch.object(pane_record, "PROC", process.parent),
               mock.patch.object(pane_record, "RECORD_DIR", self.records),
+              mock.patch.object(codex_daemon, "loaded_sessions", return_value=loaded),
               native_process_commands(4242),
               mock.patch.object(runtime_sessions, "process_start", side_effect=generations if kind == "claude" else None,
                                 return_value="fixture-start"),
               mock.patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
               mock.patch.object(herdr, "Herdr", return_value=client),
-              mock.patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2C:p1")),
+              mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2C:p1")),
               mock.patch.object(client, "pane_tab", return_value=("producers", 1, {"name": reference})),
               redirect_stdout(output)):
             if kind == "codex" and rows:
@@ -357,10 +366,10 @@ class PaneRecordTests(unittest.TestCase):
     def test_seed_records_only_the_proved_pane_owner(self) -> None:
         codex = fixture_runtime_id("seed-codex")
         client = FakeClient([{"pane_id": "w1:p1", "workspace_id": "w1", "label": None, "session_id": codex}])
-        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(codex), "fixture-start", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(codex), "fixture-start", {})
         with (codex_foreground_cases(self.root) as cases,
               mock.patch.object(herdr, "Herdr", return_value=client),
-              mock.patch.object(herdr, "native_process", return_value=native),
+              mock.patch.object(pane_reader, "native_process", return_value=native),
               redirect_stdout(io.StringIO())):
             for case in cases:
                 client.process_info = case.info
@@ -419,6 +428,12 @@ class PaneRecordTests(unittest.TestCase):
             "cwd": "/work/alpha", "name": "alpha", "model": "opus", "remote_control": True,
             "environment": {"ENABLE_TOOL_SEARCH": "true"},
             "flags_read": True, "ended": False, "kind": "claude"})
+
+    def test_hook_records_the_process_folder_after_a_shell_cd(self) -> None:
+        result = self.start("w1:p2", "019b3a40-4250-7000-8000-000000000102", "-n", "alpha",
+                            process_cwd="/work/alpha", payload_cwd="/tmp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.entries()["w1:p2"]["cwd"], "/work/alpha")
 
     def test_hook_preserves_staff_identity_for_restore_and_membership(self) -> None:
         self.env["STAFF_ID"] = "019b3a40-4250-7000-8000-000000000102"

@@ -16,7 +16,6 @@ except FileNotFoundError:
 
 import argparse
 import fcntl
-import os
 import re
 import shutil
 import subprocess
@@ -24,45 +23,17 @@ import sys
 from pathlib import Path
 from typing import cast
 
-from scripts.direct import recorder_state, workers
+from scripts.direct import phase_paths, recorder_state, workers
 from scripts.lib import git_files, scratch
 
-VERIFY_CACHE = "verify_cache"
 ASSIGNMENT_PROMPT_LOCK = "assignment_prompts.lock"
-# A folder holding any of these is a checkout or a cargo target.
-COPY_MARKERS = (".git", ".rustc_info.json", "CACHEDIR.TAG")
-
-
-def is_copy(folder: str) -> bool:
-    return any(os.path.lexists(os.path.join(folder, marker)) for marker in COPY_MARKERS)
 
 
 def scratch_folders(run: Path) -> list[Path]:
     """verify_cache/ and each outermost checkout or cargo target under run, never run itself."""
     if run.is_symlink() or not run.is_dir():
         return []
-    protected = workers.protected_working_directories(run)
-    found: list[Path] = []
-    frontier = [str(run)]
-    while frontier:
-        current = frontier.pop()
-        try:
-            with os.scandir(current) as entries:
-                listed = list(entries)
-                folders = {entry.path for entry in listed if entry.is_dir(follow_symlinks=False)}
-        except OSError:
-            continue
-        for folder in sorted(folders):
-            candidate = Path(folder).resolve()
-            if candidate in protected:
-                continue
-            if ((current == str(run) and os.path.basename(folder) == VERIFY_CACHE)
-                    or is_copy(folder) or scratch.removal_mark(Path(folder)).exists()):
-                if not any(candidate in cwd.parents for cwd in protected):
-                    found.append(Path(folder))
-            else:
-                frontier.append(folder)
-    return found
+    return scratch.run_scratch_folders(run, workers.protected_working_directories(run))
 
 
 def worktree_source(folder: Path) -> Path | None:
@@ -98,7 +69,7 @@ def remove_tree(folder: Path) -> None:
 
 def end_tracked_scratch(run: Path) -> list[scratch.KeptFolder]:
     """End the run's tracked scratch except folders still hosting its commands."""
-    task = f"run:{run.name}"
+    task = f"run:{recorder_state.run_id(run)}"
     protected = workers.protected_working_directories(run)
 
     def retained(path: Path) -> bool:
@@ -112,8 +83,10 @@ def remove_assignment_prompts(run: Path) -> None:
     """Keep prompts for current passes that can still accept a retry."""
     if run.is_symlink() or not run.is_dir():
         return
-    phases = run / "phases"
-    if phases.is_symlink() or not phases.is_dir():
+    if (run / phase_paths.PHASES_DIR).is_symlink():
+        return
+    folders = phase_paths.work_directories(run)
+    if not folders:
         return
     with (run / ASSIGNMENT_PROMPT_LOCK).open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -134,7 +107,7 @@ def remove_assignment_prompts(run: Path) -> None:
                     prompt = passed.get("prompt_file")
                     if isinstance(prompt, str):
                         retained.add(prompt)
-        for phase in phases.iterdir():
+        for phase in folders:
             if phase.is_symlink() or not phase.is_dir():
                 continue
             prompts = phase / "prompts"
@@ -172,7 +145,11 @@ def main() -> int:
             failed = True
             print(f"remove_run_scratch: could not remove assignment prompts from {run}: {error}", file=sys.stderr)
         if cast(bool, args.tracked):
-            reported.update(folder.path.resolve() for folder in end_tracked_scratch(run))
+            try:
+                reported.update(folder.path.resolve() for folder in end_tracked_scratch(run))
+            except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+                failed = True
+                print(f"remove_run_scratch: could not end the tracked scratch of {run}: {error}", file=sys.stderr)
         for folder in scratch_folders(run):
             report(folder, "the run ended")
     if cast(bool, args.owned_workspaces):

@@ -1,5 +1,7 @@
 """Read the AWS machine lists and select live Spot offers."""
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
@@ -64,19 +66,48 @@ def _read_lists(configuration: conf.ConfigRead) -> dict[str, MachineSpec]:
     return rows
 
 
-def _configuration(configuration: conf.ConfigRead | None) -> conf.ConfigRead:
-    return configuration if configuration is not None else conf.read_or_repository('cloud_gate')
+@dataclass
+class _MachineConfiguration:
+    values: conf.ConfigRead
+    entries: dict[str, MachineSpec] | None = None
+
+
+_configuration = ContextVar[_MachineConfiguration | None]('machine_configuration', default=None)
+
+
+@contextmanager
+def use_configuration(configuration: conf.ConfigRead) -> Generator[None]:
+    """Use one configuration read for this operation."""
+    token = _configuration.set(_MachineConfiguration(configuration))
+    try:
+        yield
+    finally:
+        _configuration.reset(token)
+
+
+def read_configuration() -> conf.ConfigRead:
+    saved = _configuration.get()
+    return saved.values if saved is not None else conf.read_or_repository('cloud_gate')
+
+
+def _machine_entries(configuration: conf.ConfigRead | None) -> dict[str, MachineSpec]:
+    saved = _configuration.get()
+    if saved is not None and (configuration is None or configuration is saved.values):
+        if saved.entries is None:
+            saved.entries = _read_lists(saved.values)
+        return saved.entries
+    return _read_lists(configuration if configuration is not None else read_configuration())
 
 
 def spec(instance_type: str, configuration: conf.ConfigRead | None = None) -> MachineSpec | None:
     """Return the configured machine even if it is off. Return None for an unknown type."""
-    return _read_lists(_configuration(configuration)).get(instance_type)
+    return _machine_entries(configuration).get(instance_type)
 
 
 def listed(kind: MachineKind, configuration: conf.ConfigRead | None = None, *,
            list_name: ListName | None = None) -> tuple[str, ...]:
     """Return enabled types of this kind in configuration order."""
-    return tuple(name for name, machine in _read_lists(_configuration(configuration)).items()
+    return tuple(name for name, machine in _machine_entries(configuration).items()
                  if machine.enabled and machine.kind == kind and (list_name is None or machine.list_name == list_name))
 
 

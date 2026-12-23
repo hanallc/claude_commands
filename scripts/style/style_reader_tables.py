@@ -59,6 +59,9 @@ def rust_source() -> str:
         "//! Do not edit; run the script again.",
     ]
     for name, description, test in TABLES:
+        if name == "LINE_BOUNDARIES":
+            lines.extend(("", 'include!("line_boundaries.rs");'))
+            continue
         found = ranges(test)
         lines.append("")
         lines.append(f"/// {description}")
@@ -74,13 +77,18 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--check", action="store_true", help="exit 1 when the Rust file is not current")
     arguments = parser.parse_args(argv)
     tables = cast(Path, arguments.tables)
+    boundary = tables.with_name("line_boundaries.rs")
+    description = next(description for name, description, _ in TABLES if name == "LINE_BOUNDARIES")
+    boundaries = "\n".join([f"/// {description}", "pub(crate) const LINE_BOUNDARIES: &[(u32, u32)] = &[",
+                            *(f"    (0x{start:04X}, 0x{end:04X})," for start, end in ranges(_is_line_boundary)), "];", ""])
     source = rust_source()
     if cast(bool, arguments.check):
         current = tables.read_text() if tables.exists() else ""
-        if current != source:
+        if current != source or not boundary.exists() or boundary.read_text() != boundaries:
             print(f"{tables} is not current. Run {Path(__file__).name} with --tables and omit --check.", file=sys.stderr)
             return 1
         return 0
+    _ = boundary.write_text(boundaries)
     _ = tables.write_text(source)
     return 0
 

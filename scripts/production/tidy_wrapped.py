@@ -9,6 +9,7 @@ try:
 except FileNotFoundError:
     pass
 
+import json
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scripts.list_stop.admission import admitted
+from scripts.production import list_destination, list_records
 from scripts.lib import atomic_file  # noqa: E402
 from scripts.production import investigation, log_backup, record_store, showrunners, staff, unit_lookup  # noqa: E402
 from scripts.build_queue import admission_records  # noqa: E402
@@ -300,8 +303,47 @@ def recover_review_moves(root: Path) -> None:
                            else investigation.investigation_numbers())
                 with numbers as locked:
                     plan.apply(locked, later, journal, move, run)
-        except (TidyRefused, OSError, ValueError, investigation.InvestigationError, questions.RegistrationFailure) as error:
+        except (TidyRefused, OSError, ValueError, list_destination.InvestigationError, questions.RegistrationFailure) as error:
             print(f"Review move {journal}: {error}", file=sys.stderr)
+
+
+def transfer_list_questions(source: staff.StaffId, target: staff.StaffId) -> None:
+    """Keep the old link until the new owner can find the item after a restart."""
+    from scripts.production import the_list, update_registration as questions
+
+    for path in tuple(questions.list_question_paths(source)):
+        record = questions.read_question_record(path)
+        if record.owner not in (source, target) or "review_submission" not in record.item:
+            continue
+        old = questions.question_link(replace(record, owner=source))
+        new = questions.question_link(replace(record, owner=target))
+        staged = new.with_name(".wrap-" + new.name)
+        if record.owner == source:
+            if not questions.pending_review_reply(record):
+                if staged.exists() and staged.read_bytes() == old.read_bytes():
+                    staged.unlink()
+                    atomic_file.sync_folder(staged.parent)
+                continue
+            # The reader selects the owner in the item. Stage its path before the owner changes.
+            atomic_file.write_text_atomic(staged, old.read_text(), new_file_mode=0o600)
+            store = list_records.question_store(path)
+            with store.locked():
+                # The wrap holds both owner locks. Read the owner again under the List lock.
+                identity = "L" + path.stem[1:]
+                fields, body = store.read(identity)
+                metadata = questions.read_question_metadata(identity, fields["question_registration"])
+                if metadata.owner != source:
+                    raise list_records.ListError(f"{identity}: the question owner changed.")
+                fields["question_registration"] = json.dumps(metadata._replace(owner=target), ensure_ascii=False)
+                store.record_list_publication()
+                store.write(identity, fields, body)
+                the_list.publish_list_replacements((path,))
+        if staged.exists():
+            _ = staged.replace(new)
+            atomic_file.sync_folder(new.parent)
+        if new.read_bytes() == old.read_bytes():
+            old.unlink()
+            atomic_file.sync_folder(old.parent)
 
 
 def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ...], document: Path,
@@ -329,17 +371,18 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ..
                 moves.append(ReviewRecordMove.plan(path, investigation.folder(target.id) / f"{item.id}.md",
                                                    source, target.id, item.id, new_item_dialog.SubmissionKind(item.kind.value),
                                                    item.submission))
+            transfer_list_questions(source, target.id)
             records = (questions.question_records_for_document(document, identities, strict=True) if source == owner.id
                        else questions.question_records_for_owner(source, statuses=("open",), strict=True))
             for record in records:
-                if not questions.pending_review_reply(record):
+                if questions.list_question_path(record.path) or not questions.pending_review_reply(record):
                     continue
                 folder = questions.question_folder(target.doc.path, identities)
                 if not isinstance(folder, questions.QuestionFolder):
                     raise TidyRefused(f"{target.name}: no Question store")
                 details = new_item_dialog.read_submission(record.item.get("review_submission"))
                 identity = record.item.get("review_id", "")
-                if re.fullmatch(r"Q[1-9][0-9]*", identity) is None:
+                if new_item_dialog.QuestionId.parse(identity) is None:
                     raise TidyRefused(f"{record.path}: the sent Question has no stored ID")
                 moves.append(ReviewRecordMove.plan(record.path, questions.review_question_path(folder, details.request_id),
                                                    source, target.id, identity, new_item_dialog.SubmissionKind.QUESTION, details))
@@ -398,7 +441,7 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
                      if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
         try:
             keep_open_review_items(row, tuple(sorted(units)), document, identities)
-        except (investigation.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
+        except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
             raise TidyRefused(str(error)) from error
     if document is not None and can_hold_questions(document):
         try:
@@ -419,6 +462,7 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
     roots = {root for kind in record_store.RecordKind
              for root in record_store.staff_store_folders(kind, members=identities.record)}
     protected = roots.union(record_store.archive_folders(roots))
+    protected.update(STATE_DIR / owner / "unallocated-list" for owner in owners)
     removed: list[Path] = []
 
     def clean(path: Path) -> None:
@@ -455,6 +499,7 @@ def wrapped_owner(doc: Path, record: staff.StaffSnapshot) -> staff.StaffRow:
     return owner
 
 
+@admitted
 def main(argv: list[str]) -> int:
     if not argv:
         print("usage: tidy_wrapped.py <production doc>...", file=sys.stderr)

@@ -1,6 +1,7 @@
 """Test Claude launcher validation and artifact placement."""
 from __future__ import annotations
 
+from scripts.berth import work_name
 from scripts.lib.process_supervisor import launch as launch_process
 
 from collections.abc import Callable, Generator
@@ -22,7 +23,7 @@ from scripts.accounts import worker_names
 from scripts.direct import assign_claude_test_support as support
 from scripts.lib.test_models_registry import RegistryReadProbe
 from scripts.lib import models_registry, process_group, process_start, unit_runs
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.direct import phase_reservation, worker_state
 from scripts.direct.test_phase_reservation import make_fixture_worktree
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -43,7 +44,9 @@ def configure_pane_account(home: Path, notes: Path) -> None:
 
 
 
-GROUP_STOP_READY = """import json, os, socket
+GROUP_STOP_READY = """import json, os, signal, socket
+# Let the kernel stop this peer. Python can defer KeyboardInterrupt until recv returns.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 with socket.socket(socket.AF_UNIX) as connection:
     connection.connect(os.environ['TEST_STOP_SOCKET'])
     connection.sendall((json.dumps([os.getpid(), os.getpgrp(), 'stop']) + '\\n').encode())
@@ -90,7 +93,7 @@ def exit_watch(pid: int) -> Generator[Callable[[], None]]:
 
 def stop_assignment(command: list[str], environment: dict[str, str], number: int, *, private_worker: bool = False) -> tuple[subprocess.CompletedProcess[str], int]:
     """Stop a private assignment group from the external test controller."""
-    with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
+    with shared_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
         address = str(Path(directory) / "ready")
         listener.bind(address)
         listener.listen()
@@ -370,9 +373,15 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_phase_claim_precedes_the_claude_worker_open(self) -> None:
         session = self.start_phase("claim-before-open")
         environment, calls = self.claim_fixture(session, "clear")
+        key = work_name.legacy_work_name(environment["CODEX_THREAD_ID"], "3")
+        _ = (session / "phases/3" / work_name.WORK_NAME_FILE).write_text(key)
+        environment[work_name.SESSION_ENVIRONMENT] = "another-work"
         result = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls.read_text().splitlines(), [f"{environment['CODEX_THREAD_ID']}.phase-3 check reviewed.txt --json"])
+        self.assertEqual(calls.read_text().splitlines(), [f"{key} check reviewed.txt --json"])
+        arguments = cast(list[str], json.loads((self.root / "launch_args.json").read_text()))
+        settings = cast(dict[str, object], json.loads(arguments[arguments.index("--settings") + 1]))
+        self.assertEqual(cast(dict[str, object], settings["env"])[work_name.SESSION_ENVIRONMENT], key)
         state = (session / "phases/3/delegated_phase_reservation_state.json").read_text()
         self.assertIn('"r1"', state)
         self.assertEqual((session / "dispatch_events.txt").read_text().splitlines(), ["claim", "open"])
@@ -397,6 +406,8 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_refused_phase_claim_prevents_the_claude_worker_open(self) -> None:
         session = self.start_phase("claim-refused")
         environment, calls = self.claim_fixture(session, "blocked")
+        _ = (session / "phases/3" / work_name.WORK_NAME_FILE).write_text(
+            work_name.legacy_work_name(environment["CODEX_THREAD_ID"], "3"))
         result = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("phase 3 could not claim its files", result.stderr)
@@ -407,6 +418,8 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_unreadable_ledger_allows_the_worker_with_the_claim_pending(self) -> None:
         session = self.start_phase("claim-unreadable")
         environment, calls = self.claim_fixture(session, "ledger_unreadable")
+        _ = (session / "phases/3" / work_name.WORK_NAME_FILE).write_text(
+            work_name.legacy_work_name(environment["CODEX_THREAD_ID"], "3"))
         result = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(calls.read_text().splitlines()), 1)

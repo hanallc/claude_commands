@@ -20,7 +20,7 @@ from typing import TextIO, cast, final, override
 from uuid import uuid4
 
 from scripts.agents import restart, shutdown_record
-from scripts.herdr import herdr, herdr_types
+from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
@@ -223,18 +223,18 @@ def move_folders(log: RunLog, *, dry_run: bool = False) -> MoveResult:
 
 def stop_server(log: RunLog) -> None:
     client = herdr.Herdr(herdr.SHARED_SESSION)
-    result = herdr.run_program(client.argv("server", "stop"))
+    result = pane_reader.run_program(client.argv("server", "stop"))
     for text in (result.stdout, result.stderr):
         for line in text.splitlines():
             log.line(line)
     if result.returncode:
-        status = herdr.run_program(client.argv("status", "server"))
+        status = pane_reader.run_program(client.argv("status", "server"))
         for text in (status.stdout, status.stderr):
             for line in text.splitlines():
                 log.line(line)
         if status.returncode == 0 and "status: stopped" in status.stdout.splitlines():
             return
-        herdr.require_success(result, "Could not stop the Herdr server")
+        pane_reader.require_success(result, "Could not stop the Herdr server")
 
 
 def run_bulk(step: Step, path: Path, display: StepDisplay) -> tuple[bool, list[restart.FollowUp]]:

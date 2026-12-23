@@ -26,7 +26,7 @@ The steps are `check`, `lint --check`, `doc`, `build`, `example` and `test`.
 | Route | State on 2026-11-30 |
 | --- | --- |
 | Kept Hana box (`hana-aws`) | One m7a.4xlarge Spot box in us-east-2, check and lint only, retained 300 GiB disk. `hana_aws.conf` is `enabled=off` since 11-28 19:21: "Hana on AWS stays off until its new image". The box is idle-stopped. |
-| Pinned GPU route (`hana-gpu`) | One temporary g4dn.2xlarge or g6.2xlarge box runs one nextest selection, `hana_mimesis_tools:shader_variants`. `hana_gpu_route_enabled=on`. |
+| Pinned GPU route (`hana-gpu`) | One temporary g4dn.2xlarge or g6.2xlarge box runs one nextest selection, `hana_mimesis_tools:shader_variants`. `enabled.hana-gpu=on`. |
 | Per-run gate boxes (`claude-aws`) | Each run takes the cheapest type, region and zone of 19 regions. claude_commands tests only. |
 | GPU size trial | It prepares a Hana source tar, locked Cargo inputs and a Nix closure. It runs one temporary box at a time under a USD cap and confirms cleanup. |
 
@@ -94,17 +94,8 @@ The timing round runs one box at a time, so it fits.
 
 #### As-built
 
-- The hourly AWS read (`aws_target.py hourly`) runs the step `Hana disk check`: `hana_disk_check(settings_path, directory, *, execute, clock)`.
-- The check reads AWS only while a ledger Hana storage row is open, no Hana compute row is open, and `hana/setup.json` names `data_volume` and `region`.
-- `describe-volumes` with `InvalidVolume.NotFound`, an empty reply or state `deleted` closes the row at the read time through `HanaSpending.confirm_storage_deleted`. Any other reply keeps the row open.
-- A failed read keeps the row open and counts as a failed hourly step.
-
-**Files:**
-- `scripts/aws_target/aws_target.py` — `hana_disk_check` and its hourly step.
-- `scripts/aws_target/test_aws_target.py` — `HanaDiskCheckTests`.
-- `docs/as-built/builds-aws-target.md` — the storage row close rule.
-
-**Gotchas:** the 5 s controller tick makes no AWS call for a box at rest while Hana is off, so only the hourly read sees a disk that AWS removed.
+- List 357 removed the hourly disk check with the old Hana deployment.
+- The cost ledger still reads saved Hana storage rows for cost reports.
 
 ### Phase l1051: default and testing gate types (List 1051)
 

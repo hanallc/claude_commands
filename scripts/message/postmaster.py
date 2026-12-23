@@ -300,14 +300,30 @@ def _prune(root: Path, folder: str, seconds: float) -> None:
         try:
             if path.stat().st_mtime >= cutoff:
                 continue
-            if folder in {"claimed", "results"} and (root / "outbox" / path.name).exists():
+            if folder == "outbox" and path.suffix == ".watch":
+                continue
+            if folder in {"claimed", "results"} and (
+                    (root / "outbox" / path.name).exists() or (root / "outbox" / (path.stem + ".watch")).exists()):
                 continue
             _ = _remove(path)
         except OSError:
             continue
 
 
-def _collect(root: Path) -> None:
+def error_retention_seconds() -> int:
+    return conf.read("postmaster").whole("error_retention_days") * 86400
+
+
+def prune_batch_events(state: Path) -> None:
+    try:
+        seconds = error_retention_seconds()
+    except conf.Unusable as error:
+        print(f"Cannot prune batch events. {error}", file=sys.stderr)
+        return
+    _prune(state, "batch-events", seconds)
+
+
+def collect_expired_files(root: Path) -> None:
     for folder in ("outbox", "claimed", "results"):
         _prune(root, folder, 10 * 60)
     _prune(root, "delivered", 30 * 60)
@@ -419,7 +435,7 @@ def attempt(state: Path, session: sessions.SessionRecord, sender: str, entry_id:
                        int(time.time() * 1000) + int(wait * 1000))
     temporary = root / "outbox" / f".{entry_id}.json.tmp"
     result: Attempt | ResultPending = ResultPending()
-    _collect(root)
+    collect_expired_files(root)
     publication_started = False
     try:
         try:
@@ -470,7 +486,7 @@ def _today_counts(state: Path) -> tuple[Counter[str], Counter[str]]:
             for line in handle:
                 try:
                     value = cast(object, json.loads(line))
-                    if not _record(value) or not isinstance(value.get("time"), str):
+                    if not _record(value) or "kept_event" in value or not isinstance(value.get("time"), str):
                         continue
                     stamp = datetime.fromisoformat(cast(str, value["time"]))
                     if stamp.astimezone(zone).date() != today:
@@ -489,8 +505,10 @@ def _today_counts(state: Path) -> tuple[Counter[str], Counter[str]]:
 
 def status(state: Path) -> int:
     root = state / "postmaster"
-    _collect(root)
-    _prune(root, "errors", 7 * 24 * 60 * 60)
+    collect_expired_files(root)
+    retention = error_retention_seconds()
+    _prune(root, "errors", retention)
+    _prune(state, "batch-events", retention)
     heartbeat = _heartbeat(root, sessions.live_sessions())
     running = (f"running, heartbeat {heartbeat.age:.1f} s old, worker {heartbeat.record['run']}"
                if isinstance(heartbeat, FreshHeartbeat) else "not running")

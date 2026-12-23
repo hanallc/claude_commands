@@ -20,7 +20,7 @@ if [ -n "$published" ] && git merge-base --is-ancestor "$published" "$LANDED_SHA
   printf '%s\n' "$LANDED_SHA" > "$record.tmp" && mv "$record.tmp" "$record"
   exit 0
 fi
-if timeout 120 scripts/lib/py scripts/aws_target/aws_page.py publish; then
+if timeout 120 scripts/lib/py scripts/aws_target/aws_page.py publish --notice-route=live; then
   printf '%s\n' "$LANDED_SHA" > "$record.tmp" && mv "$record.tmp" "$record"
   echo "post-push: the AWS page is published from $LANDED_SHA"
 else

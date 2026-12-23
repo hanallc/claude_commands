@@ -10,11 +10,11 @@ from scripts.style import style_ledger
 from scripts.style import test_style_ledger_sites
 from scripts.style.ledger_test_support import PARENT_FILE
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @final

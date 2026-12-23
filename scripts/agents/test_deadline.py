@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.agents import restart
 from scripts.lib import atomic_file, conf, operation_deadline
 from scripts.production import staff
@@ -26,13 +26,13 @@ class DeadlineTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value=str(Path(herdr.__file__).with_name("fake_herdr.py"))))
+        _ = self.enterContext(patch.object(pane_reader, "herdr_binary", return_value=str(Path(herdr.__file__).with_name("fake_herdr.py"))))
         self.now = 100.0
         config = Path(self.enterContext(tempfile.TemporaryDirectory()))
         atomic_file.write_text_atomic(config / "shutdown.conf",
             "# whole: 1..300\nstop_grace_seconds=2\n# whole: 1..300\nkill_grace_seconds=5\n")
         write_machine_config(config)
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config), "HOME": str(config)})))
         _ = self.enterContext(patch.object(time, "monotonic", lambda: self.now))
         _ = self.enterContext(patch.object(stop_resume, "monotonic", lambda: self.now))
 
@@ -53,7 +53,7 @@ class DeadlineTests(unittest.TestCase):
 
     def test_start_row_limits_a_blocking_live_read(self) -> None:
         def read(_identity: str, _kind: str = "") -> herdr.StoppedConversation:
-            _ = herdr.run_program(["fake"], timeout=10)
+            _ = pane_reader.run_program(["fake"], timeout=10)
             return herdr.StoppedConversation()
 
         with (patch.object(herdr, "read_conversation", side_effect=read),
@@ -80,7 +80,7 @@ class DeadlineTests(unittest.TestCase):
 
     def test_expired_deadline_sends_no_signal(self) -> None:
         with (operation_deadline.within(99),
-              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"]}, clear=True),
+              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"], "HOME": os.environ["HOME"]}, clear=True),
               patch.object(os, "kill") as send):
             for number in (signal.SIGTERM, signal.SIGKILL):
                 with self.subTest(number=number):
@@ -93,11 +93,11 @@ class DeadlineTests(unittest.TestCase):
               patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((self.row(),))),
               patch.object(stop_resume, "_record_launches"),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (123,))),
-              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread("session"), "started", {})),
+              patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.EnvironmentThread("session"), "started", {})),
               patch.object(stop_resume, "_same_process", return_value=True),
               patch.object(herdr, "check_native_target", return_value=True),
-              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"]}, clear=True), patch.object(os, "kill") as send):
+              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"], "HOME": os.environ["HOME"]}, clear=True), patch.object(os, "kill") as send):
             result = stop_resume.stop("session", deadline=99)
         self.assertIsInstance(result, stop_resume.StopFailed)
         self.assertIn("deadline passed", str(result))
@@ -106,7 +106,7 @@ class DeadlineTests(unittest.TestCase):
     def test_term_wait_ends_at_deadline_without_kill(self) -> None:
         row = self.row()
         client = staff.StaffSnapshot((row,))
-        proved = herdr.NativeAgentProcess(herdr.EnvironmentThread("session"), "started", {})
+        proved = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread("session"), "started", {})
         def advance(seconds: float) -> bool:
             self.now += seconds
             return False
@@ -115,7 +115,7 @@ class DeadlineTests(unittest.TestCase):
               patch.object(staff, "initial_snapshot", return_value=client),
               patch.object(stop_resume, "_record_launches"),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (123,))),
-              patch.object(herdr, "native_process", return_value=proved),
+              patch.object(pane_reader, "native_process", return_value=proved),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_same_process", return_value=True),
               patch.object(stop_resume, "_signal_process") as send,
@@ -130,7 +130,7 @@ class DeadlineTests(unittest.TestCase):
     def test_default_keeps_both_signal_waits(self) -> None:
         row = self.row()
         client = staff.StaffSnapshot((row,))
-        proved = herdr.NativeAgentProcess(herdr.EnvironmentThread("session"), "started", {})
+        proved = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread("session"), "started", {})
         def advance(seconds: float) -> bool:
             self.now += seconds
             return False
@@ -139,7 +139,7 @@ class DeadlineTests(unittest.TestCase):
               patch.object(staff, "initial_snapshot", return_value=client),
               patch.object(stop_resume, "_record_launches"),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (123,))),
-              patch.object(herdr, "native_process", return_value=proved),
+              patch.object(pane_reader, "native_process", return_value=proved),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_same_process", return_value=True),
               patch.object(stop_resume, "_signal_process") as send,
@@ -155,7 +155,7 @@ class DeadlineTests(unittest.TestCase):
     def test_default_keeps_the_program_cap(self) -> None:
         with patch.object(subprocess, "run", side_effect=self.block):
             with self.assertRaises(subprocess.TimeoutExpired):
-                _ = herdr.run_program(["fake"])
+                _ = pane_reader.run_program(["fake"])
         self.assertEqual(self.now, 110)
         with operation_deadline.within(math.inf):
             self.assertEqual(operation_deadline.remaining(float(conf.read("shutdown").text("stop_grace_seconds"))), 2)

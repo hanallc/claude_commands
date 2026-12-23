@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
@@ -14,9 +14,10 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from typing import NamedTuple, TypedDict, cast
 
-from scripts.lib import conf, land_main, main_push_lock, waiting_rows
+from scripts.lib import conf, land_main, main_push_lock, ssh_command, waiting_rows
 from scripts.lib.land_main import CommandTimeLimit as CommandTimeLimit, NoTimeLimit as NoTimeLimit, UNLIMITED_GIT
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -100,17 +101,11 @@ class MacPullFailed:
     reason: str
 
 
-ZONE_SSH_LIMIT = CommandTimeLimit(120)
+ZONE_SSH_LIMIT = CommandTimeLimit(ssh_command.DEFAULT_TIMEOUT_SECONDS)
 PUBLICATION_PREFIXES = ("tune(", "zone(", "user zone: ", "new-account(")
 REGISTRY_SUBJECT = "config(models): "
 # A landing merges a main move made only of these commits, on config/ paths only, with no retest.
 SETTINGS_SUBJECTS = (*PUBLICATION_PREFIXES, REGISTRY_SUBJECT)
-
-
-def _timeout_detail(error: subprocess.TimeoutExpired) -> str:
-    streams = [output.decode(errors="replace")
-               for output in (error.stderr, error.stdout) if output]
-    return f"timed out after {error.timeout:g} seconds" + "".join(f"; {output.strip()}" for output in streams)
 
 
 def git(checkout: Path, *arguments: str,
@@ -120,7 +115,7 @@ def git(checkout: Path, *arguments: str,
         return subprocess.run(command, capture_output=True, text=True, check=False,
                               timeout=time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None)
     except subprocess.TimeoutExpired as error:
-        return subprocess.CompletedProcess(command, 124, "", _timeout_detail(error))
+        return subprocess.CompletedProcess(command, 124, "", ssh_command.timeout_detail(error))
 
 
 def first_line(result: subprocess.CompletedProcess[str]) -> str:
@@ -143,9 +138,11 @@ def readers_for(stems: set[str]) -> list[str]:
 def launch_reader(reader: str) -> None:
     scripts = Path(__file__).resolve().parents[1]
     if reader == "aws-page":
-        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet"]
+        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet", "--notice-route=private"]
     elif reader == "builds-report":
         command = [str(scripts / "build_queue/memory_feed.py"), "refresh-report"]
+    elif reader == "agent-scopes":
+        command = [str(scripts / "lib/agent_scope.py"), "apply"]
     else:
         command = [str(scripts / "maintenance/agent_notes_job.py"), "--now", reader]
     argv = [str(scripts / "lib/py"), *command]
@@ -169,7 +166,7 @@ class ReaderStart(NamedTuple):
 
 
 def reader_start_notice(reader: str) -> ReaderStart:
-    names = {"aws-page": "the AWS page", "builds-report": "the Builds report"}
+    names = {"aws-page": "the AWS page", "builds-report": "the Builds report", "agent-scopes": "the agent scope update"}
     name = names.get(reader, f"the {reader} pass")
     try:
         launch_reader(reader)
@@ -256,7 +253,8 @@ def retry_live_readers(checkout: Path) -> None:
         print(f"Could not finish the config reader journal: {error}", file=sys.stderr)
 
 
-def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal) -> None:
+def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove,
+                    pending: waiting_rows.LockedJournal) -> tuple[str, ...]:
     """Record changed stems before moving HEAD under the settings journal lock."""
     rows = waiting_rows.check_move(checkout, move, pending)
     if (checkout / "config").resolve() == conf.directory().resolve():
@@ -269,6 +267,7 @@ def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove, pending: wa
             write_text_atomic(path, json.dumps(readers) + "\n", new_file_mode=0o600)
     waiting_rows.apply_move(checkout, rows, pending)
     retry_live_readers(checkout)
+    return tuple(rows.plan.get("kept_settings", []))
 
 
 def install_live_checkout(checkout: Path, target: str, *, fast_forward: bool, expected_head: str) -> None:
@@ -276,7 +275,7 @@ def install_live_checkout(checkout: Path, target: str, *, fast_forward: bool, ex
     with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
         move = waiting_rows.move_target(checkout, target, pending, fast_forward=fast_forward, expected_head=expected_head)
         if move.head != move.tip:
-            apply_live_move(checkout, move, pending)
+            _ = apply_live_move(checkout, move, pending)
         else:
             retry_live_readers(checkout)
 
@@ -305,6 +304,47 @@ def ready(checkout: Path, *, fetch_limit: CommandTimeLimit | NoTimeLimit = UNLIM
             install_live_checkout(checkout, target, fast_forward=not commits, expected_head=head)
         except (OSError, UnicodeError) as error:
             raise Refusal(f"main is unchanged: {' '.join(str(error).split())}") from error
+
+
+@contextmanager
+def _publication_additions(checkout: Path, paths: list[str]) -> Generator[None]:
+    """Let the first checkout move compare new files after a lost push reply."""
+    additions: list[str] = []
+    if paths:
+        untracked = waiting_rows.git(checkout, "--literal-pathspecs", "ls-files", "--others", "-z", "--", *paths)
+        additions = untracked.split("\0")[:-1]
+    try:
+        if additions:
+            _ = waiting_rows.git(checkout, "--literal-pathspecs", "add", "--intent-to-add", "--", *additions)
+        yield
+    except BaseException:
+        if additions:
+            with suppress(OSError):
+                _ = git(checkout, "--literal-pathspecs", "reset", "-q", "--", *additions)
+        raise
+
+
+def publish_paths(checkout: Path, paths: list[str], message: str, *, allow_empty: bool) -> bool:
+    """Push only the requested files before the live checkout advances."""
+    with main_push_lock.main_push_lock(checkout), _publication_additions(checkout, paths):
+        ready(checkout)
+        base = waiting_rows.git(checkout, "rev-parse", "origin/main").strip()
+        original = waiting_rows.git(checkout, "rev-parse", f"{base}^{{tree}}").strip()
+        tree = original
+        if paths:
+            with tempfile.TemporaryDirectory(prefix="production-index-") as directory:
+                env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+                _ = waiting_rows.git(checkout, "read-tree", base, environment=env)
+                _ = waiting_rows.git(checkout, "--literal-pathspecs", "add", "--", *paths, environment=env)
+                tree = waiting_rows.git(checkout, "write-tree", environment=env).strip()
+        if tree == original and not allow_empty:
+            return False
+        commit_id = waiting_rows.git(checkout, "commit-tree", tree, "-p", base, "-m", message).strip()
+        landed = land_main.land(checkout, commit_id)
+        if isinstance(landed.hook, land_main.HookFailed):
+            print(land_main.hook_report(landed.hook), file=sys.stderr)
+        ready(checkout)
+        return True
 
 
 def _rebuilt(checkout: Path, commits: list[tuple[str, str, str]]) -> str:
@@ -380,15 +420,7 @@ def push(checkout: Path, *, time_limit: CommandTimeLimit | NoTimeLimit = UNLIMIT
 def ssh(remote: str, *, ssh_program: str, host: str = "mac",
         time_limit: CommandTimeLimit = ZONE_SSH_LIMIT) -> subprocess.CompletedProcess[str] | str:
     """Run a remote command; a string describes why it could not run."""
-    command = [ssh_program, "-o", "BatchMode=yes", host, remote]
-    try:
-        result = subprocess.run(command, capture_output=True, timeout=time_limit.seconds, check=False)
-        return subprocess.CompletedProcess(command, result.returncode, result.stdout.decode(errors="replace"),
-                                           result.stderr.decode(errors="replace"))
-    except subprocess.TimeoutExpired as error:
-        return _timeout_detail(error)
-    except OSError as error:
-        return str(error)
+    return ssh_command.run(remote, ssh_program=ssh_program, host=host, timeout=time_limit.seconds)
 
 
 def forward(script: str, arguments: list[str], *, label: str, ssh_program: str) -> int:

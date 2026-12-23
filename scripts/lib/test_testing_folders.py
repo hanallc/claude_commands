@@ -13,10 +13,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, conf, limit_stops, session_folder, showrunner_state, testing_folders, unit_runs
+from scripts.lib import build_folders, conf, limit_stops, session_folder, showrunner_state, testing_marker, testing_folders, unit_runs
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager)
@@ -64,6 +65,8 @@ class TestRunFolderTests(unittest.TestCase):
 
     def start(self, *options: str, shim: Path = SHIM) -> tuple[subprocess.Popen[str], Path, Path, int]:
         environment = without_user_test_manager(self.root, self.environment())
+        # Each concurrent fixture represents a separate caller.
+        environment["CODEX_THREAD_ID"] = str(uuid.uuid4())
         process = subprocess.Popen([str(shim), *options, "-B", "-c", DISCOVER_STANDALONE, "discover", "-s", str(self.root),
                                     "-p", "test_fixture.py"],
                                    cwd=self.root, env=environment, text=True,
@@ -153,6 +156,16 @@ class TestRunFolderTests(unittest.TestCase):
         for parent in (current, former, unit_root, former_unit_root, build):
             self.assertFalse(parent.exists())
 
+    def test_the_runner_tree_reads_the_scratch_root(self) -> None:
+        # The Mac Linux guest walk asks build_folders for the scratch root, so the runner tree needs its reader.
+        shim = self.checkout_shim(self.root / "runner")
+        check = ("from pathlib import Path; from scripts.lib import build_folders; "
+                 "build_folders._is_configured_scratch_root(Path('/'))")
+        result = subprocess.run([str(shim), "-B", "-c", check], cwd=self.root / "runner",
+                                env=without_user_test_manager(self.root, self.environment()),
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_a_numbered_copy_run_uses_its_own_target(self) -> None:
         checkout = self.root / "build/claude/verify/7"
         self.assert_run_uses_output(self.checkout_shim(checkout), checkout / "target")
@@ -229,6 +242,24 @@ class Bytecode(unittest.TestCase):
         self.assertEqual(live.returncode, 0, output + errors)
         self.assertEqual(list(live_folder.parent.iterdir()), [])
 
+    def test_the_next_run_starts_and_keeps_a_killed_run_with_a_read_only_backup(self) -> None:
+        stopped, folder, child, _ = self.start()
+        # A killed test of the List stop leaves a backup that is read only.
+        backup = child / "backup"
+        backup.mkdir()
+        lock = backup / ".list-allocation.lock"
+        lock.touch(0o400)
+        backup.chmod(0o500)
+        self.addCleanup(backup.chmod, 0o700)
+        stopped.kill()
+        _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
+        following, following_folder, _, _ = self.start()
+        output, errors = following.communicate("x", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(following.returncode, 0, output + errors)
+        self.assertFalse(following_folder.exists())
+        self.assertTrue(lock.is_file())
+        self.assertEqual(build_folders.build_folder_state(folder), "free")
+
     def test_a_gate_job_keeps_its_folder_when_a_test_imports_the_maker(self) -> None:
         # On Linux the child finds the gate module among its ancestors and keeps the folder that the
         # gate job gives it. On other systems the child cannot read its ancestors, so it is a direct
@@ -287,6 +318,20 @@ class Child(unittest.TestCase):
                 self.assertEqual(os.environ.get("BUILDLOG_DIR"), caller or None)
                 self.assertFalse(path.exists())
 
+    def test_a_run_outlives_its_cleared_exit_callback(self) -> None:
+        def discard(_finish: Callable[[], None]) -> None:
+            """A multiprocessing child clears the exit callbacks of its parent."""
+
+        with mock.patch.dict(os.environ, self.environment()), mock.patch.object(atexit, "register", discard):
+            testing_folders.start_test_run()
+            path = Path(os.environ[testing_folders.RUN_FOLDER_ENV])
+            try:
+                self.assertEqual(os.environ["SHOWRUNNER_STATE_DIR"], str(path / "showrunner-state"))
+                self.assertTrue(path.exists())
+            finally:
+                _ = testing_folders.run_lifetimes.pop().__exit__(None, None, None)
+            self.assertFalse(path.exists())
+
     def test_a_run_has_an_absent_session_root_and_restores_the_callers(self) -> None:
         for caller in ("", str(self.root / "caller-session")):
             with self.subTest(caller=caller), mock.patch.dict(os.environ, self.environment()):
@@ -312,6 +357,25 @@ class Child(unittest.TestCase):
     def test_this_test_process_cannot_see_the_live_showrunner_state_root(self) -> None:
         live = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/showrunner"
         self.assertNotEqual(showrunner_state.state_root().absolute(), live)
+
+    def test_a_run_without_a_state_override_uses_only_private_records(self) -> None:
+        run = self.root / "run"
+        login = self.root / "login"
+        alias = self.root / "alias"
+        login.mkdir()
+        alias.symlink_to(login, target_is_directory=True)
+        separate = self.root / "separate"
+        with (testing_marker.mark_test_run_folder(run),
+              mock.patch.object(pwd, "getpwuid", return_value=mock.Mock(pw_dir=str(login))),
+              mock.patch.dict(os.environ, SHOWRUNNER_STATE_DIR="")):
+            for home, root, scope in (
+                (alias, run / "showrunner-state", run),
+                (run / "home", run / "home/.local/state/showrunner", run),
+                (separate, separate / ".local/state/showrunner", separate / ".local/state/showrunner"),
+            ):
+                with self.subTest(home=home), mock.patch.dict(os.environ, HOME=str(home)):
+                    self.assertEqual(showrunner_state.state_root(), root)
+                    self.assertEqual(showrunner_state.record_scope(), scope)
 
     def test_a_run_uses_a_private_stop_record_and_restores_the_callers_state(self) -> None:
         caller = str(self.root / "caller-state")
@@ -352,10 +416,25 @@ class Child(unittest.TestCase):
         with (self.subTest(config="live build root"), mock.patch.dict(os.environ, {
                   **self.environment(), testing_folders.RUN_FOLDER_ENV: "",
                   build_folders.TEST_LIVE_BUILD_ROOT_ENV: str(live),
-              }), mock.patch.object(build_folders, "_test_run_folder", None),
+              }), mock.patch.object(testing_marker, "_test_run_folder", None),
               mock.patch.object(os, "open", wraps=os.open) as opened):
             with testing_folders.test_run_folder() as path:
                 (path / "build").mkdir()
                 opened.reset_mock()
             self.assertEqual([call.args[0] for call in opened.call_args_list if call.args[0] == live], [])
             self.assertFalse(path.exists())
+
+
+class CopyCommandHoldTests(unittest.TestCase):
+    def test_a_command_with_the_copy_lease_puts_its_test_runs_outside_the_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        checkout = root / "1"
+        checkout.mkdir()
+        lease = (root / "1.lock").open("w")
+        self.addCleanup(lease.close)
+        other = (root / "other.lock").open("w")
+        self.addCleanup(other.close)
+        for value, holds in ((str(lease.fileno()), True), (f"{other.fileno()},{lease.fileno()}", True),
+                             (str(other.fileno()), False), ("", False), ("x", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {testing_folders.COPY_COMMAND_LEASE_ENV: value}):
+                self.assertEqual(testing_folders._copy_command_holds(checkout), holds)  # pyright: ignore[reportPrivateUsage]

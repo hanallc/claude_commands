@@ -9,8 +9,9 @@ except FileNotFoundError:
 import math
 import sys
 
-from scripts.herdr import herdr  # noqa: E402
-from scripts.herdr.herdr import AgentBlocked, Herdr  # noqa: E402
+from scripts.herdr import pane_reader, herdr  # noqa: E402
+from scripts.herdr.pane_reader import AgentBlocked
+from scripts.herdr.herdr import Herdr
 from scripts.herdr.herdr_types import HerdrFailure as HerdrFailure  # noqa: E402
 from scripts.message.sessions import SessionRecord, live_session, read_registry  # noqa: E402
 from scripts.production.unit_lookup import (  # noqa: E402
@@ -64,20 +65,20 @@ def session_place(session_id: str) -> Place:
 
 def record_place(record: SessionRecord) -> Place:
     """Resolve the pane owned by this specific registry process."""
-    place = herdr.process_placement(record["pid"])
-    if isinstance(place, herdr.UnprovedHerdrPlacement):
+    place = pane_reader.process_placement(record["pid"])
+    if isinstance(place, pane_reader.UnprovedHerdrPlacement):
         raise HerdrFailure(place.reason)
-    if isinstance(place, herdr.NotInHerdr):
+    if isinstance(place, pane_reader.NotInHerdr):
         raise NoSuchTarget(record["sessionId"])
     client = Herdr(place.session)
-    info = herdr.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
+    info = pane_reader.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
                              "session pane process info")
-    owner = herdr.foreground_pane_owner(info)
-    if isinstance(owner, herdr.UnprovedForegroundOwner):
+    owner = pane_reader.foreground_pane_owner(info)
+    if isinstance(owner, pane_reader.UnprovedForegroundOwner):
         raise HerdrFailure(owner.reason)
-    if not isinstance(owner, herdr.ProvedClaudeForeground) or owner.pid != record["pid"]:
+    if not isinstance(owner, pane_reader.ProvedClaudeForeground) or owner.pid != record["pid"]:
         raise HerdrFailure("the session process is not the foreground Claude owner")
-    native = herdr.read_foreground_pane_owner(owner, {})
+    native = pane_reader.read_foreground_pane_owner(owner, {})
     if native.current_identity != record["sessionId"]:
         raise HerdrFailure("the foreground Claude owner has a different session")
     return place

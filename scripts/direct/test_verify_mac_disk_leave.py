@@ -118,7 +118,7 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 fixture.free(0)
                 fixture.hold_starts()
                 request = placement_request(fixture)
-                _ = fixture.enter_context(mock.patch.object(memory_admit, "priority_labels", return_value={
+                _ = fixture.enter_context(mock.patch.object(memory_admit, "session_units", return_value={
                     request.identity.session_id: UnitLabels("fixture", unit="fixture")}))
                 mac = request.constraints.candidates[0]
                 local = placement.PlacementCandidate(placement.PlacementDestination(
@@ -135,15 +135,12 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                     fixture.server.publish_host_evidence(evidence)
                 request = replace(request, constraints=replace(request.constraints, candidates=candidates))
                 _ = publish_candidate(fixture, request, placement.TemporaryExclusion("disk"))
-                fixture.server.priority = records.QueuePriority(({"unit": "fixture", "why": "disk recovery",
-                                           "set_at": fixture.clock.now(), "set_by": "fixture-director"},))
                 reply, = fixture.connect(request).replies()
                 self.assertIsInstance(reply, wire.PlacementWait)
                 self.assertEqual(set(fixture.server.placement_requests), {request.episode})
                 self.assertEqual(fixture.caller_reservations(), {})
                 original_place = dict(fixture.server.run_places)
                 self.assertTrue(original_place)
-                original_priority = fixture.server.priority
                 remote_commands = fixture.root / "remote-commands"
                 for reason in ("disk", "busy", "unreachable", "blocked", "spending"):
                     _ = publish_candidate(fixture, request, placement.TemporaryExclusion(reason))
@@ -162,8 +159,8 @@ class QueueDiskRecoveryTests(unittest.TestCase):
                 self.assertEqual(assignment.destination, mac.destination)
                 self.assertEqual((assignment.episode, assignment.since), (request.episode, request.since))
                 self.assertEqual(fixture.server.run_places, original_place)
-                self.assertEqual(fixture.server.priority, original_priority)
-                self.assertEqual(fixture.server.placement_requests[request.episode], request)
+                self.assertEqual(fixture.server.placement_requests[request.episode],
+                                 replace(request, identity=replace(request.identity, item=records.MISSING_ITEM)))
                 claim = adopt_assignment(fixture, request, assignment)
                 consume = consume_permission("disk-ready", assignment, claim)
                 authorization, = fixture.connect(consume).replies()
@@ -221,7 +218,12 @@ class StepRetryPermissionTests(unittest.TestCase):
                             routing=target_config.LocalRequired("requires local files") if local_only == "1"
                                     else target_config.ANY_ELIGIBLE_TARGET,
                             writes_tree=writes_tree == "1")
+                        # The request sends no route; the queue reads the route from its fields (List 2760).
                         request = replace(request, constraints=constraints)
+                        # --writes-tree sends the tree-write fact (List 2760).
+                        if writes_tree == "1":
+                            request = replace(request, identity=replace(request.identity, facts=("tree-write",)),
+                                constraints=replace(request.constraints, command=("cargo", "clippy", "--fix")))
                         reasons = dict(ordered)
                         for candidate in constraints.candidates:
                             if candidate.destination.provider == "local":

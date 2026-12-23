@@ -268,13 +268,18 @@ if __name__ == "__main__":
         raise SystemExit(execute_cli(parsed))
 
 
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+
 from scripts.direct.step_selection import (
     Pinned as Pinned,
     ROUTED as ROUTED,
     Routed as Routed,
     TargetSelection as TargetSelection,
 )
+from scripts.lib.atomic_file import write_text_atomic
 
 
 @dataclass(frozen=True)
@@ -400,7 +405,33 @@ def recorded_caller(value: object, call_id: str) -> tuple[int, str] | tuple[int,
     return (int(match.group(1)), None) if match else None
 
 
+@dataclass(frozen=True)
+class _StateText:
+    words: str
+    updated: str
+
+
+@dataclass(frozen=True)
+class _StateError:
+    reason: str
+
+
+@dataclass(frozen=True)
+class _RecordText:
+    """The text of a record and of its state file, as one read saw them."""
+    record: str
+    state: _StateText | _StateError | None
+
+
 def read(call_id: str) -> ReadResult:
+    saved = _saved_reads.get()
+    if saved is not None:
+        return saved.read(call_id)
+    result = _read_text(call_id)
+    return _judge(call_id, result) if isinstance(result, _RecordText) else result
+
+
+def _read_text(call_id: str) -> _RecordText | MissingRecord | UnreadableRecord:
     # Open the state before the record: cleanup removes the record first, so an open state keeps its last word.
     try:
         state_file = state_path(call_id).open()
@@ -415,34 +446,50 @@ def read(call_id: str) -> ReadResult:
             state_file.close()
 
 
-def _read_open(call_id: str, state_file: TextIO | None) -> ReadResult:
+def _read_open(call_id: str, state_file: TextIO | None) -> _RecordText | MissingRecord | UnreadableRecord:
     try:
         text = record_path(call_id).read_text()
     except FileNotFoundError:
         return MissingRecord(call_id)
     except (OSError, ValueError) as error:
         return UnreadableRecord(call_id, str(error))
+    if state_file is None:
+        return _RecordText(text, None)
     try:
-        value = cast(object, json.loads(text))
+        words = state_file.read()
+        updated = datetime.fromtimestamp(os.fstat(state_file.fileno()).st_mtime, timezone.utc).isoformat()
+    except (OSError, ValueError) as error:
+        return _RecordText(text, _StateError(str(error)))
+    return _RecordText(text, _StateText(words, updated))
+
+
+def _ended_caller(call_id: str, pid: int, recorded_start: str | None) -> StaleRecord | UnreadableRecord | None:
+    try:
+        start = process_start(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return StaleRecord(call_id)
+    except (OSError, IndexError) as error:
+        return UnreadableRecord(call_id, str(error))
+    if recorded_start is not None and start != recorded_start:
+        return StaleRecord(call_id)
+    return None
+
+
+def _judge(call_id: str, text: _RecordText) -> ReadResult:
+    try:
+        value = cast(object, json.loads(text.record))
     except ValueError as error:
         value = error
     caller = recorded_caller(value, call_id)
-    if caller is not None:
-        pid, recorded_start = caller
-        try:
-            start = process_start(pid)
-        except (FileNotFoundError, ProcessLookupError):
-            return StaleRecord(call_id)
-        except (OSError, IndexError) as error:
-            return UnreadableRecord(call_id, str(error))
-        if recorded_start is not None and start != recorded_start:
-            return StaleRecord(call_id)
+    if caller is not None and (ended := _ended_caller(call_id, *caller)) is not None:
+        return ended
     if isinstance(value, ValueError):
         return UnreadableRecord(call_id, str(value))
     try:
-        if state_file is not None:
-            words = state_file.read().split()
-            updated = datetime.fromtimestamp(os.fstat(state_file.fileno()).st_mtime, timezone.utc).isoformat()
+        if text.state is not None:
+            if isinstance(text.state, _StateError):
+                raise OSError(text.state.reason)
+            words = text.state.words.split()
             if not isinstance(value, dict):
                 raise ValueError("record must be an object")
             row = cast(dict[str, object], value)
@@ -454,7 +501,7 @@ def _read_open(call_id: str, state_file: TextIO | None) -> ReadResult:
                 words = words[1:]
             word = words[0] if words else ""
             selected = words[1] if len(words) > 1 else "mac" if word == "on_mac" else "natedev" if word == "on_natedev" else ""
-            row.update(state=word, selected_target=selected, updated=updated)
+            row.update(state=word, selected_target=selected, updated=text.state.updated)
         return _decode(value, call_id)
     except (OSError, ValueError, TypeError) as error:
         return UnreadableRecord(call_id, str(error))
@@ -463,6 +510,124 @@ def _read_open(call_id: str, state_file: TextIO | None) -> ReadResult:
 def live_records() -> list[StepRecord]:
     return [result for path in sorted(record_directory().glob("*.json"))
             if isinstance(result := read(path.stem), StepRecord)]
+
+
+# A file changed less than this long before its read is read again: a rewrite in the same clock tick keeps its stamp.
+_SETTLED_NS = 2_000_000_000
+
+
+def _stamp(path: Path) -> list[int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return [info.st_size, info.st_mtime_ns, info.st_ino]
+
+
+class _SavedReads:
+    """Read each record once in a pass, and only a record whose files changed since the saved pass."""
+
+    path: Path
+    before: dict[str, object]
+    after: dict[str, object]
+    results: dict[str, ReadResult]
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        try:
+            loaded = cast(object, json.loads(path.read_text()))
+        except (OSError, ValueError):
+            loaded = {}
+        self.before = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
+        self.after = {}
+        self.results = {}
+
+    def read(self, call_id: str) -> ReadResult:
+        if call_id not in self.results:
+            self.results[call_id] = self._read(call_id)
+        return self.results[call_id]
+
+    def _read(self, call_id: str) -> ReadResult:
+        started = time.time_ns()
+        try:
+            stamps = [_stamp(record_path(call_id)), _stamp(state_path(call_id))]
+        except (OSError, ValueError):
+            stamps = None
+        entry = self.before.get(call_id)
+        if stamps is not None and stamps[0] is not None and isinstance(entry, dict):
+            kept = cast(dict[str, object], entry)
+            if kept.get("stamps") == stamps:
+                result = self._from_entry(call_id, kept)
+                if result is not None:
+                    self.after[call_id] = kept
+                    return result
+        text = _read_text(call_id)
+        if not isinstance(text, _RecordText):
+            return text
+        result = _judge(call_id, text)
+        settled = stamps is not None and all(stamp is None or started - stamp[1] >= _SETTLED_NS for stamp in stamps)
+        if settled and not isinstance(text.state, _StateError):
+            self.after[call_id] = self._entry(call_id, stamps, text, result)
+        return result
+
+    @staticmethod
+    def _entry(call_id: str, stamps: object, text: _RecordText, result: ReadResult) -> dict[str, object]:
+        if isinstance(result, StaleRecord):
+            try:
+                value = cast(object, json.loads(text.record))
+            except ValueError:
+                value = None
+            caller = recorded_caller(value, call_id)
+            if caller is not None and caller[1] is not None:
+                # An ended process stays ended: keep only its identity.
+                return {"stamps": stamps, "caller": list(caller)}
+        state = text.state if isinstance(text.state, _StateText) else None
+        return {"stamps": stamps, "record": text.record,
+                "state": None if state is None else [state.words, state.updated]}
+
+    @staticmethod
+    def _from_entry(call_id: str, entry: dict[str, object]) -> ReadResult | None:
+        caller, record, state = entry.get("caller"), entry.get("record"), entry.get("state")
+        if isinstance(caller, list):
+            identity = cast(list[object], caller)
+            if len(identity) != 2:
+                return None
+            pid, start = identity
+            if type(pid) is not int or not isinstance(start, str):
+                return None
+            # The same process start again needs the full record.
+            return _ended_caller(call_id, pid, start)
+        if not isinstance(record, str):
+            return None
+        if state is None:
+            return _judge(call_id, _RecordText(record, None))
+        if isinstance(state, list) and len(cast(list[object], state)) == 2:
+            words, updated = cast(list[object], state)
+            if isinstance(words, str) and isinstance(updated, str):
+                return _judge(call_id, _RecordText(record, _StateText(words, updated)))
+        return None
+
+    def save(self) -> None:
+        if self.after != self.before:
+            write_text_atomic(self.path, json.dumps(self.after, separators=(",", ":")))
+
+
+_saved_reads: ContextVar[_SavedReads | None] = ContextVar("saved_step_reads", default=None)
+
+
+@contextmanager
+def saved_reads(path: Path) -> Generator[None]:
+    """Read each record once in the scope. Read again only a record whose files changed since the last scope."""
+    saved = _SavedReads(path)
+    token = _saved_reads.set(saved)
+    try:
+        yield
+    finally:
+        _saved_reads.reset(token)
+        try:
+            saved.save()
+        except OSError as error:
+            print(f"step records: saved reads not written: {error}", file=sys.stderr)
 
 
 def write(record: StepRecord) -> None:

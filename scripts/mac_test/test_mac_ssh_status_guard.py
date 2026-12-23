@@ -99,19 +99,27 @@ def statement_text(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
     return ast.unparse(node.test if isinstance(node, ast.If) else node)
 
 
-def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]]:
-    tree = ast.parse(source, filename=path)
+def python_status_reads(source: str, path: str, tree: ast.Module | None = None) -> Iterator[tuple[str, int, str]]:
+    if tree is None:
+        tree = ast.parse(source, filename=path)
     mac_file = Path(path).name in MAC_FILES
-    tree_parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents: dict[ast.AST, ast.AST] = {}
+    blocks: list[ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
+    pending: list[ast.AST] = [tree]
+    # Keep the breadth-first order of ast.walk so each owner supplies its aliases first.
+    for node in pending:
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            blocks.append(node)
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+            pending.append(child)
     scope_aliases: dict[ast.AST, dict[str, str]] = {}
-    for block in ast.walk(tree):
-        if not isinstance(block, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
+    for block in blocks:
         scope = "<module>" if isinstance(block, ast.Module) else block.name
         nodes = list(block_nodes(block))
-        parent = tree_parents.get(block)
+        parent = parents.get(block)
         while parent is not None and parent not in scope_aliases:
-            parent = tree_parents.get(parent)
+            parent = parents.get(parent)
         aliases = scope_aliases[parent].copy() if parent is not None else {}
         for node in nodes:
             if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
@@ -133,7 +141,6 @@ def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]
                 argv.add(name(target))
             if mac_ssh_process(value, argv, mac_file, aliases) or isinstance(value, ast.Name) and value.id in processes:
                 processes.add(name(target))
-        parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
         for node in nodes:
             if isinstance(node, ast.Attribute) and node.attr in STATUS_READS:
                 if name(node.value) not in processes and not mac_ssh_process(node.value, argv, mac_file, aliases):
@@ -173,8 +180,20 @@ def shell_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]]
             yield "<shell>", number, line + " " + following
 
 
+def scans_mac_status(path: Path) -> bool:
+    return path.suffix in {".py", ".sh"} and not path.name.startswith("test_") and "node_modules" not in path.parts
+
+
+def mac_status_reads(path: str, source: str, tree: ast.Module | None = None) -> Iterator[tuple[str, str, int, str]]:
+    if "ssh" not in source:
+        return
+    reads = python_status_reads(source, path, tree) if path.endswith(".py") else shell_status_reads(source, path)
+    for scope, line, statement in reads:
+        yield path, scope, line, statement
+
+
 class MacSshStatusGuardTests(unittest.TestCase):
-    def test_mac_command_callers_do_not_use_the_ssh_exit_as_the_command_result(self) -> None:
+    def test_status_guard_rejects_the_old_disk_sweep_status_check(self) -> None:
         old_sweep = dedent('''\
             def ensure_mac_disk_floor():
                 result = controller.capture(
@@ -188,27 +207,6 @@ class MacSshStatusGuardTests(unittest.TestCase):
         self.assertEqual(list(python_status_reads(old_sweep, path)),
                          [("ensure_mac_disk_floor", 6, "result.status != 0")])
         self.assertNotIn((path, "ensure_mac_disk_floor", "result.status != 0"), ALLOW)
-        root = Path(__file__).resolve().parents[2]
-        violations: list[str] = []
-        exceptions: set[tuple[str, str, str]] = set()
-        for path_object in sorted((root / "scripts").rglob("*")):
-            if path_object.suffix not in {".py", ".sh"} or path_object.name.startswith("test_"):
-                continue
-            path = path_object.relative_to(root).as_posix()
-            if "node_modules" in path_object.parts:
-                continue
-            source = path_object.read_text(encoding="utf-8")
-            if "ssh" not in source:
-                continue
-            reads = python_status_reads if path_object.suffix == ".py" else shell_status_reads
-            for scope, line, statement in reads(source, path):
-                key = (path, scope, statement)
-                if key in ALLOW and key not in exceptions:
-                    exceptions.add(key)
-                else:
-                    violations.append(f"{path}:{line} ({scope}): {statement}")
-        self.assertEqual(violations, [])
-        self.assertEqual(exceptions, ALLOW)
 
     def test_status_guard_finds_keyword_arguments_and_shell_status_reads(self) -> None:
         for imported, call, prefix, indent, scope, line in (

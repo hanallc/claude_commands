@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
+from functools import cached_property
 import fcntl
 from hashlib import sha256
 import hmac
@@ -23,16 +24,19 @@ import threading
 import time
 from typing import Generic, Literal, NotRequired, TypeVar, TypedDict, cast, final
 
+from scripts.build_targets.execution_transport import is_box_target
+from scripts.agents.detached_run_record import stop_committed
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
+from scripts.aws_target import gpu_trial_records
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, placement
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import store
 from scripts.buildlog.parse import CARGO_BUILD_VERBS
 from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_start, process_stop
-from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, StepNames, command_program,
-                                     live_process_arguments, read_step_names)
+from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, OtherCommand, StepNames, command_program,
+                                     live_process_arguments, parse_command_program, read_step_names)
 from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.mac_test import claim_state
@@ -790,17 +794,20 @@ def resolved_target(run: KillCandidate | VerifiedVerifyCall, members: staff.Staf
 
 
 def detached_watcher(pid: int, processes: dict[int, memory_admit.ProcessIdentity]) -> bool:
-    """A detached run's copies.py keeps the PID of its gate shell, so the shell's supervisor watcher is its child."""
+    """Recognize the gate shell that a live legacy detached run left under copies.py."""
     process = processes.get(pid)
     if process is None:
         return False
     arguments = live_process_arguments(PROC / str(pid), process.start)
-    return isinstance(arguments, list) and arguments[1:3] == ["-c", detached_runs.COMMAND_GATE]
+    if not isinstance(arguments, list) or arguments[:2] != ["/bin/sh", "-c"] or len(arguments) < 6:
+        return False
+    return (arguments[3] == "detached-command" and Path(arguments[5]).name == "detached_runs.py"
+            and arguments[2].startswith("read -r ready || exit 125; watcher_python=$1 watcher_script=$2;"))
 
 
 def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.ProcessIdentity],
                      child: str = "gate.py") -> GateChild | NoStopRoute:
-    """Require the live copies.py run with exactly one child, and that child runs the child program."""
+    """Find the only command child of the recorded run or its gate step supervisor."""
     if not process_stop.supported() or not live(run.row_pid, run.row_start):
         return NoStopRoute()
     if program(run.row_pid, processes) != "copies.py":
@@ -808,9 +815,45 @@ def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.Pr
     children = [pid for pid, process in processes.items()
                 if process.parent == run.row_pid and int(process.start) >= int(run.row_start)
                 and not detached_watcher(pid, processes)]
-    if len(children) != 1 or program(children[0], processes) != child:
+    if len(children) != 1:
         return NoStopRoute()
-    return GateChild(children[0], processes[children[0]].start, child)
+    pid = children[0]
+    name = program(pid, processes)
+    if name == child:
+        return GateChild(pid, processes[pid].start, child)
+    if name != "verify_wait_child.sh" or not gate_step_supervisor(run, pid, processes[pid].start, child):
+        return NoStopRoute()
+    command = [member for member, process in processes.items()
+               if process.parent == pid and int(process.start) >= int(processes[pid].start)]
+    if len(command) != 1 or program(command[0], processes) != child:
+        return NoStopRoute()
+    return GateChild(command[0], processes[command[0]].start, child)
+
+
+def gate_step_supervisor(run: GateRunCandidate, pid: int, start: str, child: str = "gate.py") -> bool:
+    """Check for the shared step supervisor from the copies.py script tree."""
+    owner_args = live_process_arguments(PROC / str(run.row_pid), run.row_start)
+    child_args = live_process_arguments(PROC / str(pid), start)
+    if not isinstance(owner_args, list) or not isinstance(child_args, list):
+        return False
+    owner = parse_command_program(owner_args, keep_path=True)
+    command = parse_command_program(child_args, keep_path=True)
+    if isinstance(owner, OtherCommand) or isinstance(command, OtherCommand):
+        return False
+    owner_path = Path(owner[0])
+    if not owner_path.is_absolute():
+        return False
+    supervisor = owner_path.parent.parent / "direct" / "verify_wait_child.sh"
+    script, arguments = command
+    if arguments and arguments[0] == "--watch-owner":
+        if tuple(arguments[1:3]) != (str(run.row_pid), run.row_start):
+            return False
+        arguments = arguments[3:]
+    elif child != "gate.py":
+        return False
+    return (owner_path.name == "copies.py" and script == str(supervisor)
+            and len(arguments) >= 5 and arguments[1] in ("0", "1")
+            and all(word.isdecimal() for word in arguments[2:4]) and command_program(arguments[4:]) == child)
 
 
 def gate_target(run: GateRunCandidate, members: staff.StaffSnapshot,
@@ -838,7 +881,12 @@ def copies_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
         if parent is None or int(parent.start) > int(process.start):
             return NoStopRoute()
         if program(pid, processes) == "verify.sh":
-            copies = GateRunCandidate(process.parent, parent.start, run.session, "verify.sh")
+            owner = process.parent
+            if program(owner, processes) == "verify_wait_child.sh":
+                owner, parent = parent.parent, processes.get(parent.parent)
+                if parent is None:
+                    return NoStopRoute()
+            copies = GateRunCandidate(owner, parent.start, run.session, "verify.sh")
             target = gate_target(copies, members, processes, "verify.sh")
             return target if isinstance(target, GateKillTarget) and target.route.pid == pid else NoStopRoute()
         pid = process.parent
@@ -920,7 +968,7 @@ def remote_verify_owner(step: admission_records.RunningStep, machine: str) -> Re
     if (machine == "natedev" and step.started_at > 0
             and isinstance(claim, placement.ProviderClaimReference)
             and claim.target == step.assignment_target
-            and (claim.target, claim.provider) in (("hana-gpu", "ssh"), ("mac", "mac"))
+            and ((is_box_target(claim.target) and claim.provider == "ssh") or (claim.target, claim.provider) == ("mac", "mac"))
             and claim.episode and claim.attempt and claim.claim_id
             and isinstance(step.measured, admission_records.RemoteMemoryUnavailable)
             and isinstance(step.verify, admission_records.VerifyCall)
@@ -945,12 +993,31 @@ def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: d
     return target
 
 
-def live_gate_targets() -> dict[str, GateKillTarget]:
+class LiveReads:
+    """Read the admission view, the staff rows and the process table at most once for one Kill request.
+
+    A failed read is not kept, so each target source tries it again and fails alone.
+    """
+
+    @cached_property
+    def view(self) -> admission_records.QueueRead:
+        return admission_client.view()
+
+    @cached_property
+    def members(self) -> staff.StaffSnapshot:
+        return staff.snapshot()
+
+    @cached_property
+    def processes(self) -> dict[int, memory_admit.ProcessIdentity]:
+        return memory_admit.process_table(PROC)
+
+
+def live_gate_targets(reads: LiveReads) -> dict[str, GateKillTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
-    return gate_targets((entry.step for entry in admission_client.view().explanation.running), machine,
-                        staff.snapshot, lambda: memory_admit.process_table(PROC))
+    return gate_targets((entry.step for entry in reads.view.explanation.running), machine,
+                        lambda: reads.members, lambda: reads.processes)
 
 
 def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
@@ -975,12 +1042,11 @@ def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
     return result
 
 
-def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
+def live_targets(reads: LiveReads) -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
-    reading = admission_client.view()
-    explanation = reading.explanation
+    explanation = reads.view.explanation
     steps = (entry.step for entry in explanation.running if memory_admit.running_has_reservation(entry.step))
     candidates = [run for step, reservation in zip(steps, explanation.decided_from.reservations, strict=True)
                   if isinstance(run := candidate(step, reservation, machine), KillCandidate)]
@@ -989,9 +1055,9 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     between = between_steps_runs(explanation)
     if not candidates and not between and not verify_owners:
         return {}
-    members = staff.snapshot()
+    members = reads.members
     counts = Counter(run.reference for run in candidates)
-    processes = memory_admit.process_table(PROC)
+    processes = reads.processes
     result: dict[str, KillTarget | GateKillTarget | TreeKillTarget] = {}
     for run in candidates:
         if counts[run.reference] != 1:
@@ -1121,18 +1187,21 @@ class SavedKillAction:
 def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
     """Confirm that the exact GPU trial or Mac claim has ended."""
     try:
-        if (claim.target, claim.provider) == ("hana-gpu", "ssh"):
-            from scripts.aws_target.gpu_size_trial import assigned_gpu_cleanup_confirmed, settled_gpu_attempt_never_booked
-
+        if is_box_target(claim.target) and claim.provider == "ssh":
             trial = execution_identity.assigned_claim_id(claim.episode, claim.attempt)
             if trial != claim.claim_id:
                 return False
-            if assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
+            if gpu_trial_records.assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
                 return True
+            if claim.target == "cargo-aws":
+                from scripts.aws_target import cargo_placement
+
+                gpu_trial_records.stop_active_controller(trial, cargo_placement.controller_unit(trial))
             status = admission_client.placement_status(claim.episode, claim.attempt).status
             return (isinstance(status, admission_wire.KnownPlacementStatus) and status.claim == claim
                     and placement.assigned_claim_reference(status.assignment) == claim
-                    and isinstance(status.state, placement.ClosedAssignment) and settled_gpu_attempt_never_booked(trial))
+                    and isinstance(status.state, placement.ClosedAssignment)
+                    and gpu_trial_records.settled_gpu_attempt_never_booked(trial, claim.target))
         if (claim.target, claim.provider) == ("mac", "mac"):
             paths = claim_state.state_paths()
             identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
@@ -1193,7 +1262,7 @@ def detached_run_state(
             or not process_stop.is_slice_identity(run_slice) or run_slice != route.run_slice):
         return ChangedDetachedRun()
     owns_stop = bool(notice_id) and record.get("stop_notice_id") == notice_id
-    committed = owns_stop and record.get("stop_pass_requested") is True
+    committed = owns_stop and stop_committed(record)
     prior_refusal = record.get("scope_error") == detached_runs.BUILDS_SLICE_STOP_REFUSAL
     if owns_stop and (not committed or prior_refusal):
         return RefusedDetachedRun()
@@ -1242,7 +1311,7 @@ def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
         return DeliveryState.OFF
     options = review_send_options(f"builds-kill:{action.id}", f"staff:{action.recipient}")
     response = subprocess.run(session_send.send_argv("--to", f"staff:{action.recipient}", "--from", "nate",
-                                                     *options, "--text", action.message),
+                                                     *options, "--text", action.message, urgent=False),
                               capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                               timeout=send_budget.seconds(), check=False)
     output = response.stdout
@@ -1270,15 +1339,26 @@ class KillActions:
     """Persist each stop, recover its notice, and publish recent results."""
 
     def __init__(self, root: Path,
-                 outside_targets: Callable[[], dict[str, OutsideKillTarget]] | None = None) -> None:
-        self._outside_targets: Callable[[], dict[str, OutsideKillTarget]] | None = outside_targets
+                 outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = None) -> None:
+        self._outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = outside_targets
         self._folder: Path = root / ".review-link-build-kill"
-        self._key: bytes = secrets.token_bytes(32)
+        self._key: bytes = self._signing_key()
         self._lock: threading.Lock = threading.Lock()
         self._actions: dict[str, SavedKillAction] = {}
         self._offers: dict[str, CachedKillOffer] = {}
         self._retry: set[str] = set()
         self._worker: threading.Thread | None = None
+
+    def _signing_key(self) -> bytes:
+        path = self._folder / "signing-key"
+        try:
+            return bytes.fromhex(path.read_text())
+        except FileNotFoundError:
+            self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_file.sync_folder(self._folder.parent)
+            # Concurrent starts read the same key even if another process publishes it first.
+            _ = atomic_file.create_text_atomic(path, secrets.token_hex(32))
+            return bytes.fromhex(path.read_text())
 
     def handle(self, target: AnyKillTarget, kill_number: int = 0) -> str:
         data = repr((target.candidate.reference, target.route, target.recipient, kill_number,
@@ -1298,6 +1378,18 @@ class KillActions:
             raise ValueError("the Builds stop record has an invalid notice ID")
         _ = action.result.setdefault("kill_number", 0)
         return action
+
+    def receipt(self, reference: str, offered_number: int) -> KillResult | NoStopRoute:
+        """The saved stop has the next number after the offer. resume handles an unfinished stop."""
+        if not re.fullmatch(r"[0-9a-f]{64}", reference):
+            return NoStopRoute()
+        try:
+            saved = self._read(reference)
+        except FileNotFoundError:
+            return NoStopRoute()
+        if saved.result.get("kill_number", 0) != offered_number + 1:
+            return NoStopRoute()
+        return saved.result
 
     def _save(self, action: SavedKillAction) -> None:
         reference = action.result["reference"]
@@ -1362,6 +1454,19 @@ class KillActions:
         return (isinstance(target, (OutsideKillTarget, GateKillTarget, TreeKillTarget))
                 or action.result.get("reason") == detached_runs.BUILDS_SLICE_STOP_REFUSAL)
 
+    def _current_targets(self) -> dict[str, AnyKillTarget]:
+        targets: dict[str, AnyKillTarget] = {}
+        # The sources share one read of each input; one failed source leaves the other rows their Kill.
+        reads = LiveReads()
+        sources: tuple[Callable[[LiveReads], Mapping[str, AnyKillTarget]], ...] = (
+            live_targets, live_gate_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
+        for source in sources:
+            try:
+                targets.update(source(reads))
+            except (OSError, ValueError, admission_wire.AdmissionUnavailable):
+                continue
+        return targets
+
     def options(self, refresh_seconds: float,
                 listed: frozenset[str] | None = None) -> tuple[dict[str, KillOffer], list[KillResult]]:
         now = time.time()
@@ -1377,15 +1482,7 @@ class KillActions:
                 actions[reference] = self._read(reference)
             except FileNotFoundError:
                 _ = actions.pop(reference, None)
-        targets: dict[str, AnyKillTarget] = {}
-        # Each source reads on its own, so one failed read leaves the other rows their Kill.
-        sources: tuple[Callable[[], Mapping[str, AnyKillTarget]], ...] = (
-            live_targets, live_gate_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
-        for source in sources:
-            try:
-                targets.update(source())
-            except (OSError, ValueError, admission_wire.AdmissionUnavailable):
-                continue
+        targets = self._current_targets()
         now_in_zone = datetime.now(user_zone())
         offers: dict[str, KillOffer] = {}
         for reference, target in targets.items():
@@ -1640,15 +1737,21 @@ class KillActions:
                 continue
         self.retry_pending()
 
-    def stop(self, reference: str, handle: str, words: str, kill_number: int = 0) -> KillResult | NoStopRoute:
+    def stop(self, reference: str, handle: str, words: str, kill_number: int = 0, *,
+             stored: bool = False) -> KillResult | NoStopRoute:
         if re.fullmatch(r"[0-9a-f]{64}", reference) is None:
             return NoStopRoute()
         with self._lock:
             offered = self._offers.get(reference)
-        if offered is None or offered.expires_at <= time.time():
-            return NoStopRoute()
-        target = offered.target
-        if not hmac.compare_digest(self.handle(target, kill_number), handle):
+        if (offered is not None and offered.expires_at > time.time()
+                and hmac.compare_digest(self.handle(offered.target, kill_number), handle)):
+            target = offered.target
+        elif stored:
+            current_target = self._current_targets().get(reference)
+            if current_target is None or not hmac.compare_digest(self.handle(current_target, kill_number), handle):
+                return NoStopRoute()
+            target = current_target
+        else:
             return NoStopRoute()
         run = target.candidate
         with self._record_lock(reference):
@@ -1663,16 +1766,16 @@ class KillActions:
             if current_number != kill_number:
                 return NoStopRoute()
             if isinstance(target, OutsideKillTarget):
-                current = self._outside_targets().get(reference) if self._outside_targets is not None else None
+                current = self._outside_targets(LiveReads()).get(reference) if self._outside_targets is not None else None
                 if current is None or self.handle(current, kill_number) != handle:
                     return NoStopRoute()
             if isinstance(target, TreeKillTarget):
-                current_tree = live_targets().get(reference)
+                current_tree = live_targets(LiveReads()).get(reference)
                 if current_tree is None or self.handle(current_tree, kill_number) != handle:
                     return NoStopRoute()
             if isinstance(target, GateKillTarget):
                 # Use the same source that offered the route.
-                current_gate = (live_gate_targets() if target.route.program == "gate.py" else live_targets()).get(reference)
+                current_gate = (live_gate_targets if target.route.program == "gate.py" else live_targets)(LiveReads()).get(reference)
                 if current_gate is None or self.handle(current_gate, kill_number) != handle:
                     return NoStopRoute()
             route = target.route
@@ -1682,7 +1785,7 @@ class KillActions:
             if isinstance(target, KillTarget) and isinstance(route, DetachedCommand) and isinstance(state, RunningDetachedRun):
                 queued = (resolved_target(target.candidate, staff.snapshot(), memory_admit.process_table(PROC))
                           if isinstance(run, VerifiedVerifyCall) and not target.remote_claims
-                          else live_targets().get(reference))
+                          else live_targets(LiveReads()).get(reference))
                 if not isinstance(queued, KillTarget) or self.handle(queued, kill_number) != handle:
                     state = detached_run_state(route, target.recipient)
                     if not isinstance(state, EndedDetachedRun):

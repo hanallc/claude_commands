@@ -64,8 +64,6 @@ files. `<ReviewPromptContract/>` defines phase paths and retries.
 **How findings flow**
 
 Broad review runs `adversary`, `contract`, and armed `rerun` lenses.
-The [daily simplify run](simplify-lens.md) starts after the code ready notice.
-Its held items stay outside repair batches.
 The contract reviewer retains the style assignment.
 
 - The reviewer includes style violations in its normal findings summary. `<Synthesize/>` confirms, deduplicates and opens them with `--caught-by worker --lens contract`, using the same severity gate and closure process as code findings. The reviewer does not write the ledger.

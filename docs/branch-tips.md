@@ -26,7 +26,33 @@ A held copy with the same commit keeps the tip.
 If the command cannot read the lease of a held copy, it keeps every tip.
 It skips the lock and lease files if the lock is free and the copy folder is absent.
 A numbered copy that starts after the use check still runs because deletion removes the origin branch name and the copy holds the commit locally.
-The main publication and run end will handle the other two events in a later phase.
+`tips.py landed` handles the second event. Each push to main and each retirement start it beside the unused-folder sweep.
+It ends each recorded tip whose commit is on origin main, a waiting tip too, by its recorded commit.
+A live worktree, a held copy, a running or queued checkpoint, or a batch record keeps the branch.
+The queue check does not apply: main holds the commit, so a queue run can still read it.
+The deletions run outside the ledger lock, so a unit push does not wait for them.
+The run end will handle the third event in a later phase.
+
+## List finished branches
+
+Run `scripts/lib/py scripts/worktree/tips.py landed --list` in the repository.
+The command reads all branches at the push URL of origin, including branches without a tip record.
+It fetches the objects for origin main without changing refs or the ledger.
+A branch qualifies when the history of origin main contains its exact tip commit.
+The total includes main. The finished count excludes main.
+
+The list groups branches by answer and sorts each group by branch name.
+Each row gives the answer, branch, commit, UTC commit date and reason, separated by tabs.
+
+- `can go` means that no check found a reason to keep the branch.
+- `release` identifies a branch whose name starts with `release-`. These branches stay.
+- `stays` gives the reason. The checks cover production branches, staff, worktrees on both machines, copies, checkpoints and saved batches.
+
+If the other machine cannot report its worktrees, the list keeps each remaining branch.
+The command refuses an unreadable origin or incomplete main history.
+Plain `tips.py landed` still processes only recorded tips.
+
+## Record replacements
 
 Use `tips.py name --replaced <branch>...` to record old branches for the unit's next push.
 This command records their current origin tips. Protected branches stay outside the replacement list.
