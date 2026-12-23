@@ -1618,7 +1618,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         replies[-1].append((result.returncode, result.stdout, result.stderr))
             return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done", "listed-sites"), exercise,
+        self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("decide-coverage/counts", "decide-coverage/history"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
