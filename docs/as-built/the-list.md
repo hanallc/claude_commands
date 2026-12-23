@@ -15,6 +15,8 @@ The Mac keeps `fire-scheduled`, `plan_tool.py save` without `--item`, the reply 
 If natedev does not answer, the command prints the error and exits with a nonzero code.
 After the time limit the result is not known. Read the record before you repeat the command.
 It leaves local records unchanged.
+`item_steps.py` sends each step of a Mac unit to natedev. `style_item.py` sends the ticket count from the Mac ledger.
+If this send fails, the unit tool prints the error and continues.
 
 ## The cull report and the New list
 
