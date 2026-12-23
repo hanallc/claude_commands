@@ -279,7 +279,7 @@ The command changes to the saved folder before the account launch.
 The pane receives one opening message after identity confirmation.
 
 Resume, restart and account moves start a session in its own pane.
-Each start of a staff member on Codex sets `STAFF_ID` for the process. This includes a resume that a member runs in its own pane, and a program change.
+Each start of a producer, a showrunner or a unit on Codex sets `STAFF_ID` for the process. This includes a resume that a member runs in its own pane, and a program change.
 The first start of a new member does not set it, because the staff row takes its id from the thread that the start makes. `agents cast --attach` does not set it before the next start.
 The own pane is a pane that runs the member, else the newest pane whose launch record names the member and no other member runs in.
 `herdr.saved_row_tab` waits within `own_pane_shell_seconds` (`config/shutdown.conf`) for that pane to reach the shell, then reuses it.
