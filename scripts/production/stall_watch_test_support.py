@@ -21,7 +21,7 @@ from typing import ClassVar, cast, override
 from zoneinfo import ZoneInfo
 from scripts.lib import unit_runs
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory, short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.agents.remote import local_machine
@@ -262,7 +262,7 @@ class StallWatchFixture(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(short_socket_directory("sw-")))
+        self.root = Path(self.enterContext(shared_socket_directory()))
         write_session_retries_fixture(self.root)
         _ = cast(object, self.enterContext(mock.patch.multiple(
             unit_runs, RUN_ROOT=self.root / "held", FORMER_RUN_ROOT=self.root / "former-held")))

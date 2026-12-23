@@ -1645,9 +1645,9 @@ class StaffTestCase(unittest.TestCase):
 
     @contextmanager
     def lock_notice(self, lock: Path) -> Generator[socket.socket]:
-        from scripts.lib.socket_test_support import short_socket_directory
+        from scripts.lib.socket_test_support import shared_socket_directory
 
-        with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
+        with shared_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = Path(directory) / "operation-notice.sock"
             listener.bind(str(path))
             listener.listen()
