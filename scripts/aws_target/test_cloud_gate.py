@@ -1224,6 +1224,34 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.advance(1)
             self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
 
+    def test_the_quota_check_of_each_gate_choice_reads_no_settings_file(self) -> None:
+        # List 2074: each choice read the settings file two times, so one answer read it 152 times.
+        directory = self.state
+        region = 'us-east-2'
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'machines=m7a.4xlarge cpu 16, m7a.8xlarge cpu 32')
+        regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
+        cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
+        cloud_gate.save(directory / 'spot-prices.json', {'regions': [
+            {'region': region, 'read_at': int(self.now), 'standard_vcpus': '16', 'gpu_vcpus': '0'}]})
+        with self.book.transaction() as state:
+            state.observations.clear()
+        quota_fit = gate_availability.GateQuotaCapacity.fit
+        full: dict[str, bool] = {}
+
+        def fit_without_a_read(quotas: gate_availability.GateQuotaCapacity, variant: gate_availability.GateLaunchVariant,
+                               values: conf.ConfigRead | None = None) -> gate_availability.GateQuotaFit:
+            with mock.patch.object(Path, 'read_text', side_effect=AssertionError('The quota check read a file')):
+                fit = quota_fit(quotas, variant, values)
+            full[variant.instance_type] = fit.full
+            return fit
+
+        with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
+              mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
+              mock.patch.object(time, 'time', return_value=self.now),
+              mock.patch.object(gate_availability.GateQuotaCapacity, 'fit', fit_without_a_read)):
+            self.assertIsInstance(gate_availability.availability(), gate_availability.Available)
+        self.assertEqual(full, {'m7a.4xlarge': False, 'm7a.8xlarge': True})
+
     def test_availability_of_a_pinned_run_reads_only_its_rows(self) -> None:
         # List 931: a pinned run waits until its own type and region have room.
         directory = self.state
