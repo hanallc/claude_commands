@@ -2473,6 +2473,9 @@ class ReviewSnapshotCache:
             prior_list_records = {key: selected, **prior_list_records}
             if isinstance(scope := report_review_source(selected), ListReportReview):
                 prior_list_records = {scope: selected, **prior_list_records}
+        # A filing after the first publication can find that the card is already gone.
+        question = next((review_items.source_path(review) for review in (previous, item)
+                         if isinstance(review, ReviewItem) and isinstance(review.source, review_items.QuestionSource)), None)
         numbered = current.numbered_reviews
         if isinstance(item, ReviewItem) and isinstance(item.source, review_items.QuestionSource):
             path = review_items.source_path(item)
@@ -2522,8 +2525,8 @@ class ReviewSnapshotCache:
             record_version = repr((item, tuple(assets.get(asset) for asset in asset_keys)))
         version = hashlib.sha256((current.version+record_version).encode()).hexdigest()[:20]
         checks = current.source_checks.merged(sources.checks())
-        if stamps and previous is not None and isinstance(previous.source, review_items.QuestionSource):
-            checks = saved_question_checks(checks, review_items.source_path(previous), stamps)
+        if stamps and question is not None:
+            checks = saved_question_checks(checks, question, stamps)
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
                                       source_checks=checks, numbered_reviews=numbered,
