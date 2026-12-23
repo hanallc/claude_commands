@@ -5,7 +5,7 @@ import json
 import re
 import secrets
 import threading
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +46,7 @@ class GoRecord(TypedDict):
     origin: NotRequired[Literal["Studio"]]
     feedback: NotRequired[str]
     target_name: NotRequired[str]
+    names: NotRequired[dict[str, str]]
     words_unconfirmed: NotRequired[list[str]]
     copy_fallback: NotRequired[str]
 
@@ -70,15 +71,18 @@ def _read(path: Path) -> GoRecord:
     value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
     states = [fields.get(name) for name in ("sent", "reported")]
-    optional = {"origin", "feedback", "target_name", "tracks_request", "words_unconfirmed", "copy_fallback"}
+    optional = {"origin", "feedback", "target_name", "names", "tracks_request", "words_unconfirmed", "copy_fallback"}
     words_unconfirmed = fields.get("words_unconfirmed", [])
+    names = fields.get("names", {})
     if (fields.keys() - optional != GoRecord.__annotations__.keys() - optional
             or ("origin" in fields and fields["origin"] != "Studio") or not isinstance(fields["used"], bool)
              or ("tracks_request" in fields and fields["tracks_request"] is not True)
             or not isinstance(words_unconfirmed, list)
             or not all(isinstance(recipient, str) for recipient in cast(list[object], words_unconfirmed))
+            or not isinstance(names, dict)
+            or not all(isinstance(text, str) for pair in cast(dict[object, object], names).items() for text in pair)
             or not all(isinstance(text, str) for name, text in fields.items()
-                       if name not in ("used", "sent", "reported", "tracks_request", "words_unconfirmed"))
+                       if name not in ("used", "sent", "reported", "names", "tracks_request", "words_unconfirmed"))
             or not all(isinstance(state, dict) and all(isinstance(name, str) and isinstance(done, bool)
                                                        for name, done in cast(dict[object, object], state).items())
                        for state in states)):
@@ -130,7 +134,7 @@ def closed_ask(entry: GoRecord, *, for_delivery: bool = False
 
 
 def record(root: Path, *, ask: list_records.Ask, item: str, recipients: Iterable[staff.StaffId], client: str, page: str,
-           moment: datetime, feedback: str = "", target_name: str = "",
+           moment: datetime, feedback: str = "", target_name: str = "", names: Mapping[str, str] | None = None,
            copy_fallback: staff.StaffId | None = None, go_id: str = "") -> GoRecord:
     """Write the unused, unsent record before the List saves the Go."""
     entry: GoRecord = {"go_id": go_id or secrets.token_hex(16), "ask": ask.ask_id, "item": item, "target": ask.target,
@@ -145,6 +149,8 @@ def record(root: Path, *, ask: list_records.Ask, item: str, recipients: Iterable
         entry["feedback"] = feedback
     if target_name:
         entry["target_name"] = target_name
+    if names:
+        entry["names"] = dict(names)
     path = _path(root, entry["go_id"])
     with locked(root):
         if not atomic_file.create_text_atomic(path, json.dumps(entry, ensure_ascii=False)):

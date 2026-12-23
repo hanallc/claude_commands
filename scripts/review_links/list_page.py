@@ -4989,9 +4989,8 @@ def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
 
 def go_words_preview(entry: go_ledger.GoRecord, members: staff.StaffSnapshot) -> GoWordsRetryPreview:
     pending = pending_go_recipients(entry)
-    saved = entry.get("target_name", staff.NAME_UNAVAILABLE)
-    names = {person: recipient_name(person, members, saved if person == entry["target"] else staff.NAME_UNAVAILABLE)
-             for person in pending}
+    saved = go_recipient_names(entry)
+    names = {person: recipient_name(person, members, saved.get(person, staff.NAME_UNAVAILABLE)) for person in pending}
     preview = GoWordsRetryPreview(words=entry.get("feedback", ""), recipients=tuple(names.values()), what=entry["what"])
     if failed := tuple(name for person, name in names.items() if entry["reported"].get(person)):
         preview["failed"] = failed
@@ -5070,6 +5069,19 @@ def go_words_states(root: Path, ledger: Path, goes: Sequence[str], held: Iterabl
             print(f"review-links List Go words: {error}", file=sys.stderr)
         states.append(state)
     return states
+
+
+def closed_go_items(root: Path, goes: Sequence[str]) -> list[bool]:
+    """Say for each signed Go if its item is closed. An item that the server cannot read never counts as closed."""
+    closed: list[bool] = []
+    for signed in goes:
+        try:
+            keeper, identity, *_ = _signed_go(root, signed)
+            closed.append(list_records.load(keeper, identity).state is list_records.ItemState.CLOSED)
+        except (OSError, ValueError):
+            # go_words_states names this failure in the log.
+            closed.append(False)
+    return closed
 
 
 def _go_words_state(root: Path, ledger: Path, signed: str, stored: Sequence[SentGo]) -> GoWordsState:
@@ -6075,6 +6087,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
                                      target_name=target.name,
+                                     names={row.id: row.name for row in map(members.by_id, recipients) if row is not None},
                                      copy_fallback=copy_fallback, go_id=go_id)
             try:
                 item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer).item
@@ -6224,9 +6237,15 @@ def pending_go_recipients(entry: go_ledger.GoRecord) -> tuple[staff.StaffId, ...
                  if not sent or person in entry.get("words_unconfirmed", ()))
 
 
+def go_recipient_names(entry: go_ledger.GoRecord) -> dict[staff.StaffId, str]:
+    """Return the name that each recipient had when nate pressed Go. An older record holds only the name of the target."""
+    names = {staff.StaffId(person): name for person, name in entry.get("names", {}).items()}
+    return {staff.StaffId(entry["target"]): entry.get("target_name", staff.NAME_UNAVAILABLE)} | names
+
+
 def reported_recipients(entry: go_ledger.GoRecord, members: staff.StaffSnapshot) -> str:
     pending = (person for person in pending_go_recipients(entry) if entry["reported"].get(person))
-    return missing_names(pending, members, ((staff.StaffId(entry["target"]), entry.get("target_name", staff.NAME_UNAVAILABLE)),))
+    return missing_names(pending, members, go_recipient_names(entry).items())
 
 
 def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
@@ -6285,12 +6304,11 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     def forward(targets: tuple[staff.StaffId, ...], text: str, missed: list[change_page.DeliveryFailure]
                 ) -> list[change_page.DeliveryFailure]:
         """Tell the producer that the target left the staff. When only a copy reader left, send nate's words."""
-        target_name = entry.get("target_name", staff.NAME_UNAVAILABLE)
-        names = ((ask.target, target_name),)
+        names = go_recipient_names(entry).items()
         own = [failure for failure in missed if failure.recipient == ask.target]
         if own and ask.target not in members.rows_by_id:
             if ask.kind is not list_records.AskKind.CHOICE:
-                text += f"\n\nOnly {target_name} could use this Go. Open a new ask if the work still needs a Go."
+                text += f"\n\nOnly {entry.get('target_name', staff.NAME_UNAVAILABLE)} could use this Go. Open a new ask if the work still needs a Go."
             # The producer can have a copy of this Go, and that copy does not say that the target left.
             left_key = change_page.review_delivery_key(source, item.id, go_id, purpose="target-left")
             rest = [failure for failure in missed if failure.recipient != ask.target]
@@ -6372,7 +6390,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     reason = failures[-1].error if failures else ""
     if failures and ask.kind is list_records.AskKind.CHOICE:
         missed_people = (failure.recipient for failure in failures if isinstance(failure.recipient, str))
-        reason = missing_names(missed_people, members, ((ask.target, entry.get("target_name", staff.NAME_UNAVAILABLE)),)) + ": " + reason
+        reason = missing_names(missed_people, members, go_recipient_names(entry).items()) + ": " + reason
     reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
     if ask.kind is not list_records.AskKind.CHOICE:
         # The words arrived, but nobody can use the Go.
@@ -12179,20 +12197,22 @@ function unsentGoWords(item,data,refused){
  bindOpenActionWordsRetries(key);
 }
 function openWordsDetail(key){
- return [rowIn(content,key),tableView.openItem,activeListCard()?.item].filter(item=>item?.dataset.key===key).map(recordDetails)
-  .find(detail=>detail?.childNodes.length && !detail.querySelector('[data-list-loading]'));
+ // Only the card body of an open item has this button. A body from before the item opened again does not count.
+ return [rowIn(content,key),tableView.openItem,activeListCard()?.item].filter(item=>item?.dataset.key===key)
+  .map(recordDetails).find(detail=>detail?.querySelector('[data-edit-description]'));
 }
 // A closed item has no words field. An item that waits for an answer can also have none.
-function noWordsField(item){
- if(!item.dataset.state || item.dataset.state==='Closed') return true;
+// The server says if the item is closed, because the page can have no row of it, or an old row.
+function noWordsField(item,record){
+ if(record.closed) return true;
  const detail=openWordsDetail(item.dataset.key);
  return Boolean(detail) && !detail.querySelector('[data-feedback-form] textarea[name="words"]');
 }
-// Without a words field, the notice shows all unsent words of the ask.
+// Without a row or a words field, the notice shows all unsent words of the ask.
 function unsentGoNotice(item,record,reason){
  const {key,questionItem}=item.dataset,ask=record.data.get('ask');
- const waits=questionItem!==undefined && questionItem!==questionFromNate && !openWordsDetail(key);
- const words=!noWordsField(item) && !waits ? [] : [...(unresolvedActionWords.get(key)?.values() ?? [])]
+ const waits=!openWordsDetail(key) && (!item.isConnected || questionItem!==undefined && questionItem!==questionFromNate);
+ const words=!noWordsField(item,record) && !waits ? [] : [...(unresolvedActionWords.get(key)?.values() ?? [])]
   .filter(other=>other===record || other.go && other.data.get('ask')===ask && (other.unsaved || other.lost==='unsent'))
   .map(other=>'“'+other.data.get('words').trim()+'”');
  answerNotice(item,'Not sent: '+reason+(words.length ? ' You wrote: '+words.join(' and ') : ''),true,ask,true);
@@ -12444,12 +12464,12 @@ async function checkGoWords(){
   readingGoWords=true;
   try{
    const response=await fetch(goWordsPath,{method:'POST',body,signal:listRequestSignal()});
-   const states=response.ok ? (await response.json()).go_words : [];
-   const read=held.map((entry,index)=>({...entry,state:states?.[index]})).filter(({key,id,record})=>
+   const {go_words:states=[],closed=[]}=response.ok ? await response.json() : {};
+   const read=held.map((entry,index)=>({...entry,state:states[index],closed:closed[index]===true})).filter(({key,id,record})=>
     unresolvedActionWords.get(key)?.get(id)===record && !record.sending);
    // Remove the delivered words first. A failure of other words of the same ask then stays on the page.
-   for(const {key,item,id,record,state} of read){
-    record.read=['other','unsaved'].includes(state);
+   for(const {key,item,id,record,state,closed} of read){
+    Object.assign(record,{closed,read:false});
     if(state==='delivered'){
      dropGoWords(item,id,record,key);
      record.confirmed?.();
@@ -12462,11 +12482,12 @@ async function checkGoWords(){
     }else if(state==='lost' && !record.refused) record.lost=true;
    }
    for(const {key,item,record,state} of read){
-    if(!['lost','other','unsaved'].includes(state) || record.lost || saving) continue;
+    if(!['lost','other','unsaved'].includes(state) || record.lost===true || saving) continue;
     // The first read can come before the save of a Go that another tab sent.
     if(!record.absent && !record.unsaved && !record.refused){record.absent=true;continue;}
-    Object.assign(record,{unsaved:true,stored:false,saved:false,unknown:false});
-    if(!record.keepRefused && noWordsField(item)){Object.assign(record,{unsaved:false,lost:'unsent'});continue;}
+    // An item can open again after a failed send, so each read decides again where the words go.
+    Object.assign(record,{unsaved:true,lost:false,stored:false,saved:false,unknown:false});
+    if(!record.keepRefused && noWordsField(item,record)){Object.assign(record,{unsaved:false,lost:'unsent',read:true});continue;}
     const kind=record.data.has('answer') ? 'answer' : 'Go';
     unsentGoNotice(item,record,record.refused ||
      (state==='other' ? 'Your words are not in the saved '+kind+'.' : 'The '+kind+' could not be saved. Try again.'));

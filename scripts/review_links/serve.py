@@ -6366,12 +6366,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             held = server.send_holds.active_bodies(go_ledger.GO_PATH)
             with server.list_store_access():
                 states = list_page.go_words_states(server.root, server.store_folder, goes, held)
+                closed = list_page.closed_go_items(server.root, goes)
         except ValueError as error:
             self.browser_failure(400, str(error), error)
         except OSError as error:
             self.browser_failure(503, "The saved Go words cannot be read. Try again.", error)
         else:
-            self.json_response(200, {"go_words": states})
+            self.json_response(200, {"go_words": states, "closed": closed})
 
     def go_no_post(self) -> None:
         """Close an open Go request when nate presses No, then tell its team to drop the step."""

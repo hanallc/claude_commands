@@ -933,6 +933,7 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  field().value='';field().dispatchEvent(new Event('input'));
 
  keepWords(goWords(second(),'Undo words.','Undo'));
+ goItemClosed=()=>true;
  second().dataset.state='Closed';recordDetails(second()).querySelector('[data-feedback-form]').remove();
  refreshMarkup=listSnapshot();
  states={'Undo words.':'other'};
@@ -967,6 +968,7 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  check(!kept() && !page().includes('Not sent: '),'Both texts end when the server has them: '+kept());
 
  // An item that waits for an answer can have no words field.
+ goItemClosed=()=>false;
  const waiting=document.querySelector('tbody[data-number="1"]');
  const composer=recordDetails(waiting).querySelector('[data-feedback-form] textarea[name="words"]');
  composer.replaceWith(Object.assign(document.createElement('input'),{type:'hidden',name:'words'}));
@@ -977,6 +979,77 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  check(unsent().includes('Question words.'),'A card without a words field sends the words.');
  finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
  check(!kept(),'The server has the words of the card without a field.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the Go words of an open item.")
+    def test_browser_keeps_the_go_words_of_an_open_item_without_its_row(self) -> None:
+        for number in (1, 2):
+            _ = self.add(f"Report {number}", number=number)
+        script = list_page.SCRIPT.removesuffix("})();") + """
+window.readWords=checkGoWords;window.keepWords=keepGoWords;window.pendingRows=pendingStudioRows;
+window.loadWords=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
+window.openDialogCard=item=>{activeDialogCard=item && {kind:'list',item};};
+window.placeNotice=placeAnswerNotice;
+})();"""
+        with patch.object(list_page, "SCRIPT", script):
+            self.browser_action_sequence(r"""
+ const second=document.querySelector('tbody[data-number="2"]'),{key}=second.dataset,[keeper,id]=key.split('/');
+ const kept=()=>Object.keys(localStorage).filter(name=>name.startsWith('studio-go-words/')).length;
+ for(const name of Object.keys(localStorage)) localStorage.removeItem(name);
+ const unsent=()=>requests.filter(request=>request.get('delivery-mode')==='unsent').length;
+ const page=()=>document.body.innerText;
+ const read=async()=>{for(let turn=0;turn<2;turn++){await readWords();await flush();}};
+ const start=async words=>{
+  keepWords(new URLSearchParams({keeper,id,ask:'A1',token:'signed',page:'',words}));
+  loadWords();await read();
+ };
+ const field=()=>recordDetails(second).querySelector('[data-feedback-form] textarea[name="words"]');
+ goWordsState=()=>'unsaved';
+ const toggle=async()=>{second.querySelector('.list-toggle').click();await flush();await flush();};
+ const clear=()=>{field().value='';field().dispatchEvent(new Event('input'));};
+ const place=document.createComment('');
+ const returnRow=()=>{place.replaceWith(second);placeNotice(key);};
+
+ second.replaceWith(place);
+ await start('Absent words.');
+ check(!unsent() && kept()===1,'An absent row does not send the words.');
+ check(page().includes('You wrote: “Absent words.” (item 2)'),'The notice shows the words without a row.');
+ returnRow();
+ check(page().includes('Not sent: The Go could not be saved. Try again.'),'The row shows the unsent words when it loads.');
+ await toggle();
+ check(field().value==='Absent words.' && !kept() && !unsent(),'The words return to the field.');
+ clear();await toggle();
+
+ second.replaceWith(place);
+ pendingRows.set(key,{dataset:{...second.dataset},position:0,anchor:place});
+ await start('Pending words.');
+ check(!unsent() && kept()===1,'A pending row does not send the words.');
+ pendingRows.delete(key);returnRow();
+ await toggle();await read();
+ check(field().value==='Pending words.' && !unsent(),'The pending row gets the words.');
+ clear();
+
+ second.replaceWith(place);openDialogCard(second);
+ await start('Card words.');
+ check(!unsent(),'An open card with a words field keeps the words without its row.');
+ openDialogCard(null);returnRow();
+ await read();
+ check(field().value==='Card words.' && !unsent(),'The card gets the words.');
+ clear();
+
+ goItemClosed=()=>true;
+ await start('Closed words.');
+ check(unsent()===1,'A closed item sends the words.');
+ finishPost({status:503,reason:'Try again.'});await flush();await flush();
+ check(page().includes('You wrote: “Closed words.”'),'The failed send shows the words.');
+ goItemClosed=()=>false;
+ const detail=recordDetails(second),body=[...detail.childNodes];
+ detail.innerHTML='<div data-list-item-content>The card of the closed item.</div>';
+ await read();
+ check(unsent()===1 && kept()===1,'An old card body of the closed item does not send the words again.');
+ detail.replaceChildren(...body);
+ await read();
+ check(unsent()===1 && field().value==='Closed words.' && !kept(),'The item is open again, so its words return to the field.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")

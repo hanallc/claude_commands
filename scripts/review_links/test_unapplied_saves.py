@@ -165,9 +165,13 @@ class UnappliedTests(ReviewLinksServerFixture):
             for _ in range(2):
                 self.assertEqual(self.post(go_ledger.GO_PATH, waiting + unsent)[0], 200)
                 self.assertEqual(list_page.go_words_states(self.root, self.root, [waiting]), ["unsaved"], "nate can press again.")
+                self.assertEqual(list_page.closed_go_items(self.root, [waiting]), [False])
             send.assert_called_once()
         _ = the_list.close(keeper.id, item.id, "The work is done.", source=keeper.name)
         self.assertEqual(list_page.go_words_states(self.root, self.root, [waiting]), ["delivered"])
+        self.assertEqual(list_page.closed_go_items(self.root, [waiting, "keeper=x"]), [True, False])
+        with patch.object(list_records, "load", side_effect=OSError("The item is unreadable.")):
+            self.assertEqual(list_page.closed_go_items(self.root, [waiting]), [False])
         saved = list_records.load(keeper.id, item.id)
         self.assertIs(saved.state, list_records.ItemState.CLOSED)
         other = "The saved Go does not have these words. The words do not change it."

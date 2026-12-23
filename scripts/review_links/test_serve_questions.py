@@ -338,12 +338,16 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             code, output, _ = self.post_go(body, send_error=send)
         self.assertEqual(code, 200, output)
         go_id = self.go_ledger_records()[0].stem
-        self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: False})
-        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((unit, producer))),
+        entry = go_ledger.read(self.root, go_id)
+        self.assertEqual(entry["sent"], {unit.id: True, morty.id: False})
+        left = staff.StaffSnapshot((unit, producer))
+        self.assertIn(morty.name, list_page.go_words_preview(entry, left)["recipients"][0])
+        with (patch.object(staff, "snapshot", return_value=left),
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry):
             self.assertEqual(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.DeliveryConfirmed())
         text, = self.sent_messages(retry)[producer.id]
         self.assertIn("Keep the notes.", text)
+        self.assertIn(f"Left the staff: {morty.name}.", text)
         self.assertNotIn("could use this Go", text, "The target is on the staff and has the Go.")
 
     def test_list_go_keeps_unconfirmed_staff_delivery_pending_for_recovery(self) -> None:

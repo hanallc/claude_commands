@@ -94,7 +94,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         def current(*forms: str) -> list[str]:
             code, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode([("go-words", entry) for entry in forms]))
             self.assertEqual(code, 200, reply)
-            return cast(dict[str, list[str]], json.loads(reply))["go_words"]
+            answer = cast(dict[str, list[object]], json.loads(reply))
+            self.assertEqual(answer["closed"], [False] * len(forms))
+            return cast(list[str], answer["go_words"])
 
         def states(*forms: str) -> list[str]:
             # The sender confirms a delivery after the answer.

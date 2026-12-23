@@ -3197,7 +3197,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
         markup = re.sub(r'data-park-retry-seconds="[^"]+"', 'data-park-retry-seconds="0"', markup, count=1)
         setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
 const requests=[],wordsStatusRequests=[],goWordsReads=[],itemSnapshots=new Map();
-let goWordsState=()=>undefined;
+let goWordsState=()=>undefined,goItemClosed=()=>false;
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
@@ -3245,7 +3245,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
  if(path===''' + json.dumps(go_ledger.GO_WORDS_PATH) + '''){
   const asked=options.body.getAll('go-words').map(text=>new URLSearchParams(text));
   goWordsReads.push(asked);
-  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState)})};
+  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState),closed:asked.map(goItemClosed)})};
  }
  const hold=new Headers(options.headers).get('X-Undo-Request');
  if(lostHold && hold===lostHold && !options.keepalive){
