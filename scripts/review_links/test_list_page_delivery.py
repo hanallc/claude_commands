@@ -2160,6 +2160,39 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             the_list.deliver_start_notice(MORTY.id, item.id, notice)
             self.assertNotIn(key, the_list.feedback_requests(list_records.load(MORTY.id, item.id)))
 
+    def test_each_send_result_ends_or_keeps_the_start_notice(self) -> None:
+        kept, failed = ("pending", False), ("pending", True)
+        results: dict[str, tuple[int, str, tuple[str, bool]]] = {
+            "sent": (0, "SENT: ok", ("ended", False)),
+            "arrived copy": (0, "SKIPPED: key '{key}' last sent to Owner at 09:25, inside its window", ("ended", False)),
+            "waiting copy": (0, "SKIPPED: key '{key}' last sent to Owner at 09:25, inside its window\nSEND_HANDOFF: batch", kept),
+            "stopped copy": (0, "SKIPPED: key '{key}' last sent to Owner at 09:25, inside its window\nSEND_NOT_ARRIVED: limit", kept),
+            "kept": (0, "KEPT: saved for the batch", kept),
+            "queued": (1, "QUEUED: Owner is away", kept),
+            "no answer": (1, "", kept),
+            "refused": (2, "REFUSED: Owner cannot receive messages", failed),
+            "failed": (3, "FAILED: no route", failed),
+        }
+        for name, (code, output, expected) in results.items():
+            with self.subTest(result=name):
+                item = self.add("Check the start", owner=MORTY.id)
+                key = f"list-follower:{MORTY.id}:{item.id}:{uuid4().hex}"
+                notice = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+                    key, "Start now.", action="follower-start", recipient=MORTY.id))
+
+                def deliver(code: int, output: str) -> tuple[str, bool]:
+                    result = subprocess.CompletedProcess([], code, output.format(key=key), "")
+                    with (patch.object(unrouted_alert, "subprocess",
+                                       mock.Mock(run=mock.Mock(return_value=result), TimeoutExpired=subprocess.TimeoutExpired)),
+                          patch.object(change_page, "alert_delivery_failures", return_value=True),
+                          redirect_stderr(io.StringIO()) as errors):
+                        the_list.deliver_start_notice(MORTY.id, item.id, notice)
+                    saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).get(key)
+                    return saved.state if saved else "ended", " failed. " in errors.getvalue()
+
+                self.assertEqual(deliver(code, output), expected)
+                self.assertEqual(deliver(0, "SENT: ok"), ("ended", False))
+
     def test_stop_alert_has_a_separate_key_from_the_hard_failure(self) -> None:
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\n")
         root = self.root / "reviews"

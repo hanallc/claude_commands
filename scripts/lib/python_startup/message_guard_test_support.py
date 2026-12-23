@@ -27,7 +27,9 @@ def _paths_type() -> type[MessagePaths]:
 
     module = ModuleType("_guard_paths")
     SourceFileLoader(module.__name__, os.path.join(os.path.dirname(__file__), "message_paths.py")).exec_module(module)
-    return module.MessagePaths
+    from typing import cast
+
+    return cast("type[MessagePaths]", module.MessagePaths)
 
 
 _MAC = os.uname().sysname == "Darwin"
@@ -111,7 +113,7 @@ def share_report() -> None:
                 with suppress(OSError):
                     os.unlink(path)
 
-        atexit.register(remove_report)
+        _ = atexit.register(remove_report)
     if _identity == (0, 0):
         _identity = _file_identity(_report)
     os.environ[_REPORT] = _report
@@ -213,7 +215,7 @@ def _check(value: object, directory: object = -1, *, entry: bool = False) -> Non
         resolved = _resolved(path)
     if not (resolved + "/").startswith(_live) and not _in_live_run(resolved):
         return
-    frame = sys._getframe(2)
+    frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]
     while frame.f_back and frame.f_globals.get("__name__", "") in (__name__, "pathlib", "pathlib._local", "pathlib._abc", "io"):
         frame = frame.f_back
     detail = f"Unsafe message write {path} ({resolved}), caller {frame.f_code.co_filename}:{frame.f_lineno}"
@@ -258,9 +260,7 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
     elif event == "sqlite3.connect":
         database = args[0]
         if isinstance(database, (str, bytes, os.PathLike)):
-            from typing import cast
-
-            path = os.fsdecode(cast(str | bytes | os.PathLike[str] | os.PathLike[bytes], database))
+            path = os.fsdecode(database)
             if path.startswith("file:"):
                 from urllib.parse import unquote, urlsplit
 
@@ -417,7 +417,11 @@ def _run_target(mode: str, target: str, options: list[str]) -> None:
 
         if not sys.flags.safe_path:
             sys.path[0] = os.getcwd()
-        runpy._run_module_as_main(target)
+        from typing import cast
+
+        # The CLI for python -m uses this function. runpy gives no public name for it.
+        run_as_main = cast(Callable[[str], object], getattr(runpy, "_run_module_as_main"))
+        _ = run_as_main(target)
         return
     if mode == "file":
         filename = os.path.abspath(target)
@@ -665,6 +669,6 @@ def _activate(roots: tuple[str, ...]) -> None:
         os.supports_dir_fd.add(_open_at)
     if __name__ in sys.modules:
         sys.modules["_devtools_active_guard"] = sys.modules[__name__]
-    vars(sys)["_devtools_guard_entry"] = _adopt
-    vars(sys)["_devtools_guard_target"] = _run_target
+    setattr(sys, "_devtools_guard_entry", _adopt)
+    setattr(sys, "_devtools_guard_target", _run_target)
     _startup = Startup.TestReady

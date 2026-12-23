@@ -158,6 +158,8 @@ A missing owner prevents the notice. A hold prevents it only if the item stays Q
 A Task that starts or becomes Scheduled gets its notice even if it has a mark.
 The message names the items before it and gives the state or start time.
 A pending notice keeps its key for a retry. The new model keeps the sent notice in the log.
+The notice ends when the sender delivers it, or skips a repeat because an earlier copy arrived.
+A kept or queued copy, a refusal, a failure or no answer leaves it pending (List 6107).
 The page hides the sent notice and its links.
 A repeat of close can handle a missed end without a second message.
 A failed follower edit does not stop the List from checking the other followers.
