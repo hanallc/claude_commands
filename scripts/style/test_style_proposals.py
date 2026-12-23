@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.production import list_records
 from scripts.agents import remote
 
-from scripts.style.ledger_test_support import legacy_overlapping_tickets
+from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
 from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
 import errno
@@ -926,44 +926,6 @@ class StyleProposalsTests(unittest.TestCase):
         with self.ledger() as ledger:
             finding = self.hold(ledger)
             ledger.waive_held(finding.finding_id, style_ledger.WaiveByUnit(finding.ticket))
-        # Import only the command in each child. The test module already imports the list writer.
-        script = r"""
-import sys
-from pathlib import Path
-from unittest.mock import patch
-from scripts.style import style_ledger
-
-open_ledger = style_ledger.open_ledger
-def start(*args, **kwargs):
-    if not before:
-        before.update(sys.modules)
-    return open_ledger(*args, **kwargs)
-
-def issue_command(*args):
-    command = list(args)
-    if args[0] == "create":
-        command.extend(["--template", str(Path.home() / "issue.yaml")])
-    with patch.object(issue, "calling_showrunner", return_value="parent"):
-        if issue.main(command):
-            raise AssertionError(command)
-
-before = set()
-with patch.object(style_ledger, "open_ledger", start):
-    if sys.argv[1] == "held":
-        result = style_ledger.main()
-    else:
-        from scripts.style import style_proposals as proposals
-        issue = proposals.proposal_issue
-        with (patch.object(proposals, "proposal_command", issue_command), patch.object(proposals, "renumber"),
-              patch.object(issue, "_file_list_report", wraps=issue._file_list_report) as report):
-            result = proposals.main(sys.argv[1:])
-            if sys.argv[1] == "file":
-                report.assert_called_once()
-added = sorted(name for name in set(sys.modules) - before if name.startswith("scripts."))
-if added:
-    raise AssertionError("Late imports\n" + "\n".join(added))
-sys.exit(result)
-"""
         folder = ("--proposals", str(self.proposals))
         for action in (
             ("held", "replace", "--id", finding.finding_id, "--after", "Kind::Count"),
@@ -978,8 +940,7 @@ sys.exit(result)
                 issue, = self.proposals.glob("*.md")
                 self.approve(issue)
             with self.subTest(action=action[:2]):
-                run = subprocess.run([sys.executable, "-c", script, *action, "--repo", str(self.repo)],
-                                     cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=False)
+                run = run_import_check(self.repo, *action)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_style_retry_files_the_missing_list_report_before_the_finding(self) -> None:

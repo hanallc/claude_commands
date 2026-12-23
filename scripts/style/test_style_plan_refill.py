@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import run_import_check, ticket_owner_id
 
 import io
 import os
@@ -33,6 +33,37 @@ from scripts.style.style_plan_test_support import StylePlanFixture
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_plan_actions_load_modules_before_work(self) -> None:
+        rule = self.rule("read")
+        self.sync()
+        refill = ("next-phase", "--unit", "names", "--plan", str(self.plan))
+        # The planner refuses Python selection before it opens the ledger.
+        with self.subTest(selection="python"), mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "python"}):
+            refused = run_import_check(self.repo, *refill)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn("selection=python is no longer supported", refused.stderr)
+
+        for source in ("python", "rust"):
+            with self.subTest(selection="rust", writer=source):
+                if source == "rust" and not os.environ.get("STYLE_READER_BINARY"):
+                    self.skipTest("The Rust writer needs STYLE_READER_BINARY")
+                with mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "rust",
+                                                  "STYLE_TEST_READER_SOURCE": source, "STYLE_TEST_TICKET_SOURCE": source}):
+                    run = run_import_check(self.repo, *refill)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                ledger = self.ledger()
+                ticket, = ledger.ticket_open(ticket_owner_id("names"))
+                self.assertEqual(ticket["state"], "assigned")
+                self.assertIn(f"phase written: {ticket['id']}", run.stdout)
+                if source == "python":
+                    for path in ticket["files"]:
+                        self.record(rule, path, self.tip, ticket["id"])
+                    with self.subTest(action="gate"):
+                        gate = run_import_check(self.unit, "gate", "--ticket", ticket["id"])
+                        self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+                        self.assertEqual(gate.stdout, "mechanical\n")
+                    ledger.ticket_drop(ticket["id"])
+
     def test_ticket_worker_starts_with_enrollment_and_phase_files(self) -> None:
         run = self.root / "run"
         phase = phase_reservation.phase_directory(run, "7")

@@ -38,6 +38,66 @@ if TYPE_CHECKING:
     from scripts.style import declarations
 
 
+def run_import_check(repo: Path, *action: str) -> subprocess.CompletedProcess[str]:
+    """Run one fixture command in a fresh process and report each late repository import."""
+    # The test modules already import dependencies such as the list writer.
+    script = r"""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.style import style_ledger
+
+before = set()
+def observe(action):
+    def start(*args, **kwargs):
+        if not before:
+            before.update(sys.modules)
+        return action(*args, **kwargs)
+    return start
+
+def issue_command(*args):
+    command = list(args)
+    if args[0] == "create":
+        command.extend(["--template", str(Path.home() / "issue.yaml")])
+    with patch.object(issue, "calling_showrunner", return_value="parent"):
+        if issue.main(command):
+            raise AssertionError(command)
+
+if sys.argv[1] in ("next-phase", "gate"):
+    from scripts.style import style_plan as plan
+    from scripts.lib import berth_board
+    catalog = Path.home().parent / "class-catalog/rust"
+    classes = plan.mechanical_classes
+    entries = classes.load(classes.CLASSES, frozenset(path.stem for path in catalog.glob("*.md")))
+    action = "next_phase" if sys.argv[1] == "next-phase" else "gate"
+    with (patch.object(classes, "classes", return_value=entries),
+          patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+          patch.object(plan.style_proposals, "renumber"),
+          patch.object(plan, action, observe(getattr(plan, action)))):
+        result = plan.main(sys.argv[1:])
+else:
+    with patch.object(style_ledger, "open_ledger", observe(style_ledger.open_ledger)):
+        if sys.argv[1] == "held":
+            result = style_ledger.main()
+        else:
+            from scripts.style import style_proposals as proposals
+            issue = proposals.proposal_issue
+            with (patch.object(proposals, "proposal_command", issue_command), patch.object(proposals, "renumber"),
+                  patch.object(issue, "_file_list_report", wraps=issue._file_list_report) as report):
+                result = proposals.main(sys.argv[1:])
+                if sys.argv[1] == "file":
+                    report.assert_called_once()
+if not before:
+    raise AssertionError("The command did not reach the observed action")
+added = sorted(name for name in set(sys.modules) - before if name.startswith("scripts."))
+if added:
+    raise AssertionError("Late imports\n" + "\n".join(added))
+sys.exit(result)
+"""
+    return subprocess.run([sys.executable, "-c", script, *action, "--repo", str(repo)],
+                          cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=False)
+
+
 def merged_not_built(result: style_ledger.TicketMergeResult) -> tuple[style_ledger.FindingNotBuilt, ...]:
     """Return the findings of a merge that held no reservation."""
     if not isinstance(result, tuple):
