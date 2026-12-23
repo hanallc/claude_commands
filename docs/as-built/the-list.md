@@ -731,6 +731,50 @@ A Plan belongs to the producer and needs a plan document first.
 A Bug or Enhancement needs a mockup first.
 An owner change sends a message to the former owner. A Queued item leaves its queue.
 
+The menu changes only the selected item. The owner move calls `make_plan` with the item numbers in sequence order.
+An empty sequence leaves the Plan **New**.
+For each item, including Delivered and Closed items, `make_plan` sets `part_of`.
+In the same save, it removes any After link to the Plan and records the reason in the item log.
+It keeps all other links. It clears the start delay if it removes the last After link.
+It clears the Blocked mark only if the item waited for the Plan and all remaining links are After links to Delivered or Closed items.
+The item keeps its state. The conversion starts no work and sends no message to the item owner.
+The final save sets the Plan to **Queued** and records the request and time in the log.
+A Queued Plan takes no place in the owner's queue. `plan_state.counted` calculates the state that the List shows.
+After a stop, repeat the same request with the same sequence.
+The operation skips items that already name the Plan and have no After link to it.
+It stops if the log shows completion for that request or the item is Closed or no longer a Plan.
+Closing the Plan leaves its items unchanged.
+
+## Plan approval
+
+The caller holds List admission while `plan_approval.approve` applies one button to a revision.
+The SHA-256 of the document text identifies the revision.
+
+1. Save the text on each attempt at `<state root>/<keeper>/approved-plans/<revision>.md`.
+2. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
+3. Write the After links for the items that this revision created.
+4. Apply the button in line order.
+5. Record the revision and button in the Plan log if no line failed.
+
+**Work on now** starts each ready Queued item that supports the button.
+The start checks readiness again under the List write lock.
+Items that must wait go first in each owner's queue, in line order.
+**Add to queue** places only the items that this revision created.
+A retry inserts each missing item before the first later line that already has a queue position.
+If no later line has a position, the item goes last.
+Both buttons keep existing marks and leave items without an owner or outside **Queued** in place.
+
+The result lists each item and its outcome.
+It reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
+The first line with a repeated number controls its item.
+If any After title has no unique match, the approval saves all After entries as text without links.
+The item stays Blocked until the producer corrects the dependency.
+
+After a failure, repeat the request to finish the approval.
+The first log entry identifies items that this revision created.
+A retry keeps the saved start notice and repairs the queue order.
+After approval, a retry leaves the After links as they are.
+
 ## Work queue
 
 Each owner has one queue of List items (List 1103).

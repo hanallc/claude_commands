@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import resource
 import select
 import shutil
 import signal
@@ -2997,6 +2998,49 @@ sys.exit(1)
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
         self.assertFalse(folder.parent.exists())
 
+    def test_private_temp_prune_removes_read_only_folders_without_changing_link_targets(self) -> None:
+        path = self.finished_run("backup", pid=DEAD_PID)
+        private = self.reserve_temp(path)
+        backup = private / "backup"
+        nested = backup / "nested"
+        nested.mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        _ = (outside / "keep").write_text("original")
+        (nested / "link").symlink_to(outside, target_is_directory=True)
+        for folder in (private, backup, nested):
+            (folder / "data").touch()
+
+        def restore(folder: Path) -> None:
+            with contextlib.suppress(FileNotFoundError):
+                folder.chmod(0o700)
+
+        # Both descriptor walks need one open folder per level.
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if limits[0] < 2048:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (2048, limits[1]))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+
+        def remove_deep_tree() -> None:
+            with contextlib.suppress(FileNotFoundError):
+                shutil.rmtree(private / "d")
+
+        self.addCleanup(remove_deep_tree)
+        bottom = private
+        for _ in range(1100):
+            bottom /= "d"
+            bottom.mkdir()
+        (bottom / "data").touch()
+        for folder in (bottom, nested, backup, private, outside):
+            self.addCleanup(restore, folder)
+            folder.chmod(0o500)
+
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem], errors.getvalue())
+        self.assertEqual(list(private.parent.parent.iterdir()), [])
+        self.assertEqual(outside.stat().st_mode & 0o7777, 0o500)
+        self.assertEqual((outside / "keep").read_text(), "original")
+
     def test_private_temp_cleanup_stays_inside_reservation(self) -> None:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
@@ -3005,6 +3049,15 @@ sys.exit(1)
         outside = external / "outside"
         outside.mkdir(parents=True)
         _ = (outside / "keep").write_text("original")
+        source = external / "source"
+        source.mkdir()
+        _ = (source / "keep").write_text("original")
+        self.addCleanup(source.chmod, 0o700)
+        source.chmod(0o500)
+        mounted = self.finished_run("mounted", pid=DEAD_PID)
+        target = self.reserve_temp(mounted) / "mount"
+        target.mkdir()
+        self.assertEqual(source.stat().st_dev, target.stat().st_dev)
         linked = self.finished_run("linked", pid=DEAD_PID)
         link = self.reserve_temp(linked)
         link.rmdir()
@@ -3035,10 +3088,14 @@ print(detached_runs.prune_finished(path.parent))
             if log := os.environ.get(name):
                 folder = str(Path(log).absolute().parent)
                 command.extend(["--bind", folder, folder])
+        command.extend(["--bind", str(source), str(target)])
         result = subprocess.run([*command, "--", sys.executable, "-c", script, str(child)],
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "['child']")
+        self.assertEqual(source.stat().st_mode & 0o7777, 0o500)
+        self.assertEqual((source / "keep").read_text(), "original")
+        self.assertIn(str(mounted), result.stderr)
         self.assertIn(str(linked), result.stderr)
         self.assertIn(str(changed), result.stderr)
         self.assertTrue(link.is_symlink())
@@ -3687,6 +3744,99 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertIsInstance(progress_history.active_dispatch(self.worker_id, self.session), progress_history.ActiveDispatch)
         self.assertEqual(len(self.sent), 1)
+
+    def test_committed_run_stop_survives_finish(self) -> None:
+        for source in ("record", "staged", "confirmed"):
+            with self.subTest(source=source):
+                path = self.record(["true"], run_id=source)
+                fields = {"run_id": source, "run_stop_committed": True, "stop_reason": "Check replaced"}
+                if source == "record":
+                    self.update_record(path, **fields)
+                else:
+                    suffix = (detached_runs.STAGED_STOP_SUFFIX if source == "staged"
+                              else detached_run_record.CONFIRMED_STOP_SUFFIX)
+                    write_text_atomic(path.with_suffix(suffix), json.dumps(fields))
+                path.with_suffix(detached_runs.PENDING_STOP_SUFFIX).touch()
+                if source != "staged":
+                    self.assertTrue(detached_run_record.read_detached_record(path).get("run_stop_committed"))
+                    self.check_second_stop(path)
+                self.assertEqual(finish(path, 143), 0)
+                saved = worker_lifecycle.read_json_object(path)
+                self.assertEqual(saved["status"], "finished")
+                self.assertIs(saved["run_stop_committed"], True)
+                self.assertNotIn("stop_pass_requested", saved)
+                self.assertFalse(path.with_suffix(detached_runs.PENDING_STOP_SUFFIX).exists())
+                self.assertFalse(path.with_suffix(detached_runs.STAGED_STOP_SUFFIX).exists())
+                self.check_second_stop(path)
+                text = self.sent.pop()
+                self.assertIn("Result: STOPPED (exit 143)", text)
+                self.assertIn("Stop reason: Check replaced", text)
+
+    def test_finish_merges_the_stop_names_from_disk(self) -> None:
+        path = self.record(["true"])
+        self.update_record(path, stop_reason="Check replaced", stop_pass_requested=True)
+        saved = worker_lifecycle.read_json_object(path)
+        del saved["stop_pass_requested"]
+        saved["run_stop_committed"] = True
+
+        def save_new_name(*_args: object, **_kwargs: object) -> None:
+            # Give the writer an older copy than the record on disk.
+            write_text_atomic(path, json.dumps(saved))
+
+        with (patch.object(send, "queue_run_result", side_effect=save_new_name),
+              patch.object(review_hold, "request_kept_delivery")):
+            self.assertEqual(finish(path, 143), 0)
+        merged = worker_lifecycle.read_json_object(path)
+        self.assertIs(merged["run_stop_committed"], True)
+        self.assertNotIn("stop_pass_requested", merged)
+        self.assertEqual(merged["status"], "finished")
+
+    def check_second_stop(self, path: Path) -> None:
+        verify = MagicMock(return_value=detached_runs.CommandGroup(42, "fixture"))
+        signal_group = MagicMock()
+        self.assertFalse(detached_runs.stop_with_reason(path, "Second stop", verify_group=verify,
+                                                       signal_group=signal_group))
+        verify.assert_not_called()
+        signal_group.assert_not_called()
+
+    def test_stop_fields_require_true_and_ignore_retired_fields(self) -> None:
+        path = self.finished_run("old", worker_park_confirmed=False, self_stop=True)
+        original = path.read_bytes()
+        self.assertEqual(finish(path, 0), 0)
+        self.assertEqual(path.read_bytes(), original)
+        for value in (False, 1, "true", None):
+            with self.subTest(value=value):
+                self.update_record(path, run_stop_committed=value, stop_reason="fixture", stop_pass_requested=True)
+                with self.assertRaises(SystemExit):
+                    _ = detached_run_record.read_detached_record(path)
+                with self.assertRaises(worker_lifecycle.WorkerStateUnreadable):
+                    _ = detached_run_record.read_detached_stop_fields(path, path.stem)
+
+    def test_builds_refusal_clears_both_stop_names(self) -> None:
+        scope: process_stop.RunSliceIdentity = {"unit": "fixture.slice", "path": "/fixture.slice",
+                                                "device": 4, "inode": 9}
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                path = self.record(["true"])
+                self.update_record(path, command_slice=scope, run_stop_committed=True, stop_notice_id="notice",
+                                   stop_reason="fixture", completion_after_slice_cleanup=True)
+                if pending:
+                    self.update_record(path, pending_hold_stop_requests=["a" * 32])
+                _ = detached_run_record.read_detached_record(path)
+                self.update_record(path, stop_pass_requested=True)
+                with (patch.object(process_stop, "supported", return_value=True),
+                      patch.object(process_stop, "slice_has_ended", return_value=False),
+                      patch.object(detached_runs, "stop_builds_slice", side_effect=detached_runs.BuildsSliceStopRefused),
+                      self.assertRaises(detached_runs.BuildsSliceStopRefused)):
+                    _ = detached_runs.stop_command(path, "fixture", stop_notice_id="notice")
+                if pending:
+                    with (patch.object(process_stop, "slice_has_ended", return_value=True),
+                          patch.object(process_stop, "release_slice")):
+                        self.assertEqual(finish(path, 143), 0)
+                    self.assertTrue(detached_run_record.confirms_hold_stop(path, path.stem, "a" * 32))
+                saved = worker_lifecycle.read_json_object(path)
+                self.assertNotIn("stop_pass_requested", saved)
+                self.assertNotIn("run_stop_committed", saved)
 
     def test_finish_records_the_stop_when_the_result_send_raises(self) -> None:
         path = self.record(["true"], run_id="stopped")
@@ -4782,7 +4932,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
         record = self.record(row, "moved")
-        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch, worker_park_confirmed=True)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         with patch.object(review_hold, "request_kept_delivery"):
@@ -4822,7 +4972,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
         record = self.record(row, "old")
-        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch, worker_park_confirmed=True)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         with patch.object(review_hold, "request_kept_delivery"):
@@ -5170,8 +5320,6 @@ with (root / "release").open() as command:
                 record = self.record(row, name)
                 record.update(pid=DEAD_PID, command_group=DEAD_PID, command_started="private-start",
                               pane_dispatch_id=dispatch)
-                if parked:
-                    record["worker_park_confirmed"] = True
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
                 if family == "claude":
