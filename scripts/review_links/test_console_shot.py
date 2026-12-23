@@ -6,12 +6,14 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import tempfile
 import threading
 from typing import TextIO, cast, override
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 import zlib
 
@@ -162,6 +164,40 @@ class ConsoleShotTests(unittest.TestCase):
         before, after = console_shot.readings(str(self.folder))
         self.assertEqual(before, after)
         self.assertEqual((before.read_at, after.report), (123, b'{"value":12}'))
+
+    def test_each_page_uses_the_shared_code_of_its_own_commit(self) -> None:
+        launcher = self.repo / "scripts/lib/py"
+        launcher.parent.mkdir()
+        _ = launcher.write_text('#!/bin/sh\nexec python3 "$@"\n')
+        launcher.chmod(0o755)
+        (self.repo / "config").mkdir()
+        _ = (self.repo / "config/sample.conf").write_text("")
+        _ = (self.repo / console_shot.PAGE).write_text("__PAGE_FRAME_STYLE__")
+        program = self.repo / "scripts/build_queue/memory_feed.py"
+        commits: list[str] = []
+        for color in ("red", "blue"):
+            _ = program.write_text(f"def page_document(seconds):\n    return '{color}'\n")
+            commits.append(commit_repository(self.repo, color, env=self.environment))
+        pages = [console_shot.page_at(self.repo, commit, self.folder) for commit in commits]
+        self.assertEqual(pages, [b"red", b"blue"])
+
+    def test_a_stop_after_both_replacements_keeps_the_ready_result(self) -> None:
+        for name in ("before.png", "after.png"):
+            _ = (self.folder / name).write_bytes(b"new")
+        replace = Path.replace
+
+        def stop_after_replace(source: Path, target: Path) -> Path:
+            result = replace(source, target)
+            if target.name == "after.png":
+                signal.raise_signal(signal.SIGTERM)
+            return result
+
+        for sig in console_shot.STOP_SIGNALS:
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        with mock.patch.object(Path, "replace", stop_after_replace):
+            result = console_shot.publish(self.folder, self.out)
+        self.assertEqual(result.state, "ready")
+        self.assertEqual((self.out / "after.png").read_bytes(), b"new")
 
     def test_failed_report_cancels_publication(self) -> None:
         _ = (self.folder / "report.json").write_text("{")

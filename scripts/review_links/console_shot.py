@@ -15,8 +15,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import time
 from types import FrameType
 from typing import Literal, cast, override
 from urllib.parse import parse_qs, urlsplit
@@ -26,6 +28,12 @@ from scripts.lib.process_group import send_process_group
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = "scripts/build_queue/memory_live.html"
+# The program and shared files that make the Builds page from its template.
+PAGE_CODE = (PAGE, "scripts/build_queue/memory_feed.py", "scripts/review_links/page_frame.py",
+             "scripts/review_links/console_theme.py", "scripts/review_links/setting_controls.py")
+# Four seconds are longer than one feed cycle, which can separate a new report from its version.
+LIVE_READ_ATTEMPTS = 9
+LIVE_READ_PAUSE_SECONDS = 0.5
 SIDES = ("before", "after")
 Failure = Literal["page absent", "part absent on this side", "memory limit", "stopped", "render failed"]
 
@@ -120,7 +128,9 @@ def live_reading(folder: Path) -> Reading:
     from scripts.build_queue.memory_feed import published_report
 
     path = folder / "memory.json"
-    for _ in range(3):
+    for attempt in range(LIVE_READ_ATTEMPTS):
+        if attempt:
+            time.sleep(LIVE_READ_PAUSE_SECONDS)
         memory = path.read_bytes()
         version = cast(dict[str, object], json.loads(memory)).get("report_version")
         report = (folder / "report.json").read_bytes()
@@ -130,7 +140,7 @@ def live_reading(folder: Path) -> Reading:
         if version and version != published_report(report.decode(), "").version:
             continue
         return read_data(memory, report)
-    raise ValueError("The live report did not match the queue reading after three attempts.")
+    raise ValueError(f"The live report did not match the queue reading after {LIVE_READ_ATTEMPTS} attempts.")
 
 
 def readings(data: str) -> tuple[Reading, Reading]:
@@ -206,27 +216,44 @@ def serve(files: Mapping[str, bytes], logs: Mapping[str, bytes] | None = None) -
             thread.join()
 
 
-def render(repo: Path, work: Path, args: Options) -> int:
-    from scripts.build_queue.memory_feed import page_document
-    from scripts.review_links.page_chrome import PageChrome, ParentFolder, PartAbsent
+def git(repo: Path, *arguments: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *arguments], text=True, timeout=30,
+                                   env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
 
-    def git(*arguments: str) -> str:
-        return subprocess.check_output(["git", "-C", str(repo), *arguments], text=True, timeout=30,
-                                       env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
+
+def page_at(repo: Path, commit: str, work: Path) -> bytes:
+    """Make the page of a commit with the code of that commit."""
+    template = git(repo, "show", f"{commit}:{PAGE}")
+    if "__PAGE_FRAME_STYLE__" not in template:
+        return template.encode()
+    with tempfile.TemporaryDirectory(prefix="source-", dir=work) as folder:
+        archive = Path(folder) / "source.tar"
+        _ = git(repo, "archive", "--format=tar", "-o", str(archive), commit, "scripts", "config",
+                ":(exclude,glob)scripts/**/test_*.py")
+        source = Path(folder) / "source"
+        with tarfile.open(archive) as files:
+            files.extractall(source, filter="data")
+        return subprocess.check_output([str(source / "scripts/lib/py"), "-c",
+                                        "import sys; from scripts.build_queue.memory_feed import page_document; "
+                                        + "_ = sys.stdout.write(page_document(3600))"], cwd=source, timeout=60)
+
+
+def render(repo: Path, work: Path, args: Options) -> int:
+    from scripts.review_links.page_chrome import PageChrome, ParentFolder, PartAbsent
 
     pages: list[bytes] = []
     commits: list[str] = []
     for index, ref in enumerate(("origin/main", args.branch)):
         try:
-            commit = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
-            template = git("show", f"{commit}:{PAGE}")
+            commit = git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+            _ = git(repo, "cat-file", "-e", f"{commit}:{PAGE}")
         except subprocess.CalledProcessError:
             print(f"{SIDES[index]}: page absent at {ref}", file=sys.stderr)
             return 10 + index
         commits.append(commit)
-        pages.append((page_document(3600, template=template) if "__PAGE_FRAME_STYLE__" in template else template).encode())
-    if git("rev-list", "-1", f"{commits[1]}..{commits[0]}", "--", PAGE).strip():
-        print("The branch lacks changes to the Builds page from origin/main.", flush=True)
+        pages.append(page_at(repo, commit, work))
+    if git(repo, "rev-list", "-1", f"{commits[1]}..{commits[0]}", "--", *PAGE_CODE).strip():
+        print("The branch lacks changes to the Builds page code from origin/main.", flush=True)
     pair = readings(args.data)
     # Each context uses the same local URLs. Change the files only after Chrome closes the context.
     files = {"/console/builds/queue-move": b'{"token":"preview","highlight_seconds":20}'}
@@ -294,8 +321,9 @@ def defer_stop() -> Generator[None]:
     try:
         yield
     finally:
+        # A second stop must not interrupt the cleanup of the first stop.
         for sig, handler in previous.items():
-            _ = signal.signal(sig, handler)
+            _ = signal.signal(sig, signal.SIG_IGN if pending else handler)
     if pending:
         raise Stopped()
 
@@ -335,16 +363,20 @@ def publish(work: Path, folder: Path) -> ReadyPair:
             backup = Path(staging) / "previous.png"
             if paths[0].exists() or paths[0].is_symlink():
                 os.link(paths[0], backup, follow_symlinks=False)
-            with defer_stop():
-                _ = first.replace(paths[0])
-                try:
-                    _ = second.replace(paths[1])
-                except BaseException:
-                    if backup.exists() or backup.is_symlink():
-                        _ = backup.replace(paths[0])
-                    else:
-                        paths[0].unlink()
-                    raise
+            try:
+                with defer_stop():
+                    _ = first.replace(paths[0])
+                    try:
+                        _ = second.replace(paths[1])
+                    except BaseException:
+                        if backup.exists() or backup.is_symlink():
+                            _ = backup.replace(paths[0])
+                        else:
+                            paths[0].unlink()
+                        raise
+            except Stopped:
+                # Both pictures are in place, so the stop came too late to change the result.
+                pass
     finally:
         os.close(directory)
     return ReadyPair(Picture(str(paths[0])), Picture(str(paths[1])))
@@ -366,7 +398,7 @@ def compare(args: Options, repo: Path) -> tuple[int, Result]:
         if status in (12, 13):
             return 2, failure("part absent on this side", SIDES[status - 12])
         if status in (-signal.SIGKILL, 137):
-            print(f"the render stopped at the {MEMORY_GIB} GiB memory limit", file=sys.stderr)
+            print(f"the render was killed, most likely at its {MEMORY_GIB} GiB memory limit", file=sys.stderr)
             return 1, failure("memory limit")
         return 1, failure("stopped" if status < 0 else "render failed")
 
@@ -374,6 +406,9 @@ def compare(args: Options, repo: Path) -> tuple[int, Result]:
 def main(argv: Sequence[str], repo: Path = ROOT) -> int:
     def stop(signum: int, frame: FrameType | None) -> None:
         del frame
+        # A second stop must not interrupt the cleanup of the first stop.
+        for sig in STOP_SIGNALS:
+            _ = signal.signal(sig, signal.SIG_IGN)
         raise Stopped(signum)
 
     for sig in STOP_SIGNALS:
