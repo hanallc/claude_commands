@@ -2236,8 +2236,13 @@ function reloadVideo(video) {
   video.load();
   video.currentTime = time;
 }
+function stopVideo(video) {
+  video.starting = false;
+  video.pause();
+}
 async function videoFailed(video) {
   const {error} = video;
+  let missing = false;
   if (error.code !== MediaError.MEDIA_ERR_DECODE) {
     // Code 4 is an unknown format or a failed request. The status and a second load show which one.
     const status = error.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? 0 :
@@ -2245,16 +2250,18 @@ async function videoFailed(video) {
         .then(reply => reply.status, () => 0);
     if (video.error !== error || !video.isConnected) return;
     const sent = status === 200 || status === 206;
-    if (!sent && status !== 404 && status !== 416) return video.pause();
+    missing = status === 404 || status === 416;
+    if (!sent && !missing) return stopVideo(video);
     if (sent && video.reloadedAt === undefined) {
-      const playing = !video.paused;
+      const playing = video.starting || !video.paused;
       video.reloadedAt = video.currentTime;
       reloadVideo(video);
       if (playing) video.play().catch(() => {});
       return;
     }
   }
-  video.pause();
+  stopVideo(video);
+  video.missing = missing;
   const player = video.parentElement;
   video.hidden = player.querySelector('.video-bar').hidden = true;
   player.querySelector('p').hidden = false;
@@ -2288,6 +2295,7 @@ function bindVideo(player) {
   video.addEventListener('timeupdate', () => {
     if (!video.paused && video.currentTime > video.reloadedAt) video.reloadedAt = undefined;
   });
+  video.addEventListener('playing', () => { video.starting = false; });
   video.addEventListener('error', () => videoFailed(video));
   if (video.error) videoFailed(video);
   update();
@@ -2295,6 +2303,8 @@ function bindVideo(player) {
     if (!video.paused) return video.pause();
     if (video.ended) video.currentTime = 0;
     video.reloadedAt = undefined;
+    // A failed load pauses the video. This keeps the Play press until the video plays or stops.
+    video.starting = true;
     if (video.error) reloadVideo(video);
     // The error event reports a failed load.
     video.play().catch(() => {});
@@ -2321,12 +2331,12 @@ function bindVideo(player) {
   };
 }
 // Both lists must stay connected during moveBefore. A file URL includes the picture id.
-// A player whose first load failed gives its place to the new player, which loads the file again.
+// A player with a missing file or a failed first load gives its place to the new player, which loads the file again.
 function replaceImages(fresh) {
   const players = new Map();
   for (const video of list.querySelectorAll('.video-slot video')) {
-    const empty = video.error && !video.readyState && !video.currentTime;
-    if (video.hidden || !empty) players.set(video.src, video);
+    const empty = !video.starting && video.error && !video.readyState && !video.currentTime;
+    if (video.hidden ? !video.missing : !empty) players.set(video.src, video);
   }
   const moves = [];
   for (const slot of fresh.querySelectorAll('.video-slot')) {

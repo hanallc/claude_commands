@@ -4087,8 +4087,8 @@ class ImagesServerTests(ImagesFixture):
         self.assertNotIn("exceptionDetails", result, result)
         return cast(dict[str, object], result["result"]).get("value")
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_mockups_video_loads_again_after_a_failed_first_load(self) -> None:
+    def failed_video(self) -> tuple[Callable[[str], object], Callable[..., None]]:
+        """Show a video whose first load fails. The second function sets the blocked addresses."""
         video = Path(__file__).parent / "fixtures/mockup-video.webm"
         record = images.register(video, "Watch the signal", self.owner_id(), "Sample")
         browser = shared_chrome(self)
@@ -4106,6 +4106,34 @@ class ImagesServerTests(ImagesFixture):
  return [video.error.code, video.readyState, video.hidden, player.querySelector('p').hidden,
          player.querySelector('time:last-child').textContent];
 })()"""), [4, 0, False, True, "0:00"])
+        return run, block
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mockups_refresh_keeps_a_video_that_starts(self) -> None:
+        run, block = self.failed_video()
+        self.assertEqual(run("""(async () => {
+ const {video, button, once, refresh} = probe, original = window.fetch;
+ const failed = once('error');
+ window.fetch = (url, options) => url !== video.src ? original(url, options) : new Promise(resolve => {
+   probe.answer = () => { window.fetch = original; resolve(new Response(null, {status:206})); };
+ });
+ button.click();
+ await failed;
+ await refresh();
+ return document.querySelector('video') === video;
+})()"""), True)
+        block()
+        self.assertEqual(run("""(async () => {
+ const {video, once, answer} = probe;
+ const playing = once('playing');
+ answer();
+ await playing;
+ return [document.querySelector('video') === video, video.paused, video.starting];
+})()"""), [True, False, False])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mockups_video_loads_again_after_a_failed_first_load(self) -> None:
+        run, block = self.failed_video()
         self.assertEqual(run("""(async () => {
  const {video, refresh} = probe;
  video.currentTime = 0.5;
@@ -4132,6 +4160,21 @@ class ImagesServerTests(ImagesFixture):
  delete fresh.error;
  return document.querySelector('video') === fresh;
 })()"""), True, "A player with loaded data stays.")
+        self.assertEqual(run("""(async () => {
+ const {fresh, once, refresh} = probe, original = window.fetch;
+ const shown = new Promise(resolve => new MutationObserver((_, observer) => {
+   observer.disconnect(); resolve();
+ }).observe(fresh.parentElement.querySelector('p'), {attributes:true}));
+ window.fetch = async () => new Response(null, {status:404});
+ Object.defineProperty(fresh, 'error', {value:{code:MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED}, configurable:true});
+ fresh.dispatchEvent(new Event('error'));
+ await shown;
+ window.fetch = original;
+ await refresh();
+ const found = document.querySelector('video');
+ if (found.readyState < 2) await once('loadeddata', found);
+ return [fresh.hidden, found === fresh, found.hidden, found.parentElement.querySelector('p').hidden];
+})()"""), [True, False, False, True], "A missing file loads again after it returns.")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_mockups_video_controls_and_refresh(self) -> None:
