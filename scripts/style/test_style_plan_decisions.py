@@ -284,7 +284,8 @@ class StylePlanTests(StylePlanFixture):
         owner = proposal_issue.staff_reference("sample-style", "showrunner").id
         keeper = configured_keeper().id
         names = ("approved", "closed", "waiting", "another-production")
-        approved, closed, waiting, other = (self.approved_decision(rule, (source,), "type", name=name)
+        approved, closed, waiting, other = (self.approved_decision(rule, (source,), "type", name=name,
+                                                                                   store="rust/hanadocs/issues")
                                             for name, source in zip(names, self.sources, strict=False))
         for number, issue in enumerate((approved, closed, waiting, other), 51):
             holder = keeper if issue is other else owner
@@ -293,8 +294,9 @@ class StylePlanTests(StylePlanFixture):
             if issue in (approved, waiting):
                 text = text.replace(f"unit: {unit_staff_id('names')}\n", "")
             _ = issue.write_text(text)
-        files = {issue: issue.read_bytes() for issue in (approved, closed, waiting, other)}
-        _, closed_item, _, _ = move_to_list(files, owner, keeper)
+        issues = approved, closed, waiting, other
+        _, closed_item, _, _ = move_to_list(issues, owner, keeper)
+        files = {issue: issue.read_bytes() for issue in issues}
         _ = the_list.close(keeper, closed_item.stem, "Keep the names", source="nate")
         with redirect_stdout(io.StringIO()):
             _ = proposal_issue.approve(approved, {"unit": "names"}, "user", owner, date(2026, 12, 24))

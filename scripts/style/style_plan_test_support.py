@@ -534,9 +534,9 @@ class StylePlanFixture(unittest.TestCase):
             connection.commit()
 
     def approved_decision(self, rule: str, files: tuple[str, ...], kind: style_ledger.FindingKind,
-                          *, name: str = "decision") -> Path:
-        folder = self.root / "issues"
-        folder.mkdir(exist_ok=True)
+                          *, name: str = "decision", store: str = "issues") -> Path:
+        folder = self.root / store
+        folder.mkdir(parents=True, exist_ok=True)
         issue = folder / (name + ".md")
         with style_ledger.open_ledger(self.repo) as ledger:
             blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)

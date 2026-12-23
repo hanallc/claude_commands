@@ -682,7 +682,7 @@ def reader_binary(*, use: Literal["reader", "ticket", "extension"] = "reader") -
 _command_binary: ContextVar[Path | None] = ContextVar("command_binary", default=None)
 
 
-TICKET_PROTOCOL = 3
+TICKET_PROTOCOL = 5
 
 
 class TicketWriter:
