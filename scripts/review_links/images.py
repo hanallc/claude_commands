@@ -1935,7 +1935,8 @@ background:none;cursor:pointer;opacity:.6}
 </style>"""
 
 SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
-          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
+          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
+          + page_frame.SENT_WORDS_SCRIPT) + r"""(() => {
 const answerPending = """ + json.dumps(ANSWER_PENDING) + r""";
 const waitWords = """ + json.dumps(dict(WAIT_WORDS)) + r""";
 const empty = document.querySelector('[data-empty]');
@@ -2034,7 +2035,7 @@ function feedbackReceipt(result) {
 function feedbackWaits(result) {
   return (result?.waits || []).map(({recipient, wait}) => recipient + ' ' + waitWords[wait]).join('\n');
 }
-const pictureStates = new Map();
+const pictureStates = new Map(), sentWords = [];
 const forms = root => [...root.querySelectorAll('form[data-image-form]')];
 const imageId = form => form.elements.image.value;
 const formStatus = form => form.querySelector('[data-image-status]');
@@ -2045,10 +2046,15 @@ function pictureState(image) {
   return pictureStates.get(image);
 }
 try {
-  for (const [image, {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference, error}] of
+  for (const [image, {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference, error, requestId}] of
        JSON.parse(sessionStorage.getItem(draftStorageKey) || '[]')) {
+    const draft = {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference};
+    if (requestId) {
+      sentWords.push([image, {...draft, requestId}]);
+      continue;
+    }
     const state = pictureState(image);
-    state.draft = {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference};
+    state.draft = draft;
     state.draftError = typeof error === 'string' ? error : '';
   }
 } catch { /* The browser may block storage. */ }
@@ -2060,7 +2066,7 @@ function keepDraft(draft) {
   return draft && (draft.words.trim() || draft.retryAction || draft.questionRequest);
 }
 function saveDrafts() {
-  const drafts = [];
+  const drafts = [...sentWords];
   for (const [image, {draft, draftError}] of pictureStates) {
     if (keepDraft(draft)) drafts.push([image, {...draft, error: draftError}]);
   }
@@ -2147,20 +2153,25 @@ function restoreForms(root, previous = []) {
   }
   const previousEdits = new Map(previous.filter(form => !cardSubmitBlocked(form))
                                         .map(form => [imageId(form), form]));
+  const answerConfirmed = ({words, token, retryAction, retryRound}) => {
+    let digest;
+    return confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
+      (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent);
+  };
   let cleared = false;
+  for (const entry of [...sentWords]) {
+    if (!answerConfirmed(entry[1])) continue;
+    sentWords.splice(sentWords.indexOf(entry), 1);
+    cleared = true;
+  }
   for (const [image, state] of pictureStates) {
     if (state.answer) continue;
     const previousForm = previousEdits.get(image);
     const unresolved = previousForm && document.hasUnresolvedImagePaste?.(previousForm.elements.feedback);
-    if (state.draft && !unresolved) {
-      const {words, token, retryAction, retryRound} = state.draft;
-      let digest;
-      if (confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
-        (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent)) {
-        state.draft = null;
-        state.draftError = '';
-        cleared = true;
-      }
+    if (state.draft && !unresolved && answerConfirmed(state.draft)) {
+      state.draft = null;
+      state.draftError = '';
+      cleared = true;
     }
     const draft = state.draft;
     let form = editable.get(image);
@@ -2214,6 +2225,19 @@ function clearDraft(state, form) {
   state.draftError = '';
   if (form) form.elements.feedback.value = '';
   saveDrafts();
+}
+function returnDraft(image, sent, message) {
+  const state = pictureState(image), latest = state.draft?.words ? state.draft : null;
+  const {words, token, round, title, ownerReference, questionRequest} = sent;
+  state.draft = latest ? {...latest, words: latest.words + '\n\n' + words, questionRequest: undefined}
+    : {words, token, round, title, ownerReference, questionRequest};
+  state.draftError = message;
+  state.revision++;
+  const form = forms(list).find(form => imageId(form) === image);
+  if (!form) return void pageRefresh.refresh(true);
+  form.elements.feedback.value = state.draft.words;
+  syncAnswerRoutes(form, state.draft);
+  showActionFailure(formStatus(form), message);
 }
 function syncAnswerRoutes(form, draft) {
   const words = form.elements.feedback.value.trim();
@@ -2523,7 +2547,11 @@ async function submit(event) {
       method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
       itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
       buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
-      onRequestId: id => { if (!question) answerId = id; },
+      onRequestId: id => {
+        if (!question) answerId = id;
+        draft.requestId = id;
+        saveDrafts();
+      },
       filedReceipt: question ? undefined : feedbackReceipt,
     }, question ? sendReceiver(event.submitter) : undefined);
     checkingSend = false;
@@ -2577,6 +2605,7 @@ async function submit(event) {
       state.answerGeneration = serverGeneration;
       hold.hide();
     } else {
+      delete state.draft?.requestId;
       showSent();
       hold.restore();
     }
@@ -2723,6 +2752,11 @@ bind(list);
 // An image link opens its image at once.
 apply();
 openLinkedImage();
+followSentWords(sentWords, ([image, sent], message) => {
+  if (message === null) void pageRefresh.refresh(true);
+  else returnDraft(image, sent, message);
+  saveDrafts();
+});
 })();"""
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

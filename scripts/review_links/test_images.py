@@ -5227,6 +5227,74 @@ async function pasteImage(id, png, scenario) {
         wait_for_delivery(identity)
         self.assertEqual(len(self.sent), 1)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_reload_follows_the_sent_words_of_a_picture(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        for action, refusal in (("feedback", ""), ("feedback", "The test refuses it."), ("question", "The test refuses it.")):
+            with self.subTest(action=action, refusal=refusal):
+                self.check_picture_reload(action, refusal)
+
+    def check_picture_reload(self, action: str, refusal: str) -> None:
+        browser = shared_chrome(self)
+        words = "Use a darker border."
+        identity = self.register()["id"]
+        started, release = threading.Event(), threading.Event()
+        submit = images.submit
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        def wait(condition: str) -> None:
+            self.assertIs(run("""(async()=>{
+ const end=performance.now()+8000;
+ while(!(CONDITION)){
+  if(performance.now()>end) return false;
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }
+ return true;
+})()""".replace("CONDITION", condition)), True, condition)
+
+        def answer(root: Path, body: str, status: change_page.DeliveryStatus, *, save_only: bool,
+                   ) -> change_page.MessageDelivery | change_page.NoMessageDelivery | images.ImageAnswerSent | images.SavedImageAnswer:
+            self.assertTrue(save_only)
+            started.set()
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            if refusal:
+                raise question_record.AnswerRefused(refusal)
+            return submit(root, body, status, save_only=True)
+
+        shown = "[...document.querySelectorAll('textarea[name=feedback]')].map(field=>field.value).join('')"
+        with patch.object(images, "submit", side_effect=answer) as submitted:
+            try:
+                browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
+                _ = run("""(()=>{
+ const form=document.querySelector('#image-IDENTITY form[data-image-form]'),field=form.elements.feedback;
+ field.value=WORDS;
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('button[value=ACTION]').click();
+})()""".replace("IDENTITY", identity).replace("WORDS", json.dumps(words)).replace("ACTION", action))
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                browser.loaded.clear()
+                _ = browser.command("Page.reload", {}, browser.session)
+                deadline = time.monotonic() + 20
+                while not browser.loaded:
+                    _ = browser.read(deadline)
+                self.assertEqual(run(shown), "")
+                release.set()
+                if refusal:
+                    wait(f"{shown}==={json.dumps(words)}")
+                else:
+                    wait("!sessionStorage.getItem('images.answer-drafts:'+location.pathname)")
+                    self.assertEqual(run(shown), "")
+                submitted.assert_called_once()
+            finally:
+                release.set()
+        _ = run("sessionStorage.clear()")
+        images.delete(self.root, identity)
+
     def check_owner_delete_after_answer(self, *, lose_reply: bool) -> None:
         """Send Not approved with words, let the owner delete the picture, and check that the card goes (L837)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
