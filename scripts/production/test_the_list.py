@@ -6229,6 +6229,30 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (0, f"{item.id} A1\n", ""))
             reader.assert_called_once()
 
+    def test_one_refusal_of_a_choice_also_names_the_needs_me_sentence(self) -> None:
+        """List 2237: the sentence rule comes with the first refusal, so the draft gets no second one."""
+        item = self.add()
+        self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--mark", "Needs me",
+                                      "--needs-me-sentence", "Which color?", "--source", "morty"), (0, "", ""))
+        marked = list_records.load(MORTY.id, item.id)
+        args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--why", "The report has two views.",
+                "--answer", "Keep", "--then", "The team updates the report.")
+        rule = "Needs me says “Which color?”. Use the same words in --what"
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=review.QuestionReviewFailed("", ())) as reader):
+            code, _, errors = self.command(*args, "--what", "Which view?", "--answer", "Read /tmp/undo.txt")
+            self.assertEqual(code, 1)
+            self.assertIn("omit-file-path: /tmp/undo.txt", errors)
+            self.assertEqual(errors.count(rule), 1)
+            self.assertEqual(list_records.load(MORTY.id, item.id), marked)
+            self.assertEqual(self.command(*args, "--what", "Which color?", "--answer", "Undo"), (0, f"{item.id} A1\n", ""))
+            reader.assert_called_once()
+        # A later sentence does not refuse a repeat of the open choice.
+        self.assertEqual(self.command("update", "--id", item.id, "--needs-me-sentence", "Which size?",
+                                      "--source", "morty"), (0, "", ""))
+        self.assertEqual(self.command(*args, "--what", "Which color?", "--answer", "Undo"),
+                         (0, f"{item.id} A1, already open\n", ""))
+
     def test_an_accepted_ask_text_is_accepted_again(self) -> None:
         """List 2237: the model gives no finding on a text of an earlier ask, and it reviews the new words one time."""
         item = self.add()

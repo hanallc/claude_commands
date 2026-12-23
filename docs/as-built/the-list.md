@@ -128,6 +128,7 @@ The sentence count reads a quoted screen text as one word, so a "?" inside the q
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
 A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
 An `ask` draft gets one refusal too. That refusal names the findings of the question, each choice answer, `--then`, `--stops` and the command limit.
+For a choice, it also names a different Needs me sentence on the item.
 When a new `ask` repeats a what, why or stops text of an earlier ask on the item, the model gives no finding on that text. New words get the review one time.
 Review answers use the saved item and exchange as the draft identity.
 Image captions, change text, nightly candidates, and For You decision text also use the shared check.

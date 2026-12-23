@@ -11677,6 +11677,21 @@ def _save_ask_changes(store: record_store.NumberedRecords, before: ListItem, aft
             notify(f"{after.id}/{ask.ask_id}", ask)
 
 
+def _other_needs_me_sentence(item: ListItem, what: str, keeper: staff.StaffId, requester: staff.StaffId) -> str:
+    """Give the finding when nate reads another question on the item, or an empty string."""
+    if ItemMark.NEEDS_ME not in item.marks:
+        return ""
+    members = staff.snapshot()
+    sentence = separate_needs_me_sentence(item, members)
+    if not sentence or _same_question(sentence, what):
+        return ""
+    producer = members.by_id(item.producer)
+    name = f" {producer.name}" if producer else ""
+    remedy = ("change the sentence with update" if producer_update_allowed(item.producer, producer_scope(keeper, requester))
+              else f"ask the item producer{name} to change the sentence")
+    return f"Needs me says “{sentence}”. Use the same words in --what or {remedy}."
+
+
 class _ChoiceAlreadyOpen(Exception):
     def __init__(self, ask: Ask) -> None:
         super().__init__(ask.ask_id)
@@ -11722,15 +11737,8 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
             for existing in open_asks(item):
                 if existing.kind is AskKind.CHOICE and _same_question(existing.what, what):
                     raise _ChoiceAlreadyOpen(existing)
-        if kind is AskKind.CHOICE and ItemMark.NEEDS_ME in item.marks:
-            members = staff.snapshot()
-            sentence = separate_needs_me_sentence(item, members)
-            if sentence and not _same_question(sentence, what):
-                producer = members.by_id(item.producer)
-                name = f" {producer.name}" if producer else ""
-                remedy = ("change the sentence with update" if producer_update_allowed(item.producer, producer_scope(keeper, requester))
-                          else f"ask the item producer{name} to change the sentence")
-                raise ListError(f"Needs me says “{sentence}”. Use the same words in --what or {remedy}.")
+        if kind is AskKind.CHOICE and (finding := _other_needs_me_sentence(item, what, keeper, requester)):
+            raise ListError(finding)
         ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment, details)
         return replace(item, asks=(*item.asks, ask))
     try:
@@ -14335,10 +14343,13 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     what, why = cast(str, args.what), cast(str, args.why)
     key = console_text.draft_key("list-ask", keeper, identity, caller.id, kind, target)
     context = f"{why}\n\nChoices:\n- Wait: {details.stops}" if isinstance(details, GoRequestDetails) else why
-    earlier = list_records.load(keeper, identity).asks
+    item = list_records.load(keeper, identity)
+    findings = [_ask_findings(Ask("A1", kind, what, why, target, False, now(), details))]
+    already_open = any(ask.kind is AskKind.CHOICE and _same_question(ask.what, what) for ask in open_asks(item))
+    if kind is AskKind.CHOICE and not already_open:
+        findings.append(_other_needs_me_sentence(item, what, keeper, caller.id))
     console_text.require(context, "question", identity=key, title=what, refusal=ListError, keep_title=True,
-                         caller_findings=_ask_findings(Ask("A1", kind, what, why, target, False, now(), details)),
-                         accepted_lines=_accepted_ask_lines(earlier))
+                         caller_findings="\n".join(filter(None, findings)), accepted_lines=_accepted_ask_lines(item.asks))
     result = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
                      requester=caller.id, source=caller.name, details=details)
     opened = result if isinstance(result, Ask) else result.ask
