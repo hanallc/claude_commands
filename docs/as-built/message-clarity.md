@@ -148,7 +148,10 @@ The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
-If `UNROUTED_ALERTS` also has no single holder, the worker checks again on the next retry.
+If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
+If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
+If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.
+While that duty has no single holder, the notice stays active and the worker tries again.
 The worker records this notice after acceptance. A stop before acceptance permits another attempt.
 The same receipt prevents a second notice when the recipient leaves or returns.
 A reservation without a delivery receipt also gives this notice for a saved delivery notice or a message without a known sender.
@@ -157,7 +160,8 @@ A pause transfer gives this notice for each late message, when a worker checks t
 The startup scan skips a group that has only a pause transfer and a saved pause file.
 The same scan looks for an open pause file that belongs to no staff member.
 If the staff list is complete, the holder of `MESSAGE_OWNER_NOTICES` gets one notice for that file.
-The notice gives the path, the number of messages and the first message.
+The notice gives the machine, the path, the number of new messages and the first new message.
+If `send.py` cannot read the file, the holder gets one notice with the error. The file stays unchanged.
 The scan then adds a marker line at the end of the file. A later message in the file gives a new notice.
 For a reservation or a pause transfer, the notice says that the message has no delivery receipt.
 Director groups, result messages outside a pause transfer and incomplete staff lists use the usual late notice.

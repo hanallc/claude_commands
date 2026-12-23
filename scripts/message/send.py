@@ -10892,6 +10892,22 @@ def notice_reader(membership: staff.StaffSnapshot, target: str,
     return reader, "director" if director else "owner"
 
 
+def second_notice_reader(membership: staff.StaffSnapshot, *used: str) -> staff.StaffRow | None:
+    """Find a duty holder that did not get the notice. While a duty has no holder, raise the refusal and keep the notice."""
+    refused: staff.StaffRefused | None = None
+    for duty in (staff.Duty.UNROUTED_ALERTS, staff.Duty.MESSAGE_OWNER_NOTICES):
+        try:
+            reader = staff.require_duty_holder(membership, duty)
+        except staff.StaffRefused as error:
+            refused = error
+            continue
+        if not any(reader_matches(reader, address) for address in used):
+            return reader
+    if refused:
+        raise refused
+    return None
+
+
 def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: str,
                     membership: staff.StaffSnapshot, director: staff.StaffRow | None = None, *,
                     context: DeliveryContext) -> Result:
@@ -11692,7 +11708,8 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
         if (removed and notice or not recipients and membership.completeness is staff.StaffCompleteness.COMPLETE
                 and (id(message) in waiting or id(message) in unconfirmed)):
             try:
-                recipients = [message_notice_holder(membership).id]
+                # A group cannot give a member the late notice about that same group.
+                recipients = [notice_reader(membership, staff_queue_key(row.id) if row else key.value)[0].id]
                 if not removed and once_accepted(f"group-delay:{receipt}"):
                     continue
             except (OSError, ValueError, staff.StaffRefused):
@@ -14169,10 +14186,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             # Escalate a refused owner notice once. The alternate cannot start another escalation.
             membership = staff.authority_snapshot()
             try:
-                alternate = staff.require_duty_holder(membership, staff.Duty.UNROUTED_ALERTS)
+                alternate = second_notice_reader(membership, owner, entry.get("notice_targets", ""))
             except staff.StaffRefused:
                 return EXIT["failed"]
-            if not reader_matches(alternate, owner) and not reader_matches(alternate, entry.get("notice_targets", "")):
+            if alternate is not None:
                 alternate_key = "missing-recipient:alternate:" + notice_key.removeprefix("missing-recipient:owner:")
                 _ = queue_reader_notice(alternate, membership, alternate_key, owner, entry["from"], result.detail, entry["text"])
         park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
@@ -16664,25 +16681,39 @@ def _run_release_groups(groups: ReleaseGroups, wake: int | None,
 def report_pause_files_without_reader() -> None:
     """Tell the holder of the message notices about each pause file that no staff member reads."""
     try:
-        paths = review_hold.pause_files_without_reader(staff.snapshot())
+        # The staff read can use the network. Most scans find no open file.
+        paths = review_hold.pause_files_without_reader(staff.snapshot()) if review_hold.open_pause_files() else []
     except (OSError, ValueError, staff.StaffRefused) as error:
         report_release_error("pause files", f"release scan: pause files without a reader: {error}")
         return
     for path in paths:
         try:
-            contents = review_hold.unreported_pause_messages(path)
-            if not contents:
+            unreadable = ""
+            try:
+                contents, messages = review_hold.unreported_pause_messages(path)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as error:
+                contents, messages, unreadable = "", "", str(error)
+            if not messages and not unreadable:
                 continue
             membership = staff.authority_snapshot()
             if (membership.completeness is not staff.StaffCompleteness.COMPLETE
                     or path not in review_hold.pause_files_without_reader(membership)):
                 continue
-            count = contents.count("<!-- review key ")
-            entry = re.search(r"(?m)^\d+\. (.+)\n(?:   Sent: .*\n)?   Sender native id: .*\n   (.+)$", contents)
-            first = f" The first message is from {entry[1]}: “{_message_summary(entry[2])}”" if entry else ""
+            if unreadable:
+                _ = keep_for_reader("a removed staff member", "send.py",
+                                    f"Repair {path} on {machine()}. Then give each message to the owner of its work.",
+                                    f"A pause file has no reader, and send.py cannot read it: {unreadable}.",
+                                    f"pause-file:{path.name.partition('.')[0]}:unreadable", membership,
+                                    context=OrdinaryMessage.ORDINARY)
+                continue
+            count = messages.count("<!-- review key ")
+            entry = re.search(r"(?m)^\d+\. (.+)\n(?:   Sent: .*\n)?   Sender native id: .*\n   (.+)$", messages)
+            first = f" The first new message is from {entry[1]}: “{_message_summary(entry[2])}”" if entry else ""
             _ = keep_for_reader("a removed staff member", "send.py",
-                                f"Read {path}. Give each message to the owner of its work.{first}",
-                                f"The messages in a pause file have no reader. Number of messages: {count}.",
+                                f"Read {path} on {machine()}. Give each new message to the owner of its work.{first}",
+                                f"The messages in a pause file have no reader. Number of new messages: {count}.",
                                 f"pause-file:{path.name.partition('.')[0]}:{text_hash(contents)}", membership,
                                 context=OrdinaryMessage.ORDINARY)
             review_hold.mark_pause_file_reported(path, contents)

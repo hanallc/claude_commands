@@ -4008,6 +4008,32 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 retry.assert_not_called()
             self.assertIn("Read this.", remaining["text"])
 
+    def test_refused_notice_waits_for_a_holder_that_did_not_get_it(self) -> None:
+        reader = self.row
+        holder = self.fixture.parent
+        holders = {staff.Duty.UNROUTED_ALERTS: reader}
+
+        def require(_membership: staff.StaffSnapshot, duty: staff.Duty) -> staff.StaffRow:
+            if duty not in holders:
+                raise staff.StaffRefused("No holder.")
+            return holders[duty]
+
+        queue = send.queue_path(send.staff_queue_key(reader.id))
+        with (mock.patch.object(staff, "require_duty_holder", side_effect=require),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "send_kept", return_value=send.Result("refused", "Offline."))):
+            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
+            for _ in range(send.delivery_copy_limit() + 1):
+                self.assertEqual(send.deliver_kept(reader.id), send.EXIT["failed"])
+            notice, = send.read_queue(queue)
+            self.assertTrue(send.active_kept(notice))
+            holders = {staff.Duty.MESSAGE_OWNER_NOTICES: holder}
+            _ = send.deliver_kept(reader.id)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(holder.id)))
+        self.assertIn("Read this.", notice["text"])
+        self.assertFalse(any(send.active_kept(item) for item in send.read_queue(queue)))
+
     def test_owner_notice_retries_after_one_uncertain_copy_and_two_refusals(self) -> None:
         reader = self.row
         address = send.staff_queue_key(reader.id)

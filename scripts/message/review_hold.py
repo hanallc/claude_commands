@@ -1566,13 +1566,14 @@ class PauseFiles:
 PAUSE_FILE_REPORTED = "\n<!-- reported without a reader -->\n"
 
 
+def open_pause_files() -> list[Path]:
+    return sorted(_pause_root().glob("*.held.md"))
+
+
 def pause_files_without_reader(members: StaffSnapshot) -> list[Path]:
     """List each open pause file that belongs to no staff member."""
     from scripts.production import staff
 
-    files = sorted(_pause_root().glob("*.held.md"))
-    if not files:
-        return []
     owners: set[str] = set()
     for row in members.all_rows:
         owners.add(row.id)
@@ -1582,13 +1583,13 @@ def pause_files_without_reader(members: StaffSnapshot) -> list[Path]:
         if isinstance(row.resume_pending, staff.ResumePending):
             owners.add(row.resume_pending.key)
     names = {hashlib.sha256(owner.encode()).hexdigest() + ".held.md" for owner in owners}
-    return [path for path in files if path.name not in names]
+    return [path for path in open_pause_files() if path.name not in names]
 
 
-def unreported_pause_messages(path: Path) -> str:
-    """Read the file. Return nothing if its last message already has a notice."""
+def unreported_pause_messages(path: Path) -> tuple[str, str]:
+    """Return the full contents and the part that no notice has reported."""
     contents = path.read_text(encoding="utf-8")
-    return "" if contents.endswith(PAUSE_FILE_REPORTED) else contents
+    return contents, contents.rpartition(PAUSE_FILE_REPORTED)[2]
 
 
 def mark_pause_file_reported(path: Path, contents: str) -> None:

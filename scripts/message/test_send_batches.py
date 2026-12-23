@@ -3253,7 +3253,8 @@ class SendTests(SendFixture):
         messages = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
         spare = replace(owner, id=staff.StaffId("spare"), name="spare", current_session=staff.StaffId("spare"),
                         duties=(staff.Duty.UNROUTED_ALERTS,))
-        for case in ("late result", "program sender", "no message holder", "two message holders", "partial record"):
+        for case in ("late result", "program sender", "no message holder", "two message holders", "late holder", "no holder",
+                     "partial record"):
             with self.subTest(case=case), mock.patch.dict(self.staff_rows, owner=messages, spare=spare):
                 self.relayed.clear()
                 item: dict[str, object] = {
@@ -3272,6 +3273,11 @@ class SendTests(SendFixture):
                         "receipt": "producer-batch:late", "resume_key": "agents-resume:first", "messages": [item]}]}
                 if case == "no message holder":
                     self.staff_rows["owner"] = owner
+                if case == "no holder":
+                    self.staff_rows |= {"owner": owner, "spare": replace(spare, duties=())}
+                if case == "late holder":
+                    self.staff_rows["owner"] = owner
+                    self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], duties=messages.duties)
                 if case == "two message holders":
                     self.staff_rows["second"] = replace(messages, id=staff.StaffId("second"), name="second")
                 write_text_atomic(key.state_path, json.dumps(record))
@@ -3282,7 +3288,7 @@ class SendTests(SendFixture):
                       mock.patch.object(staff, "authority_snapshot", return_value=rows)):
                     send.report_overdue_messages(key)
                     send.report_overdue_messages(key)
-                if case == "partial record":
+                if case in ("partial record", "no holder"):
                     self.assertEqual(self.relayed, [])
                     continue
                 notice, = self.relayed
@@ -3317,11 +3323,40 @@ class SendTests(SendFixture):
         first, = scan()
         self.assertIn(str(hold.path), first)
         self.assertIn("The first question.", first)
-        self.assertIn("Number of messages: 1.", first)
+        self.assertIn("Number of new messages: 1.", first)
+        self.assertIn(send.machine(), first)
         self.assertIn("The first question.", hold.path.read_text())
+        self.assertTrue(hold.path.read_text().endswith(review_hold.PAUSE_FILE_REPORTED))
         keep("The second question.")
         _, second = scan()
-        self.assertIn("Number of messages: 2.", second)
+        self.assertIn("Number of new messages: 1.", second)
+        self.assertIn("The second question.", second)
+
+    def test_a_pause_file_that_cannot_be_read_gives_a_notice_and_the_next_file_too(self) -> None:
+        _ = self.producer_batch()
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        hold = review_hold.DirectorPauseHold(staff.StaffId("recipient"), "agents-resume:recipient:first",
+                                             review_hold.PausedDirector())
+        hold.keep_review((review_hold.ReviewMessage(
+            sender="fixture", sent=1.0, text="The first question.", native_id="session:fixture",
+            key_recipient="staff:recipient", once_per_key=False, key="first"),), 2.0)
+        del self.staff_rows["recipient"]
+        damaged = hold.path.with_name("0" * 64 + ".held.md")
+        _ = damaged.write_bytes(b"\xff")
+        lock = hold.path.with_name(hold.path.name.removesuffix(".held.md") + ".lock")
+        with file_lock.exclusive_within(lock, 1) as result:
+            self.assertIs(result, file_lock.LockResult.ACQUIRED)
+            _ = send.release_waiting_batches()
+        self.assertFalse(hold.path.read_text().endswith(review_hold.PAUSE_FILE_REPORTED))
+        for _ in range(2):
+            _ = send.release_waiting_batches()
+        self.assertTrue(hold.path.read_text().endswith(review_hold.PAUSE_FILE_REPORTED))
+        unread, first = [item["text"] for item in send.read_queue(send.queue_path("staff:owner"))]
+        self.assertIn(str(damaged), unread)
+        self.assertIn("cannot read it", unread)
+        self.assertIn("The first question.", first)
+        self.assertEqual(damaged.read_bytes(), b"\xff")
 
     def test_late_notices_with_the_same_first_words_each_arrive(self) -> None:
         at = self.producer_batch()
