@@ -668,16 +668,14 @@ class ListPageTests(ListPageFixture):
                 if words:
                     self.assertIn(words, cast(str, send.call_args_list[1].args[2]))
                 self.assertEqual(self.priority_number(item.producer), item.number)
-                log = list_records.load(MORTY.id, item.id).log
-                self.assertEqual(len(log), len(started.log))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(len(saved.log), len(started.log))
                 if words:
-                    receipt = log[-1].what
-                    assert isinstance(receipt, list_records.PageFeedback)
-                    self.assertEqual((receipt.state, receipt.form_words), ("sent", words))
+                    # The words keep their place in the log. The sent start notice can come after them.
+                    prepared, = (notice for notice in the_list.feedback_requests(started).values() if notice.typed_words)
+                    receipt = the_list.feedback_requests(saved)[prepared.request]
+                    self.assertEqual((prepared.state, receipt.state, receipt.form_words), ("pending", "sent", words))
                     self.assertIsInstance(receipt.delivered_at, datetime)
-                    prepared = started.log[-1].what
-                    assert isinstance(prepared, list_records.PageFeedback)
-                    self.assertEqual(receipt.request, prepared.request)
 
     def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
         root = self.root / "reviews"

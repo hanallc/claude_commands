@@ -678,6 +678,37 @@ class PlacementStatusTests(unittest.TestCase):
                 self.assertEqual(repeated.eligibility[0].eligibility,
                                  placement.EvidenceNeeded("provider evidence expired"))
 
+    def test_a_natedev_reading_lives_two_waiting_passes_and_a_new_hold_still_stops_the_start(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, placement_request, publish_candidate,
+        )
+
+        # The next natedev reading starts one waiting pass after the last one ends, so a pass can see an older reading.
+        for passes, held in ((1.5, False), (1.5, True), (2.5, False)):
+            with (self.subTest(passes=passes, held=held), mock.patch.object(store, "host_name", return_value="natedev"),
+                    PlacementFixture() as fixture):
+                fixture.server.background_local_evidence = True
+                request = placement_request(fixture)
+                request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+                _ = publish_candidate(fixture, request)
+                fixture.clock.advance(passes * records.read_memory_config().waiting_pass_seconds)
+                if held:
+                    # The reading is older than the hold and still allows a start.
+                    directory = fixture.root / "holders"
+                    directory.mkdir()
+                    _ = (directory / "fps").write_text(json.dumps({"holder": "fps", "since": "2026-11-15T12:00:00+00:00",
+                        "for": "Phase 3 timing", "release_eta": "unknown", "keep": []}))
+                reply, = fixture.connect(request).replies()
+                self.assertEqual(request.episode in fixture.server.reservations, passes < 2 and not held)
+                if held:
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    self.assertEqual(reply.eligibility[0].eligibility, placement.AllowedHost())
+                    self.assertEqual(fixture.server.local_holds[request.episode], records.HomeHeld("fps", "Phase 3 timing"))
+                elif passes < 2:
+                    self.assertIsInstance(reply, wire.LocalPlacementGranted)
+                else:
+                    self.assertIsInstance(reply, wire.PlacementWait)
+
     def test_placement_waits_for_the_preferred_mac_linux_reading(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request, publish_candidate,

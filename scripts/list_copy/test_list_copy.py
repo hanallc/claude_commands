@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import override
@@ -126,6 +128,32 @@ class CopyTests(unittest.TestCase):
         self.assertTrue((folder / "copy/linked").is_symlink())
         self.assertEqual((folder / "copy/private").stat().st_mode & 0o777, 0o700)
         self.assertEqual((folder / "copy/private/L1.md").read_text(encoding="utf-8"), "one")
+
+    def test_commit_during_object_copy(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        live, copied = folder / "live", folder / "copy"
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(live)], check=True)
+        initial = commit_repository(live, "Initial version", allow_empty=True)
+        history = live / ".git"
+        walk = os.walk
+
+        def objects_first(root: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+            for current, folders, files in walk(root):
+                if Path(current) == history:
+                    folders.sort(key=lambda name: name != "objects")
+                elif Path(current) == history / "objects":
+                    folders.sort(key=lambda name: name == "pack")
+                elif Path(current) == history / "objects/pack":
+                    # The walk has listed every loose object. The new commit cannot enter the copy.
+                    _ = commit_repository(live, "Concurrent change", allow_empty=True)
+                yield current, folders, files
+
+        with patch.object(os, "walk", new=objects_first):
+            copy_store(Store("document_history", history), copied / ".git")
+        result = subprocess.run(["git", "-C", str(copied), "log", "-1", "--format=%H"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), initial)
 
     def test_a_missing_store_is_an_error(self) -> None:
         with self.assertRaisesRegex(FileNotFoundError, "store list is missing"):
