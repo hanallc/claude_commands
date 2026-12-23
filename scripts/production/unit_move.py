@@ -521,7 +521,8 @@ def _report_live_move(row: staff.StaffRow, source: Path, destination: Path) -> N
         "The old path is gone. Use the new path for each command and each file. "
         "Do not create the old folder again. "
         "Continue your work in the new folder. "
-        f"Only the director needs a restart, one time: agents restart --all --only {row.id}. "
+        f"Only the director needs a restart, one time. Run agents restart --all --only {row.id} to restart it. "
+        "If the director's session already started in the new folder, the restart is complete: ask for no restart. "
         "The agent that ran the rename runs it while the director is idle. No member restarts its own session. "
         "If the director ran the rename, or has no restart when its current work ends, "
         "the director asks its showrunner to run that command.")
