@@ -648,10 +648,19 @@ EOF
     [[ "$output" == *'task=unit family=claude agent=opus effort=high'* ]] \
         || fail "canonical unit default did not appear in function status"
 
-    output="$(admin unit gpt-test:medium 2>&1)" || fail "the unit edit did not select Codex: $output"
-    output="$(agents_list_function production)"
-    [[ "$output" == *'task=unit family=codex agent=gpt-test effort=medium'* ]] \
-        || fail "the unit default did not change to Codex: $output"
+    cp "$CONF_DIR/models.conf" "$CONF_DIR/before-production-refusal.conf"
+    while read -r task model; do
+        if output="$(admin "$task" "$model" 2>&1)"; then
+            fail "a production edit selected Codex: $task"
+        fi
+        [[ "$output" == 'ERROR: units and showrunners start only on Claude until the pilot ends' ]] \
+            || fail "the production edit gave the wrong error: $output"
+    done <<'EOF'
+unit gpt-test
+unit gpt-test:medium
+EOF
+    cmp "$CONF_DIR/before-production-refusal.conf" "$CONF_DIR/models.conf" \
+        || fail "the production edit changed the registry"
 )
 test_canonical_profiles
 
@@ -762,9 +771,10 @@ EOF
     admin designer sonnet:high > "$CONF_DIR/status"
     grep -Fx 'designer=claude:sonnet:high, codex:gpt-test:medium' "$CONF_DIR/models.conf" \
         || fail "the named model switch did not retain the previous entry"
-    admin unit gpt-test:high > "$CONF_DIR/status"
-    grep -Fxq 'unit=codex:gpt-test:high, claude:opus:high' "$CONF_DIR/models.conf" \
-        || fail "the named model move did not add the unit's Codex entry"
+    if admin unit gpt-test:high > "$CONF_DIR/status" 2>&1; then
+        fail "the unit default changed during the Codex pilot"
+    fi
+    grep -Fxq 'unit=claude:opus:high' "$CONF_DIR/models.conf" || fail "the unit default changed"
     admin showrunner gpt-test:high > "$CONF_DIR/status"
     grep -Fxq 'showrunner=codex:gpt-test:high, claude:opus:high' "$CONF_DIR/models.conf" \
         || fail "the named model move did not add the showrunner's Codex entry"

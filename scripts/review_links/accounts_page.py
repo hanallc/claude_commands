@@ -4221,10 +4221,11 @@ function pilotAccountFamily(account){
 function roleAccount(group,family){
  return JSON.parse(view.querySelector('[data-role-accounts]').dataset.roleAccounts)[group]?.[family];
 }
-// A live member keeps its family. An empty value offers all families.
+// The families that the window offers. An empty value offers all families.
 function pilotOnlyFamily(){
- const {member,family}=pilotEntry;
- return member?.live ? family : '';
+ const {member,liveRole,role,family}=pilotEntry;
+ if(member?.live) return family;
+ return liveRole && ['unit','showrunner'].includes(role.role) ? 'claude' : '';
 }
 function configurePilotMove(button,accountRole){
  const {moveProfileEntry,moveGroup:group,moveSelectedMember:id,moveProfileKey:key}=button.dataset;
