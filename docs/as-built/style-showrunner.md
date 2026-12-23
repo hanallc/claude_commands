@@ -338,8 +338,8 @@ It collects each unit's branch diff, dirty paths, and other style units' open-ti
 Dirty paths include untracked files and both sides of a rename.
 
 **Refill.** `style_plan.py next-phase` delegates selection to `cargo style next`.
-The selector requires `selection=rust` in `config/style_reader.conf`.
-A request for `selection=python` gives exit 2 before refill changes state.
+Python owns the SQLite transaction, including locks, savepoints, commit and rollback.
+The Rust extension applies every ledger change on that connection. It can see changes before Python commits them.
 
 1. Check the plan for a pending repair. Return `repair first` when one exists.
 2. Resolve the unit's plan through staff and `.unit.toml`. Refuse a different `--plan` with exit 2.
@@ -347,7 +347,7 @@ A request for `selection=python` gives exit 2 before refill changes state.
 4. Restore assigned phases. Restore their workers when the command has `--session-dir`.
 5. Pass the unit settings to `cargo style next`. Supply the board and held paths when selection needs them.
 6. Verify the reply against the current Git tips, rule pins, ledger revision and decision inputs.
-7. Apply the reply's effects. Publish the selected phase and restore its worker when applicable.
+7. Send ledger effects to the Rust extension in order. Publish the phase and restore its worker when applicable.
 8. Repeat selection while the unit has capacity and the selector finds work.
 
 **Refill lock.** `style_ledger.refill_lock(repo)` takes an exclusive lock for one style production.
@@ -364,7 +364,7 @@ A proposed edit can reserve other files, including widened paths and paths from 
 For the selected proposal, the main check includes references at the pushed branch point.
 A sync or merge wait preserves the ticket when the selector cannot prove a safe assignment.
 
-**Edited files.** The phase writer and split scan use the Python footprint reader.
+**Edited files.** The phase writer and split scan use the same footprint reader.
 It reads computed paths at the synced tip and the unit base.
 Equal commits require one read.
 References added on the unit branch therefore count.
@@ -552,7 +552,7 @@ It then replaces the phase or appends it under `## Phases`.
 Structure work precedes the ranked families.
 Rust selection checks higher-rank open work when it considers coverage and approved findings.
 Python filing and split use `style_proposals.ranked_work` to identify the same waits.
-The Python reader includes open cells and applicable current findings within each family's pilot scope.
+The reader includes open cells and applicable current findings within each family's pilot scope.
 `RankedWork.waits(family)` identifies the higher-rank family that holds each path.
 
 **Judge again.** `judged_at_current_file` compares the file's blob at the synced tip with its blob at the holding ticket's judged commit or at the last follow commit. `Ledger.hold` lets a ticket that holds an unfiled or filed finding again take it over (its `ticket` and `updated_at` change), so the finding is judged at that ticket's file. `_judged_again_without` returns the newest judgment at the cell under the finding's rule text when another ticket recorded it after the finding was held (or followed) and its `input_fingerprint` is not one the holding ticket recorded there; the holding ticket must have a judgment at the cell, except for a followed finding, which any later judgment of its new cell by another ticket settles. `withdraw_superseded` reads every unfiled finding through it (and every changed rule body immediately as `RuleBodyChanged`), so filing withdraws such a finding as `JudgedAgain`.
