@@ -3504,6 +3504,81 @@ exit 143
         self.assertIn("FAIL (exit 143)", messages[0])
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
 
+    def test_a_dead_waiter_gives_one_late_notice_to_the_director_and_then_the_result(self) -> None:
+        path = self.record(["bash", "verify.sh"])
+        marker = path.with_suffix(detached_runs.COMMAND_ACTIVE_SUFFIX)
+        marker.touch()
+        damaged = path.with_name("a-damaged.json")
+        _ = damaged.write_text("{", encoding="utf-8")
+        damaged.with_suffix(detached_runs.COMMAND_ACTIVE_SUFFIX).touch()
+        child = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
+        guard = LauncherHangGuard("command without its waiter")
+        self.addCleanup(child.wait, timeout=guard.remaining())
+        self.addCleanup(child.kill)
+        assert child.stdin is not None
+        self.addCleanup(child.stdin.close)
+        started = process_start.process_start(child.pid)
+        assert isinstance(started, process_start.Started)
+        self.update_record(path, pid=DEAD_PID, command_pid=child.pid, command_group=child.pid,
+                           command_started=started.start)
+        with (patch.object(send, "send", return_value=send.Result("sent", "fixture")) as sender,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            for _ in range(2):
+                detached_runs.recover_lost_runs(self.session)
+        # The damaged record comes first and does not stop the next run.
+        self.assertIn("a-damaged", errors.getvalue())
+        sender.assert_called_once()
+        options = cast(send.Options, sender.call_args.args[0])
+        self.assertEqual(options.to, f"staff:{self.unit.id}")
+        self.assertEqual((options.key, options.once_per_key), ("late-result:r1", True))
+        self.assertIn("The run program of verify.sh check died. The result is late.", send.body_text(options))
+        self.assertEqual(self.pending(), {})
+        self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
+
+        child.stdin.close()
+        self.assertEqual(child.wait(timeout=guard.remaining()), 0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for _ in range(2):
+                detached_runs.recover_lost_runs(self.session)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
+        self.assertEqual(len(cast(list[str], self.pending()["messages"])), 1)
+        self.assertFalse(marker.exists())
+
+    def test_a_failed_late_notice_is_sent_again_and_a_stopped_run_gets_none(self) -> None:
+        path = self.record(["bash", "verify.sh"])
+        path.with_suffix(detached_runs.COMMAND_ACTIVE_SUFFIX).touch()
+        self.update_record(path, pid=DEAD_PID, staff_id=self.unit.id)
+        results = [send.Result("failed", "fixture failure"), send.Result("kept", "fixture")]
+        with (patch.object(detached_runs, "_command_has_ended", return_value=False),
+              patch.object(send, "send", side_effect=results) as sender,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            for _ in range(3):
+                detached_runs.recover_lost_runs(self.session)
+            self.assertEqual(sender.call_count, 2)
+            self.assertIn("late notice failed: fixture failure", errors.getvalue())
+            for call in sender.call_args_list:
+                self.assertEqual(cast(send.Options, call.args[0]).to, f"staff:{self.unit.id}")
+            record = worker_lifecycle.read_json_object(path)
+            del record["late_notice"]
+            record.update(stop_reason="fixture stop", stop_pass_requested=True)
+            _ = path.write_text(json.dumps(record), encoding="utf-8")
+            detached_runs.recover_lost_runs(self.session)
+            self.assertEqual(sender.call_count, 2)
+
+    def test_lost_run_recovery_gives_the_finish_step_time_to_end(self) -> None:
+        path = self.record(["true"])
+        path.with_suffix(detached_runs.COMMAND_ACTIVE_SUFFIX).touch()
+        self.update_record(path, pid=DEAD_PID)
+        saved = path.with_suffix(".exit")
+        _ = saved.write_text("0\n", encoding="utf-8")
+        with patch.object(detached_runs, "_command_has_ended", return_value=True):
+            detached_runs.recover_lost_runs(self.session)
+            self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
+            os.utime(saved, (0, 0))
+            detached_runs.recover_lost_runs(self.session)
+        finished = worker_lifecycle.read_json_object(path)
+        self.assertEqual((finished["status"], finished["exit_code"]), ("finished", 0))
+
     def test_orphan_reaping_ignores_a_group_without_its_saved_owner(self) -> None:
         for observed in (process_start.Started("reused-start"), process_start.Gone()):
             with self.subTest(observed=type(observed).__name__):
