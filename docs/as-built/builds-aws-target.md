@@ -2075,6 +2075,11 @@ Preparation, its worker, the service launcher, and the online worker hold folder
 The locks and cleanup receipts stay in `.locks` under the trial root.
 New trials store inputs in `<build root>/claude/.aws/trial-<id>`.
 The target folder stays available after preparation ends.
+After AWS confirms that no machine remains open, the stop step removes the assigned Hana run's input folder.
+If preparation stops, the runner ends the preparation program and starts a removal service.
+The service waits for the runner to end and removes the input folder for this trial.
+If the service cannot start, the runner removes the folder.
+If SIGKILL stops the runner before it starts the service, the input folder stays.
 Manifest schema 3 uses the trial ID to find the inputs.
 Manifest schema 2 reads the inputs from the state folder.
 

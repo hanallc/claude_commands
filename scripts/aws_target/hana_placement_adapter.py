@@ -547,7 +547,6 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
     """Compile under the claim holder's reservation and keep the local hold checks."""
     import os
     import shlex
-    import signal
     from scripts.build_queue.placement import CargoFolder
     from scripts.build_queue.queue_place import QueuePlaceRefused, queue_place
     from scripts.lib import build_folders, cargo_target_config
@@ -579,29 +578,21 @@ def run_local_gpu_lint(repo: Path, lint: GpuLocalLint, check: Callable[[], None]
         folder = (target.base / target.value).resolve()
     environment['CARGO_TARGET_DIR'] = str(folder)
     hold = BuildHoldWait()
-    handlers = {sig: signal.getsignal(sig) for sig in cancellation.CANCELLATION_SIGNALS}
-
-    def stop(signum: int, _frame: object) -> None:
-        cancellation.stop(SystemExit(128 + signum))
 
     def before_admission() -> None:
         hold.wait_until_free()
         check()
 
     try:
-        for sig in handlers:
-            _ = signal.signal(sig, stop)
-        with queue_place(lint.argv, worktree, before_check=before_admission,
-                         cargo_folder=CargoFolder(folder)) as place:
+        with (cancellation.exit_on_signal(),
+              queue_place(lint.argv, worktree, before_check=before_admission,
+                          cargo_folder=CargoFolder(folder)) as place):
             before_admission()
             print(f'+ {shlex.join(lint.argv)}', flush=True)
             status = place.popen(lint.argv, cwd=worktree, env=environment).wait()
             return status if status >= 0 else 128 - status
     except QueuePlaceRefused as error:
         raise GateRefused(str(error)) from error
-    finally:
-        for sig, handler in handlers.items():
-            _ = signal.signal(sig, handler)
 
 
 def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, package: str,
