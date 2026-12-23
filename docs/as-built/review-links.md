@@ -5177,6 +5177,8 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   Each full cleanup writes one journal line with its seconds, the number of removed objects and the memory blocks that stay.
   The server does not use `gc.freeze`, because it does not make the smaller cleanups shorter.
   In page code, do not write an inner function that calls itself. Its objects stay until a full cleanup.
+  Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
+  After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.
 - The server renders a published `changes.html` with a private manifest from the review record. A published console page, such as `memory_live.html`, gets HTTP 200 with no validator. For other regular files, it sends `ETag` and `Last-Modified` with HTTP 200 or 304. A matching `If-None-Match` gives HTTP 304. HTTP 200 also includes `Content-Type`, `Content-Length` and `X-Content-Type-Options: nosniff`.
 - Content types: `.html` and `.htm`, in any case, go out as `text/html; charset=utf-8`. A type that Python's `mimetypes` lists under `image/` keeps that type. All other files, `.md`, `.txt`, `.json` and `.pdf` included, go out as `text/plain; charset=utf-8`.
