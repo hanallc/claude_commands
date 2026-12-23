@@ -613,6 +613,17 @@ class AddUnitAccountsTests(AddUnitTestCase):
         saved = {"session_id": native, "config_dir": str(home)}
         self.assertFalse(codex_start(codex, saved))
         self.assertTrue(opening_file.exists())
+        with self.subTest(claude="newer than a Codex intent"):
+            intent_file = add_unit.unit_intent_path(production, name)
+            intent_file.parent.mkdir(parents=True, exist_ok=True)
+            _ = intent_file.write_text(json.dumps({
+                **dict.fromkeys(("intent_id", "parent_id", "job", "enrollment_revision", "login", "key", "expanded_model",
+                                 "revision", "service_tier"), "fixture"),
+                "name": name, "account": "codex2", "profile": codex, "model": "gpt-test", "effort": "high",
+                "checkout": str(self.checkout), "home": str(home)}))
+            self.assertFalse(codex_start(codex, saved))
+            self.assertFalse(intent_file.exists())
+            self.assertTrue(opening_file.exists())
         transcript.unlink()
         with self.subTest(claude="no conversation"):
             self.assertTrue(codex_start(codex, saved))
@@ -838,7 +849,8 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 select_account("codex3")
                 with (patch.object(role_map, "is_role_map_host", return_value=False),
                       patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
-                    failure = self.cli(*command)
+                    failure = self.cli(*command, "--account", "claude2")
+                self.assertIn(f"{name}: the saved start continues on codex2", failure.stdout)
                 self.assertEqual(intent_file.read_bytes(), saved)
             else:
                 with (patch.object(role_map, "is_role_map_host", return_value=False),

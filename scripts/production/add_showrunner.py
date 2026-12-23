@@ -254,6 +254,7 @@ class KeptStart:
     home: Path
     profile: models_registry.ResolvedProfile | None
     owner: staff.StaffRow | None = None
+    complete: bool = False
 
 
 def saved_profile_fields(profile: models_registry.ResolvedProfile) -> dict[str, str]:
@@ -286,9 +287,9 @@ def kept_launch(saved: completion_receipt.OwnedReceipt | completion_receipt.Unpu
     if (family == "claude" and isinstance(place, pane_reader.NotInHerdr)
             and sessions.latest_transcript(identity.session_id, identity.config_dir / "projects") is None):
         return None, place
-    # A complete start uses the present model of the role.
-    unfinished = fields.get("unfinished") is True and str(fields.get("profile")).startswith(f"{family}:")
-    return KeptStart(family, identity.config_dir, saved_profile(fields, revision) if unfinished else None, owner), place
+    profile = saved_profile(fields, revision) if str(fields.get("profile")).startswith(f"{family}:") else None
+    complete = fields.get("unfinished") is not True and isinstance(place, pane_reader.NotInHerdr)
+    return KeptStart(family, identity.config_dir, profile, owner, complete), place
 
 
 def kept_account(kept: KeptStart, *, starts: bool, resume: bool) -> ClaudeLaunchAccount | CodexWorkersAccount:
@@ -613,8 +614,15 @@ def _main(argv: list[str], parent_source: Parent) -> int:
             else "codex" if test_role and claim.exists() else "assigned")
         if kept is not None:
             requested, member = kept.family, kept.owner if kept.owner is not None else member
-        profile = (kept.profile if kept is not None and kept.profile is not None else
-                   showrunner_profile(child.name, owner, record, configuration, family=requested, member=member))
+        profile = kept.profile if kept is not None and not kept.complete else None
+        if profile is None:
+            # A complete start without a process uses the present model of the role, if the role has one for its program.
+            try:
+                profile = showrunner_profile(child.name, owner, record, configuration, family=requested, member=member)
+            except Refusal:
+                if kept is None or kept.profile is None:
+                    raise
+                profile = kept.profile
         family = profile.settings.kind
         mode = (code_mode.start_mode("showrunner", configuration) if family == "claude" and resume is None
                 else NO_CODE_MODE)
@@ -799,7 +807,7 @@ def _main(argv: list[str], parent_source: Parent) -> int:
                              identity=identity, before_prompt=published, configuration=configuration, profile=profile,
                              bind_recipient=bind_recipient, before_type=remember_attempt, opening_receipt=opening_receipt,
                              continues=live and continues and family == "codex",
-                             kept=kept is not None and kept.profile is not None, mode=mode, **launch_options)
+                             kept=kept is not None, mode=mode, **launch_options)
         if recorded_attempt and outcome.state == "not_sent":
             write_attempt(False)
         if outcome.state == "confirmed" and outcome.publication_error is None:
