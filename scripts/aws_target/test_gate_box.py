@@ -663,16 +663,16 @@ curl() {
             _ = (root / tool).write_text(text)
             (root / tool).chmod(0o700)
         # A folder of links gives the shell tools without the browser of this machine.
-        for name in ('awk', 'cut', 'date', 'dirname', 'du', 'find', 'grep', 'sh', 'bash', 'xargs'):
+        for name in ('awk', 'cut', 'date', 'du', 'find', 'grep', 'sh', 'bash', 'xargs'):
             found = shutil.which(name)
             assert found is not None
             (root / 'stubs' / name).symlink_to(os.path.realpath(found))
         stubs = str(root / 'stubs')
 
-        def boot(tools: str) -> str:
+        def boot(tools: str, options: str = '-ec') -> str:
             _ = reads.write_text('')
-            result = subprocess.run(['bash', '-ec', gate_box.BROWSER_READ + 'wait\necho boot continued\n'],
-                                    env={'PATH': tools, 'DD_LOG': str(reads)}, text=True, capture_output=True,
+            result = subprocess.run(['bash', options, gate_box.BROWSER_READ + 'wait\necho boot continued\n'],
+                                    env={'PATH': tools, 'DD_LOG': str(reads)}, cwd=root, text=True, capture_output=True,
                                     timeout=TEST_HANG_GUARD_SECS, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn('stage=', result.stdout)
@@ -681,12 +681,17 @@ curl() {
 
         self.assertEqual(boot(stubs), 'boot continued\n')
         with self.subTest('the files are absent'):
-            _ = boot(f'{root / "bin"}:{stubs}')
+            self.assertEqual(boot(f'{root / "bin"}:{stubs}'), 'boot continued\n')
             self.assertEqual(reads.read_text(), '')
         with self.subTest('the command names no program file'):
             command = (root / 'bin/chromium').read_text()
             _ = (root / 'bin/chromium').write_text('#!/bin/sh\n')
-            self.assertEqual(boot(f'{root / "bin"}:{stubs}'), 'boot continued\n')
+            # A shell that continues after an error must also read nothing: the boot folder is the disk root.
+            with (root / 'large').open('wb') as other:
+                _ = other.truncate(2 * 1048576)
+            for options in ('-ec', '-c'):
+                self.assertEqual(boot(f'{root / "bin"}:{stubs}', options), 'boot continued\n')
+                self.assertEqual(reads.read_text(), '')
             _ = (root / 'bin/chromium').write_text(command)
         folder.mkdir(parents=True)
         with (folder / 'chromium').open('wb') as program:

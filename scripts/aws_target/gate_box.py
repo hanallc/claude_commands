@@ -1395,8 +1395,9 @@ log_push_pid=$!
 # first test starts Chromium. The log line has no stage, because a boot error names the last stage in the log.
 BROWSER_READ = r'''read_browser() {
     # The chromium command is a script that names the program file.
-    program=$(grep -o -m 1 '/[^" ]*/libexec/chromium/chromium' "$1")
-    folder=$(dirname "$program")
+    program=$(grep -o -m 1 '/[^" ]*/libexec/chromium/chromium' "$1") || return 0
+    folder=${program%/chromium}
+    if [ -z "$program" ] || [ ! -d "$folder" ]; then return 0; fi
     find "$folder" -type f -size +1M -printf '%s %p\n' | awk '{for (part = 0; part < $1 / 1048576; part += 8) print part, $2}' |
         xargs -r -P 16 -L 1 sh -c 'dd if="$1" of=/dev/null bs=1M count=8 skip="$0" status=none'
     printf '%s browser files read: %s MiB\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(du -sm "$folder" | cut -f 1)"
