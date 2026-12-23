@@ -308,7 +308,7 @@ See [build-memory-admission.md](build-memory-admission.md) for the keep list, en
   No run variable returns `NoRunNamed`.
   An unmatched run or an unreadable staff snapshot returns `RunNotInStaff`.
   `owning_session() -> OwningSession(session_id) | NoOwningSession` uses this result before the shell session.
-  A `RunOwner` supplies its session; otherwise, `owning_session` uses `CLAUDE_CODE_SESSION_ID`.
+  A `RunOwner` supplies its session; otherwise, `owning_session` uses `CODEX_THREAD_ID`, then `CLAUDE_CODE_SESSION_ID`.
   Without either session, `owning_session` returns `NoOwningSession`.
   `scripts.build_hold.owning_session` defines both functions, both session types and the three run results.
   It imports no repository module at load; `run_resolution` imports `staff` only when a run variable is set.

@@ -722,7 +722,7 @@ def holder_of(given: str | None) -> HolderIdentity:
     except staff.StaffAbsent:
         membership = staff.StaffSnapshot(())
     if given is None:
-        own = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        own = staff.caller_identity()
         member = membership.by_current_session(own) if own else None
         if member is None:
             raise ValueError("give --holder: this caller has no staff row")

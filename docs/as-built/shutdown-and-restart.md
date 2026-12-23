@@ -348,7 +348,7 @@ A selected caller hands off the batch before any signal.
 Linux uses a user systemd service.
 macOS uses a detached process.
 An optional warning lasts for the requested duration.
-The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
+The detached batch clears `CODEX_THREAD_ID` and `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
 The shutdown state folder's `logs` directory stores one final line per member.
 
 A move checks for a pending Code Mode takeover for each director, regardless of pause state.

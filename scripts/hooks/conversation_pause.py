@@ -863,7 +863,7 @@ def main(arguments: list[str]) -> int:
         for line in tick(now_epoch()):
             print(line)
         return 0
-    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    session_id = staff.caller_identity()
     if not session_id:
         print("no session", file=sys.stderr)
         return 1

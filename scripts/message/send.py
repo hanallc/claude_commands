@@ -15744,8 +15744,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         except (OSError, ValueError) as error:
                             return Result("pending", f"pause continuation: {error}")
                     if isinstance(pause_hold.stage, review_hold.AwaitingContinuation):
+                        from scripts.lib import models_registry
+
                         queue_owner = (CodexQueueOwner(str(director.current_session))
-                                       if isinstance(staff.backend(director), staff.CodexBackend)
+                                       if models_registry.conversation_family(director) == "codex"
                                        else f"session:{director.current_session}")
                         _ = _pending(queue_owner, transfer=PauseQueueTransfer(director, pause_hold))
                     text = f"{text}\n\n{pause_hold.continuation_notice()}"

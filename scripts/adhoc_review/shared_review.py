@@ -1,10 +1,9 @@
-"""Share one ad hoc review between Claude sessions on this machine."""
+"""Share one ad hoc review between the sessions on this machine."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -15,6 +14,7 @@ from typing import Literal, NotRequired, TypedDict, cast, final
 from uuid import UUID, uuid4
 
 from scripts.agents import staff_record
+from scripts.herdr import herdr
 from scripts.lib import atomic_file, file_lock, process_start
 from scripts.message import sessions
 from scripts.production import refused_actions, staff
@@ -105,7 +105,7 @@ def session_id(text: str) -> str:
             return text
     except ValueError:
         pass
-    raise ReviewError("A Claude session ID is required.")
+    raise ReviewError("A session ID is required.")
 
 
 def item_list(value: object) -> list[str]:
@@ -463,15 +463,31 @@ def run(store: ReviewStore, actor: str, args: argparse.Namespace) -> None:
         print(json.dumps({"remaining": remaining(review)}))
 
 
+def codex_liveness(thread: str) -> SessionLiveness:
+    """Find the process that runs a Codex thread. The Claude registry has no record of it."""
+    observed = herdr.read_conversation(thread, "codex")
+    if isinstance(observed, herdr.StoppedConversation):
+        return sessions.SessionNotLive()
+    if isinstance(observed, herdr.UnknownConversation):
+        return sessions.SessionLivenessUnknown(observed.reason)
+    if not observed.pids:
+        return sessions.SessionLivenessUnknown(f"no process is known for Codex thread {thread}")
+    pid = observed.pids[0]
+    start = process_start.process_start(pid)
+    return (sessions.LiveSessionProcess(pid, start.start) if isinstance(start, process_start.Started)
+            else sessions.LiveSessionProcess(pid))
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     read_registry = cache(sessions.read_registry)
 
     def observe(session: str) -> SessionLiveness:
-        return sessions.session_liveness(session, read_registry())
+        observed = sessions.session_liveness(session, read_registry())
+        return codex_liveness(session) if isinstance(observed, sessions.SessionNotLive) else observed
 
     try:
-        caller = session_id(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+        caller = session_id(staff.caller_identity())
         store = ReviewStore(Path.home() / ".local/state/adhoc_review/.shared", observe)
         run(store, store.caller(caller), args)
     except (OSError, ValueError, KeyError, TypeError, staff.StaffRefused) as error:

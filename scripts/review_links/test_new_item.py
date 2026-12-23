@@ -784,6 +784,16 @@ class NewItemTests(ServerFixture):
         self.assertEqual(HeldConnection.requests, [("POST", review_page.NEW_ITEM_PATH), ("GET", held), ("GET", held)])
         self.assertIn("waits for the result", shown.getvalue())
 
+    def test_the_mac_forwards_a_codex_filer_as_a_codex_thread(self) -> None:
+        with (mock.patch("platform.system", return_value="Darwin"),
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "mac-thread", "CLAUDE_CODE_SESSION_ID": ""}),
+              mock.patch.object(new_item, "_filing_words", return_value=new_item_dialog.FilingWords.FILER),
+              mock.patch.object(main_publish, "ssh", return_value=subprocess.CompletedProcess(
+                  [], 0, "", "")) as ssh, redirect_stdout(io.StringIO())):
+            self.assertEqual(new_item.main(["bug", "models", "Fix the chart.", "Today."]), 0)
+        forwarded = shlex.split(cast(str, ssh.call_args.args[0]))
+        self.assertEqual(forwarded[:3], ["env", "CODEX_THREAD_ID=mac-thread", "CLAUDE_CODE_SESSION_ID="])
+
     def test_the_mac_forwards_the_command_and_its_session_to_natedev(self) -> None:
         arguments = ["bug", "models", "Fix the chart.", "Today.", "--session", "draft-session"]
         output = io.StringIO()

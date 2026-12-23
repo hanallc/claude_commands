@@ -99,13 +99,14 @@ type Director = unit_lookup.LiveClaude | BoundCodexDirector
 
 
 def proved_director(marked: unit_lookup.LabeledSession, row: staff.StaffRow, parent: staff.StaffRow) -> Director:
-    """Use the base Claude evidence or the bound test director's Codex evidence."""
+    """Use the Claude evidence or the Codex pane evidence. A test director on Codex also needs its bound run."""
     if isinstance(marked.claude, unit_lookup.LiveClaude):
         return marked.claude
     if (isinstance(marked.process, session_staff.ProvedCodexPaneProcess)
             and isinstance(marked.identity, unit_lookup.LiveSession)
-            and isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.family == "codex"
-            and isinstance(retained_director_run(row, parent, marked.identity.id), staff.OpenRun)
+            and models_registry.member_family(row) == "codex"
+            and (not is_test_kind(row.kind)
+                 or isinstance(retained_director_run(row, parent, marked.identity.id), staff.OpenRun))
             and isinstance(row.home, staff.SessionHome)):
         return BoundCodexDirector(row.name, marked.identity.id, marked.process.pid, row.home.path)
     raise Refusal(f"{row.name}: cannot read the live pane")
