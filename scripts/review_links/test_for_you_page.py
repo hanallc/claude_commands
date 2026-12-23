@@ -728,11 +728,12 @@ const studio_url='/console/studio.html#item=keeper%2FL37';
 window.fetch=async(url,options)=>{
  const response=await fetchPage(url,options);
  if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
- if(typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
+ if(options?.method!=='POST' && typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
     response.headers.get('X-Send-Hold')!=='pending'){
   const result=await response.clone().json();
   wordsSaved=result.words_saved===true;
-  return Response.json({...result,studio_url});
+  return Response.json({...result,studio_url},{status:response.status,
+   headers:{'X-Send-Hold-Outcome':response.headers.get('X-Send-Hold-Outcome')}});
  }
  if(wordsSaved && !partial && url===rowsPath && response.ok){
   const link=document.querySelector('[data-report-receipt] a');

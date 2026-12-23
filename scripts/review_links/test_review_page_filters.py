@@ -374,17 +374,18 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   detail(KEY).querySelector('[data-copy-code]').click();
   check(frame.contentWindow.copied===COMMAND && detail(KEY).querySelector('[value=done]')?.disabled===false,
         'Copy keeps the action open.');
-  check(count('open')===2 && rows().length===2 && count('Done')===0 && chip('Done').hidden && !chip('Withdrawn'),
+  // The card with the unsent words stays in each view and in the count of the selected choice.
+  check(count('open')===3 && rows().length===2 && count('Done')===0 && chip('Done').hidden && !chip('Withdrawn'),
         'For you counts only open actions and offers no choice for closed actions.');
   chip('all').click();
-  check(count('all')===2 && rows().length===2 && !row(COMPLETED) && !row(WITHDRAWN),
+  check(count('all')===3 && rows().length===2 && !row(COMPLETED) && !row(WITHDRAWN),
         'All excludes Done and Withdrawn actions.');
   const allTypes=review().querySelector('[data-filter-row="type"] [data-filter-value="all"]');
   allTypes.click();
   check(rows().length===2 && !row(COMPLETED) && !row(WITHDRAWN) && count('Done')===0,
         'All types exclude Done and Withdrawn actions.');
   chip('Done').click();
-  check(rows().length===0 && count('Done')===0,'The Done view has no actions.');
+  check(rows().length===0 && count('Done')===1,'The Done view has no actions.');
   chips[1].click();
   row(KEY).querySelector('.list-toggle').click();
   await until(()=>detail(KEY)?.querySelector('[value=done]'),'the action after changing filters');
@@ -392,9 +393,9 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
   await until(()=>!row(KEY) && count('Done')===0,'the saved Done');
   check(!notice(),'Done shows no second message beside the fading Undo message.');
-  check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
+  check(!row(KEY) && count('open')===2 && rows().length===1,'Open loses the completed action and its count.');
   chip('all').click();
-  check(count('all')===1 && rows().length===1 && !row(KEY) && !row(COMPLETED) && !row(WITHDRAWN),
+  check(count('all')===2 && rows().length===1 && !row(KEY) && !row(COMPLETED) && !row(WITHDRAWN),
         'All excludes every completed action and its count after a save.');
   row(REBUILD).querySelector('.list-toggle').click();
   const details=()=>detail(REBUILD)?.querySelector('a[target="_top"]');
@@ -1179,7 +1180,7 @@ window.clearInterval=()=>{};
 window.refreshRequests=[];
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST') return {headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:true})};
+ if(options?.method==='POST') return Response.json({answer:'saved',words_saved:true});
  window.refreshRequests.push(url);
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  return {ok:true,text:async()=>showPages[show]};
@@ -1462,6 +1463,7 @@ window.fetch=async(url,options)=>{
    filterControl.ownerId(selectedOwner())===questionOwner && selectedOwner().textContent==='page-owner 0';
   const question=document.querySelector('[data-type="question"]');question.querySelector('.list-toggle').click();await readyReviewCard(question);
   const form=recordDetails(question).querySelector('[data-review-form]');form.elements.feedback.value='Use this layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const saved=nextSaveRefresh();form.querySelector('[value="answer"]').click();await saved;
   check(hasEmptyOwnerSelection() && !question.isConnected && count('all').textContent==='0',
     'A save removes the completed question from the Owner and Show counts.');
@@ -1494,7 +1496,7 @@ const nativeFetch=fetch,nativeTimeout=setTimeout;
 window.setInterval=()=>0;window.clearInterval=()=>{};
 const showPages=PAGES;
 window.fetch=async(url,options)=>{
- if(options?.method==='POST'){window.didSave=true;return {headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:true})};}
+ if(options?.method==='POST'){window.didSave=true;return Response.json({answer:'saved',words_saved:true});}
  const show=new URL(url,location.href).searchParams.get('show') || 'open';
  const page=new DOMParser().parseFromString(showPages[show],'text/html');
  if(window.didSave){const payload=page.querySelector('[data-review-index]'),entries=JSON.parse(payload.textContent);
@@ -1584,6 +1586,7 @@ window.fetch=async(url,options)=>{
   const row=document.querySelector('[data-list-item][data-type="question"]');
   row.querySelector('.list-toggle').click();await readyReviewCard(row);
   const form=recordDetails(row).querySelector('form');form.elements.feedback.value='Use the first layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const saved=nextSaveRefresh();
   form.requestSubmit(form.querySelector('[value="answer"]'));await saved;
   check(counts('[data-filter-row="show"] [data-filter-value]')==='0|0|0','A save removes the completed entry from all Show counts.');
@@ -1673,6 +1676,7 @@ window.fetch=async(url,options)=>{
    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
   });
   form.elements.feedback.value='Can the compact layout show all controls?';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   if(!form.dataset.sending) throw new Error('The Question follow-up did not start.');
   await saved;

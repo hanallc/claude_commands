@@ -855,8 +855,8 @@ OWNER_OPTIONS_PROBE = r"""
     const again = new Promise(resolve => { started = resolve; });
     release(Response.json({error:'The Send failed.'}, {status:503}));
     await again;
-    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').hidden &&
-          send.disabled && send.textContent === 'Sending…', 'A failed Send keeps the words and goes again by itself.');
+    check(!dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').hidden &&
+          send.disabled && send.textContent === 'Sending…', 'A failed Send keeps the words, stays closed and goes again by itself.');
    }
    const receipt = 'Scheduled → cargo-liner. Producer: morty. List item 12.';
    const readback = ['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'];
@@ -927,9 +927,10 @@ RESTORED_SEND_PROBE = r"""
    if (payload.kind === kind) {
     posted = payload;
     if (!original && scenario === 'unconfirmed') {
-     return Response.json({error:'The result is uncertain.'}, {status:503});
+     return Response.json({error:'The result is uncertain.'}, {status:404});
     }
-    if (!original) throw new TypeError('The Send response was lost.');
+    // This refusal keeps the draft and its pictures.
+    if (!original) return Response.json({code:'draft_pending', error:'Retry the original Send for this draft.'}, {status:409});
     if (captureChoice && !expired) {
      expired = true;
      return Response.json({code:'screenshot_expired', error:'The screenshot expired.'}, {status:409});
@@ -986,7 +987,10 @@ RESTORED_SEND_PROBE = r"""
     words.dispatchEvent(event);
    }
    if (captureChoice) await ready(() => !dialog.querySelector('[data-shot]').hidden);
-   if (deferred) await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
+   if (deferred) {
+    await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
+    await dialog.waitForPageSnapshotForTest();
+   }
    if (kind === 'scheduled') {
     const repeat = dialog.querySelector('[data-repeat]');
     repeat.value = 'daily';
@@ -1040,8 +1044,10 @@ RESTORED_SEND_PROBE = r"""
           panel.querySelector('[data-repeat]').matches(':disabled'), 'Recovery restores and locks the schedule.');
    }
    if (kind === 'bug') {
-    const attachment = dialog.querySelector('[data-previews] button');
-    check(attachment?.disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
+    // The browser reads the stored picture after the window opens.
+    const attachment = () => dialog.querySelector('[data-previews] button');
+    await ready(() => attachment());
+    check(attachment().disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
    }
    recipient('builds-staff').click();
    check(recipient('cargo-liner').checked, 'The submitted recipient cannot change during recovery.');
@@ -1111,7 +1117,7 @@ def fixture_page(width: int, *, photo: bool, script: str = PROBE) -> bytes:
             f'<style>{console_theme.CSS}</style></head><body>{SHELL}</body></html>').encode()
     owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
     rendered = page_frame.with_owner(page, "builds", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
-    if script == PROBE:
+    if "waitForPageSnapshotForTest" in script:
         rendered = rendered.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
     return rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>")
 
@@ -1236,7 +1242,7 @@ const failures = [];
 const check = (value, description) => { if (!value) failures.push(description); };
 const wire = [], fetchHTTP = window.fetch;
 let holdCapture = __PHOTO__;
-let releaseCapture, loseSend = false, lostHold, previewPending = false, previewRequests = 0;
+let releaseCapture, loseSend = false, previewPending = false, previewRequests = 0;
 let resendGate = Promise.resolve(), releaseResend;
 const saved = {id:'I1',key:'bug/owner/I1'};
 window.fetch = async (path, options) => {
@@ -1250,11 +1256,6 @@ window.fetch = async (path, options) => {
   return new Response(new Blob(['PNG'], {type:'image/png'}));
  }
  if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc',proposal:true}]});
- const hold = new Headers(options.headers).get('X-Undo-Request');
- if (lostHold && hold === lostHold && !options.keepalive) {
-  lostHold = null;
-  throw new TypeError('The Send response was lost.');
- }
  const payload = JSON.parse(options.body);
  if (payload.discard_capture) return Response.json({});
  wire.push(payload);
@@ -1266,9 +1267,8 @@ window.fetch = async (path, options) => {
  }
  if (loseSend) {
   loseSend = false;
-  if (options.keepalive) lostHold = hold;
   resendGate = new Promise(resolve => { releaseResend = resolve; });
-  throw new TypeError('The Send response was lost.');
+  return Response.json({});
  }
  await resendGate;
  return Response.json(saved);
@@ -1300,13 +1300,13 @@ const whenVisible = element => {
   observer.observe(element, {attributes:true, attributeFilter:['hidden']});
  });
 };
-// The window shows again after a lost reply. The next Send of the same draft waits for finishResend.
+// The window shows again after a reply without an item ID. The next Send of the same draft waits for finishResend.
 const sendWithoutAnswer = () => new Promise(resolve => {
  const submit = dialog.querySelector('[type="submit"]'), cancel = dialog.querySelector('[data-cancel]');
  const observer = new MutationObserver(() => {
   if (!dialog.open || !submit.disabled || submit.textContent !== 'Sending…' || cancel.disabled) return;
   observer.disconnect();
-  check(dialog.querySelector('.new-item-error').hidden, 'A lost reply shows no error.');
+  check(dialog.querySelector('.new-item-error').hidden, 'A reply without an item ID shows no error.');
   resolve();
  });
  observer.observe(dialog, {attributes:true, childList:true, subtree:true});
@@ -2170,7 +2170,7 @@ if (scenario === 'reload') {
    if (item.request_id) {
     if (!earlier) {
      firstRequest = item.request_id;
-     return Promise.reject(new TypeError('Send did not reach the server.'));
+     return Promise.resolve(Response.json({}));
     }
     check(earlier.cleared ? item.request_id !== earlier.requestId : item.request_id === earlier.requestId,
           'The Send after a reload keeps the ID. A kind change creates a new ID.');
@@ -2776,7 +2776,7 @@ window.fetch = (path, options) => {
   return Promise.resolve(Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
  }
  if (scenario === 'retry' && !recovering) {
-  return Promise.resolve(Response.json({error:'The reply was lost.'}, {status:503}));
+  return Promise.resolve(Response.json({}));
  }
  return Promise.resolve(Response.json({id:'I1',key:'investigation/dwight/I1'}));
 };
@@ -3132,7 +3132,7 @@ const chooseChip = id => {
   send.click();
   if (scenario === 'retry') {
    await observe(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled,
-                 'The failed Send did not wait to go again.');
+                 'The Send without an item ID did not wait to go again.');
    const stored = JSON.parse(sessionStorage.getItem(draftKey));
    check(stored.payload.assignee_id === null && posts[0].assignee_id === null,
          'The saved draft and first Send must use null.');
@@ -3532,7 +3532,7 @@ window.fetch = (path, options) => {
     def test_draft_end_paths_release_the_live_page_capture(self) -> None:
         self._check_capture_lifecycle(
             "cancel-preparation", "cancel-post", "cancel-poll", "undo-send", "undo-cancel",
-            "lost", "already-filed", "list-row", "list-no-row", "cancel-reopen", "error-close",
+            "no-item-id", "already-filed", "list-row", "list-no-row", "cancel-reopen", "error-close",
             "continuation-compression", "continuation-token",
         )
 
@@ -3557,7 +3557,7 @@ const hold = 'a'.repeat(24);
 const uploads = [], reads = [], sends = [], discarded = [], revoked = [];
 const tokenReads = [];
 const continuesFiledDraft = ['already-filed','continuation-compression','continuation-token'].includes(outcome);
-let serverToken = 'fixture', lostHold;
+let serverToken = 'fixture';
 const readyImage = () => new Response(new Blob(['fixture PNG'], {type:'image/png'}));
 const lateImage = Promise.withResolvers();
 const releasePreparation = Promise.withResolvers();
@@ -3641,11 +3641,7 @@ window.fetch = async (path, options = {}) => {
   discarded.push(payload.discard_capture);
   return Response.json({});
  }
- if (lostHold && new Headers(options.headers).get('X-Undo-Request') === lostHold && !options.keepalive) {
-  lostHold = null;
-  throw new TypeError('The Send response was lost.');
- }
- sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
+ sends.push({payload, signal:options.signal, pictures:new Headers(options.headers).get('X-Save-Pictures')});
  if (sends.length === 1) {
   if (outcome === 'refused-cancel') {
    return Response.json({reason:'The title is too long.'},{status:400});
@@ -3653,10 +3649,7 @@ window.fetch = async (path, options = {}) => {
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
-  if (['lost','error-close'].includes(outcome)) {
-   if (options.keepalive) lostHold = new Headers(options.headers).get('X-Undo-Request');
-   throw new TypeError('The Send response was lost.');
-  }
+  if (['no-item-id','error-close'].includes(outcome)) return Response.json({});
   if (continuesFiledDraft) {
    heading.textContent = 'Fresh page evidence';
    if (outcome === 'continuation-token') serverToken = 'after-restart';
@@ -3812,9 +3805,9 @@ async function checkOtherPage() {
    checkReleased();
    return;
   }
-  if (['lost','error-close'].includes(outcome)) {
+  if (['no-item-id','error-close'].includes(outcome)) {
    check(dialog.open && notice.hidden && words.readOnly && !upload.signal?.aborted,
-         'A lost response locks the words, shows no error and keeps the capture.');
+         'A reply without an item ID locks the words, shows no error and keeps the capture.');
    if (outcome === 'error-close') {
     close.click();
     check(upload.aborted, 'Cancel after a failed Send aborts the capture.');
@@ -3836,13 +3829,21 @@ async function checkOtherPage() {
          'Continuation is still preparing the screenshot.');
    send.click();
    check(!dialog.open, 'Send closes the continuation during compression.');
-   releasePreparation.resolve();
    await until(() => sends.length === 2 && send.form.getAttribute('aria-busy') === 'false',
-               'Send did not settle after compression.');
-   check(sends[1].payload.capture_key && sends[1].payload.defer_capture?.document_gzip,
-         'Send during continuation compression submits the pending capture.');
-   await checkContinuation(first, sends[1].payload, uploads[1]);
-   check(!reads.length, 'Send finishes while the preview upload waits.');
+               'Send did not settle during compression.');
+   const second = sends[1];
+   check(!second.payload.capture_key && !second.payload.defer_capture && second.pictures === '1',
+         'The words go before the screenshot and name it as a later picture.');
+   check(second.payload.evidence.title === 'Fresh page evidence' && second.payload.request_id !== first.request_id,
+         'Continuation sends the fresh page evidence with a fresh draft ID.');
+   check(uploads.length === 1, 'The words do not wait for the snapshot.');
+   releasePreparation.resolve();
+   await until(() => uploads.length === 2, 'The late screenshot did not upload.');
+   const {capture_key, page_capture} = uploads[1].payload;
+   check(capture_key.startsWith(second.payload.request_id), 'The late screenshot uses the ID of its draft.');
+   const gzip = Uint8Array.from(atob(page_capture.document_gzip), character => character.charCodeAt(0));
+   const html = await new Response(new Blob([gzip]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+   check(html.includes('<h1>Fresh page evidence</h1>'), 'The late screenshot shows the fresh page.');
   } else if (outcome === 'continuation-token') {
    await until(() => uploads.length === 2, 'Continuation did not start a fresh preview.');
    check(tokenReads.includes(serverToken) && uploads[1].payload.token === serverToken,
@@ -3959,7 +3960,9 @@ window.fetch = (path, options = {}) => {
         fixtures = {width: DialogFixture(temporary / str(width), owner_reason=OWNER_REASON) for width in probes}
         capture_dialogs(fixtures,
                         pages={width: fixture_page(width, photo=False, script=probe) for width, probe in probes.items()})
-        self.assertEqual({width: fixture.results for width, fixture in fixtures.items()}, {1440: [], 390: [], 1280: [], 412: [], 1152: [], 1120: [], 1100: [], 1090: [], 1080: [], 1040: [], 1000: []})
+        for width, fixture in fixtures.items():
+            with self.subTest(width=width):
+                self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_send_after_undo_posts_the_edited_words(self) -> None:
@@ -4017,8 +4020,7 @@ window.fetch = async (path, options = {}) => {
  const item = JSON.parse(options.body);
  if (!item.request_id || item.page_capture) return Response.json({}, {status:503});
  posts.push(item);
- return posts.length < 3 ? Response.json({error:'The server starts.'}, {status:503})
-                         : Response.json({id:'I1',key:'investigation/owner/I1'});
+ return posts.length < 3 ? Response.json({}) : Response.json({id:'I1',key:'investigation/owner/I1'});
 };
 (async () => {
  try {
@@ -4037,7 +4039,7 @@ window.fetch = async (path, options = {}) => {
   check(!dialog.open, 'The window closes while the draft waits.');
   await until(() => posts.length === 2, 'The closed draft did not go again.');
   await new Promise(resolve => setTimeout(resolve, 100));
-  check(!dialog.open, 'A further failure keeps the window closed.');
+  check(!dialog.open, 'A further reply without an item ID keeps the window closed.');
   const event = await created;
   check(event.detail.id === 'I1' && posts.length === 3 && !dialog.open &&
         posts.every(post => JSON.stringify(post) === JSON.stringify(posts[0])), 'Each Send uses the same draft.');

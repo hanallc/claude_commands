@@ -16,9 +16,9 @@ SCRIPT = r'''window.saveOutbox || (() => {
  const active=new Map(),running=new WeakMap(),slots=new Map();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
+ const frameSignals=new WeakMap();
  const canceled=new WeakSet();
  const unavailable=Symbol('storage unavailable');
- const keepMs=KEEP_MS;
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
  let draftDatabase;
@@ -163,10 +163,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
     remove(entry);
     throw new DOMException('Canceled','AbortError');
    }
-   let code;
+   let code,signal,closed=false;
+   const frame=frameSignals.get(entry);
    try{
     const timeout=AbortSignal.timeout(entry.timeout);
-    const signal=!attempt && initialSignal ? AbortSignal.any([initialSignal,timeout]) : timeout;
+    const ends=[!attempt && initialSignal,!frame?.aborted && frame].filter(Boolean);
+    signal=ends.length ? AbortSignal.any([...ends,timeout]) : timeout;
     const response=await sender(entry).fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
     const state=response.headers.get('X-Send-Hold');
     const outcome=response.headers.get('X-Send-Hold-Outcome');
@@ -219,8 +221,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
       }
      }
     }
-   }catch{}
-   if(stage!=='picture') failed(entry,code);
+   }catch{
+    // A page that closes stops its request. This is not a failed send, so it gives no outage time.
+    closed=signal?.aborted && signal.reason?.name==='AbortError';
+   }
+   if(stage!=='picture' && !closed) failed(entry,code);
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
   }
  }
@@ -333,9 +338,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const response=await exchange(entry,base+entry.hold,{cache:'no-store',headers},'result');
    const outcome=response.headers.get('X-Send-Hold-Outcome');
    if(outcome==='missing'){
+    const {keep_seconds:keep}=await response.clone().json();
     const stored=read(entry.key);
     if(entry.final || stored?.final || replies.has(entry.key) ||
-       entry.pressedAt && Date.now()-entry.pressedAt>keepMs){
+       entry.pressedAt && Date.now()-entry.pressedAt>keep*1000){
      const reply=saved(entry);
      if(entry.pictures?.length && reply.ok) sendPictures(entry);
      else remove(entry);
@@ -382,7 +388,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(view && view!==window){
     senders.set(entry,view);
     // A closed frame never settles its own promises. Continue here without its answer.
-    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);done();},{once:true}));
+    // Its requests never settle either, so stop them. The next attempt uses this window.
+    const closing=new AbortController();
+    frameSignals.set(entry,closing.signal);
+    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);closing.abort();done();},{once:true}));
     const heldView=onHeld,pendingView=onPending;
     onHeld=heldView && (reply=>Promise.race([heldView(reply),closed]));
     onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>true)]));
@@ -427,4 +436,4 @@ SCRIPT = r'''window.saveOutbox || (() => {
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
-'''.replace("KEEP_MS", str(send_hold.result_keep_seconds()*1000)).replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))
+'''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))

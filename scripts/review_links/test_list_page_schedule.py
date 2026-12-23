@@ -1249,10 +1249,13 @@ document.body.append(result);
                 original = seen.read_bytes()
                 seen.unlink()
                 seen.mkdir()
+                # A short wait makes the browser repeat the save.
+                waits = patch.object(send_hold, "result_wait", return_value=0.1)
+                _ = waits.start()
                 try:
                     self.studio_click(button)
                     self.studio_wait("[...window.saveOutbox.active.values()].some(entry=>"
-                                     + f"entry.path.includes('delivered-seen=1') && entry.failedAt) && {mark}?.hidden"
+                                     + f"entry.path.includes('delivered-seen=1')) && {mark}?.hidden"
                                      + f" && {notice}.hidden && !{notice}.textContent")
                     if omit_record:
                         path = list_records.folder(MORTY.id) / f"{entry.id}.md"
@@ -1269,6 +1272,7 @@ document.body.append(result);
                 finally:
                     seen.rmdir()
                     _ = seen.write_bytes(original)
+                    waits.stop()
                 _ = self.studio_evaluate("window.dispatchEvent(new Event('online'))")
                 self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
 
@@ -3105,22 +3109,23 @@ window.scheduleChecks=(async function*(){
                                         advanceRun=false,reason,laterWords}={})=>{
   let posted;
   let sentPost=false;
-  let readback;
+  let posts=0;
   const send=window.fetch;
   const response=new Promise(resolve=>{
    window.fetch=async(...args)=>{
+    if(String(args[0]).endsWith('/confirm')) return send(...args);
     if(args[1]?.method==='POST'){
      sentPost=true;
-     if(advanceRun) args[1].headers={'X-Test-Advance-Run':'1'};
+     if(advanceRun) args[1]={...args[1],headers:[...args[1].headers,['X-Test-Advance-Run','1']]};
      if(laterWords){form.elements.words.value=laterWords;edit(form.elements.words);}
     }
     const reply=await send(...args);
     if(args[1]?.method==='POST'){
      posted=new URLSearchParams(args[1].body);
+     posts++;
      resolve(await reply.clone().json());
-     if(lost) throw new Error('Response lost.');
+     if(lost && posts===1) throw new Error('Response lost.');
     }
-    if(new URL(args[0],location.href).searchParams.has('item-state')) readback=await reply.clone().json();
     return reply;
    };
   });
@@ -3143,7 +3148,7 @@ window.scheduleChecks=(async function*(){
    if(rule || date) check(!status.textContent,status.textContent);
   }
   const result=await response;
-  if(!advanceRun) check(!result.reason,result.reason);
+  if(!advanceRun) check(!result.reason,result.reason+' '+posted);
   if(scope) check(posted.get('scope')===scope,'The selected scope is sent.');
   if(reason) check(posted.get('words')===reason,'Remove sends the submitted reason.');
   if(date) check(posted.get('until')===date,'The edit sends the selected instant.');
@@ -3169,8 +3174,8 @@ window.scheduleChecks=(async function*(){
    check(result.reason===reason && recordIsOpen(row(1)) &&
     form.querySelector('[data-send-status]').textContent.includes(reason),'The page shows why the stale action was refused.');
   }
-  if(lost) check(readback?.remove_request_saved && readback.item_state==='Scheduled' &&
-   !recordIsOpen(row(1)),'The removal receipt confirms the save and closes the detail.');
+  if(lost) check(posts===2 && !recordIsOpen(row(1)),
+   'The repeat of the lost removal confirms the save and closes the detail.');
  };
  for(const [number,task,repeat,newStart] of cases){
   const form=openItem(number);
@@ -3386,12 +3391,12 @@ window.scheduleChecks=(async function*(){
                 evaluate(r"""
 (async () => {
  await refreshSchedules();
- for(const number of [15,14]){
+ for(const [number,instruction] of [[15,'Use this draft.'],[14,'Use the current schedule.']]){
   const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('[data-feedback-form]') : openItem(number);
   form.querySelector('[data-later-toggle]').click();
   check(form.elements.until.value==='2026-11-30T16:00' &&
-   form.querySelector('[data-schedule-words]').value==='Use the current schedule.',
-   'Refresh uses the new start and instruction for item '+number+'.');
+   form.querySelector('[data-schedule-words]').value===instruction,
+   'Refresh uses the new start and keeps only unsent words for item '+number+'.');
   form.querySelector('[data-later-toggle]').click();
  }
 })();
@@ -4229,6 +4234,8 @@ window.scheduleChecks=(async function*(){
  check(refreshedWords.value==='Keep these words.' && document.activeElement===refreshedWords &&
   refreshedWords.selectionStart===2 && refreshedWords.selectionEnd===5,'The draft keeps focus and selection.');
  check(!document.querySelector('[data-show-record-updates]'),'The expanded row has no update control.');
+ // A row with unsent words stays, so the words leave first.
+ refreshedWords.value='';refreshedWords.dispatchEvent(new Event('input',{bubbles:true}));
  await refreshList(REMOVED_PAGE);
  check(!findRow() && !document.querySelector('[data-record-inline-view]'),'The refresh closes a removed row.');
 '''
@@ -4862,7 +4869,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
   const retry=submit('question',current);
   check(retry.id===first.id && retry.token===first.token,'The retry keeps the signed Ask.');
  });
- check(toast==='Saved.','The retry toast confirms the save.');
+ check(toast==='Sending.','The retry toast shows that the question goes.');
 """
         self.browser_action_sequence(steps.replace("AFTER_PAGE", after), add_item=False, markup=before,
                                      reduced_motion=True)
@@ -6141,7 +6148,8 @@ document.body.append(result);
  const count=document.querySelector('[data-list-count]');
  const changes=[];
  window.fetch=new Proxy(window.fetch,{apply(fetch,receiver,args){
-  changes.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
+  if(!String(args[0]).endsWith('/confirm')) changes.push(args[1]?.method || 'GET');
+  return Reflect.apply(fetch,receiver,args);
  }});
  show('all');
  form.elements.words.value='Which check passed?';

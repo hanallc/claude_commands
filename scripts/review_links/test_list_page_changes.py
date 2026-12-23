@@ -626,7 +626,9 @@ class ListPageTests(ListPageFixture):
         self.assertIn("What happened?", box)
         self.assertNotIn("<form", box)
         self.assertNotIn("<h3>Links</h3>", detail)
-        self.assertNotRegex(re.sub("<[^>]+>", "", detail), r"[ICPQE]\d+")
+        # The template keeps the controls for unsent words. The page does not show it.
+        shown = detail.split("<template data-draft-controls>", 1)[0]
+        self.assertNotRegex(re.sub("<[^>]+>", "", shown), r"[ICPQE]\d+")
         self.assertIn("This item is closed.", detail)
 
     def test_two_closed_investigations_share_one_box(self) -> None:
@@ -1510,8 +1512,8 @@ class ListPageTests(ListPageFixture):
   };
   const changeRow='sdlc/C'+number;
   window.fetch=async(url,options)=>{
-   if(url===reviewSaveFailurePath && options.body.get('row')===changeRow){
-    const response=await fetchPage(url,{...options,headers:{'X-Fixture-Change':'C'+number}});
+   if(url===reviewSaveFailurePath && new URLSearchParams(options.body).get('row')===changeRow){
+    const response=await fetchPage(url,{...options,headers:[...options.headers,['X-Fixture-Change','C'+number]]});
     const receipt=await response.clone().json();
     if(receipt?.outcome==='pending') sawPending=true;
     if(['saved','refused','missing','undone'].includes(receipt?.outcome)){
@@ -1529,8 +1531,7 @@ class ListPageTests(ListPageFixture):
   };
   try{
    thumb(number,'not works').click();
-   await ready(()=>change(number).querySelector('[data-change-notice]').textContent.includes('not known'),
-               'the unconfirmed verdict');
+   await ready(()=>!change(number).querySelector('[data-change-notice]').textContent,'an empty notice');
    check(itemWords().value===sent,'Keep the item words until the receipt arrives.');
    if(newer) edit(itemWords(),newer);
    const receipt=await receiptReady;
@@ -1987,7 +1988,7 @@ class ListPageTests(ListPageFixture):
  check(status(inDialog).hidden && !status(inDialog).textContent && inDialog.elements.words.value==="Table words.",'Keep the newer report when it moves to the dialog.');
  missing(reports[0].reply);
  await paint();
- check(status(inDialog).textContent==='Save failed at 7:30 AM; sent to save-holder','Show the newer alert in the dialog.');
+ check(status(inDialog).textContent==='The save was missing.','Show the newer failure in the dialog.');
  check(inDialog.elements.words.value==='Table words.','Keep the newer draft in the dialog.');
  const oldFailure=await send(inDialog,'Another dialog attempt.');
  close();
@@ -2028,13 +2029,12 @@ class ListPageTests(ListPageFixture):
  };
  words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
  form.querySelector('[value="read"]').click();
- await until(()=>status.textContent.startsWith('Save failed at '));
- check(status.textContent.endsWith('; sent to morty'),'Name the duty holder.');
- check(!status.querySelector('a'),'Show the alert text.');
+ await until(()=>status.textContent==='The server response is unreadable.');
  check(words.value==='I will use that width.','Keep the draft when the save is absent.');
  check(item.dataset.state==='Answered','Keep the question Answered.');
  const repeated=await realFetch(reviewSaveFailurePath,{method:'POST',body:report});
- check((await repeated.json()).save_fault===status.textContent,'The same report returns the same alert text.');
+ const alert=(await repeated.json()).save_fault;
+ check(alert.startsWith('Save failed at ') && alert.endsWith('; sent to morty'),'The report names the duty holder.');
  sendToServer=true;
  form.querySelector('[value="read"]').click();
  // Item 941: All keeps the closed row, and the refresh marks it as a Closed row.
@@ -2521,7 +2521,7 @@ class ListPageTests(ListPageFixture):
    const send=panel.querySelector('[value="work-item-task"]');
    const fetch=window.fetch;
    let refuse;
-   window.fetch=(path,options)=>options?.body?.get?.('action')==='work-item-task'
+   window.fetch=(path,options)=>new URLSearchParams(options?.body).get('action')==='work-item-task'
     ? new Promise(resolve=>{refuse=()=>resolve(new Response(JSON.stringify({reason:'Disk full.'}),{status:400}));})
     : fetch(path,options);
    send.click();
@@ -2538,7 +2538,7 @@ class ListPageTests(ListPageFixture):
    panel.querySelector('[data-task-choice]').click();
    check(who()==='dwight','The retry keeps the assignee.');
    window.fetch=(path,options)=>{
-    if(options?.body?.get?.('action')==='work-item-task'){
+    if(new URLSearchParams(options?.body).get('action')==='work-item-task'){
      window.fetch=fetch;
      const body=new URLSearchParams(options.body);
      repeatTask=()=>fetch(path,{method:'POST',body});
@@ -2713,7 +2713,7 @@ class ListPageTests(ListPageFixture):
         with self.subTest(reply="fresh draft"):
             self.browser_studio_asks_after_update(initial, updated)
         with self.subTest(reply="lost reply"):
-            self.browser_studio_retries_followup_after_answer(item)
+            self.browser_studio_repeats_a_lost_followup(item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_keeps_a_followup_draft_if_the_updated_form_has_no_ask(self) -> None:
@@ -3026,6 +3026,7 @@ class ListPageTests(ListPageFixture):
  const posts=[];
  window.fetch=(url,options)=>{
   if(options?.method!=='POST') return fetchPage(url,options);
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
   posts.push(new URLSearchParams(options.body).get('feedback'));
   return Promise.resolve(new Response(JSON.stringify({reason:"Retry this answer."}),{status:400}));
  };

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 
+from scripts.lib import conf
 from scripts.review_links import new_item_dialog
 
 PATH = "/console/pasted-image"
@@ -278,17 +279,17 @@ document.addEventListener('paste', event => {
 })();</script>"""
 
 
-def assets() -> str:
+def assets(config: conf.ConfigRead | None = None) -> str:
     """Return the style and the shared paste script for a console page."""
-    limits = new_item_dialog.read_new_item_limits()
+    limits = new_item_dialog.read_new_item_limits(config)
     settings = {"path": PATH, "prefix": LINE_PREFIX, "imageBytes": limits.image_bytes,
                 "types": list(new_item_dialog.IMAGE_FORMATS)}
     script = _SCRIPT.replace("__SETTINGS__", json.dumps(settings)).replace("__ATTRIBUTE__", ATTRIBUTE)
     return STYLE + script
 
 
-def with_assets(content: bytes) -> bytes:
+def with_assets(content: bytes, config: conf.ConfigRead | None = None) -> bytes:
     """Add the paste style and script to one served console document."""
     if b"window.pasteImageReady" in content or b"</head>" not in content:
         return content
-    return content.replace(b"</head>", assets().encode() + b"</head>", 1)
+    return content.replace(b"</head>", assets(config).encode() + b"</head>", 1)

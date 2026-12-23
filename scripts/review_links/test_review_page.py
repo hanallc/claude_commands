@@ -1047,11 +1047,14 @@ window.fetch=(url,options)=>{
  data.set('feedback','Thank you.');
  check(sendActionReceiver(form,data)==='page-owner','Got it with words names the owner.');
  const id=recordFromDetail(form).dataset.key;
- if(action==='question') form.elements.feedback.value='Can I use it on a phone?';
+ if(action==='question'){
+  form.elements.feedback.value='Can I use it on a phone?';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ }
  form.requestSubmit(form.querySelector('[value="'+action+'"]'));
  const motion=copy(id)?.getAnimations()[0];
  if(!motion || !posts.has(row.dataset.key)) throw new Error('The Response save must start the fade.');
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>saveReply});
+ posts.get(row.dataset.key)(Response.json(saveReply));
  motion.finish();
  const settled=await frameUntil(()=>{
   const row=rows().find(item=>item.dataset.key===id);
@@ -1099,6 +1102,7 @@ window.fetch=(url,options)=>{
   const form=await readyReviewCard(row());
   const words='Can I use it on a phone?';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
   check(!row(),'The Response leaves before the hold reply.');
@@ -1174,15 +1178,19 @@ window.fetch=(url,options)=>{
   if(expected==='retained') await until(copy,'The acknowledgement did not show the draft after the fade.');
   if(expected==='cleared' && (field.value || copy()))
    failures.push('The confirmed words clear from the field and the notice.');
-  if(result.applied===false){
+  if(result.applied===false && expected==='cleared'){
+   const saved=()=>content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+   await until(()=>saved() && !recordIsOpen(saved()),'The card must close after its words are saved.');
+   saved().querySelector('.list-toggle').click();
+   const next=await readyReviewCard(saved());
+   if(next.elements.feedback.value) failures.push('The reopened card must have no words.');
+   next.elements.feedback.value=newer;
+   next.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+   if(next.querySelector('[value="'+action+'"]').disabled) failures.push('The card must accept another answer.');
+  }else if(result.applied===false){
    await until(()=>field.isConnected && field.getClientRects().length,'The card must stay open.');
    if(expected==='newer' && (field.value!==newer || reviewDraftWords(key)!==newer))
     failures.push('The newer draft must stay.');
-   if(expected==='cleared'){
-    field.value=newer;
-    field.dispatchEvent(new Event('input',{bubbles:true}));
-    if(button.disabled) failures.push('The card must accept another answer.');
-   }
   }
   if(expected==='retained' && copy()?.value!==words)
    failures.push('The acknowledgement leaves the words in the notice.');
@@ -1521,7 +1529,7 @@ window.fetch=async(url,options)=>{
   window.fetch=async(url,options)=>{
    if(String(url).endsWith('/confirm')) return Response.json({});
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
-   const attempt=options.body.get('failure_attempt');
+   const attempt=new URLSearchParams(options.body).get('failure_attempt');
    if(attempt===blocked){
     blockedReports++;
     return new Promise(resolve=>{finishBlocked=()=>resolve(Response.json({outcome:'undone'}));});
@@ -1564,7 +1572,7 @@ window.fetch=async(url,options)=>{
   window.fetch=async(url,options)=>{
    if(String(url).endsWith('/confirm')) return Response.json({});
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
-   const attempt=options.body.get('failure_attempt');
+   const attempt=new URLSearchParams(options.body).get('failure_attempt');
    counts.set(attempt,(counts.get(attempt) || 0)+1);
    if(attempt!==unfinished) return Response.json({}, {status:attempt===wrong ? 400 : 403});
    return replies[stage++]?.() ?? Response.json({outcome:'undone'});
@@ -1891,7 +1899,7 @@ function installCardTransport(view){
     if(attempts.length===1) return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
     return Response.json({reason,failure_attempt:attempts[0]},{status:400});
    }
-   if(url==='/send-hold/'+hold) return Response.json({reason,hold_state:'missing'},
+   if(url==='/send-hold/'+hold) return Response.json({reason,hold_state:'missing',keep_seconds:2592000},
     {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
    return fixtureFetch(url,options);
   };

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.review_links import (
@@ -85,7 +86,7 @@ class HoldsTests(unittest.TestCase):
                 self.assertRaises(OSError):
             _ = holds.undo(hold_id)
         self.assertIs(holds.result(hold_id, wait=0), HoldState.PENDING)
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
 
@@ -95,7 +96,7 @@ class HoldsTests(unittest.TestCase):
         headers = {"X-Review-Delivery-Result": "studio-answer"}
         hold_id = holds.hold("/review", {**headers, "Cookie": "private"}, b"answer", 60)["hold"]
         self.assertTrue(holds.send_now(hold_id))
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(replays.sent, [("/review", headers, b"answer")])
 
     def test_a_pending_file_without_a_timer_waits_before_its_answer(self) -> None:
@@ -129,7 +130,7 @@ class HoldsTests(unittest.TestCase):
             late = holds.hold("/review", {}, b"late", 0)["hold"]
         after = Holds(self.folder, Replays())
         after.recover()
-        self.assertEqual(after.result(late, wait=5), OK)
+        self.assertEqual(after.result(late, wait=TEST_HANG_GUARD_SECS), OK)
 
     def test_failed_request_write_reports_console_down_and_accepts_a_retry(self) -> None:
         holds = Holds(self.folder, Replays())
@@ -140,7 +141,7 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, "console_down")
         self.folder.unlink()
         _ = holds.hold("/review", {}, b"words", 0, request_id=request)
-        self.assertEqual(holds.result(request, wait=5), OK)
+        self.assertEqual(holds.result(request, wait=TEST_HANG_GUARD_SECS), OK)
 
     def test_a_failed_result_write_keeps_the_result_in_memory_and_the_request_on_disk(self) -> None:
         class FullDisk(Holds):
@@ -154,7 +155,7 @@ class HoldsTests(unittest.TestCase):
         holds = FullDisk(self.folder, replays)
         with contextlib.redirect_stderr(io.StringIO()):
             hold_id = holds.hold("/review", {}, b"words", 0)["hold"]
-            self.assertEqual(holds.result(hold_id, wait=5), OK)
+            self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertTrue(holds.stop_if_idle())
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertEqual(self.held_files(), [f"{hold_id}.json"])
@@ -174,7 +175,7 @@ class HoldsTests(unittest.TestCase):
         holds = Holds(self.folder, replays)
         headers = {"origin": "http://host", "X-Undo-Hold": "1", "Cookie": "c", "Content-Type": "text/plain"}
         hold_id = holds.hold("/review", headers, b"words", 0.05)["hold"]
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(replays.sent, [("/review", {"origin": "http://host", "Content-Type": "text/plain"}, b"words")])
         # A browser that lost the answer reads it again.
         self.assertEqual(holds.result(hold_id, wait=0), OK)
@@ -195,7 +196,7 @@ class HoldsTests(unittest.TestCase):
         holds = Holds(self.folder, replays)
         hold_id = holds.hold("/list", {}, b"words", 0.0)["hold"]
         self.assertTrue(replays.done.wait(5))
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
         self.assertEqual(replays.sent, [("/list", {}, b"words")])
 
@@ -204,7 +205,7 @@ class HoldsTests(unittest.TestCase):
         holds = Holds(self.folder, replays)
         hold_id = holds.hold("/review", {}, b"words", 60)["hold"]
         self.assertTrue(holds.send_now(hold_id))
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertFalse(holds.send_now(hold_id))
         self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
         self.assertEqual(len(replays.sent), 1)
@@ -215,7 +216,7 @@ class HoldsTests(unittest.TestCase):
         self.assertTrue(before.send_now(early))
         after = Holds(self.folder, replays)
         after.recover()
-        self.assertEqual(after.result(early, wait=5), OK)
+        self.assertEqual(after.result(early, wait=TEST_HANG_GUARD_SECS), OK)
 
         class DeadlineFailure(Holds):
             @override
@@ -228,7 +229,7 @@ class HoldsTests(unittest.TestCase):
         key = failed.hold("/review", {}, b"send anyway", 60)["hold"]
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertTrue(failed.send_now(key))
-        self.assertEqual(failed.result(key, wait=5), OK)
+        self.assertEqual(failed.result(key, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual([body for _, _, body in replays.sent], [b"words", b"early", b"send anyway"])
 
     def test_a_stop_waits_for_a_running_replay_and_no_replay_starts_after_it(self) -> None:
@@ -249,7 +250,7 @@ class HoldsTests(unittest.TestCase):
                          ("applying", hold_id, b"words"))
         self.assertIs(holds.result(hold_id, wait=0), HoldState.PENDING)
         finish.set()
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertTrue(holds.stop_if_idle())
         late = holds.hold("/list", {}, b"later", 0.0)["hold"]
         time.sleep(0.2)
@@ -257,7 +258,7 @@ class HoldsTests(unittest.TestCase):
         replays = Replays()
         after = Holds(self.folder, replays)
         after.recover()
-        self.assertEqual(after.result(late, wait=5), OK)
+        self.assertEqual(after.result(late, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(replays.sent, [("/list", {}, b"later")])
 
     def test_stop_when_idle_waits_for_a_running_replay_and_a_later_timer_sends_nothing(self) -> None:
@@ -362,10 +363,10 @@ holds.result("f"*24, wait=10)
                         self.assertEqual(checked, [])
                     finally:
                         self.set_list_stop(admission.StopState.RELEASED)
-                result = after.result(first, wait=5)
+                result = after.result(first, wait=TEST_HANG_GUARD_SECS)
                 assert isinstance(result, HeldResponse)
                 self.assertEqual(result.status, 201 if step == "result" else 200)
-                self.assertEqual(after.result(second, wait=5), OK)
+                self.assertEqual(after.result(second, wait=TEST_HANG_GUARD_SECS), OK)
                 self.assertEqual(checked, [] if step == "stored" else [first])
                 self.assertEqual(actions.read_bytes(), b"firstsecond")
 
@@ -437,7 +438,7 @@ holds.result("f"*24, wait=10)
         _ = holds.hold("/list", {}, form + b"original", 0, request_id=first)
         second = holds.hold("/list", {}, form + b"changed", 0, request_id=first)["hold"]
         self.assertNotEqual(first, second)
-        self.assertEqual(holds.result(second, wait=5), OK)
+        self.assertEqual(holds.result(second, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(holds.hold("/list", {}, form + b"changed", 0, request_id=first)["hold"], second)
         self.assertEqual([body for _, _, body in replays.sent], [form + b"original", form + b"changed"])
         holds.confirm(second)
@@ -450,7 +451,7 @@ holds.result("f"*24, wait=10)
                          [("L42", "answer", "stored"), ("L42", "answer", "applied")])
 
         third = holds.hold("/list", {}, form + b"third", 0, request_id=first)["hold"]
-        self.assertEqual(holds.result(third, wait=5), OK)
+        self.assertEqual(holds.result(third, wait=TEST_HANG_GUARD_SECS), OK)
         holds.confirm(first)
         after = Holds(self.folder, replays)
         after.recover()
@@ -472,7 +473,7 @@ holds.result("f"*24, wait=10)
         refusal = HeldResponse(409, "application/json", b'{"reason":"The item changed."}')
         holds = Holds(self.folder, lambda _path, _headers, _body: refusal)
         hold_id = holds.hold("/list", {}, b"words", 0)["hold"]
-        self.assertEqual(holds.result(hold_id, wait=5), refusal)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), refusal)
         holds.confirm(hold_id)
         after = Holds(self.folder, Replays())
         after.recover()
@@ -495,7 +496,7 @@ holds.result("f"*24, wait=10)
                         action.result = OK
                 else:
                     _ = holds.hold("/review", {}, body, 0, request_id=key, identity=browser)
-                self.assertEqual(holds.result(key, wait=5), OK)
+                self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
                 self.assertEqual(holds.request_key(key, "/review", browser), key)
                 retry = holds.hold("/review", {}, browser + b"&failure_attempt=second", 0,
                                    request_id=key, identity=browser)
@@ -561,7 +562,7 @@ holds.result("f"*24, wait=10)
             self.assertEqual(holds.active_bodies("/images"), (body + b"feedback", body + b"delete"))
             action.result = HeldResponse(409, "text/plain", b"Changed")
             self.assertEqual(holds.active_bodies("/images"), (body + b"delete",))
-        self.assertEqual(holds.result(second, wait=5), OK)
+        self.assertEqual(holds.result(second, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(replays.sent, [("/images", {}, body + b"delete")])
         log = (self.folder.parent / save_log.FILE).read_text()
         rows = [cast(dict[str, object], json.loads(line)) for line in log.splitlines()]
@@ -590,7 +591,7 @@ holds.result("f"*24, wait=10)
             with self.assertRaises(send_hold.StoreError):
                 _ = after.hold("/review", {}, b"changed", 0, request_id=key)
             self.assertEqual(path.read_bytes(), original)
-        self.assertEqual(after.result(key, wait=5), OK)
+        self.assertEqual(after.result(key, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(replays.sent, [("/review", {}, b"original")])
 
     def test_incomplete_requests_do_not_stop_recovery(self) -> None:
@@ -606,7 +607,7 @@ holds.result("f"*24, wait=10)
         after = Holds(self.folder, Replays())
         with contextlib.redirect_stderr(errors):
             after.recover()
-        self.assertEqual(after.result(key, wait=5), OK)
+        self.assertEqual(after.result(key, wait=TEST_HANG_GUARD_SECS), OK)
         for path, content in incomplete.items():
             self.assertIn(path.name, errors.getvalue())
             self.assertEqual(path.read_text(), content)
@@ -618,6 +619,9 @@ holds.result("f"*24, wait=10)
                 # Only the next server can retry this interrupted action.
                 super()._start_timer(hold_id, max(60, seconds))
 
+        config = self.folder.parent / "config"
+        _ = write_config_fixture(config / "review_links.conf", "save.retry_seconds=1\n")
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
         self.set_list_stop(admission.StopState.RELEASED)
         for drain in (False, True):
             with self.subTest(drain=drain):
@@ -640,8 +644,8 @@ holds.result("f"*24, wait=10)
                 with patch.object(admission, "is_stopped", stopped), contextlib.redirect_stderr(io.StringIO()):
                     after.recover()
                     other = after.hold("/review", {}, b"id=two", 0)["hold"]
-                    self.assertEqual(after.result(other, wait=5), OK)
-                    self.assertEqual(after.result(first, wait=5), OK)
+                    self.assertEqual(after.result(other, wait=TEST_HANG_GUARD_SECS), OK)
+                    self.assertEqual(after.result(first, wait=TEST_HANG_GUARD_SECS), OK)
                 self.assertCountEqual([body for _, _, body in replays.sent], [b"id=one", b"id=two"])
 
     def test_a_legacy_guard_stays_readable_without_replay(self) -> None:
@@ -683,7 +687,7 @@ holds.result("f"*24, wait=10)
             raise ConnectionRefusedError("refused")
 
         holds = Holds(self.folder, refused)
-        result = holds.result(holds.hold("/review", {}, b"words", 0.0)["hold"], wait=5)
+        result = holds.result(holds.hold("/review", {}, b"words", 0.0)["hold"], wait=TEST_HANG_GUARD_SECS)
         assert isinstance(result, HeldResponse)
         self.assertEqual(result.status, 503)
         self.assertIn(b"The held send failed", result.body)
@@ -760,7 +764,7 @@ holds.result("f"*24, wait=10)
             self.assertEqual(holds.active_bodies("/images"), (b"approved",))
         finally:
             finish.set()
-        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(holds.active_bodies("/images"), ())
         self.assertEqual(accepted, [True])
         for handler in handlers:
@@ -783,7 +787,7 @@ holds.result("f"*24, wait=10)
         replays = Replays()
         after = Holds(self.folder, replays)
         after.recover()
-        self.assertEqual(after.result(waiting, wait=5), OK)
+        self.assertEqual(after.result(waiting, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertEqual(self.held_files(), [f"{old}.json", f"{waiting}.json", "not-a-hold.json"])
         self.assertIs(after.result(old, wait=0), HoldState.CONFIRMED)
@@ -821,7 +825,7 @@ holds.result("f"*24, wait=10)
                     self.assertIs(holds.result(second, wait=0.5), HoldState.PENDING)
                 finally:
                     finish.set()
-                self.assertEqual(holds.result(second, wait=5), OK)
+                self.assertEqual(holds.result(second, wait=TEST_HANG_GUARD_SECS), OK)
                 self.assertEqual(sent, [b"first", b"new", b"second"])
 
     def test_a_list_stop_keeps_each_hold_until_the_release_and_a_restart_sends_it_one_time(self) -> None:
@@ -848,7 +852,7 @@ holds.result("f"*24, wait=10)
             after.recover()
             self.assertIs(after.result(sent, wait=0.5), HoldState.PENDING)
             self.set_list_stop(admission.StopState.RELEASED)
-            self.assertEqual(after.result(sent, wait=5), HeldResponse(303, "text/plain", b"", "/review?saved=1"))
+            self.assertEqual(after.result(sent, wait=TEST_HANG_GUARD_SECS), HeldResponse(303, "text/plain", b"", "/review?saved=1"))
         self.assertEqual(checked, [True, False])
         self.assertIs(after.result(undone, wait=0), HoldState.UNDONE)
 

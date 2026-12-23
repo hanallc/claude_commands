@@ -162,7 +162,6 @@ class ListPageTests(ListPageFixture):
                     r'<tbody data-list-item data-key="([^"]+)"([^>]*)>', result)}
                 self.assertFalse(rows[f"{MORTY.id}/{match.id}"])
                 self.assertTrue(rows[f"{MORTY.id}/{other.id}"])
-        self.assertIn("Click Ready to retry.", page)
         request_detail = self.render_sequence_detail(request)
         self.assertIn("The next item starts when all items before it are Ready.", request_detail)
         self.assertIn("<dt>My turn</dt><dd>Choose a layout.</dd>", request_detail)
@@ -362,9 +361,9 @@ class ListPageTests(ListPageFixture):
  const fetchOriginal=window.fetch;
  const requests=[];
  window.fetch=(path,options)=>{
-  if(options?.body?.get?.('action')!=='turn-into') return fetchOriginal(path,options);
-  requests.push(options.body);
-  const reason='Cannot convert to '+options.body.get('target');
+  if(new URLSearchParams(options?.body).get('action')!=='turn-into') return fetchOriginal(path,options);
+  requests.push(new URLSearchParams(options.body));
+  const reason='Cannot convert to '+requests.at(-1).get('target');
   return Promise.resolve(new Response(JSON.stringify({reason}),{status:400}));
  };
  for(const target of ['Bug','Enhancement','Investigation','Proposal','Task','Plan']){
@@ -376,8 +375,8 @@ class ListPageTests(ListPageFixture):
   const data=requests.at(-1);
   check(data.get('target')===target,'target '+target);
   check(data.get('assignee_id')===(target==='Task'?item.dataset.owner:null),'assignment '+target);
-  await paint();
-  check(detail.querySelector('[data-send-status]').textContent.includes('Cannot convert to '+target),'failure '+target);
+  await until(()=>detail.querySelector('[data-send-status]').textContent.includes('Cannot convert to '+target));
+  await until(()=>!detail.querySelector('[data-work-item-toggle]').disabled);
  }
 """)
 
@@ -1524,6 +1523,7 @@ window.fetch=withDeliveredSeenResponse(async (path,options={})=>{
 const savedKey=__KEY__,savedNumber=__NUMBER__,owner=__OWNER__,fresh=__FRESH__,sends=[],captures=[];
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
+ if(String(path).endsWith('/confirm')) return Response.json({});
  if(path===location.pathname) return new Response(fresh);
  if(new URL(path,location.href).search==='?page=list')
   return Response.json({token:'fixture',page_owner:owner,recipients:[{id:owner,name:'morty'}]});
@@ -1533,7 +1533,7 @@ window.fetch=async (path,options={})=>{
   return new Promise(()=>{});
  }
  sends.push(payload);
- if(sends.length<=2) return Response.json({reason:'The save could not be confirmed.'},{status:503});
+ if(sends.length<=2) return Response.json({});
  return Response.json({id:'Q1',key:'fixture-review-key',version:'fixture',list_number:savedNumber});
 };
 </script>""".replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)).replace(
@@ -1586,9 +1586,10 @@ window.fetch=async (path,options={})=>{
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
   await until(document.body,()=>row() && !row().hidden,'the saved row');
   await frame();
-  check(captures.length===1 && captures[0] && sends[0]?.capture_key===captures[0] &&
+  // The screenshot goes in its own request. The words do not wait for it.
+  check(captures.length && captures.every(Boolean) &&
         sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
-        'Both repeated sends use the original draft and capture key.');
+        'Both repeated sends use the original draft.');
   check(!dialog.open && !recordIsOpen(row()),'The save closes the dialog and keeps the row closed.');
   check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
  }catch(error){failures.push(String(error));}
@@ -3432,7 +3433,7 @@ addEventListener('load',async()=>{
  const original=window.fetch;
  let release;
  const reply=new Promise(resolve=>{{release=resolve;}});
- window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title' ? reply : original(url,options);
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='edit-title' ? reply : original(url,options);
  const button={undo};
  button.click();
  const immediate=titleText(1);
@@ -3447,7 +3448,7 @@ addEventListener('load',async()=>{
  const original=window.fetch;
  let release;
  const reply=new Promise(resolve=>{{release=resolve;}});
- window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title'
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='edit-title'
   ? reply.then(()=>original(url,options)) : original(url,options);
  {undo}.click();
  const immediate=titleText(1);
@@ -4470,7 +4471,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(form.querySelector('[value="top"]')?.textContent==='Make top priority','Item 1 has the Make top priority button.');
  const listFetch=window.fetch;
  window.fetch=(path,options={})=>{
-  if(options.method==='POST') check(path===STUDIO_PATH,'Studio posts to its own path.');
+  if(options.method==='POST' && !String(path).endsWith('/confirm')) check(path===STUDIO_PATH,'Studio posts to its own path.');
   return listFetch(path,options);
  };
  refreshMarkup=FRESH_PAGE;
@@ -5111,8 +5112,8 @@ window.fetch=()=>new Promise(resolve=>{
  let refuseLayout;
  const layoutRefusal=new Promise(resolve=>{refuseLayout=resolve;});
  window.fetch=(url,settings)=>{
-  if(settings?.body?.get?.('action')!=='add-tag') return fetchPage(url,settings);
-  attempts.push(settings.body.get('words'));
+  if(new URLSearchParams(settings?.body).get('action')!=='add-tag') return fetchPage(url,settings);
+  attempts.push(new URLSearchParams(settings.body).get('words'));
   if(attempts.length===1) return layoutRefusal.then(()=>new Response(JSON.stringify({reason:'Try again.'}),{status:400}));
   return fetchPage(url,settings);
  };
@@ -5138,7 +5139,7 @@ window.fetch=()=>new Promise(resolve=>{
   'Enter retries the same tag and saves no tag from the query.');
  let releaseRemove;
  const holdRemove=new Promise(resolve=>{releaseRemove=resolve;});
- window.fetch=(url,settings)=>settings?.body?.get?.('action')==='remove-tag'
+ window.fetch=(url,settings)=>new URLSearchParams(settings?.body).get('action')==='remove-tag'
   ? holdRemove.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  const previous=input().getBoundingClientRect().left;
  editor().querySelector('[data-value-pill] button').click();
@@ -5181,7 +5182,7 @@ window.fetch=()=>new Promise(resolve=>{
   fullEditor().querySelector('[data-tag-pending]').hidden;
  let releaseAdd;
  const holdAdd=new Promise(resolve=>{releaseAdd=resolve;});
- window.fetch=(url,settings)=>settings?.body?.get?.('action')==='add-tag'
+ window.fetch=(url,settings)=>new URLSearchParams(settings?.body).get('action')==='add-tag'
   ? holdAdd.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  fullInput().focus();
  typeFull('fourth tag');
@@ -6223,7 +6224,8 @@ window.fetch=()=>new Promise(resolve=>{
         setup = """<script>
 let holdChartRead=false;
 window.fetch=async(path,options)=>{
- if(options?.body?.get('action')==='edit-title')
+ if(String(path).endsWith('/confirm')) return Response.json({});
+ if(new URLSearchParams(options?.body).get('action')==='edit-title')
   return Response.json({title:'Camera view',title_sort:'camera view'},{status:200});
  if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
  return {ok:true,text:async()=>ORG_MARKUP};
@@ -6302,6 +6304,9 @@ window.fetch=async(path,options)=>{
    'Clearing the search preserves the link, text and draft.');
   find('stdio');
   await wait(()=>marks(title)==='St|dio','The current search matches the original title.');
+  // A row with unsent words stays in the List.
+  words.focus();words.select();
+  check(document.execCommand('delete'),'The browser clears the words.');
   row.querySelector('[data-edit-title]').click();
   titleForm.elements.title.select();
   type('Camera view');

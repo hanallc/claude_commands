@@ -499,7 +499,7 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("new")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_keeps_the_priority_request_when_retry_precedes_its_save(self) -> None:
+    def test_browser_repeats_a_priority_save_while_the_first_write_waits(self) -> None:
         self.check_priority_words_in_browser("early")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -507,7 +507,7 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("sync")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_keeps_priority_words_before_the_server_receives_the_post(self) -> None:
+    def test_browser_priority_applies_once_when_the_first_post_arrives_late(self) -> None:
         self.check_priority_words_in_browser("in-transit")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -515,8 +515,8 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("reload")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_drops_priority_words_after_a_completed_save_failure(self) -> None:
-        self.check_priority_words_in_browser("refused")
+    def test_browser_saves_the_priority_after_the_first_write_fails(self) -> None:
+        self.check_priority_words_in_browser("write-failure")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_requires_priority_save_proof(self) -> None:
@@ -527,7 +527,7 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("prepare-failure")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_loses_both_replies_after_saving_words_before_priority(self) -> None:
+    def test_browser_finishes_the_priority_after_the_words_save_stops(self) -> None:
         self.check_priority_words_in_browser("interrupted")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
