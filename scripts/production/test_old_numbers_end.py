@@ -601,6 +601,21 @@ class OldNumbersEndTests(unittest.TestCase):
             entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
         self.assertIn((work.id, merge[:8]), change_review.unfilled_entries())
         self.assertEqual(change_review.add_changes(fixture.repo, fixture.doc, "integration", merge), [])
+
+        def taken_back(entry: str, previous: list_records.ListItem) -> list_records.ListItem:
+            """The item keeps the change as withdrawn. All other content stays the same."""
+            item, key = list_records.load(keeper, work.id), change_review.row_id(entry)
+            self.assertNotIn(key, previous.record_details)
+            self.assertTrue(item.record_details[key].get("withdrawn"))
+            self.assertNotIn(key, {row["#"] for row in change_review.pending(path)})
+            details = {name: value for name, value in item.record_details.items() if name != key}
+            self.assertEqual(item.log[-1].what,
+                             "Withdrawn: The change did not reach main, so it is taken off its item")
+            self.assertEqual(replace(item, record_details=details, log=item.log[:-1],
+                later_reports=tuple(report for report in item.later_reports if report.evidence_key != key),
+                reviews=tuple(link for link in item.reviews if link != key)), previous)
+            return item
+
         fill = replace(change, item=replace(line, change="Ready change"), checkpoint=merge, entry_fill=True)
         filled, = publish(fill)
         self.assertEqual(change_review.row_id(filled), change_review.row_id(entry))
@@ -608,13 +623,13 @@ class OldNumbersEndTests(unittest.TestCase):
         self.assertNotIn((work.id, merge[:8]), change_review.unfilled_entries())
         result, = change_review.take_back_changes([merge], fixture.doc)
         self.assertIn(change_review.row_id(entry), result)
-        self.assertEqual(list_records.load(keeper, work.id), saved)
+        withdrawn = taken_back(entry, saved)
         entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
         self.assertEqual(list_records.load(keeper, work.id).later_reports[-1].words, fill.item.change)
         self.assertNotIn((work.id, merge[:8]), change_review.unfilled_entries())
         result, = change_review.take_back_changes([merge], fixture.doc)
         self.assertIn(change_review.row_id(entry), result)
-        self.assertEqual(list_records.load(keeper, work.id), saved)
+        withdrawn = taken_back(entry, withdrawn)
 
         request = uuid4().hex
         command = ("add", "--production", "top", "--list", str(path), "--repo", str(fixture.repo),
@@ -627,12 +642,13 @@ class OldNumbersEndTests(unittest.TestCase):
         self.assertIn("the add request is already saved", error)
         added = list_records.load(keeper, work.id)
         self.assertEqual([report.evidence_key for report in added.later_reports],
-                         [key + "-2", f"change/{work.owner}/{work.id}/{request[:8]}"])
+                         [report.evidence_key for report in withdrawn.later_reports]
+                         + [f"change/{work.owner}/{work.id}/{request[:8]}"])
         code, shown, error = test_change_review.run("show", "--row", work.id)
         self.assertEqual(code, 0, error)
         self.assertIn("The panel shows a date", shown)
         self.assertEqual(old_changes.run(fixture.doc, old_changes.ListNames({}, "top"), write=True, examples=1),
-                         ["The List items already hold the finished work. There are no changes to add."])
+                         ["Changes are on the List now, so this command wrote nothing."])
 
         @item_changes.session
         def concurrent_add() -> None:
@@ -660,8 +676,8 @@ class OldNumbersEndTests(unittest.TestCase):
             self.assertEqual(publish(replace(fill, checkpoint=record.checkpoint)), [])
 
         concurrent_removal()
-        self.assertNotIn(change_review.row_id(original_entry), list_records.load(keeper, work.id).record_details)
-        self.assertIn(change_review.row_id(other_entry), list_records.load(keeper, task.id).record_details)
+        self.assertTrue(list_records.load(keeper, work.id).record_details[change_review.row_id(original_entry)].get("withdrawn"))
+        self.assertFalse(list_records.load(keeper, task.id).record_details[change_review.row_id(other_entry)].get("withdrawn"))
 
         def scan(sha: str, *entries: change_review.PublicationChange) -> list[str]:
             return change_review.append_rows(path, entries, change_review.today(), sha, fixture.doc,
