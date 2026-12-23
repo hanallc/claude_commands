@@ -13,7 +13,8 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 3. When cargo-berth sets `berth.stop` (an incursion into a path of another unit, for example), the hook
    stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
    context, and the turn continues.
-4. When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read. It gives the new changed paths to the
+4. When cargo-berth exits 0 and has nothing to report, the hook claims nothing for a read. An older cargo-berth prints
+   nothing. A newer one answers `berth.stop` false with no message. The hook gives the new changed paths to the
    earlier check, which keeps each refusal that needs no claim (a path in no files list, a lost record, a bound role).
    It reads the board, which claims no path. Two kinds of path go to `cargo-berth check`: a path that a reservation
    of another worktree blocks, whose refusal stops the worker's turn, and a path that this worktree released
@@ -333,7 +334,7 @@ def _run_berth_hook(payload: dict[str, object], cwd: str) -> CompletedProcess[st
 
 
 def _found_no_change(result: CompletedProcess[str] | None) -> bool:
-    """Tell if cargo-berth ended well and said nothing, its answer for a command that changed no file."""
+    """Tell if cargo-berth ended well and said nothing, the answer of an older one with nothing to report."""
     return result is not None and result.returncode == 0 and not result.stdout.strip()
 
 
@@ -391,7 +392,10 @@ def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
     answer = _berth_answer(result)
     stop = _stated_stop(answer)
     if answer is not None and stop is not None:
-        return _response(answer, stop)
+        response = _response(answer, stop)
+        if response is None and not stop:
+            return _legacy_check(fields, cwd, silent=True)
+        return response
     return _legacy_check(fields, cwd)
 
 

@@ -437,7 +437,7 @@ class StudioSources(the_list.ListProjectionSources):
     def __init__(self) -> None:
         super().__init__()
         self.inputs: StudioInputs | None = None
-        self.root: Path = record_store.state_root()
+        self.root: Path = record_store.list_root()
         self.folders: ListFolders | None = None
         self.reviews: Callable[[Mapping[str, ReviewItem]], bool] | None = None
 
@@ -493,6 +493,7 @@ def recorded_reads(inputs: StudioInputs | None = None) -> Generator[StudioSource
     stamps.inputs = inputs
     _reads.stamps = stamps
     try:
+        _ = record_store.current_list_view()
         yield stamps
     finally:
         _reads.stamps = None
@@ -530,7 +531,7 @@ class StudioInputs:
     @cached_property
     def folders(self) -> ListFolders | None:
         try:
-            return ListFolders.read(record_store.state_root())
+            return ListFolders.read(record_store.list_root())
         except OSError:
             return None
 
@@ -926,8 +927,9 @@ class StudioPageCache:
     def kept_version(self, etag: str) -> StudioPage | None:
         """Find the kept page that a tab shows, so the tab can load its other rows."""
         with self._lock:
-            return next((slot.page for slot in self._slots.values()
+            page = next((slot.page for slot in self._slots.values()
                          if slot.page is not None and slot.page.etag == etag), None)
+        return page if page is not None and page.inputs.revision == self.inputs().revision else None
 
     def _read_slot(self, query: str) -> _QuerySlot:
         """Record a read while the caller holds the lock."""
@@ -1081,9 +1083,12 @@ class StudioPageCache:
             slots, limit = query_slots(), render_byte_limit()
             # The start time comes before the first input read. A save that ended before it is on the page.
             started, cpu = time.monotonic(), time.thread_time()
-            inputs = self.inputs()
-            with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
-                body = self.build(query)
+            def render() -> tuple[StudioInputs, StudioSources, bytes]:
+                inputs = self.inputs()
+                with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
+                    return inputs, stamps, self.build(query)
+
+            inputs, stamps, body = record_store.stable_list_read(render)
             body = settings_page.with_theme(body, inputs.theme)
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'

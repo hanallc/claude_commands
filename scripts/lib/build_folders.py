@@ -6878,7 +6878,12 @@ def _form_children(parent: Path) -> Iterator[Path]:
     """Skip links and removal stages during the ordinary output scan."""
     if _HIDDEN_REMOVAL.fullmatch(parent.name):
         return
-    with os.scandir(parent) as entries:
+    try:
+        listing = os.scandir(parent)
+    except FileNotFoundError:
+        # A test run removes its own folder at its end, also between the listing of the root and this read (List 2901).
+        return
+    with listing as entries:
         for entry in entries:
             if not _HIDDEN_REMOVAL.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
                 yield Path(entry.path)

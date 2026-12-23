@@ -262,31 +262,17 @@ def add_peer_target(root: Path) -> None:
 class RemoteWaitStateTests(VerifyMacOffloadFixture):
     """The machine watch counts a waiting_ssh step only for the target that the state names."""
 
-    def declined_states(self, mode: str, reason: str) -> list[str]:
-        """Read the states for a check on an SSH peer with the given runner result."""
+    def prepare_peer_assignment(self, assigned: Path) -> Path:
         settings = self.root / "peer.conf"
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,natedev,peer")
             + f"kind.peer=ssh\nplatform.peer=macos\nsettings.peer=peer.conf\nenabled.peer=on\nlanes.peer.{self.root.name.lower()}=1\n")
-        states = self.root / "step-states"
         _ = (self.root / ".git/config").write_text("[remote \"origin\"]\nurl=https://example.com/team/hana\n")
         git = self.bin_directory / "git"
         _ = git.write_text(git.read_text().replace("wanted=ls-files",
             "wanted=get-url\nif has \"$@\"; then printf 'https://example.com/team/hana\\n'; exit 0; fi\nwanted=ls-files"))
-        assigned = self.runner_state / "hana.assignment"
         admission = caller_admission(self, self.root, self.environment)
         caller_provider_controls(self, admission).set_host("peer", placement.AllowedHost())
-        self.write_executable(self.runner, """
-import os
-from pathlib import Path
-import sys
-
-if os.environ["TEST_RUNNER_MAC"] == "declined":
-    result = Path(sys.argv[sys.argv.index("--result") + 1])
-    reason = os.environ["TEST_RUNNER_REASON"]
-    result.write_text(f"outcome=declined\\ntarget=peer\\nreason={reason}\\nseconds=0\\n")
-raise SystemExit(75)
-""")
         with mock.patch.dict(os.environ, self.environment, clear=True):
             repository = eligibility.repository_identity(self.root)
             assert isinstance(repository, eligibility.KnownRepository), repository
@@ -301,14 +287,41 @@ raise SystemExit(75)
                                                        eligibility.read_config(settings, target="peer"))
             assert isinstance(request.placement, offload.AssignedOffloadRequest)
             admission_client.write_assignment(assigned, wire.Assignment(request.placement.assignment))
+        return settings
+
+    def declined_states(self, mode: str, reason: str, target: str = "peer") -> list[str]:
+        """Read the step states before and after the remote runner returns."""
+        assigned = self.runner_state / "hana.assignment"
+        settings = self.prepare_peer_assignment(assigned) if target == "peer" else self.root / "hana.conf"
+        states = self.root / f"step-states-{reason}"
+        self.write_executable(self.runner, """
+import os
+from pathlib import Path
+import sys
+
+mode = os.environ["TEST_RUNNER_MAC"]
+if mode != "none":
+    target = os.environ["STEP_ASSIGNED_TARGET"]
+    flag = "--result-file" if target == "hana-gpu" else "--result"
+    result = Path(sys.argv[sys.argv.index(flag) + 1])
+    reason = os.environ["TEST_RUNNER_REASON"]
+    result.write_text(f"outcome={mode}\\ntarget={target}\\nreason={reason}\\nseconds=0\\n")
+raise SystemExit(75)
+""")
+        # The rm wrapper needs the system rm after the private tools on PATH.
+        tools = (self.bin_directory / "mkdir").resolve().parent
         result = self.call_mac_functions('step_state() { printf "%s\\n" "$*" >> "$TEST_STEP_STATES"; }\n'
             + 'PLACEMENT_ASSIGNMENT_FILE="$TEST_DIRECT_ASSIGNMENT"\n'
             + 'CMD=check MAC_VERB=check\n'
-            + 'STEP_ASSIGNED_TARGET=peer STEP_ASSIGNED_PLATFORM=linux\n'
-            + 'try_mac_test "$MAC_TEST_CONFIG" || true\n',
-            extra={"MAC_TEST_CONFIG": str(settings), "TEST_DIRECT_ASSIGNMENT": str(assigned),
-                   "TEST_STEP_STATES": str(states), "TEST_RUNNER_MAC": mode, "TEST_RUNNER_REASON": reason})
+            + 'STEP_ASSIGNED_PLATFORM=linux LIVE_BUILD_TARGETS_SCRIPT="$MAC_RUNNER"\n'
+            + 'try_mac_test "$MAC_TEST_CONFIG" || true\n'
+            + 'printf "refusal=%s\\n" "$LAST_TARGET_REASON"\n',
+            extra={"PATH": f"{self.environment['PATH']}:{tools}",
+                   "MAC_TEST_CONFIG": str(settings), "TEST_DIRECT_ASSIGNMENT": str(assigned),
+                   "STEP_ASSIGNED_TARGET": target, "TEST_STEP_STATES": str(states),
+                   "TEST_RUNNER_MAC": mode, "TEST_RUNNER_REASON": reason})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"refusal={reason or 'runner'}\n", result.stdout)
         return states.read_text().splitlines()
 
     def test_a_declined_ssh_step_names_its_target_in_each_wait_state(self) -> None:
@@ -318,6 +331,15 @@ raise SystemExit(75)
     def test_an_unusable_runner_result_names_the_target_in_its_wait_state(self) -> None:
         """A runner that writes no result takes the runner-declined branch."""
         self.assertEqual(self.declined_states("none", ""), ["waiting_ssh peer", "on_ssh peer", "waiting_ssh peer"])
+
+    def test_hana_gpu_wait_depends_on_the_refusal_reason(self) -> None:
+        for mode, reason, wait in (
+            ("hana_command_admission_refused", "daily_limit", "waiting_hold"),
+            ("declined", "busy", "waiting_ssh hana-gpu"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.declined_states(mode, reason, "hana-gpu"),
+                                 ["waiting_ssh hana-gpu", "on_ssh hana-gpu", wait])
 
 
 class FinalRemoteEnvironmentTests(VerifyMacOffloadFixture):
