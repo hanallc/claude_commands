@@ -3108,16 +3108,21 @@ class Herdr(pane_reader.HerdrReader):
             if load is not None:
                 load.submitted()
             self.run_in_pane(pane, command, terminal=terminal, exit_marker=marker)
+            claude_seen = False
             while True:
                 condition = f"Herdr has not reported {label}"
                 try:
                     agent = load.observe(self, pane, kind) if load is not None else {}
+                    if kind == "claude" and agent.get("agent") == kind:
+                        claude_seen = True
                     status = AgentStatus.decode(agent.get("agent_status", "unknown"))
                     if load is None or status in (AgentStatus.EXITED, AgentStatus.STOPPED, AgentStatus.DEAD):
                         self._check_start_exit(pane, marker)
                     if load is None:
                         with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                             agent = pane_reader.json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
+                            if kind == "claude" and agent.get("agent") == kind:
+                                claude_seen = True
                             forget_pane_evidence(self.session, pane)
                             row = self.pane_row(pane)
                             if isinstance(row, pane_reader.NoPane) or row.get("terminal_id") != terminal:
@@ -3131,6 +3136,7 @@ class Herdr(pane_reader.HerdrReader):
                     if agent and agent.get("terminal_id", terminal) != terminal:
                         raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
                     if agent.get("agent") == kind:
+                        claude_seen = kind == "claude"
                         status = AgentStatus.decode(agent.get("agent_status"))
                         condition = f"{label} reports {status.value}"
                         if status == AgentStatus.BLOCKED:
@@ -3154,6 +3160,9 @@ class Herdr(pane_reader.HerdrReader):
                             condition = f"{label} has no visible composer"
                 except HerdrFailure as error:
                     if error.code != "agent_not_found" and not isinstance(error.__cause__, subprocess.TimeoutExpired):
+                        if (claude_seen and not isinstance(error, AgentExited)
+                                and error.code not in {"agent_not_ready", "wrong_target", "claude_trust"}):
+                            raise HerdrFailure(str(error), "agent_not_ready") from error
                         raise
                     condition = str(error)
                 except TimeoutError:
