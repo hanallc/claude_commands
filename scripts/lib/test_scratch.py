@@ -639,6 +639,83 @@ class ScratchTests(unittest.TestCase):
                 self.assertTrue(path.is_dir())
                 self.assertFalse(scratch.removal_mark(root).exists())
 
+    def mutual_clones(self, root: Path) -> tuple[Path, Path]:
+        root.mkdir()
+        first, second = root / "first", root / "second"
+        self.git(root, "init", "-q", "-b", "main", str(first))
+        self.git(first, "commit", "--allow-empty", "-qm", "Base")
+        self.git(root, "clone", "-q", str(first), str(second))
+        self.git(first, "remote", "add", "origin", str(second))
+        for repo in (first, second):
+            self.git(repo, "commit", "--allow-empty", "-qm", repo.name)
+        for repo in (first, second):
+            self.git(repo, "fetch", "origin")
+            self.git(repo, "branch", "peer", "origin/main")
+        for repo in (first, second):
+            self.git(repo, "fetch", "origin")
+        return first, second
+
+    def test_mutual_clones_need_independent_storage(self) -> None:
+        root = self.base / "task"
+        _ = self.mutual_clones(root)
+        reason = scratch.unsaved_work(root)
+        result = scratch.remove_folder(root)
+        self.assertIsNotNone(reason)
+        self.assertIsInstance(result, scratch.RemoteInsideRemovalTree)
+        self.assertTrue(root.is_dir())
+
+    def test_storage_for_task_and_expired_folders(self) -> None:
+        for case in ("pair", "bare", "linked", "alternate", "nested", "outside", "network", "absent", "unreadable"):
+            with self.subTest(case=case):
+                root = self.base / case
+                outside = self.base / f"{case}.git"
+                inside = root / "source.git"
+                if case in ("pair", "outside"):
+                    pair = self.mutual_clones(root)
+                    if case == "outside":
+                        self.git(self.base, "init", "--bare", "-q", str(outside))
+                        for repo in pair:
+                            self.git(repo, "remote", "add", "backup", str(outside))
+                            self.git(repo, "push", "backup", "main:" + repo.name)
+                        for repo in pair:
+                            self.git(repo, "fetch", "backup")
+                else:
+                    root.mkdir()
+                    repo = root / "checkout"
+                    source = inside if case in ("bare", "nested", "linked", "alternate") else outside
+                    self.git(root, "init", "--bare", "-q", "-b", "main", str(source))
+                    seed = self.base / f"{case}-seed"
+                    self.git(root, "clone", "-q", str(source), str(seed))
+                    self.git(seed, "commit", "--allow-empty", "-qm", "Local")
+                    branch = "feature/x" if case == "nested" else "main"
+                    self.git(seed, "push", "origin", "HEAD:" + branch)
+                    if case == "linked":
+                        self.git(source, "worktree", "add", "--detach", str(repo), "main")
+                        self.git(repo, "switch", "-c", "private")
+                        self.git(repo, "commit", "--allow-empty", "-qm", "Private")
+                        self.git(repo, "switch", "--detach", "main")
+                    elif case == "alternate":
+                        self.git(root, "clone", "--shared", str(source), str(repo))
+                        self.git(repo, "remote", "remove", "origin")
+                    else:
+                        self.git(root, "clone", "-b", branch, str(source), str(repo))
+                        if case == "bare":
+                            self.git(repo, "commit", "--allow-empty", "-qm", "Only here")
+                            self.git(repo, "push", "origin", "main")
+                            self.git(repo, "fetch", "origin")
+                        elif case == "network":
+                            self.git(repo, "remote", "set-url", "origin", "ssh://example.invalid/repo")
+                        elif case == "absent":
+                            _ = outside.rename(self.base / "moved")
+                        elif case == "unreadable":
+                            os.mkfifo(outside / "objects/info/alternates")
+                saved = case in ("network", "outside", "absent")
+                reason = scratch.unsaved_work(root)
+                result = scratch.remove_folder(root, scratch.ExpiredFolderRemoval(time.time()))
+                self.assertEqual((reason is None, isinstance(result, scratch.RemovedCopy)), (saved, saved),
+                                 (reason, result))
+                self.assertEqual(root.exists(), not saved)
+
     def test_local_remote_storage_must_survive_removal(self) -> None:
         for dependency in ("git directory", "common directory", "alternate", "nested alternate", "unreadable alternate",
                            "linked alternates file", "independent alternate"):

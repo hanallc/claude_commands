@@ -588,6 +588,14 @@ A checkout with no lock file gets one, so a process that opens the lock later wa
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
 The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
+Task and expired folder checks ignore tracking branches from file remotes that depend on storage inside the folder.
+The checks follow Git directories, symbolic links and alternate object stores.
+An unreadable local remote keeps the folder.
+Tracking branches still count for network remotes and absent local remotes.
+If the folder contains a linked worktree's common Git directory, the check covers its local branches and tags.
+The expired folder check also ignores source branches and tags from internal remotes.
+It ignores alternate refs if any alternate object store lies inside the folder.
+
 The same sweep reads the session root (`scripts/lint/session_sweep.py`, List 2828, bob's rule set m2196).
 It does not read a dot name, `claude-<uid>` (`tmp_sweep`) or `run` (`unit_runs`).
 
@@ -618,7 +626,7 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    Use `refs/remotes/<remote>/main`, or `refs/remotes/<remote>/master` if that remote has no main.
    The remote name must come from `git remote`.
    For a file remote, use the source's `refs/heads/main`, or `refs/heads/master` if the source has no main.
-   Ignore a file remote if the folder under review contains its source or its common Git directory.
+   Ignore a file remote if its source, Git directories or object stores depend on the folder under review.
    If the source worktree is gone, the sweep reads main from the verified main checkout of the repository.
    The temporary sweep uses the same Git check.
 7. The folder has no loose regular file at any depth. The sweep skips links and keeps unreadable folders.

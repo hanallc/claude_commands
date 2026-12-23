@@ -79,7 +79,7 @@ the record in the log. Before the sweep lists an idle entry, a Git check searche
 every folder level without following links. A dirty work tree, a stash, or a failed Git check keeps the entry.
 Every own commit must be reachable from the main branch of a named remote, or master if that remote has no main.
 For a file remote, use the source branch.
-Ignore a file remote if the folder under review contains its source or its common Git directory.
+Ignore a file remote if its source, Git directories or object stores depend on the folder under review.
 Git commands have a timeout and never fetch.
 Timed and manual cleanup use the same checks. The roots stay.
 Staff records each director's open run.
@@ -1607,7 +1607,6 @@ def repo_git_work(repo: Path, removal_folder: Path) -> GitWork:
     own_tags = {ref: oid for ref, oid in refs.items() if ref.startswith("refs/tags/")}
     source_objects: list[str] = []
     main: list[str] = []
-    boundary = removal_folder.resolve(strict=True)
     for remote in checked_git(repo, "remote").split("\n")[:-1]:
         url = checked_git(repo, "remote", "get-url", remote).rstrip("\n")
         source = local_git_source(repo, url)
@@ -1625,16 +1624,15 @@ def repo_git_work(repo: Path, removal_folder: Path) -> GitWork:
             clone = repo.resolve()
             if source.is_relative_to(clone) or clone.is_relative_to(source):
                 return GitWork.UNREADABLE
-        source = source.resolve(strict=True)
-        if source.is_relative_to(boundary):
+        storage = scratch.remote_storage(removal_folder, repo, remote, str(source.absolute()),
+                                         time.monotonic() + GIT_TIMEOUT_SECONDS)
+        if isinstance(storage, scratch.RemoteInsideRemovalTree):
             continue
+        if storage is not scratch.RemoteStorage.INDEPENDENT:
+            return GitWork.UNREADABLE
+        source = source.resolve(strict=True)
         if checked_git(source, "rev-parse", "--show-prefix").strip():
             return GitWork.UNREADABLE
-        common = checked_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")
-        if not os.path.isabs(common):
-            return GitWork.UNREADABLE
-        if Path(common).resolve(strict=True).is_relative_to(boundary):
-            continue
         source_refs = git_refs(source, "refs/heads/main", "refs/heads/master", "refs/tags/")
         if tip := main_tip(source_refs, "refs/heads/"):
             main.append(tip)
