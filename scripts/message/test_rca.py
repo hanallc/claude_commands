@@ -22,7 +22,7 @@ from typing import IO, cast, override
 from unittest import mock
 
 from scripts.lib.process_supervisor import launch as launch_process
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.notify import push_texts  # noqa: E402
@@ -144,7 +144,7 @@ class RcaTests(unittest.TestCase):
         """A session record for this test's process, with a bound socket, so the record counts as live."""
         listener = socket.socket(socket.AF_UNIX)
         self.addCleanup(listener.close)
-        socket_path = Path(self.enterContext(short_socket_directory())) / f"{name}.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / f"{name}.sock"
         listener.bind(str(socket_path))
         record = {"pid": os.getpid(), "name": name, "sessionId": session_id, "messagingSocketPath": str(socket_path),
                   "updatedAt": 1, "procStart": sessions.process_start(os.getpid()) or ""}
@@ -211,7 +211,7 @@ class RcaTests(unittest.TestCase):
 
     def test_owner_deliveries_finish_before_the_one_shot_process_group_ends(self) -> None:
         _ = rca.open_case(HANDLER, OPENED)
-        socket_root = Path(self.enterContext(short_socket_directory()))
+        socket_root = Path(self.enterContext(shared_socket_directory()))
         sender = self.root / "socket-send.py"
         _ = sender.write_text("""import json, os, pathlib, socket, sys
 with pathlib.Path(os.environ['OWNER_TEST_PIDS']).open('a') as marker:
@@ -553,7 +553,7 @@ subprocess.run([sys.executable, '-c',
                 case = self.case(f"261023-{number + 1}")
                 case["owner_told"] = True
                 rca.save(case)
-        root = Path(self.enterContext(short_socket_directory()))
+        root = Path(self.enterContext(shared_socket_directory()))
         address = root / "owners.sock"
         failures: list[Exception] = []
         received: list[str] = []

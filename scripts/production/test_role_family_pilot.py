@@ -102,7 +102,8 @@ accounts_quota_urgent_percent=2
 # whole: 1..
 accounts_quota_same_window_seconds=3600
 """, encoding="utf-8")
-        _ = (config / "accounts.conf").write_text("""# whole: 1..60
+        _ = (config / "accounts.conf").write_text(f"""notes_directory={self.root / 'notes'}
+# whole: 1..60
 group_stop_drain_seconds=10
 # whole: 1..
 rate.lookback_minutes=60

@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum, auto
 
-from scripts.lib import cancellation
+from scripts.lib import cancellation, operation_deadline
 from scripts.production import list_records, staff
 from scripts.production.issues import source_paths
 from scripts.production.list_records import ItemState, ItemType, ListItem, NoItemType, WorkStep
@@ -63,17 +63,19 @@ def scan(keeper: staff.StaffId) -> tuple[Finding, ...]:
     with cancellation.deferred_stops():
         for path in source_paths(store.folder(), f"{store.prefix}*.md", sources=[]):
             cancellation.check()
+            operation_deadline.check()
             identity = path.stem
             if not store.valid_id(identity):
                 continue
             try:
                 item = list_records.load(keeper, identity)
-            except FileNotFoundError:
-                continue
             except Exception as error:
-                # The record store wraps a missing file in ListError.
-                if isinstance(error, list_records.ListError) and isinstance(error.__context__, FileNotFoundError):
+                # The record store wraps a file error in ListError.
+                cause = error.__context__ if isinstance(error, list_records.ListError) else error
+                if isinstance(cause, FileNotFoundError):
                     continue
+                if isinstance(cause, TimeoutError):
+                    raise cause
                 number = int(identity.removeprefix(store.prefix))
                 result.append(Finding(number, FindingKind.UNREADABLE, f"unreadable/{type(error).__name__}"))
             else:
