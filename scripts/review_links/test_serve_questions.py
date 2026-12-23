@@ -734,23 +734,34 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(list_records.load(keeper.id, source.id).related_to, (target.number,))
 
     def test_sequence_unlink_joins_the_same_hold_from_each_member(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds.remove=60\n")
         keeper, source = self.list_keeper_item("Check the links")
         _, target = self.list_keeper_item("Keep the other item")
         _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
-            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number)[0], 400)
+            # The server stores this request and refuses its empty Sequence when the hold ends.
+            status, state, empty = self.post_sequence_hold(keeper.id, target, target.number)
+            self.assertEqual((status, state), (202, "held"), empty)
             after = list_records.ItemDependency(target.number, the_list.AFTER_CONDITION)
             _ = the_list.update(keeper.id, source.id, {"related_to": (), "blocked_by": (after,)}, source="morty")
             status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
             self.assertEqual((status, state), (202, "held"), first)
+            self.assertNotEqual(first["hold"], empty["hold"])
             self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number, token_override="bad")[0], 400)
             status, state, second = self.post_sequence_hold(keeper.id, target, target.number)
             self.assertEqual((status, state, second.get("hold")), (202, "held", first.get("hold")), second)
+            before = [list_records.load(keeper.id, item.id) for item in (source, target)]
+            endpoint = f"{send_hold.HOLD_PATH}/{empty['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, refused = self.held_http("GET", endpoint)
+            self.assertEqual((status, refused.get("reason")), (400, "Use the Sequence shown on this page."), refused)
+            self.assertEqual([list_records.load(keeper.id, item.id) for item in (source, target)], before)
             endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertCountEqual(self.hold_states(), ["joined", "pending", "released"])
             self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
             self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
-            self.assertCountEqual(self.hold_states(), ["joined", "undone"])
+            self.assertCountEqual(self.hold_states(), ["joined", "released", "undone"])
         self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
 
     def test_sequence_unlink_retry_returns_the_undone_join_after_restart(self) -> None:
