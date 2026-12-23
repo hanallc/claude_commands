@@ -33,7 +33,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
 from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload
-from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 if __name__ == "__main__":
@@ -262,7 +262,6 @@ class NoScheduledAssigneeCopy(Enum):
 GO_UNDO_WINDOW = timedelta(seconds=10)
 
 
-LIST_POST_MAX_BYTES = 100_000
 _IMAGE_ANSWER_NEXT_STEP = "act on nate's answer to picture "
 feedback_claims: set[tuple[Path, str]] = set()
 feedback_claims_lock = threading.Lock()
@@ -13534,46 +13533,6 @@ OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
 OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
 
 
-def _check_cli_description_size(keeper: staff.StaffId, identity: str, description: str) -> None:
-    def field_size(value: str) -> int:
-        # Match the form encoding of URLSearchParams.
-        return len(quote_plus(value, safe="*").replace("~", "%7E"))
-
-    def form_size(old_words: str) -> int:
-        words = json.dumps([old_words, "x"], ensure_ascii=False, separators=(",", ":"))
-        return form_overhead + field_size(words)
-
-    form_overhead = len(urlencode({"keeper": "", "id": "", "request": "0" * 32 + "." + "0" * 32,
-                                   "token": "0" * 64, "action": "edit-description", "words": "", "until": ""}))
-    form_overhead += field_size(identity)
-    keeper_size = field_size(keeper)
-    root = record_store.state_root()
-    try:
-        name_max = os.pathconf(root, "PC_NAME_MAX")
-    except OSError:
-        name_max = -1
-    if name_max > 0:
-        # A character uses at most four UTF-8 bytes. The form can triple each byte.
-        longest_words = 12 * len(description)
-        longest_keeper = max(keeper_size, 3 * name_max)
-        if form_size("") + longest_words + longest_keeper <= LIST_POST_MAX_BYTES:
-            return
-
-    physical = list_folder_identity(keeper)
-    # Studio can use another keeper for the same List folder.
-    for path in root.glob("*/list"):
-        if record_store.folder_identity(path) != physical:
-            continue
-        try:
-            alias_size = field_size(path.parent.name)
-        except UnicodeEncodeError:
-            continue
-        keeper_size = max(keeper_size, alias_size)
-    if form_size(description) + keeper_size > LIST_POST_MAX_BYTES:
-        byte_limit = f"{LIST_POST_MAX_BYTES:,}"
-        raise ListError(f"The description must leave room for an edit in the List page's {byte_limit}-byte form limit.")
-
-
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
@@ -14795,8 +14754,6 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
             changes = _cli_changes(args, record)
-            if "description" in changes:
-                _check_cli_description_size(keeper, identity, changes["description"])
             draft = console_text.draft_key("list-field", keeper, identity, caller.id)
             saved_title = list_records.load(keeper, identity).title if "title" in changes else None
             review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)

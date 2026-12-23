@@ -1633,26 +1633,10 @@ class TheListTests(unittest.TestCase):
         settings = self.list_config.read_text().replace(f"max_chars.latest_status={status_limit}",
                                                         "max_chars.latest_status=70000")
         _ = self.list_config.write_text(settings)
-        too_large = (r"\Athe_list: The description must leave room for an edit in the List page's "
-                     rf"{the_list.LIST_POST_MAX_BYTES:,}-byte form limit\.\n\Z")
-        cases = (
-            ("empty", "  \n ", r"\Athe_list: Write a description before you save it\.\n\Z", False),
-            ("encoded text", "界" * 12_000, too_large, False),
-            ("longer encoded alias", "é" * 16_620, too_large, True),
-        )
-        for label, description, refusal, use_alias in cases:
-            with self.subTest(description=label):
-                if use_alias:
-                    alias = staff.StaffId("0" + "é" * 12)
-                    alias_folder = list_records.folder(alias)
-                    alias_folder.parent.mkdir()
-                    alias_folder.symlink_to(path.parent, target_is_directory=True)
-                    self.assertEqual([entry.keeper for entry in list_page.records()], [alias])
-                code, output, errors = self.command("update", "--id", item.id, "--description", description,
-                                                    "--source", "morty")
-                self.assertEqual((code, output), (1, ""))
-                self.assertRegex(errors, refusal)
-                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        code, output, errors = self.command("update", "--id", item.id, "--description", "  \n ", "--source", "morty")
+        self.assertEqual((code, output, errors),
+                         (1, "", "the_list: Write a description before you save it.\n"))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         saved = the_list.save_description(destination.keeper, item.id, "b" * 32, report.words, " A longer ask.\n\nTwo parts. ")
         self.assertEqual((saved.description, the_list.item_description(saved)), ("A longer ask.\n\nTwo parts.",) * 2)
         self.assertEqual(list_records.load(destination.keeper, item.id), saved)
@@ -1669,10 +1653,12 @@ class TheListTests(unittest.TestCase):
 
         encoded = "é" * 9_000
         long_text = "a" * 60_000
+        wide_text = "界" * 12_000
         editable = (
             ("line endings", " First.\r\nSecond.\rThird. ", "First.\nSecond.\nThird."),
             ("encoded text", encoded, encoded),
             ("long text", long_text, long_text),
+            ("text above 100,000 encoded bytes", wide_text, wide_text),
         )
         for label, description, expected in editable:
             with self.subTest(editable=label):
@@ -1688,7 +1674,6 @@ class TheListTests(unittest.TestCase):
                                   "token": token, "action": "edit-description",
                                   "words": json.dumps([expected, "x"], ensure_ascii=False, separators=(",", ":")),
                                   "until": ""})
-                self.assertLessEqual(len(body), the_list.LIST_POST_MAX_BYTES)
                 _ = list_page.save_action(self.root, body)
                 self.assertEqual(list_records.load(MORTY.id, item.id).description, "x")
 
@@ -1708,14 +1693,6 @@ class TheListTests(unittest.TestCase):
                                               "--source", "morty"), (0, "", ""))
             self.assertNotIn(record_store.state_root(), reads)
             self.assertEqual(list_records.load(MORTY.id, item.id).description, "Check the wide layout.")
-        with self.subTest(description="oversize with an invalid alias"):
-            _ = self.list_config.write_text(settings)
-            before_item = list_records.load(MORTY.id, item.id)
-            code, output, errors = self.command("update", "--id", item.id, "--description", "界" * 12_000,
-                                                "--source", "morty")
-            self.assertEqual((code, output), (1, ""))
-            self.assertRegex(errors, too_large)
-            self.assertEqual(list_records.load(MORTY.id, item.id), before_item)
 
     def test_image_answer_retry_keeps_the_original_producer_and_a_later_state(self) -> None:
         item = self.add(changes={"producer": BOB.id, "state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME}),

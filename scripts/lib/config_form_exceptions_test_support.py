@@ -315,10 +315,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
     ),
     InternalLiteral(
-        "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
-        "Bound a List page request; the CLI keeps each saved description editable within it.",
-    ),
-    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),
@@ -329,6 +325,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/review_links/reply_tokens.py", "KEY_BYTES",
         "Reply tokens use a fixed 32-byte key.",
+    ),
+    InternalLiteral(
+        "scripts/review_links/serve.py", "FALLBACK_SAVE_BYTES",
+        "Bound a save when the page server starts and cannot read the settings file.",
     ),
     InternalLiteral(
         "scripts/review_links/studio_page.py", "MAX_AVATAR_BYTES",

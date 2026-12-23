@@ -467,6 +467,7 @@ REVIEW_SAVE_ATTEMPTS_FOLDER = ".review-link-save-attempts"
 PAGE_TOKEN_FILE = ".review-link-page-token"
 PAGE_TOKEN_LENGTH = len(secrets.token_urlsafe())
 PAGE_ATTACHMENT_RETRY_SECONDS = 5
+FALLBACK_SAVE_BYTES = 100_000
 
 
 @dataclass(frozen=True)
@@ -7888,7 +7889,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if mode is ServerMode.LIVE:
             _ = sweep_snapshots(self.root, time.time())
         super().__init__(address, ReviewLinksHandler)
-        self.largest_save_bytes: int = the_list.LIST_POST_MAX_BYTES
+        self.largest_save_bytes: int = FALLBACK_SAVE_BYTES
         try:
             limits = new_item_dialog.read_saved_item_limits()
             self.largest_save_bytes = max(self.largest_save_bytes, limits.body_read_bytes + limits.capture_read_chars)
