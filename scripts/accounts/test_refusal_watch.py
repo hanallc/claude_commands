@@ -1851,6 +1851,8 @@ class RefusalWatchTests(unittest.TestCase):
 
         def natedev(arguments: tuple[str, ...], *, machine: str = role_map.ROLE_MAP_HOST) -> str:
             self.assertEqual(machine, "natedev")
+            if arguments[0] == "member-pin-read":
+                return ""
             self.assertEqual(arguments, ("completion-plan-read",))
             reads.append(arguments)
             return plan_text

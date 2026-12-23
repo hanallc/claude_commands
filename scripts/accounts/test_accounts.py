@@ -9880,7 +9880,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 calls: list[tuple[staff.StaffId, str]] = []
 
                 def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
+                         why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
                     del record, why, run
                     lock_path = moves.store_file().with_name("workers_move.run.lock")
                     with lock_path.open("a") as lock:
@@ -9946,7 +9946,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 calls: list[staff.StaffId] = []
 
                 def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                         why: str, run: Path) -> accounts.SessionMoveOutcome:
+                         why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
                     del record, target_label, why, run
                     calls.append(row.id)
                     return accounts.SessionMoveRefused(row.id, "fixture worker refused")
@@ -10331,7 +10331,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
 
         observed: list[Path] = []
         def move(row: staff.StaffRow, record: staff.StaffSnapshot, target_label: str,
-                 why: str, run: Path) -> accounts.SessionMoveOutcome:
+                 why: str, run: Path, **_options: object) -> accounts.SessionMoveOutcome:
             del why
             self.assertEqual(record.backends[row.id].family, "codex")
             self.assertEqual((target_label, run), ("codex1", self.root / "worker-run"))

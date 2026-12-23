@@ -520,7 +520,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = staff.set_home(director.id, staff.SessionHome(self.root / ".claude2"))
         reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("units",), read_at=now),
                                          replace(status_row("codex2"), tool="codex", resets_at=reset, read_at=now)),
-                                         (), (), timezone.utc, now)
+                                         (), (), timezone.utc, now, role_accounts={"units": {"claude": "claude1"}})
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
                                   test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         queue = self.root / "next_moves.json"
