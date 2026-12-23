@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import override
 from unittest.mock import patch
 
-from scripts.direct import item_steps, phase_paths, phase_reservation, recorder_state, work_record
+from scripts.direct import item_steps, pass_record, phase_paths, phase_reservation, recorder_state, work_record
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.user_zone import user_zone
 from scripts.list_stop import admission
@@ -69,7 +69,7 @@ class ItemStepTests(unittest.TestCase):
                         item_steps.checkpoint(self.session, {"phase_instance_id": "phase-1", "timestamp_epoch": started,
                                                              "event_id": tool})
                     else:
-                        item_steps.pass_started(self.session, tool)
+                        pass_record.record_pass_step(self.session, tool)
                     saved = list_records.read_item(store, item.id, *store.read(item.id))
                     self.assertIs(shown_step(saved), step)
                     events = [entry.what for entry in saved.log if isinstance(entry.what, StepStarted)
@@ -126,12 +126,12 @@ class ItemStepTests(unittest.TestCase):
                     with admission.drained(1):
                         admission.write(admission.StopRecord("test", admission.StopState.STOPPED, self.session))
                     with redirect_stderr(io.StringIO()) as errors:
-                        item_steps.pass_started(self.session, "review")
+                        pass_record.record_pass_step(self.session, "review")
                     with admission.drained(1):
                         admission.write(admission.StopRecord("test", admission.StopState.RELEASED, self.session))
                     self.assertEqual(errors.getvalue(), "")
                 else:
-                    item_steps.pass_started(self.session, "review")
+                    pass_record.record_pass_step(self.session, "review")
                 self.assertEqual(path.read_bytes(), before)
         stale = StepStarted("late", item.working_count, "checkpoint", "director", WorkStep.MERGING, test_the_list.START)
         closed = list_records.load(KEEPER, item.id)
