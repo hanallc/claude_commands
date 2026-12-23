@@ -159,8 +159,8 @@ class ProviderConfiguration:
         """Resolve the AWS state folder, the target registry and the account settings once per pass."""
         from scripts.aws_target.config import account_settings_path
 
-        return (target_config.ssh_target_state_directory("aws").resolve(), conf.path("build_targets").resolve(),
-                account_settings_path().resolve())
+        directory = target_config.ssh_target_state_directory("aws").resolve()
+        return directory, conf.path("build_targets").resolve(), account_settings_path().resolve()
 
     def registered_target(self, name: str) -> target_config.Target | records.UnregisteredTarget:
         if name not in self.targets:
