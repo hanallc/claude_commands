@@ -791,22 +791,13 @@ For an active pass, the duty reader receives the full message if the director ca
 Director acceptance cancels a pending duty request. A duty error cannot stop a director retry.
 A result after a stop goes only to the director.
 
-Use these steps on each host that shares a queue during an upgrade.
-
-1. Pause the old hooks, finishers, timers and release workers.
-2. Let all readers and writers finish, including readers that print outside the lock.
-3. Verify that all old processes and their children have exited.
-4. Install the new code at all queue entry points.
-5. Start a fresh release worker with the existing inbox owner lock.
-6. Let the startup scan convert each mailbox under the message lock and schedule pending work.
-7. Resume launches with the new code.
-
-The owner lock alone cannot exclude standalone readers.
-Defer the upgrade if old readers remain.
+You can install the new code while hooks, finishers, timers and release workers run.
+An old program preserves each `run_result_v1` row byte for byte.
+A new program converts and delivers results from the old queue format.
+If an old program still processes a claim during the upgrade, the recipient can receive the result twice.
+The result stays available until delivery.
 After an interruption, repeat the scan with the new code.
 The scan preserves converted rows, claims and unknown records.
-Old readers preserve the bytes of the `run_result_v1` wrapper.
-A release successor inherits the lock and checks deadlines only.
 
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 A failed handoff keeps the worker copy and the run record.
@@ -900,8 +891,8 @@ The sender restores a parked worker through the usual result route.
 The waiter records the exit status of the leader.
 `finish` checks that the stopped group ended before it delivers the result.
 The folder reader finds pending stops by index and verifies their status in the run record.
-The field `stop_pass_requested` records a committed run stop for compatibility with older supervisors.
-The sender ignores the old `self_stop` and `worker_park_confirmed` fields.
+Readers accept `stop_pass_requested` and `run_stop_committed` as names for a committed run stop.
+Writers still use `stop_pass_requested` so older supervisors can read the stop.
 
 ### Separate pass cancellation
 
