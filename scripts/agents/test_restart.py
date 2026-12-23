@@ -4202,6 +4202,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             starts.append(row.id)
             return "w1:p0"
 
+        def restore_child(_parent: staff.StaffId, *, report: worker.RestoreReport, **_options: object) -> worker.ExitCode:
+            report.restored.add(child.id)
+            return worker.ExitCode.OK
+
         for refused, unreadable, has_target, plain in (
                 (owner, False, True, False), (child, False, True, False), (owner, True, True, False),
                 (owner, False, False, False), (owner, False, True, True),
@@ -4216,10 +4220,6 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     return stop_resume.StopFailed(identity, "fixture refusal")
                 return stop_resume.Stopped(identity, 990100)
 
-            def restore(_parent: staff.StaffId, *, report: worker.RestoreReport, **_options: object) -> worker.ExitCode:
-                report.restored.add(child.id)
-                return worker.ExitCode.OK
-
             with (self.subTest(refused=refused.name, unreadable=unreadable, has_target=has_target, plain=plain),
                   patch.object(staff, "initial_snapshot", return_value=record),
                   patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([child, owner])),
@@ -4228,7 +4228,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                       sessions.SessionNotLive() if refused == child or replaced else sessions.LiveSessionProcess(990100))),
                   patch.object(restart, "_after_unconfirmed_stop", side_effect=OSError("launch facts unavailable") if unreadable else None,
                                return_value=herdr.LiveConversation("claude", (990199,))),
-                  patch.object(worker, "restore", side_effect=restore),
+                  patch.object(worker, "restore", side_effect=restore_child),
                   patch.object(restart, "start_row", side_effect=start_after_stop),
                   redirect_stdout(io.StringIO()) as output):
                 selection = [] if plain else ["--only", f"{owner.id},{child.id}"]
@@ -4271,6 +4271,31 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 else:
                     self.assertIn("Could not confirm the restart", output.getvalue())
                 self.assertEqual(shutdown_record.read(), [child.id] if pending else [])
+
+        for failure in (None, OSError("fixture launch failed")):
+            with (self.subTest(stopped_on_retry=True, failure=failure),
+                  patch.object(self, "running", set[str]()),
+                  patch.object(staff, "initial_snapshot", return_value=record),
+                  patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([child, owner])),
+                  patch.object(stop_resume, "stop", side_effect=refuse_target),
+                  patch.object(sessions, "process_liveness", side_effect=[
+                      sessions.SessionLivenessUnknown("unreadable"), sessions.SessionNotLive()]),
+                  patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  patch.object(herdr, "launch_prepared_agent", side_effect=failure,
+                               return_value=herdr.AgentLaunched("w1:p0", herdr.PromptSubmissionNotRequired())),
+                  patch.object(restart.DirectorResumeCheck, "progress", return_value=restart.ResumeCheckState.RESUMED),
+                  patch.object(worker, "restore", side_effect=restore_child),
+                  redirect_stdout(io.StringIO()) as output):
+                shutdown_record.save([])
+                self.assertEqual(shutdown.main(["restart", "--all"]), 0)
+                self.assertNotIn("fixture refusal", output.getvalue())
+                if failure is None:
+                    self.assertIn(f"{owner.name}: The session is back.", output.getvalue())
+                    self.assertIn(f"{owner.name} / impl: The session is back.", output.getvalue())
+                    self.assertEqual(shutdown_record.read(), [])
+                else:
+                    self.assertIn(f"{owner.name}: fixture launch failed", output.getvalue())
+                    self.assertCountEqual(shutdown_record.read(), [owner.id, child.id])
 
         exited = Event()
 
@@ -6180,7 +6205,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         for retry, outcome, error in (
                 (False, published, ". staff publication failed: fixture write failed"),
                 (True, published, ". staff publication failed: fixture write failed"),
-                (False, herdr.PromptNotSubmitted("setup failed"), ""),
+                (False, herdr.AgentNotStarted("setup failed"), ""),
+                (True, herdr.AgentNotStarted("setup failed"), ""),
+                (False, herdr.PromptNotSubmitted("prompt not confirmed"), ". Last readiness condition: prompt not confirmed"),
+                (True, herdr.PromptNotSubmitted("prompt not confirmed"), ". Last readiness condition: prompt not confirmed"),
                 (True, herdr.PromptNotSubmitted("message failed", agent_started=True),
                  ". Last readiness condition: message failed")):
             with (self.subTest(retry=retry, outcome=outcome),

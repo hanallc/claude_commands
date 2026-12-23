@@ -1233,16 +1233,18 @@ With `--only`, the count includes each requested session that ACCOUNT excludes, 
 The report and the dry run say if the session uses another account or if the account is unknown.
 The restart returns 1 for these exclusions.
 
-For every `--all` restart, a stop without a target sends no signal. Restart checks the conversation once.
+For every `--all` restart, a stop without a target sends no signal. Restart checks the conversation.
 If Claude or Codex still runs with a process ID, the report keeps the refusal reason.
-The session does not count as back. Restart still restores the stopped workers of a live director.
+The session does not count as back. Plain `--all` restores the stopped workers of a live director unless the director is paused.
 If the stop selected a target, restart first checks its PID and start time.
 If the process still runs, the report keeps the stop reason. The session does not count as back.
-The selected workers of a live director can restart even if the command cannot read the director's launch details.
-After the target exits, restart checks the conversation once.
-A stopped conversation goes through the normal start.
+If the director runs without a pause hold, its selected workers can restart even when the command cannot read the launch details.
+After the target exits, restart checks the conversation.
 After the target exits, a live Claude director with a process counts as back.
-If a director's stop state is unreadable, plain `--all` checks the target again before it reads the conversation.
+If the stop state of an active director is unreadable, plain `--all` retries the check once.
+It checks the original target first if one exists.
+If either check proves the conversation stopped, restart starts the director and restores its workers.
+If the start fails, the report gives the start error. The entry stays pending.
 A worker that stops with its director stays pending if restart cannot confirm the worker stopped.
 A new Codex client cannot prove that the thread stopped.
 The named report says `Could not confirm the restart` if a Codex thread still runs after the target exits or if evidence is missing.
@@ -1276,8 +1278,9 @@ A second failure prints `<name>: down: <reason>` on stdout and keeps the row pen
 An error without text uses its type name as the reason.
 A live or unknown conversation gets no retry.
 When `--only` confirms that a stopped session now runs, the report counts it as back.
-If this command launched it, the same line includes any start error. The command then returns a nonzero status.
-If another process started it, the report omits the earlier placement error.
+The same line includes start errors after launch, including unconfirmed readiness on either attempt.
+The command returns 1 if a readiness error remains, even when the session runs.
+If another process started the session, the report omits placement and `AgentNotStarted` errors from before launch.
 Trust-write failures and row-lock refusals keep their existing behavior without a retry.
 An unreadable native identity in a retained pane excludes that pane from placement candidates.
 It does not abort another row's launch.

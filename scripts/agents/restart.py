@@ -3630,7 +3630,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                         return session_still_running()
                     if evidence.kind == "claude":
                         return evidence
-                if isinstance(evidence, herdr.StoppedConversation) and not retrying:
+                if isinstance(evidence, herdr.StoppedConversation):
                     return evidence
                 issue = report.issues.get(current.id)
                 reason = f"{issue.reason.rstrip('.')}. " if issue is not None else ""
@@ -3769,8 +3769,9 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     _anomaly(holder, failed.error)
                 return
             record_start(holder, disposition)
-            if (select_only and report is not None and holder.id in resume_checks.launched
-                    and disposition is RestartDisposition.RESTORED and holder.id in report.completed):
+            if (select_only and report is not None and disposition is RestartDisposition.RESTORED
+                    and holder.id in report.completed
+                    and (holder.id in resume_checks.launched or isinstance(failed.error, RestartReadinessUnconfirmed))):
                 report.start_errors[holder.id] = _error_reason(failed.error)
             if disposition is RestartDisposition.STARTED:
                 print(f"{holder.name}: down; started")
@@ -3783,7 +3784,8 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         except staff.StaffRefused as error:
             _anomaly(holder, error)
         except errors as error:
-            if select_only and not confirm_only and not became_live and holder.id in resume_checks.launched:
+            if (select_only and not confirm_only and not became_live and report is not None
+                    and report.discovery.get(holder.id) is NamedSessionState.STOPPED):
                 retry_start(FailedHolderStart(holder, failed.focus, error), confirm_only=True)
             elif isinstance(error, WorkerRestoreIncomplete):
                 return
