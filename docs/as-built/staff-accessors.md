@@ -321,6 +321,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains the staff file contents during a guard read. |
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
 | `scripts/alerts/github_sign_in.py` | read | Uses `Duty.UNROUTED_ALERTS` and `duty_alert.recipient` to find the GitHub sign-in alert recipient. |
+| `scripts/alerts/registry.py` | read | Duty names each alert receiver that the sender sets in code. |
 | `scripts/astra/astra_review.py` | read and write | runtime_id, snapshot and reserve_document_job_host |
 | `scripts/astra/astra_work.py` | read | record_path locates the private job journals beside the selected staff file. |
 | `scripts/bevy_upgrade/bevy_upgrade.py` | read | snapshot |
