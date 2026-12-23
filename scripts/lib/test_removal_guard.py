@@ -793,6 +793,8 @@ class RemovalGuardTests(unittest.TestCase):
         with (mock.patch.object(removal_guard, "read", return_value=self.guard()),
               redirect_stdout(console), redirect_stderr(errors)):
             self.assertEqual(removal_guard.remove_list(path, hashlib.sha256(data).hexdigest()), 0)
+            self.assertEqual(removal_guard.remove_list(
+                path, hashlib.sha256(data).hexdigest(), select=lambda entry: entry.path != self.target), 0)
         self.assertEqual(console.getvalue().splitlines(), [f"kept {str(self.target)!r}: the row is for review only"])
         self.assertEqual(errors.getvalue(), "")
         self.assertTrue(self.target.is_dir())

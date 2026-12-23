@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
+from scripts.buildlog.repository import checkout_git_environment
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, file_lock,
     finished_output, git_exclude, git_files, merged_branch, origin_branches, session_folder,
@@ -5597,39 +5598,54 @@ def discarded_ref(branch: str, tip: str) -> str:
     return f"refs/rescue/discarded/{branch}/{tip[:12]}"
 
 
+def rescue_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Keep rescue refs and object checks in the selected repository."""
+    environment = checkout_git_environment()
+    environment.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull, GIT_NO_LAZY_FETCH="1")
+    return git(repo, *arguments, check=check, env=environment)
+
+
 def check_discard_ref(repo: Path, branch: str, tip: str) -> None:
     ref = discarded_ref(branch, tip)
-    if (git(repo, "symbolic-ref", "-q", ref, check=False).returncode != 1
-            or git(repo, "show-ref", "--verify", "--hash", ref).stdout.strip() != tip):
+    if (rescue_git(repo, "symbolic-ref", "-q", ref, check=False).returncode != 1
+            or rescue_git(repo, "show-ref", "--verify", "--hash", ref).stdout.strip() != tip):
         raise Refused(1, f"{ref} does not hold {tip}")
-    environment = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
-                   "GIT_NO_LAZY_FETCH": "1"}
-    if git(repo, "cat-file", "-t", tip, env=environment).stdout.strip() != "commit":
+    if rescue_git(repo, "cat-file", "-t", tip).stdout.strip() != "commit":
         raise Refused(1, f"{tip} is not a commit")
-    _ = git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--", env=environment)
+    _ = rescue_git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--")
 
 
 def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> None:
     from scripts.lib import origin_deletion
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
-        return git(repo, *args)
+        return rescue_git(repo, *args)
 
     for tip in tips:
-        if git(repo, "--no-lazy-fetch", "cat-file", "-e", tip, check=False).returncode:
+        if rescue_git(repo, "--no-lazy-fetch", "cat-file", "-e", tip, check=False).returncode:
+            if not url:
+                raise Refused(1, f"the repository lacks commit {tip}")
             _ = origin_deletion.fetch_without_refs(run, url, tip)
     for tip in tips:
         ref = discarded_ref(branch, tip)
         if not ref_exists(repo, ref):
-            _ = git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
+            _ = rescue_git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
         check_discard_ref(repo, branch, tip)
 
 
 def ref_exists(repo: Path, ref: str) -> bool:
-    result = git(repo, "show-ref", "--exists", ref, check=False)
+    result = rescue_git(repo, "show-ref", "--exists", ref, check=False)
     if result.returncode not in (0, 2):
         raise Refused(1, failure_detail(result))
     return result.returncode == 0
+
+
+def require_complete_store(repo: Path) -> None:
+    if rescue_git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        raise Refused(1, "cannot verify the full history in a shallow repository")
+    if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or any(
+            line.startswith("alternate:") for line in rescue_git(repo, "count-objects", "-v").stdout.splitlines()):
+        raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
 
 
 def discard_branch(word: str, branch: str, approved: set[str]) -> None:
@@ -5651,10 +5667,7 @@ def discard_branch(word: str, branch: str, approved: set[str]) -> None:
                 raise Refused(1, f"{branch}: the {place} tip {commit} is not approved")
         tips = tuple(dict.fromkeys(tip for tip in (local, origin.tip) if tip))
         require_unused_branch(repo, branch, tips)
-        if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
-            raise Refused(1, "cannot verify the full history in a shallow repository")
-        if any(line.startswith("alternate:") for line in git(repo, "count-objects", "-v").stdout.splitlines()):
-            raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
+        require_complete_store(repo)
         saved: list[str] = []
         for tip in sorted(approved.difference(tips)):
             if ref_exists(repo, discarded_ref(branch, tip)):
