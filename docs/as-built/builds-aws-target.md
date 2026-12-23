@@ -884,6 +884,11 @@ Success writes `stage=bwrap ready` to the boot log.
 Failure reports that bwrap or unprivileged user namespaces do not work for `gate-trial`.
 The boot log and the boot error record include this reason.
 A failed check prevents the gate box from running tests.
+A new disk loads each block from its snapshot at the first read, and the first Chromium start of a run can be slow.
+In the run of 2026-12-23 01:30 UTC, the box log shows `io_some_avg10` values of 15 to 29 for about 45 seconds, and the first Chromium test of four modules took 39 to 43 seconds.
+When the tools are ready, the boot script reads the Chromium files in parallel in the background.
+It then writes `browser files read` and their size to the boot log. This line is not a stage.
+The boot continues when Chromium or its files are absent.
 The production EXIT handler attempts to send any boot error before it requests poweroff.
 The handler requests poweroff and keeps the boot session exit status even if it cannot write the boot error record.
 Cloud gates and paired trials use this boot script.
@@ -1281,7 +1286,7 @@ The monthly limit still counts the run.
 Only a production named in `outside_daily_limit_productions` of `config/merge_checkpoint.conf` can use it. With no key, no production can.
 Each use needs `--approved-by <production>`: the showrunner of the group's production approves it.
 The group record saves the words, the approver and the time of each use before the run starts.
-It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
+It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and after-merge gate of the run carries them.
 Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
 1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
@@ -1768,6 +1773,8 @@ It keeps the newest launch in the window for each attempt.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
+The worker reads startup times, module times and run durations from the newest complete build log index (`_gate_history`).
+During the rebuild after a schema change, that is the older complete index.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
 The worker divides the sum of module times by the vCPU count to estimate the parallel work.
 The worker identifies full runs by the queue step (`test-all` or `test-nightly`).

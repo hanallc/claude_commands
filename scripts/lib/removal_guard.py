@@ -820,7 +820,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                         if saved_git and path == checked.path and ".git" in names:
                             git_names.discard(".git")
                         if ".git" in git_names or (cleanup and {"head", "objects", "refs"} <= git_names):
-                            raise ChangedEntry("holds Git work" if cleanup else "the folder contains Git metadata")
+                            raise ChangedEntry("holds Git work" if cleanup else GIT_METADATA)
                     if not isinstance(approval, BuildRemoval) and tuple(sorted(names)) != approval.entries[path].children:
                         raise ChangedEntry(f"entries changed before removal: {path}")
                     marker_last = ".git" in names and (session or (saved_git and path == checked.path))
@@ -988,6 +988,10 @@ class WalkStopped(OSError):
     """A stop request ended the walk, so the entry stays."""
 
 
+# The reason that keeps a build folder with Git work.
+GIT_METADATA = "the folder contains Git metadata"
+
+
 def _never_stop() -> bool:
     return False
 
@@ -1016,6 +1020,29 @@ class Survey:
     root: tuple[int, ...]
     mounts: frozenset[tuple[int, str]]
     has_git: bool
+
+
+def refuse_near_git(checked: CheckedEntry) -> None:
+    """Refuse a folder with .git at its top or below its tmp folder, before a slow walk (List 2901).
+
+    This reads only names and follows no link. The walk of survey still checks each other place, so a folder that
+    this look cannot read goes on to that walk.
+    """
+    stop_requested = WALK_STOP.get()
+    root = str(checked.path)
+    waiting = [root]
+    while waiting:
+        if stop_requested():
+            raise WalkStopped("a stop signal")
+        folder = waiting.pop()
+        try:
+            with os.scandir(folder) as entries:
+                children = [(entry.name, entry.path, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        except OSError:
+            continue
+        if any(name.casefold() == ".git" for name, _, _ in children):
+            raise ChangedEntry(GIT_METADATA)
+        waiting += [path for name, path, is_folder in children if is_folder and (folder != root or name == "tmp")]
 
 
 def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
@@ -1053,7 +1080,7 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
                 for child in names:
                     if child.casefold() == ".git":
                         if checked is not None:
-                            raise ChangedEntry("the folder contains Git metadata")
+                            raise ChangedEntry(GIT_METADATA)
                         has_git = True
                     visit(descriptor, child, f"{relative}/{child}")
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
@@ -1094,7 +1121,7 @@ def accept_survey(found: Survey, checked: CheckedEntry) -> str:
     if any(mount != (checked.info.st_dev, checked.mount) for mount in found.mounts):
         raise Refused(RefusalReason.MOUNT, str(checked.path))
     if found.has_git:
-        raise ChangedEntry("the folder contains Git metadata")
+        raise ChangedEntry(GIT_METADATA)
     return found.fingerprint
 
 

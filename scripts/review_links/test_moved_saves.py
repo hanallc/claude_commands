@@ -5,6 +5,7 @@ import base64
 import json
 import threading
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -108,10 +109,10 @@ class MovedSaveTests(ReviewLinksServerFixture):
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             self.assertTrue(self.server.send_holds.send_now(first))
-            status, _, initial = self.held_http("GET", f"{send_hold.HOLD_PATH}/{first}")
+            status, _, initial = self.held_result(f"{send_hold.HOLD_PATH}/{first}")
             self.assertEqual(status, 200, initial)
             self.assertTrue(self.server.send_holds.send_now(held))
-            status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{held}")
+            status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{held}")
             self.assertEqual(status, 200, result)
             self.assertIn("reveal=1", str(result["studio_url"]))
             self.assertEqual(initial["studio_url"], result["studio_url"])
@@ -258,7 +259,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(failures, 2)
                 self.assertEqual([call.args[3] for call in failed.call_args_list], [send_hold.action_id(request)] * 2)
                 succeeded.assert_called_once_with(review_save_bug.SavePage.REVIEW)
-                status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{request}")
+                status, _, reply = self.held_result(f"{send_hold.HOLD_PATH}/{request}")
                 self.assertEqual(status, 200, reply)
                 self.assertNotIn("reason", reply)
                 self.assertNotIn("save_fault", reply)
@@ -272,12 +273,17 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 opening, = item.conversation.messages
                 self.assertEqual(opening.words.count(words), 1)
 
-    def test_result_waits_until_the_save_fault_is_cleared(self) -> None:
+    def test_one_result_read_waits_until_the_save_fault_is_cleared(self) -> None:
         case, key, row = self.filed_studio_team_question()
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
         clear_fault = review_save_bug.save_succeeded
-        clearing, release = threading.Event(), threading.Event()
+        clearing, release, reading = threading.Event(), threading.Event(), threading.Event()
+        read_result = self.server.send_holds.result
+
+        def read_started(hold_id: str, *, wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
+            reading.set()
+            return read_result(hold_id, wait=wait)
 
         def held_clear(page: review_save_bug.SavePage) -> None:
             clearing.set()
@@ -290,19 +296,24 @@ class MovedSaveTests(ReviewLinksServerFixture):
                    "Content-Type": "application/x-www-form-urlencoded"}
         with (patch.object(review_save_bug, "save_succeeded", held_clear),
               patch.object(send_hold, "HANDLER_EXIT_SECONDS", TEST_HANG_GUARD_SECS),
-              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+              patch.object(send_hold, "result_wait", return_value=TEST_HANG_GUARD_SECS),
+              patch.object(self.server.send_holds, "result", read_started),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              ThreadPoolExecutor(1) as pool):
             try:
                 status, _, reply = self.held_http("POST", review_page.PAGE_PATH,
                                                   case.body(key, "answer", "Use blue.").encode(), headers=headers)
                 self.assertEqual(status, 202, reply)
                 self.assertTrue(self.server.send_holds.send_now(request))
                 self.assertTrue(clearing.wait(TEST_HANG_GUARD_SECS))
-                self.assertIs(self.server.send_holds.result(request, wait=0.2), send_hold.HoldState.PENDING)
+                read = pool.submit(self.held_http, "GET", f"{send_hold.HOLD_PATH}/{request}")
+                self.assertTrue(reading.wait(TEST_HANG_GUARD_SECS))
+                with self.assertRaises(TimeoutError):
+                    _ = read.result(timeout=0.2)
             finally:
                 release.set()
-            result = self.server.send_holds.result(request, wait=TEST_HANG_GUARD_SECS)
-            assert isinstance(result, send_hold.HeldResponse)
-            self.assertEqual(result.status, 200)
+            status, _, reply = read.result(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(status, 200, reply)
 
     def test_failed_message_enters_the_server_retry(self) -> None:
         case, key, row = self.filed_studio_team_question()

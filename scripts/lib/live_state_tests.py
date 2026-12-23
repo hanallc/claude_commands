@@ -152,6 +152,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     KeptPlace("scripts/lib/test_container.py", "test_gate_parent_through_bwrap", Access.SERVICE,
               "Check the AWS gate fixture’s user manager before the test starts a private scope.", Effect.READ,
               'manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],'),
+    KeptPlace("scripts/lib/test_mac_wake.py", "test_the_watcher_lives_after_its_starting_service_ends", Access.SERVICE,
+              "Start the fixture watcher from a oneshot service that ends; both units use the temporary queue and end.",
+              Effect.PRIVATE_WRITE, "service = subprocess.run("),
     *kept_sites("scripts/notify/test_pushover.py", Access.PROCESS, Effect.READ,
                 "Expect the runner's parent PID that cancel names as its default source.", (
         ("test_cancel_posts_cancel_by_tag_with_the_token_and_logs",
@@ -469,9 +472,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/production/test_merge_checkpoint.py", Access.PROCESS, Effect.READ,
                 "Read the process files of the gate and holder PIDs that the fixture caller reports.", (
-        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+        ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertFalse(Path(f"/proc/{held_text}").exists())'),
-        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+        ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
     )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,
