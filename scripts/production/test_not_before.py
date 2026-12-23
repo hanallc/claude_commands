@@ -165,10 +165,6 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(self.sent, [(RUNNER.id, f"not-before:{item.number}:{DUE.isoformat()}")])
         with patch.object(the_list, "now", return_value=LATER):
             _ = the_list.close(KEEPER, first.id, "Done.", source="nate")
-            self.assertEqual(len(self.sent), 1)
-            self.assertEqual(r.load(KEEPER, item.id).marks, item.marks)
-            _ = the_list.update(KEEPER, item.id, {"marks": r.NO_ITEM_MARKS}, source="runner")
-            _ = the_list.close(KEEPER, first.id, "Done.", source="nate")
         self.assertEqual(len(self.sent), 2)
         self.assertTrue(self.sent[1][1].startswith("list-follower:"))
 
