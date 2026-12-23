@@ -14336,7 +14336,8 @@ def restore_session_retries(path: Path) -> list[QueueRow]:
 
 def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                          socket_mailboxes: set[staff.StaffId] | None = None,
-                         result_mailboxes: set[staff.StaffId] | None = None) -> dict[staff.StaffId, float]:
+                         result_mailboxes: set[staff.StaffId] | None = None,
+                         accepted_results: set[Path] | None = None) -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
     notices: dict[staff.StaffId, float] = {}
     for path in (STATE / "queue").glob("*.jsonl"):
@@ -14357,6 +14358,8 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                 if not result_message(row.message):
                     continue
                 prepare_result(row.message)
+                if accepted_results is not None and accepted_and_parked(row.message):
+                    accepted_results.add(path)
             if not needs_release(row.message) and not parked_peer(row.message):
                 continue
             owner = _saved_mailbox_key(row.message)
@@ -17407,10 +17410,51 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                 return 0
 
 
+def accepted_and_parked(entry: QueuedMessage) -> bool:
+    """The director has the result, and only a turn of the worker can still read this copy."""
+    return (entry["reason"] == RUN_RESULT and entry.get("director_delivery") == "confirmed"
+            and not entry.get("duty_due") and not active_kept(entry))
+
+
+def remove_results_without_readers(paths: set[Path]) -> None:
+    """Remove an accepted result after its worker and its director left the staff."""
+    if not paths:
+        return
+    try:
+        membership = staff.authority_snapshot()
+    except (OSError, ValueError, staff.StaffRefused):
+        return
+    if membership.completeness is not staff.StaffCompleteness.COMPLETE:
+        return
+    # A member with an open retirement can still return.
+    present = {row.id for row in membership.all_rows} | {*membership.pending_retire, *membership.retirement_cleanup}
+
+    def unread(entry: QueuedMessage) -> bool:
+        owner = _saved_mailbox_key(entry)
+        director = entry.get("director_id")
+        return (accepted_and_parked(entry) and owner.startswith(STAFF_PREFIX) and bool(director)
+                and director not in present and staff.StaffId(owner.removeprefix(STAFF_PREFIX)) not in present)
+
+    for path in sorted(paths):
+        try:
+            with locked():
+                rows = result_rows_locked(path)
+                removed = [row.message for row in rows if isinstance(row, ReadableQueueRow) and unread(row.message)]
+                if not removed:
+                    continue
+                _rewrite_queue(path, [row for row in rows if not isinstance(row, ReadableQueueRow) or not unread(row.message)])
+                _forget_kept_receipts_locked([receipt for entry in removed
+                                              for receipt in (entry.get("kept_receipt", ""), kept_attempt_key(entry)) if receipt])
+        except (OSError, ValueError) as error:
+            report_release_error(path.name, f"accepted result removal: {path}: {error}")
+
+
 def check_result_timers() -> None:
     """Wake each unfinished result mailbox without changing its retry deadline."""
     results: set[staff.StaffId] = set()
-    _ = restore_kept_notices(result_mailboxes=results)
+    accepted: set[Path] = set()
+    _ = restore_kept_notices(result_mailboxes=results, accepted_results=accepted)
+    remove_results_without_readers(accepted)
     for identity in sorted(results):
         try:
             if not review_hold.start_kept_delivery(identity, timer=True):
