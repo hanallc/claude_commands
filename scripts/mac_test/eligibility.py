@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote
 
 from scripts.build_targets import target_config
 from scripts.buildlog import repository, store
-from scripts.lib import cargo_target_config, conf
+from scripts.lib import conf
 from scripts.mac_test import cargo_manifest
 from scripts.mac_test.mirror_root import RESOLVE_MAC_REPOSITORY, ResolveMacRepository
 
@@ -515,6 +515,9 @@ class IneligibleMacStep:
 
 
 def workspace_has_linux_only(repo_root: Path, excluded: set[str]) -> bool:
+    # local_release_wait loads this module and must stay small.
+    from scripts.lib import cargo_target_config
+
     # Cargo adds in-tree path dependencies to workspace membership.
     path = cargo_target_config.cargo_workspace_manifest([], str(repo_root.resolve()))
     root = path.parent.resolve()
