@@ -3609,6 +3609,8 @@ A successful send clears the saved request ID and only the text that the user se
 The page checks the current text even when the user edits the words and then restores them.
 A complete read keeps the names of all missing recipients, including those for notices without words.
 A complete read removes retries that another browser confirmed. It keeps sends that started during the read.
+If the record of a Go no longer exists, the page keeps the words that it has and does not read that record again.
+A missing Go folder makes the read incomplete.
 The card keeps keyboard focus on **Retry words** when the retry data stays the same.
 Each successful POST returns a fresh signed request ID for the next action.
 A retry retains its original request ID.
@@ -3636,9 +3638,10 @@ A request gets only a read that began after the request and after the last save 
 Requests that arrive during a read share the next read.
 A refresh lets an active counts request finish.
 If a refresh shows a newer List during the read, the rows with the same version show the status from that read.
-These rows then wait for a second read. The counts strip and the rows with a new version wait for it too.
-The response updates linked Review status only when the row version matches the request and the response.
-If a row starts waiting for linked Review status during a request, the List starts a follow-up when that request ends.
+These rows then wait for a second read. The counts strip and the rows with a version that the read does not have wait for it too.
+The response updates linked Review status only when the row version matches the response.
+A row that comes during a request takes its response only if no List save ran after the request started.
+If a row still waits for linked Review status when the request ends, the List starts a follow-up.
 The counts strip shows only the waiting rebuilds (List 1096, nate 2026-12-01).
 The rebuilds count links to the Rebuilds page.
 With no waiting rebuild, the strip is absent.
@@ -4585,6 +4588,8 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   The card shows the first frame. Press **Play** or **Pause** to control playback.
   Move the time bar to select a time. Press the video to enlarge it. Press it again or press Escape to close the large view.
   A refresh keeps the video, its size and its playback state for the same card and file.
+  A failed request pauses the video and keeps its place. **Play** loads the video again.
+  The error text shows only for a file that the browser cannot play.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
 - A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.
