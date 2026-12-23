@@ -2895,14 +2895,15 @@ class Herdr(pane_reader.HerdrReader):
         pane = row["pane_id"]
         if not terminal or row.get("terminal_id") != terminal:
             raise HerdrFailure("the terminal changed or has no ID")
-        foreground = pane_reader.pane_foreground(HerdrPlace(self.session, pane), info)
-        if isinstance(foreground, pane_reader.PaneWithNonAgentForeground):
-            raise HerdrFailure("a program runs in the foreground")
-        if isinstance(foreground, pane_reader.UnknownPaneOwner):
-            raise HerdrFailure(f"the foreground process is unknown: {foreground.reason}")
-        if not isinstance(foreground, pane_reader.ObservedEmpty):
+        shell, group = pane_reader.pane_process_ids(info, "pane process info")
+        if group != shell:
+            foreground = pane_reader.pane_foreground(HerdrPlace(self.session, pane), info)
+            if isinstance(foreground, pane_reader.PaneWithNonAgentForeground):
+                raise HerdrFailure("a program runs in the foreground")
+            if isinstance(foreground, pane_reader.UnknownPaneOwner):
+                raise HerdrFailure(f"the foreground process is unknown: {foreground.reason}")
             raise HerdrFailure("an agent runs in the tab")
-        children = _startup_processes(PaneShell(foreground.shell_pid), "claude", set())
+        children = _startup_processes(PaneShell(shell), "claude", set())
         if isinstance(children, PaneProcessesUnreadable):
             raise HerdrFailure("the shell's child processes are unknown")
         if isinstance(children, AgentProcessPresent):
@@ -2914,22 +2915,28 @@ class Herdr(pane_reader.HerdrReader):
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             raise HerdrFailure(f"cannot read the screen: {error}") from error
         prompt = screen.rstrip().split("\n")[-1]
-        if not prompt:
-            raise HerdrFailure("the screen has no visible prompt")
-        if not re.fullmatch(r"[^>%$#❯]*[%$#❯]", prompt):
-            raise HerdrFailure("the tab has unsent text")
+        if not re.fullmatch(r"[^>%$#❯]*(?<!\s)[%$#❯]", prompt):
+            raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
+
+    def require_empty_shell_close(self, pane: str, *, terminal: str) -> None:
+        """Raise a failure if the saved terminal stays open."""
+        row = self.pane_row(pane)
+        if isinstance(row, pane_reader.NoPane):
+            if self._pane_closed(pane, terminal):
+                return
+            raise HerdrFailure("the terminal moved")
+        forget_pane_evidence(self.session, pane)
+        info = pane_reader.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
+                                       "pane process info")
+        self.check_empty_shell_pane(row, info, terminal=terminal)
+        if not self.close_tab_confirmed(pane, terminal=terminal):
+            raise HerdrFailure("Herdr could not confirm closure")
 
     def close_empty_shell_pane(self, pane: str, *, terminal: str) -> bool:
         """Close only the saved terminal at an empty shell prompt."""
         try:
-            row = self.pane_row(pane)
-            if isinstance(row, pane_reader.NoPane):
-                return self._pane_closed(pane, terminal)
-            forget_pane_evidence(self.session, pane)
-            info = pane_reader.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
-                                           "pane process info")
-            self.check_empty_shell_pane(row, info, terminal=terminal)
-            return self.close_tab_confirmed(pane, terminal=terminal)
+            self.require_empty_shell_close(pane, terminal=terminal)
+            return True
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"anomaly: {self.session}:{pane}: pane retained: {error}", file=sys.stderr)
             return False

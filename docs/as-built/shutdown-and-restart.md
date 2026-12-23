@@ -641,7 +641,7 @@ The move keeps each item in its List and adds one `agents retire` log entry.
 Retirement also moves the unit's change-review rows to its showrunner before staff removal.
 It changes the Producer cell in both review tables and makes both moves on natedev.
 A retry uses the journal to finish checkout and pane cleanup.
-Retirement checks other local tabs before it changes anything. This check closes nothing.
+Retirement checks other local tabs before it removes the staff rows and the checkout. This check closes nothing.
 Cleanup finds the tabs again and closes an empty tab just before it removes the checkout.
 It verifies these facts again at closure.
 
@@ -651,7 +651,8 @@ It verifies these facts again at closure.
 - No agent runs in the tab.
 - The last visible line shows only the prompt.
 
-If a fact is unknown, retirement keeps the tab.
+An empty prompt ends with `%`, `$`, `#` or `❯` alone or directly after the prompt text, as in `natedev .claude%`.
+Retirement keeps the tab if the prompt has another form or a fact is unknown.
 For an unexplained process, the refusal names the tab, gives the reason and shows `agents retire STAFF_ID` for a retry.
 A program that starts between the last check and closure stops with the tab.
 Cleanup excludes the recorded idle shell from the process check.

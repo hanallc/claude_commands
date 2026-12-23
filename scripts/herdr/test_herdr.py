@@ -5594,6 +5594,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
         for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
                              ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("arrow", "checkout → echo $"), ("continuation", "more #"),
                              ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
                              ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
             with self.subTest(case=case), self.retained() as (client, path, entry):
@@ -5615,6 +5616,23 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
                         self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
                 close.assert_not_called()
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
+
+    def test_empty_prompt_accepts_an_idle_shell_with_an_unfamiliar_name(self) -> None:
+        for prompt in ("%", "natedev .claude%", "mac .claude%"):
+            with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
+                listing = self.listing()
+                listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 998042,
+                    "foreground_processes": [{"pid": 998042, "name": "mksh", "argv": ["mksh"]}]}
+                def close(*arguments: str) -> str:
+                    self.assertEqual(arguments, ("pane", "close", "w1:p1"))
+                    listing["panes"] = []
+                    return ""
+
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=prompt),
+                      patch.object(client, "run", side_effect=close)):
+                    self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
                 self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_close_refuses_proved_foreground_work_and_keeps_the_launch(self) -> None:

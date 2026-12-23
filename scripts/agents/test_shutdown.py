@@ -222,9 +222,9 @@ class EnrolledProductionShutdownTests(StaffTestCase):
                     checked = shutdown.retirement_check(retiring, settings=settings)
                     if kept:
                         with self.assertRaisesRegex(shutdown.RetirementKeptWork, "protected production"):
-                            _ = shutdown.retirement_remove(retiring, checked, settings=settings)
+                            _ = shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings)
                     else:
-                        self.assertEqual(shutdown.retirement_remove(retiring, checked, settings=settings), [])
+                        self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings), [])
                 if kept:
                     self.assertEqual(notices.getvalue(), "")
                     submit.assert_not_called()
