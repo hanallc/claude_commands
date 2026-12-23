@@ -1833,7 +1833,7 @@ localStorage.setItem('studio-view','org-chart');
 localStorage.setItem('studio-org-person',OWNER_ID);
 const studioTestFetch=window.fetch.bind(window);
 window.orgTest={chartFails:false,save:null,pause:null};
-const refused=reason=>({ok:false,status:409,json:async()=>({reason})});
+const refused=reason=>Response.json({reason},{status:409});
 window.fetch=(path,options)=>{
  const url=new URL(path,location.href);
  if(url.searchParams.has('org-chart')) return Promise.resolve(orgTest.chartFails
@@ -5743,7 +5743,7 @@ window.fetch=()=>new Promise(resolve=>{
 let holdChartRead=false;
 window.fetch=async(path,options)=>{
  if(options?.body?.get('action')==='edit-title')
-  return {ok:true,json:async()=>({title:'Camera view',title_sort:'camera view'})};
+  return Response.json({title:'Camera view',title_sort:'camera view'},{status:200});
  if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
  return {ok:true,text:async()=>ORG_MARKUP};
 };
