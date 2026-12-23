@@ -306,7 +306,7 @@ __PAGE_FRAME_STYLE__
 #tip[data-running] > .tip:not(.call-tip) > dd.title { grid-column: 3; white-space: nowrap; }
 #tip[data-running] > .tip:not(.call-tip) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
 /* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
-   A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
+   A long value (Work, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
    This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
 #tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(376px, var(--tip-width, 376px)); }
 #tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
@@ -467,7 +467,7 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .swaprows .row .v { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
 .error { color: var(--cap); font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
-.bump-notices, .move-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
+.move-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
 .walk-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
 .walk-title-row { display: flex; align-items: center; gap: inherit; min-width: 0; min-height: 30px; }
 .walk-head.tokens-below { display: grid; gap: 4px 12px; }
@@ -1076,7 +1076,6 @@ small .aws-point { cursor: help; }
       </div>
       <div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div>
     </div>
-    <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
     <div class="move-notices wait-note" id="move-notices" role="status" hidden></div>
     <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
@@ -1170,10 +1169,6 @@ function field(label, value, kind = 'field', group = false) {
 }
 function staffField(label, names, labelRole) {
   return {...field(label, names.join(', ')), valueStaffNames: names, labelRole};
-}
-// Each bump line names the unit or the one run, the actor that asked, and the user's words.
-function priorityFields(entries, lines) {
-  return [staffField('Priority', entries.map(entry => entry.unit)), ...(lines || []).map(line => field('Bump', line))];
 }
 // An approved move names who moved the run, from which place, and nate's words (List 408).
 function approvedMoveFields(move) {
@@ -2197,7 +2192,6 @@ const TIPS = {
   walkhead: () => [field('Running, in start order', '', 'title'), field('Blue', 'in use now'), field('Hatching', 'reserved'),
     field('Dashed outline', 'waiting step'), field('Red line', 'queue cap')],
   queuehead: d => [field('Queued', visibleQueueRows(d).length, 'title'),
-    ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
     field('Order', 'submission order')],
   taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
     ...breakdownRows(d.memory.taken),
@@ -2639,7 +2633,6 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     }))];
   rows.push(...ownerFields(row), ...detailFields, ...stepFields);
   if (row.outside_daily_limit) rows.push(field('Outside the daily limit', row.outside_daily_limit));
-  if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (row.approved_move) rows.push(...approvedMoveFields(row.approved_move));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
@@ -2742,10 +2735,7 @@ function tooltipRows(key, rawData) {
   }
   if (kind === 'swap' && index !== undefined) return swapTip(data.swap_by[+index], data.swapDisplay);
   if (kind === 'swap-pool') return poolTip(index, data);
-  const rows = TIPS[key](data);
-  if (key === 'walkhead' && data.unmatched_priority_entries?.length)
-    rows.push(...priorityFields(data.unmatched_priority_entries, data.unmatched_priority_lines));
-  return rows;
+  return TIPS[key](data);
 }
 function tooltipHtml(key, data) {
   const rows = tooltipRows(key, data);
@@ -5353,11 +5343,6 @@ function renderWalk(d) {
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`, memoryNote)) +
       (trialWait ? `<span class="wait-note">${esc(trialWait)}</span>` : "") + `</div>`;
   });
-  const notices = $("bump-notices");
-  const bumpLines = d.bump_notices || [];
-  notices.innerHTML = bumpLines.map(({unit, detail}) =>
-    `<div>${unit ? `Bump for ${unitName(unit)}` : "Bumps"} ${esc(detail)}</div>`).join("");
-  notices.hidden = !bumpLines.length;
   const moveNotices = $("move-notices");
   const moveLines = d.move_notices || [];
   moveNotices.innerHTML = moveLines.map(({unit, detail}) =>
@@ -5365,14 +5350,8 @@ function renderWalk(d) {
   moveNotices.hidden = !moveLines.length;
   const queue = visibleQueueRows(d);
   if (queue.length) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
-  const units = queue.length ? d.queued_priority_units || [] : [];
-  const title = d.move_revision ? "Waiting, in queue order"
-    : !units.length ? "Queued, in order of submission"
-    : units.length === 1 ? `Queued, ${units[0]} first, then in submission order`
-    : `Queued, ${units.join(" followed by ")} and then in submission order`;
-  const titleHtml = d.move_revision || !units.length ? esc(title) : units.length === 1 ? `Queued, ${roleName(units[0])} first, then in submission order`
-    : `Queued, ${units.map(unit=>roleName(unit)).join(' followed by ')} and then in submission order`;
-  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${queue.length})</span></span>${rowMemory("room")}</div>`);
+  const title = d.move_revision ? "Waiting, in queue order" : "Queued, in order of submission";
+  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${esc(title)}</span><span> (${queue.length})</span></span>${rowMemory("room")}</div>`);
   const firstNumberedWaiter = d.waiters.find(isNumberedWaiter);
   queue.forEach(({row:w, place}, i) => {
     if (w.kind === "held") {

@@ -251,7 +251,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
             self.assertEqual(output.getvalue().strip(), "waiting for hana-gpu: All Hana GPU claims are in use")
             inputs = fixture.server.last_inputs
             assert isinstance(inputs, records.QueueInputs)
-            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.waiter_orders)
+            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.ordered_owners())
             self.assertNotIn(over_total.episode, fixture.server.reservations)
 
             fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
@@ -3245,9 +3245,9 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(set(fixture.server.reservations), {parent.episode})
                 self.assertEqual(fixture.server.reservations[parent.episode].reservation_id, grant.reservation)
 
-    def test_fixed_and_movable_waiters_share_order_and_priority_changes(self) -> None:
-        for prioritize_movable in (False, True):
-            with self.subTest(prioritize_movable=prioritize_movable), PlacementFixture() as fixture:
+    def test_fixed_and_movable_waiters_share_order_after_an_approved_move(self) -> None:
+        for move_to_head in (False, True):
+            with self.subTest(move_to_head=move_to_head), PlacementFixture() as fixture:
                 fixture.free(0)
                 fixture.hold_starts()
                 fixed = fixture.request(since=fixture.clock.now() - 60, run=fixture.run_owner())
@@ -3256,7 +3256,7 @@ class PlacementTests(unittest.TestCase):
                     candidates=(local_candidate(fixture),)))
                 labels = {fixed.identity.session_id: UnitLabels("older", unit="older"),
                           movable.identity.session_id: UnitLabels("movable", unit="movable")}
-                with mock.patch.object(gate, "priority_labels", return_value=labels):
+                with mock.patch.object(gate, "session_units", return_value=labels):
                     self.assertIsInstance(fixture.connect(fixed).replies()[-1], wire.Wait)
                     self.assertIsInstance(fixture.connect(movable).replies()[-1], wire.PlacementWait)
                     view, = fixture.connect(wire.ViewRequest()).replies()
@@ -3265,12 +3265,12 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual([row.pid for row in view.reading.view.waiting],
                                      [fixed.owner.pid, movable.owner.pid])
                     places = dict(fixture.server.run_places)
-                    if prioritize_movable:
-                        self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                            "movable-first", "movable", "the user", "fixture-director")), [wire.Ok()])
+                    if move_to_head:
+                        moves = fixture.approve_move(movable.owner.pid, words="the user", unit="movable")
+                        self.assertEqual(len(moves.moves), 1)
                     view, = fixture.connect(wire.ViewRequest()).replies()
                     assert isinstance(view, wire.ViewReply)
-                    expected = ([movable.owner.pid, fixed.owner.pid] if prioritize_movable
+                    expected = ([movable.owner.pid, fixed.owner.pid] if move_to_head
                                 else [fixed.owner.pid, movable.owner.pid])
                     self.assertEqual([row.pid for row in view.reading.view.waiting], expected)
                     self.assertEqual(fixture.server.run_places, places)
@@ -3278,8 +3278,8 @@ class PlacementTests(unittest.TestCase):
                     write_pressure_reading(fixture.root / "pressure")
                     _ = fixture.run_pass()
                     self.assertEqual(set(fixture.server.reservations),
-                                     {movable.episode if prioritize_movable else fixed.episode})
-                    if prioritize_movable:
+                                     {movable.episode if move_to_head else fixed.episode})
+                    if move_to_head:
                         granted, = fixture.connect(movable).replies()
                         self.assertIsInstance(granted, wire.LocalPlacementGranted)
 
@@ -3723,7 +3723,7 @@ class PlacementTests(unittest.TestCase):
                 ("reservations", state.reservations), ("places", state.places), ("ledger", dict(state.ledger.items())),
                 ("run_places", state.run_places), ("assignments", state.assignments),
                 ("current_assignments", state.current_assignments), ("held_places", state.held_places),
-                ("queue_pins", state.queue_pins), ("run_steps", state.run_steps), ("priority", state.priority))}
+                ("queue_pins", state.queue_pins), ("run_steps", state.run_steps), ("moves", state.moves))}
             for episode, request in state.placement_requests.items():
                 profile = request.profile
                 assert isinstance(profile, records.StepProfile)

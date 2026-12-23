@@ -102,7 +102,6 @@ from scripts.build_queue.admission_records import (
     MemoryPromise,
     MemoryRoom,
     NO_PRESSURE_HOLD,
-    NO_QUEUE_PRIORITY,
     NeedBasis,
     NeedSource,
     NeedSourceNotRecorded,
@@ -115,21 +114,17 @@ from scripts.build_queue.admission_records import (
     NoPeakRecorded,
     NoPressureHold,
     NoPromise,
-    NoQueuePriority,
     NoTestWidth,
     NoWaiter,
-    NormalOrder,
     PackageNotRecorded,
     PeakDecayed,
     PeakFileUnreadable,
     PeakHistory,
     PeakSoFar,
     PeakTimeUnknown,
-    PendingPriorityTransition,
     PidNotRecorded,
     Pressure,
     PressureUnavailable,
-    PriorityUnit,
     ProcessAnonymousUse,
     ProcessSource,
     ProgressAdjustedMemory,
@@ -138,7 +133,6 @@ from scripts.build_queue.admission_records import (
     QueueInputs,
     QueueLifeIdentity,
     QueueMemoryTotals,
-    QueuePriority,
     QueueRead,
     QueueView,
     RankedWaiter,
@@ -155,7 +149,6 @@ from scripts.build_queue.admission_records import (
     RunUseUnavailable,
     RunningStep,
     ScopeSource,
-    SettledPriority,
     ShapeFallback,
     ShapeLargest,
     ShapeRankedPeak,
@@ -325,8 +318,8 @@ class NoHistoryRecorded:
     pass
 
 
-def rank_waiter(row: Waiter, order: PriorityUnit | NormalOrder) -> RankedWaiter:
-    return {**row, "order": order}
+def rank_waiter(row: Waiter) -> RankedWaiter:
+    return {**row}
 
 
 @dataclass(frozen=True)
@@ -351,58 +344,9 @@ def first_queued_waiter(rows: Iterable[Waiter], pending_remote_starts: frozenset
     return NoWaiter()
 
 
-def queue_priority_path(directory: Path) -> Path:
-    return directory / "queue_priority.json"
-
-
-def load_queue_priority(directory: Path) -> QueuePriority | NoQueuePriority:
-    path = queue_priority_path(directory)
-    try:
-        value = cast(object, json.loads(path.read_text()))
-        if not isinstance(value, dict):
-            raise ValueError("priority is not an object")
-        row = records.upgrade_queue_priority(cast(dict[str, object], value))
-        return cast(QueuePriority, codec.parse_snapshot_value(row, QueuePriority))
-    except FileNotFoundError:
-        return NO_QUEUE_PRIORITY
-    except (OSError, ValueError, TypeError, OverflowError):
-        print(f"memory admission: invalid queue priority {path}; ignored", file=sys.stderr)
-        return NO_QUEUE_PRIORITY
-
-
-def finish_priority_transition(priority: QueuePriority) -> None:
-    transition = priority.transition
-    if isinstance(transition, SettledPriority):
-        return
-    require_shared_state_write(Path(__file__), "lint/memory_admit.py", store.root())
-    record.queue_priority(transition.action, transition.unit, transition.why,
-                          transition.set_by, transition.at, transition_id=transition.id, start=transition.month_row_end)
-
-
-def read_queue_priority(directory: Path, *, finish: bool = False) -> QueuePriority | NoQueuePriority:
-    priority = load_queue_priority(directory)
-    if isinstance(priority, NoQueuePriority):
-        return priority
-    transition = priority.transition
-    if isinstance(transition, PendingPriorityTransition):
-        if finish:
-            finish_priority_transition(priority)
-    return priority if priority.entries else NO_QUEUE_PRIORITY
-
-
 class UnitMembership(Protocol):
     @property
     def unit(self) -> str: ...
-
-
-@dataclass(frozen=True)
-class RosterUnits:
-    pass
-
-
-class PriorityRosterRows(Protocol):
-    @property
-    def entries(self) -> Iterable[object]: ...
 
 
 def queue_unit(unit: str, session_id: str, labels: Mapping[str, UnitMembership]) -> str:
@@ -411,79 +355,32 @@ def queue_unit(unit: str, session_id: str, labels: Mapping[str, UnitMembership])
     return unit or (label.unit if label is not None else "")
 
 
-class PriorityRoster(Protocol):
+class SessionRoster(Protocol):
     def UnitLabels(self, session: str) -> UnitMembership: ...
-    def ThisMachine(self) -> object: ...
-    def roster(self, environment: Mapping[str, str], scope: object) -> PriorityRosterRows: ...
-    def unit_labels(self, entries: Iterable[object]) -> Mapping[str, UnitMembership]: ...
     def unit_labels_for(self, session_ids: list[str], environment: Mapping[str, str]) -> Mapping[str, UnitMembership]: ...
 
 
-def priority_labels(session_ids: list[str] | RosterUnits) -> Mapping[str, UnitMembership]:
-    roster = cast(PriorityRoster, cast(object, importlib.import_module("scripts.message.roster")))
-    if isinstance(session_ids, RosterUnits):
-        labels = roster.unit_labels(roster.roster(os.environ, roster.ThisMachine()).entries)
-    else:
-        from scripts.message import unit_labels
-        from scripts.production import staff
+def session_units(session_ids: list[str]) -> Mapping[str, UnitMembership]:
+    """Name the unit of each session that has one."""
+    from scripts.message import unit_labels
+    from scripts.production import staff
 
-        recorded: dict[str, UnitMembership] = {}
-        try:
-            recorded.update(unit_labels.recorded_owner_labels(set(session_ids), staff.snapshot()))
-        except (OSError, ValueError):
-            pass
-        missing = [session for session in session_ids if session not in recorded]
-        if missing:
-            recorded.update(roster.unit_labels_for(missing, os.environ))
-        labels = recorded
+    roster = cast(SessionRoster, cast(object, importlib.import_module("scripts.message.roster")))
+    labels: dict[str, UnitMembership] = {}
+    try:
+        labels.update(unit_labels.recorded_owner_labels(set(session_ids), staff.snapshot()))
+    except (OSError, ValueError):
+        pass
+    missing = [session for session in session_ids if session not in labels]
+    if missing:
+        labels.update(roster.unit_labels_for(missing, os.environ))
     no_unit = roster.UnitLabels("").unit
     return {session: label for session, label in labels.items() if label.unit and label.unit != no_unit}
 
 
-@dataclass(frozen=True)
-class QueueOrderContext:
-    priority: QueuePriority | NoQueuePriority
-    labels: Mapping[str, UnitMembership]
-
-
-@dataclass(frozen=True)
-class QueueOrderNotResolved:
-    pass
-
-
-QUEUE_ORDER_NOT_RESOLVED = QueueOrderNotResolved()
-
-
-def resolve_queue_order(directory: Path, rows: list[tuple[Path, Waiter]], *, finish: bool = False,
-                        readings: QueueSnapshotReadings | QueueOrderNotResolved = QUEUE_ORDER_NOT_RESOLVED
-                        ) -> tuple[list[tuple[Path, RankedWaiter]], QueuePriority | NoQueuePriority]:
-    context = readings.order if isinstance(readings, QueueSnapshotReadings) else QUEUE_ORDER_NOT_RESOLVED
-    if isinstance(context, QueueOrderNotResolved):
-        priority = read_queue_priority(directory, finish=finish)
-        labels: Mapping[str, UnitMembership] = (priority_labels([row.get("session_id", "") for _, row in rows])
-                                                if not isinstance(priority, NoQueuePriority) else {})
-        context = QueueOrderContext(priority, labels)
-        if isinstance(readings, QueueSnapshotReadings):
-            readings.order = context
-    return apply_queue_priority(rows, context)
-
-
-def apply_queue_priority(rows: Iterable[tuple[Path, Waiter]], context: QueueOrderContext
-                         ) -> tuple[list[tuple[Path, RankedWaiter]], QueuePriority | NoQueuePriority]:
-    ranked = ((path, rank_waiter(row, unit_order(row.get("unit", ""), row.get("session_id", ""), context,
-                                               run=row.get("build_run"))))
-              for path, row in rows)
-    return sort_waiters(ranked), context.priority
-
-
-def unit_order(unit: str, session_id: str, context: QueueOrderContext, *,
-               run: LiveBuildRun | NoLiveBuildRun | None = None) -> PriorityUnit | NormalOrder:
-    unit = queue_unit(unit, session_id, context.labels)
-    entries = context.priority.entries if isinstance(context.priority, QueuePriority) else ()
-    identity = run if run is not None else NoLiveBuildRun()
-    return next((PriorityUnit(unit, index) for index, entry in enumerate(entries)
-                 if records.entry_covers(entry, unit, identity)),
-                NormalOrder())
+def resolve_queue_order(rows: list[tuple[Path, Waiter]]) -> list[tuple[Path, RankedWaiter]]:
+    """Put the waiters in the one queue order (List 408)."""
+    return sort_waiters((path, rank_waiter(row)) for path, row in rows)
 
 
 def sort_waiters(rows: Iterable[tuple[Path, RankedWaiter]]) -> list[tuple[Path, RankedWaiter]]:
@@ -508,8 +405,7 @@ def estimate_expired(waiter: Waiter, now: float, policy: AdmissionPolicy) -> boo
 
 def ranked_queue_waiters(inputs: QueueInputs) -> list[tuple[Path, RankedWaiter]]:
     """Resolve order metadata without adding it to captured waiter rows."""
-    rows = [(path, rank_waiter(row, inputs.waiter_orders[records.waiter_owner(row)]))
-            for path, row in inputs.ordered]
+    rows = [(path, rank_waiter(row)) for path, row in inputs.ordered]
     return rows if inputs.order_captured else sort_waiters(rows)
 
 
@@ -1567,12 +1463,8 @@ def waiter_label(row: Waiter) -> str:
         return f"caller pid {row['pid']}"
 
 
-def priority_rank(order: PriorityUnit | NormalOrder) -> int:
-    return order.position if isinstance(order, PriorityUnit) else sys.maxsize
-
-
-def waiter_order(row: Waiter) -> tuple[int, float, float, int]:
-    return priority_rank(records.waiter_priority(row)), row.get("order_since", row["since"]), row["since"], row["pid"]
+def waiter_order(row: Waiter) -> tuple[float, float, int]:
+    return row.get("order_since", row["since"]), row["since"], row["pid"]
 
 
 @dataclass(frozen=True)
@@ -2264,7 +2156,6 @@ def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, Rank
         return set()
     positions = {records.waiter_owner(row): index for index, (_, row) in enumerate(ordered)}
     captured = inputs.planned_hold_order
-    context = QueueOrderContext(inputs.priority, {})
 
     def admits_after_release(position: int, released: set[str]) -> bool:
         remaining = replace(inputs, slots=return_slot_claims(inputs.slots, released))
@@ -2290,8 +2181,7 @@ def planned_holds_to_release(inputs: QueueInputs, ordered: list[tuple[Path, Rank
             elif isinstance(state, ContinuationSlot) and state.owner in positions:
                 earlier = positions[owner] < positions[state.owner]
             elif isinstance(place := slot.queue_place, records.HoldQueuePlace):
-                order = unit_order(place.unit, "", context, run=slot.run)
-                earlier = waiter_order(row) < (priority_rank(order), place.order_since, place.since, place.pid)
+                earlier = waiter_order(row) < (place.order_since, place.since, place.pid)
             else:
                 earlier = row.get("order_since", row["since"]) < lifetime.ended_at
             if earlier:
@@ -2932,7 +2822,7 @@ def queue_read_from(inputs: QueueInputs, policy: AdmissionPolicy) -> QueueRead:
 def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                          result: PassResult) -> QueueRead:
     paths = {records.waiter_owner(row): path for path, row in inputs.ordered}
-    ordered = [(paths[owner], rank_waiter(entry.waiter, inputs.waiter_orders[owner]))
+    ordered = [(paths[owner], rank_waiter(entry.waiter))
                for entry in result.policy.walk if (owner := records.waiter_owner(entry.waiter)) in paths]
     candidate = result.policy.queued_head
     identities = RecordedQueueIdentities()
@@ -2978,7 +2868,6 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                     row.get("test_scope", "full"), row.get("package", ""), tuple(row.get("filters", [])),
                     width if width is not None else WidthNotRecorded(), read_need_basis(row.get("need_basis")))
             first = HeadExplanation(step, source, own, *decision_checks(own, step.need, available),
-                                    isinstance(records.waiter_priority(row), PriorityUnit),
                                     cause=cast(HeadAdmissionStatus, admission.reason).cause)
         else:
             line.append(LineWaiter(step, own.state == "admit", own, *decision_checks(own, step.need, available)))
@@ -2999,7 +2888,7 @@ def queue_read_from_pass(inputs: QueueInputs, policy: AdmissionPolicy,
                     min((item.waiter.need for item in line), default=0), max((item.waiter.need for item in line), default=0),
                     min((item.waiter.since for item in line), default=inputs.now)),
         replace(inputs, ordered=ordered), tuple(row for _, row in ordered), inputs.reservations,
-        inputs.spacing, inputs.priority, room=result.policy.room, policy=policy)
+        inputs.spacing, room=result.policy.room, policy=policy)
     return QueueRead(view, explanation, ordered)
 
 
@@ -3017,7 +2906,6 @@ class QueueSnapshotReadings:
     pressure: Pressure | ReadingNotTaken = ReadingNotTaken()
     spacing: StartSpacing | ReadingNotTaken = ReadingNotTaken()
     compilers: list[StepMemory] | ReadingNotTaken = ReadingNotTaken()
-    order: QueueOrderContext | QueueOrderNotResolved = QUEUE_ORDER_NOT_RESOLVED
 
 
 def step_matches(selector: str, step: WaitingStep | RunningStep) -> bool:
@@ -3327,7 +3215,7 @@ def reservation_identity(row: Reservation) -> WaiterIdentity:
 def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
                        reservations: list[tuple[Reservation, StepMemory]],
                        readings: QueueSnapshotReadings,
-                       now: float, priority: QueuePriority | NoQueuePriority = NO_QUEUE_PRIORITY,
+                       now: float,
                        unowned: tuple[UnownedSliceMemory, ...] = ()) -> QueueInputs:
     """Build evidence from the ordered rows and supplied readings."""
     if (not isinstance(readings.host, (HostMemory, ReadingUnavailable))
@@ -3374,7 +3262,7 @@ def build_queue_inputs(ordered: list[tuple[Path, RankedWaiter]],
             run=activity.run if isinstance(activity, ScopeProcesses) else NoLiveBuildRun(),
             started_at=activity.started_at if isinstance(activity, ScopeProcesses) else 0.0))
     return QueueInputs(ordered, tuple(running), tuple(rows), readings.host, readings.pressure,
-                       readings.spacing, now, priority, order_captured=True)
+                       readings.spacing, now, order_captured=True)
 
 
 def inputs_after_reservations_end(inputs: QueueInputs, live_reservations: set[str]) -> QueueInputs:
