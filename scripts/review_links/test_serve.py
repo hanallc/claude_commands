@@ -140,12 +140,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         before = settings_page.undo_seconds(self.server.store_folder, config)
         seconds = 3 if before != 3 else 4
         saved = press("seconds", str(seconds))
-        self.assertEqual(settings_page.undo_seconds(self.server.store_folder, config), seconds)
+        # Kill on the Builds page of the Mac uses the copy of the Undo time.
+        for folder in (self.server.store_folder, mac.store_folder):
+            self.assertEqual(settings_page.undo_seconds(folder, config), seconds)
         self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{saved['hold']}/undo")[0], 200)
-        self.assertEqual(settings_page.undo_seconds(self.server.store_folder, config), before)
+        for folder in (self.server.store_folder, mac.store_folder):
+            self.assertEqual(settings_page.undo_seconds(folder, config), before)
         _ = press("studio-closed", "on")
         self.assertTrue(settings_page.studio_shows_closed(self.server.store_folder))
-        self.assertFalse((mac.store_folder / settings_page.SETTINGS_FILE).exists())
         self.assertFalse((mac.store_folder / settings_page.STUDIO_CLOSED_FILE).exists())
         # Accounts and the other pages of the Mac show the same theme.
         _ = press("theme", "light")

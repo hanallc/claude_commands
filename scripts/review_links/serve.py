@@ -2319,8 +2319,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             reason = "The Mac cannot connect to natedev. Nothing was sent. Your words stay on this page."
             self.json_response(503, {"reason": reason, "error": reason})
             return True
-        if post and route.path == settings_page.PAGE_PATH and status == 200:
-            self.copy_theme(result)
+        if post and (route.path == settings_page.PAGE_PATH or hold and route.path.endswith("/undo")):
+            self.copy_settings(result)
         self.send_response_only(status)
         for name, value in headers:
             self.send_header(name, value)
@@ -2329,15 +2329,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             _ = self.wfile.write(result)
         return True
 
-    def copy_theme(self, reply: bytes) -> None:
-        """Give the pages that stay on the Mac the theme that natedev saved."""
+    def copy_settings(self, reply: bytes) -> None:
+        """Give the pages that stay on the Mac the theme and the Undo time that natedev uses now."""
         server = cast(ReviewLinksServer, self.server)
         try:
-            saved = cast(dict[str, object], json.loads(reply))
-            if isinstance(theme := saved.get("theme"), str):
-                _ = settings_page.save_theme(server.store_folder, theme)
+            saved = cast(object, json.loads(reply))
+            if isinstance(saved, dict):
+                settings_page.copy_choices(server.store_folder, cast(dict[str, object], saved))
         except (OSError, ValueError) as error:
-            self.log_error("The theme of the Mac pages: %s", error)
+            self.log_error("The settings of the Mac pages: %s", error)
 
     @override
     def send_head(self) -> BinaryIO | None:
@@ -6737,19 +6737,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             self.json_response(200 if sent else 409, {})
             return
+        restored: dict[str, int] = {}
         try:
             holds = server.send_holds
             outcome = holds.undo(hold_id)
             if not isinstance(holds, FixtureSendHolds):
                 if outcome is send_hold.UndoResult.MISSING:
                     outcome = settings_page.undo(server.store_folder, hold_id)
+                    if outcome is send_hold.UndoResult.UNDONE:
+                        restored = self.active_undo_time()
                 if outcome is send_hold.UndoResult.MISSING and self.zone_undo_post(server, hold_id):
                     return
                 if outcome is send_hold.UndoResult.UNDONE:
                     server.review_attempts.undo(hold_id)
         except settings_page.SettingsSyncUnconfirmed as error:
             print(f"review-links settings sync: {error}", file=sys.stderr)
-            self.json_response(503, {"outcome": "undone",
+            self.json_response(503, {"outcome": "undone", **self.active_undo_time(),
                                      "reason": "The previous time is active. The server could not confirm the save. "
                                      + "Select this time again to retry."})
             return
@@ -6758,7 +6761,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(503, {"reason": "The undo failed. The send can still leave."})
             return
         status = {send_hold.UndoResult.UNDONE: 200, send_hold.UndoResult.ALREADY_SENT: 409}.get(outcome, 404)
-        self.json_response(status, {"outcome": outcome.value})
+        self.json_response(status, {"outcome": outcome.value, **restored})
+
+    def active_undo_time(self) -> dict[str, int]:
+        """The Undo time after a restore. The Mac copies it for its own pages."""
+        server = cast(ReviewLinksServer, self.server)
+        return {"seconds": settings_page.undo_seconds(server.store_folder, conf.read_or_repository("review_links"))}
 
     def zone_undo_post(self, server: ReviewLinksServer, hold_id: str) -> bool:
         """Reply to time zone Undo after the local write."""

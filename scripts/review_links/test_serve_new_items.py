@@ -1756,8 +1756,8 @@ addEventListener('DOMContentLoaded', async () => {
             stale = f'{send_hold.HOLD_PATH}/{first["hold"]}/undo'
             recent = f'{send_hold.HOLD_PATH}/{second["hold"]}/undo'
             self.assertEqual(self.held_http("POST", stale)[0], 404)
-            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
-            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone", "seconds": 7}))
+            self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone", "seconds": 7}))
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 7)
 
     def test_settings_chooses_a_time_zone_and_undo_restores_it(self) -> None:
@@ -1873,7 +1873,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", undo)[0], 503)
             self.assertEqual(sync.call_count, 4)
             sync.side_effect = sync_folder
-            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
+            self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone", "seconds": 10}))
             self.assertEqual(sync.call_count, 5)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
