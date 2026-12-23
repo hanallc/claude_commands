@@ -195,15 +195,8 @@ class StylePlanTests(StylePlanFixture):
         self.record(structure, held, self.tip, "4101")
         ledger.ticket_checkpoint("4101", self.tip)
         self.assertEqual(next(cell.state for cell in ledger.cells(structure) if cell.path == held), "current")
-        checked: set[str] = set()
-        original_of = style_plan.EditedFiles.of
-
-        def record_footprint_read(edits: style_plan.EditedFiles, finding: style_ledger.HeldFinding) -> tuple[str, ...]:
-            checked.add(finding.path)
-            return original_of(edits, finding)
-
-        with (mock.patch.object(style_plan.EditedFiles, "of", new=record_footprint_read),
-              mock.patch.object(style_proposals, "proposal_command")):
+        output = io.StringIO()
+        with mock.patch.object(style_proposals, "proposal_command"), redirect_stdout(output):
             result = style_plan.next_phase("names", self.plan, self.repo)
 
         self.assertIsInstance(result, style_plan.PhaseWritten)
@@ -213,7 +206,8 @@ class StylePlanTests(StylePlanFixture):
                          ("proposal", [ready], [findings[ready].finding_id]))
         self.assertIsInstance(findings[held].build_ticket, style_ledger.NoBuildTicket)
         self.assertEqual(ledger.ticket_get("4101")["state"], "checkpointed")
-        self.assertEqual(checked, {ready})
+        self.assertIn(f"waiting {issue}: {held} has pending or open structure work", output.getvalue().splitlines())
+        self.assertNotIn(f"waiting {issue}: {ready} has pending or open structure work", output.getvalue().splitlines())
 
     def approved_findings_blocking_structure(self) -> tuple[Path, Path, str]:
         """Put approved findings on the only file with pending structure work."""
@@ -388,10 +382,9 @@ class StylePlanTests(StylePlanFixture):
         for path in self.sources[1:]:
             self.record(structure, path, self.tip)
 
-        # Following refreshes the generated decision, including its rule link. Use the same
-        # rule-origin fixture as the declaration-follow tests so refresh is not skipped.
-        _ = self.enterContext(mock.patch.object(style_proposals, "github_rule_root",
-                              return_value=style_proposals.GitHubRuleRoot("example/nate_style", "main")))
+        # The reader checks the origin of the global rule before it refreshes the decision.
+        _ = self.git("init", "-q", "--initial-branch=main", cwd=self.rule_dir.parent)
+        _ = self.git("remote", "add", "origin", "https://github.com/example/nate_style.git", cwd=self.rule_dir.parent)
         first = self.select_for_family("modules", plan)
 
         followed, = self.ledger().proposal_findings(issue)
@@ -499,18 +492,17 @@ class StylePlanTests(StylePlanFixture):
         plan = self.modules_unit()
         read = self.rule("read", "tier: D\nfamily: modules\ninput_scope: file\n")
         self.sync()
-        issue = self.borrowing_decision(read, "modules", self.sources[0])
-        self.finish_judging()
+        # A finding without a judge ticket has no anchor. Refill must check its file after the declaration step.
+        issue = self.approved_decision(read, (self.sources[0],), "type")
+        _ = issue.write_text(issue.read_text().replace(f"unit: {unit_staff_id('names')}", f"unit: {unit_staff_id('modules')}"))
         finding, = self.ledger().proposal_findings(issue)
         _ = self.git("rm", finding.path)
         self.commit_to_every_checkout()
         _ = self.git("merge", "-q", "--ff-only", "style/main", cwd=self.root / "modules")
         for path in self.sources[1:]:
             self.record(read, path, self.tip)
-        # A declaration reading cannot make a missing file available.
-        follow = style_proposals.FollowRun(style_ledger.DeclarationReading(
-            self.tip, (style_ledger.DeclarationInPlace(finding),)), (), ())
-        with mock.patch.object(style_proposals, "run_follow", return_value=follow):
+        self.write_generated_body(issue)
+        with mock.patch.object(style_proposals, "proposal_command"):
             result = style_plan.next_phase("modules", plan, self.repo)
         self.assertIsInstance(result, style_plan.WaitingForSync)
         self.assertIsInstance(self.ledger().proposal_findings(issue)[0].state, style_ledger.Waived)

@@ -307,7 +307,7 @@ def load(owner: staff.StaffId, identity: str, *, sources: list[Path] | None = No
 
 
 def review_owner(path: Path) -> staff.StaffId:
-    path = path.resolve()
+    path = record_store.live_list_folder(path).resolve()
     state = state_root().resolve()
     if not path.is_relative_to(state):
         raise InvestigationError(f"{path}: not in an investigation store")
