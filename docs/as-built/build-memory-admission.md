@@ -599,7 +599,7 @@ An explicit private sweep root selects its own `copies` folder instead of the li
 
 Stable session folders retain their short paths and mode `0700`.
 The session hook defines the session temporary root.
-The admission fixture uses `short_socket_directory(prefix)` for its separate short socket parent.
+The admission fixture uses `shared_socket_directory()` for a private subfolder of the short socket folder of its process.
 The service keeps `state.json`, `queue.json`, and `view.json` in the admission folder outside temporary build folders.
 `step_estimator.is_fresh_test()` and the disk sweep read `tmp_sweep.state_dir()` at use.
 `tmp_sweep.TARGET_DELETES_NAME` defines the shared deletion record name.
@@ -1923,9 +1923,13 @@ The next cut-over imports the polling checker's current priority because the ret
 `scripts/build_hold/cargo` sends building cargo commands from shells, scripts and TUIs to the build queue.
 This includes `cargo mend`, which builds the workspace.
 For builds in a FIFO job pool, the wrapper sets `MOLD_JOBS=1` so that mold links one program at a time.
-The wrapper uses the first other cargo on PATH and keeps its arguments and exit status.
+The wrapper uses the first other cargo on PATH. It keeps the exit status, and the arguments of each command except `fmt`.
 Non-building commands such as `metadata`, `fmt` and `tree` run immediately in Bash, with no Python and no queue request.
 `test_cargo_wrapper.test_non_building_commands_start_with_no_python_and_no_queue_request` proves this.
+`cargo fmt` runs as `cargo +nightly fmt` in each repository, as the lint check does (List 6103).
+The stable rustfmt ignores the nightly settings of a `rustfmt.toml` and writes a format that the lint check refuses.
+A `+<toolchain>` word or a set `RUSTUP_TOOLCHAIN` selects the toolchain, and the wrapper then adds nothing.
+`test_cargo_wrapper.test_fmt_uses_the_nightly_toolchain_unless_the_caller_selects_one` proves this.
 Before a building command, the wrapper reads `LoadState` and `ActiveState` of `sccache.service` with one `systemctl --user show` call.
 When the unit is loaded and not active, the wrapper runs `systemctl --user start sccache.service`. Its `ExecStartPre` stops a stray server first.
 Reason (List 890): a client that finds no server starts one in its own cgroup. That can be an agent pane with a memory limit, and a stop there ends the cache for all builds.

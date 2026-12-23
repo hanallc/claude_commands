@@ -135,7 +135,7 @@ The command prints one result line.
 - `pane_record.resume_arguments` passes the saved identity and policy to `member_launch.codex_command`.
   The command uses `resume <id>` and keeps the saved effort, service tier, rate-limit notice and `notify` settings.
   Configured producer resumes use the current model, effort and service tier.
-- The record omits `-c projects=...` so a resume uses the current launch folder after a move.
+- The record omits `-c projects=...` and `-c mcp_servers.local-statusline=...`, so a resume uses the current launch folder after a move.
   `member_launch.codex_command` passes one `projects` value when the launch needs folder trust.
   It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
