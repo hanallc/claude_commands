@@ -2323,7 +2323,7 @@ The command leaves the target held until release.
 `clear` and `drain` accept an optional positional target before their options.
 `release [target]` uses the same target form.
 The shared `default_target=natedev` key selects the target when the word is absent.
-natedev and each configured SSH target (for example `mac` and `mac-linux`) support these commands.
+These commands support machines with build queues, including `natedev`, `mac` and `mac-linux`.
 Each target keeps its own holder, release and enforcer records.
 An unknown name, AWS, or `all` returns exit 2 with `build_hold: unknown hold target <name>; valid targets: ...` and changes no target.
 A clear on an SSH target stops a Mac step that `verify.sh` runs through `offload.py` alone. The run and its steps on natedev and AWS go on.
@@ -2575,7 +2575,7 @@ It changes nothing.
 
 **Target selection.** `clear`, `drain`, and `release` accept one optional positional target.
 The shared target reader supplies configured names and `default_target`.
-natedev and each configured SSH target act. `configured_hold_target` reads the name.
+`configured_hold_target` excludes scalers and box targets from the list of machines that support holds.
 An unknown name, AWS, and `all` print one unknown-target line and return 2 without changing state.
 The parser rejects `--target` and the trailing `target <name>` form.
 `/build:mac block <why> hours N` and `/build:mac unblock` retain the Mac maintenance workflow.

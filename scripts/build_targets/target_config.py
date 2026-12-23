@@ -612,7 +612,7 @@ def configured_hold_target(given: str | None) -> Target:
     """Select a configured machine that has a build queue."""
     configuration = conf.read_or_repository("build_targets")
     selected = given if given is not None else configuration.text("default_target")
-    targets = read_targets(configuration=configuration)
+    targets = tuple(target for target in read_targets(configuration=configuration) if not is_box_target(target.name))
     for target in targets:
         if target.name == selected:
             return target

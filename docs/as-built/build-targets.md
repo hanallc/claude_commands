@@ -2,7 +2,7 @@
 
 ## What it is
 
-Each build target has its own platform, capacity, hold, and admission rules.
+Each build target has its own platform, capacity and admission rules.
 natedev uses the local memory gate, Cargo token, and build-folder limits.
 SSH targets use their configured runner and claims.
 The Mac admits one job per repository, so different repositories can run together.
@@ -36,7 +36,7 @@ A held target admits only work that its hold rules permit.
   A missing settings file also raises `ConfigError`.
   `CONF_DIR` selects private test configuration.
 
-- `targets.py` re-exports those names, so callers import them from one place. `build_hold.py` imports `read_targets` from `target_config` directly; going through `targets` would form the import cycle `build_hold` → `targets` → `build_hold`.
+- `targets.py` exports those names. `build_hold.py` imports `configured_hold_target` directly from `target_config` to avoid an import cycle.
 - A new `ssh` target needs a registry entry and its own settings file.
   It reuses the configured runner for probes, copies, execution, and release.
   `mac_test.state_paths(target)` resolves each registered target's claim, block, and backoff state.
@@ -240,7 +240,8 @@ Without a matching row, `target_platform` returns no answer and status 1.
 ### Holds: `scripts/build_hold/build_hold.py`
 
 `build_hold.py clear|drain|release [target]` reads its default from `default_target` in `config/build_targets.conf`.
-The shared target reader resolves configured local and SSH targets, including `natedev`, `mac`, and `mac-linux`.
+The command accepts machines with build queues, including `natedev`, `mac` and `mac-linux`.
+The scaler `claude-aws` and the box targets `cargo-aws` and `hana-gpu` have no machine queue to hold.
 An unknown or unsupported name returns exit 2 and lists the valid names.
 The commands have no `--target` option or trailing `target <name>` form.
 The Mac maintenance block remains available through `/build:mac block <why> hours N` and `/build:mac unblock`.
