@@ -6554,6 +6554,8 @@ class Ledger:
                 if row["id"] != finding.finding_id or json_object(reply["observed"])["ledger_revision"] != expected:
                     raise ChangedBeforeLock("the ledger changed while Rust read finding proofs; rerun")
                 return style_finding.applied_check(row["rename_applied"])
+            except ChangedBeforeLock:
+                raise
             except (KeyError, ValueError, style_reader.ReaderError) as error:
                 raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
         rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
@@ -6646,6 +6648,8 @@ class Ledger:
         try:
             reply = style_finding.rename_proofs(self.repo, self.database, ids, commit,
                                                 ticket=self._proof_read if self._ticket_writer is not None else None)
+        except ChangedBeforeLock:
+            raise
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(str(error)) from error
         self._check_finding_reply(reply, revision)
@@ -13041,6 +13045,8 @@ class Ledger:
                                                 recheck=recheck, follow=follow if self._ticket_writer is not None else None,
                                                 scope="batch" if endpoints is not None or changes is not None else "rows",
                                                 changed=ChangedBeforeLock)
+        except ChangedBeforeLock:
+            raise
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:
