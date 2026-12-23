@@ -77,6 +77,176 @@ raise SystemExit(cleanup.run_cli(arguments, run_ssh=fake_ssh))
 """
 
 
+RETIRED_BUILD_PROOF = r"""
+import shlex
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+checkout = Path(sys.argv[1])
+sys.path.insert(0, str(checkout))
+from scripts.lib import build_copies, removal_approval, removal_guard
+from scripts.lib.git_test_support import commit_repository
+from scripts.lib.removal_bwrap_test_support import inventory
+from scripts.lint import sweep
+from scripts.production import retired_units
+
+home = Path.home()
+root = Path("/build/proof")
+source = home / "rust/proof"
+staff = home / "staff.json"
+data = json.loads(staff.read_text())
+data["rows"][1]["duties"] = ["build-folder-sweep-alerts"]
+unit = data["rows"][-1]
+data["rows"].append(dict(unit, id="s00000000021", name="exited",
+                         exited=dict(since="2026-01-01T00:00:00+00:00", by="operator", why="test")))
+data["rows"].append(dict(unit, id="s00000000022", name="reused"))
+staff.write_text(json.dumps(data))
+records = retired_units.record_folder()
+records.mkdir(parents=True)
+paths = {}
+for index, name in enumerate(("gone", "busy", "ahead", "reused", "claimed", "unknown")):
+    identity = f"s{index:011d}"
+    paths[name] = records / (identity + ".json")
+    paths[name].write_text(json.dumps(dict(staff_id=identity, name=name, former_names=[], retired_ns=1)))
+for name in ("unit", "exited", "reused"):
+    (home / "worktrees/proof" / name / "work").mkdir(parents=True)
+for name in ("unit", "exited", "reused", "gone", "busy", "claimed"):
+    output = root / name / "work/debug"
+    output.mkdir(parents=True)
+    (output / "file").write_text(name)
+(root / "gone/empty").mkdir()
+(root / "gone/prodnames.lock").touch()
+(root / "unknown").mkdir()
+(root / "unknown/save").write_text("keep")
+(root / "unknown/Cargo.lock").write_text("version = 4")
+(root / "unknown/late.lock").touch()
+(root / "unknown/changed.lock").touch()
+(root / "unknown/work").mkdir()
+private = home / "worktrees/proof/unknown"
+private.mkdir()
+private.chmod(0)
+(source / "file").write_text("main")
+commit = commit_repository(source, "Create the source")
+subprocess.run(["git", "-C", source, "update-ref", "refs/remotes/origin/main", commit], check=True)
+for name in ("gone", "ahead"):
+    with build_copies.take_copy(source, commit, showrunner="proof", unit=name, work="test", purpose="test",
+                                selection=build_copies.ExactCopyRequest(1)) as copy:
+        if name == "ahead":
+            (copy.path / "file").write_text("private")
+            first = commit_repository(copy.path, "Keep this commit")
+            (copy.path / "file").write_text("second")
+            tip = commit_repository(copy.path, "Keep the second commit")
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", source, *args], text=True).strip()
+
+ref = "refs/rescue/discarded/ahead-1/" + tip[:12]
+inbox = home / "inbox"
+(home / "receive.py").write_text('''import sys
+from pathlib import Path
+Path.home().joinpath("inbox").write_text(sys.argv[sys.argv.index("--text") + 1])
+''')
+
+kind = removal_approval.RemovalKind.RETIRED_UNIT_BUILD
+approval = home / removal_approval.SANDBOX_APPROVALS / (kind.value + ".json")
+saved = approval.read_bytes()
+command = [sys.executable, str(checkout / "scripts/lint/sweep.py")]
+claim = '''
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lint import sweep
+sweep.session_send.SEND_SCRIPT = Path.home() / "receive.py"
+def claim(event, args):
+    if event == "os.remove" and args[0] == "prodnames.lock":
+        assert "STAFF_OPERATION_FD" not in os.environ
+    if event == "os.rename" and Path(args[1]).name == sweep.FULL_SWEEP_REPORT:
+        Path("/build/proof/unknown/late.keep").touch()
+        Path("/build/proof/unknown/changed.lock").write_text("private data")
+        staff = Path.home() / "staff.json"
+        data = json.loads(staff.read_text())
+        data["rows"].append(dict(data["rows"][-1], name="claimed", id="s00000000023"))
+        staff.write_text(json.dumps(data))
+sys.addaudithook(claim)
+sys.exit(sweep.main(["--unused-folders"]))
+'''
+
+def run(*args, take=False):
+    cmd = [sys.executable, "-c", claim, str(checkout)] if take else command + list(args)
+    result = subprocess.run(cmd, cwd=home, capture_output=True, text=True, timeout=45)
+    text = result.stdout + result.stderr
+    assert not result.returncode, text
+    return text
+
+os.chdir(root / "busy/work")
+before = inventory(root)
+original = staff.read_bytes()
+staff.write_text("{")
+text = run("--unused-folders")
+assert "cannot check staff" in text and inventory(root) == before, text
+staff.write_bytes(original)
+text = run("--unused-folders", "--dry-run")
+assert str(root / "gone/1") in text and inventory(root) == before, text
+assert "2 commits in " + ref in text and not git("for-each-ref", "refs/rescue"), text
+text = run("--unused-folders")
+assert "proof record is missing" in text and inventory(root) == before, text
+approval.unlink()
+with (root / "ahead/1.lock").open() as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    text = run("--unused-folders")
+    assert "a lease lock is active" in text and "notice failed" not in text, text
+lists = []
+for mode in ("report", "report", "report", "remove"):
+    config = home / "config/build_folders.conf"
+    config.write_text(config.read_text().replace("removal.mode=remove", "removal.mode=" + mode)
+                      .replace("removal.mode=report", "removal.mode=" + mode))
+    if mode == "remove":
+        run("prove", kind.value, *lists)
+    text = run("--unused-folders")
+    assert "report only" in text and inventory(root) == before, text
+    assert "2 commits in " + ref in text and not git("for-each-ref", "refs/rescue"), text
+    assert not list(sweep.rescue_directory().glob("*.json"))
+    listing = Path(next(line.split(": ", 1)[1] for line in text.splitlines() if line.startswith("removal list: ")))
+    lists.append(str(listing))
+    rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
+    assert {r.path for r in rows} == {root / p for p in (
+        "ahead", "ahead/1", "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work", "unknown/late", "unknown/changed")}, (text, rows)
+    assert all(sweep.row_kind(row) is kind for row in rows)
+approval.write_bytes(saved)
+text = run(take=True)
+assert "no longer free" in text, text
+assert "Cargo.lock is not a build folder lock" in text, text
+assert (root / "unknown/Cargo.lock").read_text() == "version = 4"
+assert (root / "unknown/changed.lock").read_text() == "private data"
+assert "keep file" in text and (root / "unknown/late.lock").read_bytes() == b"", text
+assert "worktree is present" in text and (root / "unknown/work").is_dir(), text
+assert sorted(p.name for p in root.iterdir()) == ["busy", "claimed", "exited", "reused", "unit", "unknown"], text
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"]}, text
+assert git("rev-parse", ref) == tip and git("rev-parse", ref + "^") == first
+assert git("show", ref + ":file") == "second" and git("show", ref + "^:file") == "private"
+message = inbox.read_text()
+assert "Keep this commit" in message and "Keep the second commit" in message, message
+branch = next(line for line in message.splitlines() if line.startswith("git -C "))
+subprocess.run(shlex.split(branch), check=True)
+assert git("rev-parse", "refs/heads/ahead-1") == tip
+(home / "worktrees/proof/claimed/work").mkdir(parents=True)
+after = inventory(root)
+text = run("--unused-folders")
+assert inventory(root) == after, text
+os.chdir(home)
+text = run("--unused-folders", "--repo", str(source))
+assert inventory(root) == {p: v for p, v in after.items() if p.parts[0] != "busy"}, text
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"]}, text
+text = run("--unused-folders")
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"], paths["busy"]}, text
+private.chmod(0o700)
+"""
+
+
 class RemovalProofTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires a Linux bind mount")
     def test_mirror_removal_checks_the_mount_for_each_root_spelling(self) -> None:
@@ -444,6 +614,12 @@ assert result.removed > 0, result
         for path in (payload, candidate):
             os.utime(sandbox.host_path(path), (old, old))
         self.prove(sandbox, "scripts/lint/tmp_sweep.py", (), manual=(candidate,))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Bubblewrap")
+    def test_retired_build_sweep_requires_free_names_and_approval(self) -> None:
+        sandbox = self.sandbox()
+        result = sandbox.python("-c", RETIRED_BUILD_PROOF, str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_build_sweep_removes_only_the_reviewed_build_form(self) -> None:
         sandbox = self.sandbox()

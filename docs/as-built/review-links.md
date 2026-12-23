@@ -736,6 +736,7 @@ The POST requires a same-origin Origin header and the current request token.
 A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
 The console saves a held request when the hold ends. Undo cancels it before the save.
 The console refuses a held request from any other page with HTTP 400.
+The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
@@ -2669,7 +2670,8 @@ The option refuses a name or ID that does not resolve to exactly one current pro
 New assignments, batch creation, and reopen require a current producer staff row.
 Morty's adds without `--producer` assign the item to morty.
 Another producer's adds without `--producer` assign the item to the caller.
-That producer can name only itself in `--producer`.
+On `add`, that producer can name only itself in `--producer`.
+On `update`, a producer can assign its own item to a different producer.
 Old records without the field use their record keeper.
 The terminal list shows a Producer column after Owner.
 The CLI shows producers only their assigned items. Morty can see every item.

@@ -404,20 +404,22 @@ class MovesBoardTests(unittest.TestCase):
                        selection_id="d" * 32, initiator=moves.MoveInitiator.AUTOMATIC)
         end = start - timedelta(days=1)
 
-        def batch(key: str, gap: float, count: int) -> moves.MoveProgress:
+        def batch(key: str, started: datetime, finished: datetime, gap: float, count: int) -> moves.MoveProgress:
             rows = tuple(moves.MoveMemberProgress(moves.MoveMember(str(i), str(i)), moves.MemberMoved(
-                end - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
-            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=end - timedelta(minutes=5),
-                           ended_at=end, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
-                               end - timedelta(seconds=count * gap), timedelta(), "claude1"))))
+                finished - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
+            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=started,
+                           ended_at=finished, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
+                               finished - timedelta(seconds=count * gap), timedelta(), "claude1"))))
 
-        first = batch("a", 5.1134, 46)
-        second = batch("b", 3.0013, 11)
-        other = replace(batch("c", 30, 2), ended_at=start - timedelta(seconds=1), selection_id="c" * 32)
+        first = batch("a", end - timedelta(minutes=5), end - timedelta(seconds=50), 5.1134, 46)
+        second = batch("b", end - timedelta(seconds=90), end, 3.0013, 11)
+        other_end = start - timedelta(seconds=1)
+        other = replace(batch("c", other_end - timedelta(seconds=90), other_end, 30, 2), selection_id="c" * 32)
         manual = replace(other, cause="by hand", initiator=moves.MoveInitiator.HAND,
-                         members=(replace(move.members[0], state=moves.MemberMoved(end, timedelta(seconds=393))),))
+                         started=other_end - timedelta(seconds=393),
+                         members=(replace(move.members[0], state=moves.MemberMoved(other_end, timedelta(seconds=393))),))
         for clock, queued, starting, failed, expected in (
-            ("05:58:30", 28, 7, 0, "2 min 13 s"), ("05:59:30", 6, 16, 0, "73 s"), ("06:00:15", 0, 1, 1, "5 s"),
+            ("05:58:30", 28, 7, 0, "3 min 44 s"), ("05:59:30", 6, 16, 0, "2 min 21 s"), ("06:00:15", 0, 1, 1, "7 s"),
         ):
             now = datetime.fromisoformat(f"2026-12-20T{clock}+07:00")
             moving = replace(move.members[2], state=moves.MemberMoving(now, "claude1", stopped=True))
@@ -426,10 +428,30 @@ class MovesBoardTests(unittest.TestCase):
             for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
                              replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
                              replace(other, writer_dead=True), replace(other, ended_at=now),
-                             replace(other, stopped=moves.StoppedGroupMove("claude2", end, True))):
+                             replace(other, stopped=moves.StoppedGroupMove("claude2", other_end, True))):
                 with self.subTest(clock=clock, excluded=excluded.batch_id):
                     card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
                     self.assertIn(f"about {expected} left", card)
+
+    def test_parallel_group_estimate_includes_time_before_the_first_success(self) -> None:
+        move = move_progress_fixture()
+        started = AT - timedelta(minutes=5)
+        members = tuple(moves.MoveMember(str(i), f"unit-{i}") for i in range(49))
+        active = replace(move, members=tuple(moves.MoveMemberProgress(member, moves.MoveQueued()) for member in members))
+        successes = tuple(moves.MoveMemberProgress(member, moves.MemberMoved(
+            started + timedelta(seconds=100 + 50 * i / 48), timedelta(seconds=10), target="claude1"))
+            for i, member in enumerate(members))
+        later = replace(move.members[0], state=moves.MemberMoved(
+            started + timedelta(seconds=200), timedelta(seconds=10), target="claude1", later=True))
+        past = replace(move, batch_id="a" * 32, started=started, ended_at=started + timedelta(seconds=155),
+                       members=successes)
+        for sample in (successes, (successes[-1],), (successes[-1], later)):
+            for age, expected in ((10, "2 min 20 s"), (40, "1 min 50 s")):
+                with self.subTest(members=len(sample), age=age):
+                    card = accounts_page.moves_board((active,), AT + timedelta(seconds=age), timezone.utc,
+                                                     saved=(replace(past, members=sample),))
+                    self.assertIn(f"about {expected} left", card)
+                    self.assertNotIn("Taking longer than expected", card)
 
     def test_group_starts_do_not_reset_the_default_budget(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.start_default_seconds=73\n")
