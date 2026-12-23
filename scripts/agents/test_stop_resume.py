@@ -6221,7 +6221,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertIn(rejection_reasons[failure], result.reason)
             self.assertEqual(switch(), result)
         attempt = ["start", "stop destination"] if rejected_profile else ["start" if closes_pane else "refuse"]
-        self.assertEqual(events, ["publish", "verify", "stop", *attempt, "resume", "restore", "accept"])
+        self.assertEqual(events, ["publish", "verify", "stop", *attempt, "restore", "resume", "accept"])
         self.assertEqual(staff.by_id(member.id), result.member)
         self.assertIs(moves.read_member_move_claims(member.id).admitted, moves.NoAdmittedMemberMove.NONE)
         if failure == "account-mismatch":
