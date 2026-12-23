@@ -33,8 +33,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
-from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
-                                staff, the_list, update_registration, workflow)
+from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
+                                repeat_rule, staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
@@ -96,6 +96,7 @@ class FixtureCardFields(TypedDict):
     schedule: list_page.DisplayedSchedule
     mark: list_page.TopPriorityMark
     links: list_page.ListLinks
+    model: list_settings.Model
     change_keys: NotRequired[frozenset[str]]
 
 
@@ -119,7 +120,7 @@ def rows_with_fixture_cards[**P](
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret, definition=workflow.FIXED),
+            linked_items=list_page.sequence_html(entry, links.group(item, today, model=fields["model"]), names.members, secret, definition=workflow.FIXED),
             change_keys=fields.get("change_keys", frozenset()), links=links, definition=workflow.FIXED,
         )
         revision = list_page.detail_revision(item, body, secret)

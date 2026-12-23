@@ -7503,16 +7503,41 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                list_records.ItemDependency(before.number, the_list.AFTER_CONDITION)),
             })
 
-        ready, waiting = follower(delivered), follower(working)
-        plan = the_list.make_plan(MORTY.id, source.id, (ready.number, waiting.number), "convert")
-        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
+        ready, held, waiting = follower(delivered), follower(delivered), follower(working)
+        ready = the_list.update(MORTY.id, ready.id, {"marks": list_records.NO_ITEM_MARKS}, source="runner")
+        active: list[list_records.ListItem] = []
+        for kind in (ItemType.BUG, ItemType.QUESTION):
+            active.append(self.add("Check the draft", changes={
+                "item_type": kind, "state": ItemState.WORKING, "marks": blocked,
+                "blocked_by": (list_records.ItemDependency(source.number, the_list.AFTER_CONDITION),),
+            }))
+        moment = START + timedelta(hours=1)
+        with patch.object(the_list, "now", return_value=moment):
+            numbers = tuple(item.number for item in (ready, held, waiting, *active))
+            plan = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+        for member, expected in zip(active, (ItemState.QUEUED, ItemState.WORKING), strict=True):
+            with self.subTest(kind=member.item_type):
+                saved = list_records.load(MORTY.id, member.id)
+                self.assertEqual((saved.state, saved.marks, saved.blocked_by), (expected, list_records.NO_ITEM_MARKS, ()))
+                self.assertEqual(saved.state_entered, moment if expected is ItemState.QUEUED else member.state_entered)
+                change, removal = saved.log[len(member.log):]
+                fields: list_records.LogFields = {"marks": list_records.NO_ITEM_MARKS}
+                if expected is ItemState.QUEUED:
+                    fields["state"] = expected
+                self.assertEqual((change.time, change.what), (moment, list_records.FieldChange("Updated", fields)))
+                self.assertIsInstance(removal.what, str)
+                self.assertIn(f"After item {source.number}", str(removal.what))
+        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS),
+                                      (held, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
             with self.subTest(before=before.state):
                 saved = list_records.load(MORTY.id, member.id)
                 self.assertEqual(saved.part_of, plan.number)
                 self.assertIs(saved.state, ItemState.QUEUED)
                 self.assertEqual(saved.marks, marks)
                 self.assertEqual(saved.blocked_by, (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),))
-                self.assertEqual(saved.log[:-1], member.log)
+                changes = (list_records.ItemChange(moment, list_records.FieldChange("Updated", {"marks": marks}),
+                                                   saved.log[-1].source),) if marks != member.marks else ()
+                self.assertEqual(saved.log[:-1], (*member.log, *changes))
                 note = saved.log[-1].what
                 assert isinstance(note, str)
                 self.assertIn("removed", note.lower())
@@ -9754,6 +9779,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         held = the_list.wait_after(MORTY.id, queued.id, (), words, source="runner")
         self.assertIn(list_records.ItemMark.BLOCKED, held.marks)
         self.assertEqual(held.next_step, words)
+
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        target = self.add(changes={"item_type": ItemType.BUG})
+        for extra in ("", words):
+            with self.subTest(extra=extra):
+                item = self.add(changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+                linked = the_list.wait_after(MORTY.id, item.id, (target.number,), extra, source="runner")
+                self.assertEqual(list_records.load(MORTY.id, item.id), linked)
+                self.assertEqual(the_list.after_numbers(linked), (target.number,))
+                self.assertIs(linked.state, ItemState.QUEUED)
+                self.assertEqual(list_records.ItemMark.BLOCKED in linked.marks, bool(extra))
+                self.assertEqual(linked.next_step, extra)
 
     def test_queue_row_end_by_state_owner_and_origin(self) -> None:
         state = list_records.ItemState
