@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import time
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from scripts.message.waiting_notice import TimerRound
 
 from scripts.alerts import switch
-from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock, operation_deadline
 from scripts.message import send_result, session_send
 from scripts.production import duty_alert, staff
 
@@ -81,14 +82,17 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
     arguments = options[:-1] if urgent else options
     command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
     limit = timeout
-    if limit is None and _list_timer.get():
-        settings = conf.read("send")
-        limit = settings.number("delivery_timeout") + settings.number("caller_margin_seconds")
+    if limit is None:
+        remaining = operation_deadline.remaining()
+        if _list_timer.get():
+            settings = conf.read("send")
+            remaining = min(remaining, settings.number("delivery_timeout") + settings.number("caller_margin_seconds"))
+        limit = None if math.isinf(remaining) else remaining
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=limit,
                                 env=session_send.notice_environment())
     except subprocess.TimeoutExpired:
-        if timeout is not None or limit is None:
+        if timeout is not None or not _list_timer.get():
             raise
         return TimerSendStopped(), "The sender did not confirm delivery before the time limit."
     error = (result.stderr or result.stdout).strip() or "message delivery failed"

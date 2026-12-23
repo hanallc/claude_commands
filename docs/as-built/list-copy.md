@@ -86,31 +86,54 @@ Run the proof again after a change to `scripts/list_copy/` or to the stores of t
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It uses a fresh sealed copy and the actions in `validation_list.py`.
+Question allocation checks each production folder.
 It adds one producer and two units to the staff of the copy.
-It adds each type that the List command offers.
-It queues two items, changes their order, starts a task, delivers it and closes it.
+It uses each type that the List command offers.
+Each name gives the table and row. A third part names an extra action for that row.
+The roles change owners, marks, links and states. They deliver and close items while other items wait for them.
+The List starts the followers. Each study includes the report path in the proof words.
+The report keeps the original proof and gives the path that the List reads from it in `study_report_link`.
+The browser moves a row with the queue grip. It files a Question for the producer.
+The producer uses the reply command from Studio. The browser presses Mark read on the answer.
+The browser also presses Not fixed, Works and Close.
+The run keeps the model switch off. A row that needs the switch has its plan step as a missing row.
 
 The report gives the Git revision, operation count, failures and each missing part.
-Each operation records four parts.
+The summary counts each missing row once under `row`.
+An expected refusal records the exact tool error in `refusal`.
+A different error, an unexpected success or a record change during a refusal fails the operation.
+Each action records four parts.
 
 1. The changed fields of each List record, including queues and the next number
 2. The new outbox lines
-3. All test items of each role, including items without a queue place
+3. All test items of each role, with `in_queue` for queue membership and `place` for position
 4. The visible state, marks, step and action buttons on each affected item page
 
+The report uses the fault generation to identify Review alerts for faults that the copy already had.
+It keeps those alerts in `background` unless they name a test item. The comparison uses the outbox lines of the operations.
 The report uses names for test items and roles. Other items keep their numbers.
 The driver compares file stamps before and after each operation. It reads only changed files for the comparison.
+The report keeps only changed rows in the handoff index.
+It names each Question number, draft, exchange and reply proof. Equal identifiers keep the same name.
+The Studio capture includes unrelated List rows and live times. The report keeps the capture structure and records whether each table has rows.
 A projection repeats the item, so the report gives its name and a change marker.
 A failed notice can follow a successful save. The driver finds the new item in the store in either case.
 A read failure names its part. The other parts and later operations continue.
 
-The driver uses one tab per operation. It starts a new browser after a page failure.
+The driver requests a current Studio render before it opens a tab.
+The browser uses the open card for the next press. It reads the saved item in a new tab because a press can close the card.
+In `config/list_copy.conf`, `validation.operation_seconds` limits each operation. The full run uses `validation.limit_seconds`.
+If the run reaches the limit, the report keeps the completed operations.
+It starts a new browser after a page failure.
 It waits for the current card and the saved log entry before it reads the badges.
 The report uses the fixed names in `workflow.conf`. It keeps other visible action labels as `shown: <word>`.
-For a button press, it records the immediate and later results.
+For a button press, it records the immediate and later results even if the press fails.
+The driver replaces each report in one step after it writes the complete file.
 
 The report uses the validation clock.
 It gives the operation name for a time that the operation sets.
+It names each request ID and review delivery key by the operation that first used it.
+It numbers additional IDs and keys in that operation.
 It gives planned times in seconds from the start.
 A missing feature has the value `not built` and the plan step that supplies it.
 Validation returns 1 for an operation failure. A missing feature alone does not fail the run.

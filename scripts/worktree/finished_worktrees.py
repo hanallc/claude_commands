@@ -274,7 +274,8 @@ def checkout_process_reason(path: Path) -> str:
         if entry.inside(path):
             _ = hits.setdefault(entry.pid, entry.path)
     if not hits:
-        return ""
+        # A sealed program can mount the checkout and work at a different path.
+        return WorktreeKeepReason.IN_USE.value if checkout_safety.occupied(path, directories) else ""
     own = session_processes(set(hits))
     pid = next((pid for pid in hits if pid in own), next(iter(hits)))
     name = program_name(pid)

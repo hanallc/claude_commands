@@ -528,17 +528,58 @@ class TheListTests(unittest.TestCase):
             self.assertFalse(was_flushed(entry))
             self.assertFalse(was_flushed(entry.parent))
 
+    def test_saved_work_facts_follow_the_log(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        source = self.add("Improve the layout", changes={"item_type": ItemType.ENHANCEMENT})
+        member = self.add("First draft", changes={"item_type": ItemType.BUG, "state": ItemState.QUEUED})
+        plan = the_list.make_plan(MORTY.id, source.id, (member.number,), "convert")
+        _ = the_list.record_plan_approval(MORTY.id, plan.id, list_records.PlanApproved("v7", "Add to queue"))
+        _ = the_list.update(MORTY.id, member.id, {"state": ItemState.DELIVERED}, source="morty")
+        _ = the_list.close(MORTY.id, member.id, "The draft is ready.", source="nate")
+        bug = self.add("Fix the width", changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+        other = self.add("Other draft", changes={"item_type": ItemType.BUG, "state": ItemState.DELIVERED})
+        rows = {row.number: row.summary for row in the_list.list_projections().rows}
+        self.assertFalse(rows[other.number].delivered_in_plan)
+        self.assertTrue(rows[plan.number].plan_approved)
+        self.assertEqual(rows[member.number].part_of, plan.number)
+        self.assertTrue(rows[member.number].delivered_in_plan)
+        self.assertEqual(rows[member.number].state, ItemState.CLOSED)
+        self.assertEqual(shown_step(rows[bug.number]), WorkStep.WRITING)
+        review = StepStarted("review", 1, "tool", "worker", WorkStep.REVIEWING, START)
+        _ = the_list.record_step(MORTY.id, bug.id, review, source="runner")
+        updated, = (row.summary for row in the_list.list_projections().rows if row.number == bug.number)
+        self.assertEqual(shown_step(updated), WorkStep.REVIEWING)
+
     def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
         folder = list_records.folder(MORTY.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        for version, change, decodes in ((10, "copy", 0), (9, "feedback", 1), (9, "copy", 0), (8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (7, "legacy", 1),
-                                          (7, "parked", 1), (7, "old alert", 1), (6, "copy", 0), (6, "same", 0),
-                                          (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
+        plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
+        for version, change, decodes in (
+            (10, "copy", 0), (10, "same", 0), (9, "copy", 0), (9, "same", 0), (9, "part_of", 0), (9, "feedback", 1),
+            (8, "copy", 0), (8, "same", 0), (8, "step", 0), (8, "part_of", 0),
+            (8, "feedback", 1), (8, "legacy", 1), (8, "parked", 1), (8, "old alert", 1), (8, "title", 1),
+            (7, "copy", 0), (7, "same", 0), (7, "feedback", 1), (7, "legacy", 1), (7, "parked", 1), (7, "old alert", 1),
+            (7, "title", 1), (7, "step", 1), (7, "approval", 1), (7, "part_of", 1), (7, "closed_plan", 1),
+            (6, "copy", 0), (6, "same", 0), (6, "design", 1), (6, "later_reports", 1),
+        ):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
-                                    changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW},
+                                    changes={"item_type": ItemType.PLAN if change in ("approval", "closed_plan") else ItemType.BUG,
+                                             "state": ItemState.WORKING if change == "step" else ItemState.NEW},
                                     mockup=list_design.MockupChoice.FIRST if change == "design"
                                     else list_records.NoDesign.ABSENT)
+                if change == "approval":
+                    item = the_list.record_plan_approval(MORTY.id, item.id, list_records.PlanApproved("v7", "Add to queue"))
+                if change == "closed_plan":
+                    queued = list_records.ItemChange(START, list_records.FieldChange("Updated", {"state": ItemState.QUEUED}), "nate")
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, state=ItemState.CLOSED, closed=START, closed_by="nate",
+                                                          closing_words="Done.", log=(*item.log, queued)))
+                if change == "part_of":
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, part_of=plan.number))
                 if change == "later_reports":
                     for key in ("runner/C14", "runner/C13"):
                         _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
@@ -579,9 +620,12 @@ class TheListTests(unittest.TestCase):
                         lines[-1] = "- " + json.dumps(last)
                         _ = path.write_text("\n".join(lines) + "\n")
                         cast(dict[str, object], data["studio_facts"])["revision"] = hashlib.sha256(path.read_bytes()).hexdigest()
-                    fields = cast(dict[str, str], data["studio_fields"])
-                    _ = fields.pop("design", None)
-                    _ = fields.pop("later_reports", None)
+                    if version < 8:
+                        del data["work"]
+                    if version == 6:
+                        fields = cast(dict[str, str], data["studio_fields"])
+                        _ = fields.pop("design", None)
+                        _ = fields.pop("later_reports", None)
                     _ = entry.write_bytes(zlib.compress(json.dumps(data).encode()))
                 if change == "copy":
                     atomic_file.write_bytes_atomic(path, path.read_bytes())
@@ -593,6 +637,9 @@ class TheListTests(unittest.TestCase):
                         row, = (row for row in scan.rows if row.number == item.number)
                         self.assertEqual(row.summary.title, expected)
                         self.assertEqual(row.studio.display.design, item.design)
+                        self.assertEqual(shown_step(row.summary), WorkStep.WRITING if change == "step" else NoStep.ABSENT)
+                        self.assertEqual(row.summary.plan_approved, change in ("approval", "closed_plan"))
+                        self.assertEqual(row.summary.part_of, plan.number if change == "part_of" else list_records.NoPlan.ABSENT)
                         if change == "later_reports":
                             later, = row.studio.display.later_reports
                             self.assertEqual(later.evidence_key, "runner/C13")
@@ -1079,12 +1126,12 @@ class TheListTests(unittest.TestCase):
         after = list_records.ItemDependency
         both = self.add("Waits for both", changes={
             "marks": frozenset({list_records.ItemMark.BLOCKED}),
-            "blocked_by": (after(first.number, the_list.AFTER_CONDITION), after(second.number, the_list.AFTER_CONDITION))})
+            "blocked_by": (after(first.number, list_records.AFTER_CONDITION), after(second.number, list_records.AFTER_CONDITION))})
         one = self.add("Waits for the first", changes={
-            "marks": frozenset({list_records.ItemMark.BLOCKED}), "blocked_by": (after(first.number, the_list.AFTER_CONDITION),)})
+            "marks": frozenset({list_records.ItemMark.BLOCKED}), "blocked_by": (after(first.number, list_records.AFTER_CONDITION),)})
         other = self.add("Waits for a free condition", changes={
             "marks": frozenset({list_records.ItemMark.BLOCKED}),
-            "blocked_by": (after(first.number, the_list.AFTER_CONDITION), after(second.number, "the vault is saved"))})
+            "blocked_by": (after(first.number, list_records.AFTER_CONDITION), after(second.number, "the vault is saved"))})
 
         def states() -> tuple[tuple[list_records.ItemState, frozenset[list_records.ItemMark]], ...]:
             saved = (list_records.load(MORTY.id, item.id) for item in (both, one, other))
@@ -1113,7 +1160,7 @@ class TheListTests(unittest.TestCase):
         alert = self.enterContext(patch.object(change_page, "alert_delivery_failures", return_value=True))
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
         follower = self.add("Waits", changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.BLOCKED}), "blocked_by": (
-            list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+            list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
         errors = io.StringIO()
         with (patch.object(the_list, "_send_assignment_notice", side_effect=OSError("no delivery")),
               redirect_stderr(errors)):
@@ -1141,7 +1188,7 @@ class TheListTests(unittest.TestCase):
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
         follower = self.add("Waits", changes={
             "marks": frozenset({list_records.ItemMark.BLOCKED}),
-            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
         self.send_patch.stop()
         with patch.object(change_page, "send_to_staff", side_effect=SystemExit) as stopped, self.assertRaises(SystemExit):
             _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
@@ -1164,7 +1211,7 @@ class TheListTests(unittest.TestCase):
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
         follower = self.add("Review", changes={
             "state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.BLOCKED}), "next_step": "Show nate the record.",
-            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
         lone = self.add("No After link")
         scheduled = list_records.ItemState.SCHEDULED
 
@@ -1206,10 +1253,10 @@ class TheListTests(unittest.TestCase):
         after = list_records.ItemDependency
         both = self.add("Waits for both", changes={
             "state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.BLOCKED}), "start_delay_hours": 24, "blocked_by": (
-                after(done.number, the_list.AFTER_CONDITION), after(open_item.number, the_list.AFTER_CONDITION))})
+                after(done.number, list_records.AFTER_CONDITION), after(open_item.number, list_records.AFTER_CONDITION))})
         one = self.add("Waits for one", changes={
             "state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.BLOCKED}), "start_delay_hours": 24,
-            "blocked_by": (after(open_item.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (after(open_item.number, list_records.AFTER_CONDITION),)})
 
         def unlink(identity: str) -> list_records.ListItem:
             request = list_records.PageRequest(uuid4().hex, "unlink-item", json.dumps([open_item.number, [], "after"]))
@@ -1227,7 +1274,7 @@ class TheListTests(unittest.TestCase):
 
     def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
         def after(*numbers: int) -> the_list.ItemChanges:
-            return {"blocked_by": tuple(list_records.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers)}
+            return {"blocked_by": tuple(list_records.ItemDependency(number, list_records.AFTER_CONDITION) for number in numbers)}
 
         start = self.add("Start")
         early = self.add("Early", changes=after(start.number))
@@ -1323,13 +1370,13 @@ class TheListTests(unittest.TestCase):
     def test_sequence_unlink_removes_all_edges_and_keeps_the_other_members(self) -> None:
         first = self.add("First")
         follower = self.add("Follow the first item", changes={
-            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
         middle = self.add("Middle", changes={
-            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
         other = self.add("Other", changes={
-            "blocked_by": (list_records.ItemDependency(middle.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(middle.number, list_records.AFTER_CONDITION),)})
         last = self.add("Last", changes={
-            "blocked_by": (list_records.ItemDependency(middle.number, the_list.AFTER_CONDITION),),
+            "blocked_by": (list_records.ItemDependency(middle.number, list_records.AFTER_CONDITION),),
             "marks": frozenset({list_records.ItemMark.BLOCKED})})
         links, _ = the_list.folder_sequence_links(MORTY.id)
         words = json.dumps([middle.number, [link.fields() for link in links.group(last.number)]])
@@ -1349,12 +1396,12 @@ class TheListTests(unittest.TestCase):
         added = self.add("Add this item", number=1)
         prior = self.add("Finish the other item", number=2)
         _ = the_list.update(MORTY.id, added.id, {"blocked_by": (
-            list_records.ItemDependency(prior.number, the_list.AFTER_CONDITION),)}, source="morty")
+            list_records.ItemDependency(prior.number, list_records.AFTER_CONDITION),)}, source="morty")
         anchor = self.add("Check the work", number=3)
         _ = self.add("Read the result", number=4)
         _ = self.add("Check the first step", number=5)
         last = self.add("Check the last step", number=6, changes={"blocked_by": tuple(
-            list_records.ItemDependency(number, the_list.AFTER_CONDITION) for number in (3, 4, 5))})
+            list_records.ItemDependency(number, list_records.AFTER_CONDITION) for number in (3, 4, 5))})
         links, _ = the_list.folder_sequence_links(MORTY.id)
         self.assertEqual(links.steps(anchor.number), ((3, 4, 5), (6,)))
         request = list_records.PageRequest(uuid4().hex, "sequence-add", json.dumps([1, "related", [3, 4, 5]]))
@@ -1367,7 +1414,7 @@ class TheListTests(unittest.TestCase):
     def test_sequence_parallel_add_uses_the_link_owners_view(self) -> None:
         before = self.add("Complete the first item")
         anchor = self.add("Open the second item", changes={
-            "blocked_by": (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(before.number, list_records.AFTER_CONDITION),)})
         added = self.add("Add the third item", changes={"related_to": (before.number,)})
         request = list_records.PageRequest(uuid4().hex, "sequence-add",
                                        json.dumps([added.number, "related", [anchor.number]]))
@@ -1394,7 +1441,7 @@ class TheListTests(unittest.TestCase):
     def test_sequence_parallel_add_refuses_an_unreadable_step(self) -> None:
         before = self.add("Check the first step")
         later = self.add("Check the second step", changes={"blocked_by": (
-            list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),)})
+            list_records.ItemDependency(before.number, list_records.AFTER_CONDITION),)})
         added = self.add("Add the other item")
         path = list_records.folder(MORTY.id) / f"{before.id}.md"
         stored = path.read_bytes()
@@ -1430,9 +1477,9 @@ class TheListTests(unittest.TestCase):
     def test_sequence_unlink_restores_all_records_when_the_second_write_fails(self) -> None:
         first = self.add("Check the first item")
         middle = self.add("Unlink this item", changes={
-            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
         last = self.add("Check the last item", changes={
-            "blocked_by": (list_records.ItemDependency(middle.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(middle.number, list_records.AFTER_CONDITION),)})
         links, _ = the_list.folder_sequence_links(MORTY.id)
         words = json.dumps([middle.number, [link.fields() for link in links.group(first.number)]])
         request = list_records.PageRequest(uuid4().hex, "sequence-unlink", words)
@@ -1468,9 +1515,9 @@ class TheListTests(unittest.TestCase):
     def test_sequence_unlink_continues_rollback_after_a_restore_fails(self) -> None:
         first = self.add("Check the first item")
         middle = self.add("Unlink this item", changes={
-            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
         last = self.add("Check the last item", changes={
-            "blocked_by": (list_records.ItemDependency(middle.number, the_list.AFTER_CONDITION),)})
+            "blocked_by": (list_records.ItemDependency(middle.number, list_records.AFTER_CONDITION),)})
         links, _ = the_list.folder_sequence_links(MORTY.id)
         words = json.dumps([middle.number, [link.fields() for link in links.group(first.number)]])
         request = list_records.PageRequest(uuid4().hex, "sequence-unlink", words)
@@ -9581,6 +9628,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = the_list.queue_item(MORTY.id, first.id, top=False, source="runner")
         self.assertEqual(list_records.load(MORTY.id, first.id).work_group, "")
         self.assertEqual([row[2] for row in self.queue_rows(RUNNER.id)], [second.id, third.id, first.id, fresh.id])
+
+        for model in list_settings.Model:
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            for unit in (OWNER.name, "unknown-unit", ""):
+                with self.subTest(model=model, unit=unit):
+                    item = self.add("Release notes", changes={"unit": unit, "state": queued, "item_type": ItemType.BUG})
+                    self.assertIn(item.id, [row[2] for row in self.queue_rows(RUNNER.id)])
+                    self.assertEqual(self.queue_rows(OWNER.id), [(queued, 1, other.id, None)])
+                    self.assertEqual(list_records.load(MORTY.id, item.id).unit, unit)
 
     def test_queue_json_has_the_fixed_read_format(self) -> None:
         queued, fresh = self.add("Queued item"), self.add("New item")

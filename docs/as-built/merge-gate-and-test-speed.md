@@ -985,7 +985,17 @@ At or after the deadline, the check sends `nightly.unassigned` only if the assig
 It retries a failed push with the same result ID until the sender accepts it or a unit takes the fix.
 A pending notice to an assigned unit never triggers a push.
 The check skips other branches, manual type checks and old full runs.
-The separate `main-red` alerts use the `nightly_assign_minutes` interval.
+Only the merge programs start test gates that count for `main-red`.
+These include merge groups, bumps, reruns and probes of pinned main.
+The nightly run checks types only.
+A unit or worker run cannot open or close a result or save a candidate.
+A finished test gate counts on a clean commit in the first-parent history of `origin/main`.
+If only the first parent is on main, the gate saves the candidate until main receives that commit.
+The gate sends the team one notice when a module fails. A later pass on a newer main commit closes the result.
+Each `nightly-check` retries an undelivered notice with the same key and text until delivery, assignment or closure.
+The sender accepts a notice when it sends it or saves it for a batch.
+Only after delivery can the check send an alert for an unassigned fix.
+These alerts use the `nightly_assign_minutes` interval.
 
 Use `gate.py nightly-assigned --result ID --unit UNIT` to move a fix to another unit.
 The command accepts a staff ID, a `<production>/<unit>` path or a unit name in the caller's production.
