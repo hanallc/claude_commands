@@ -18,6 +18,7 @@ from unittest.mock import patch
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
+from scripts.production import duty_alert, staff
 from scripts.review_links import console_watch
 
 
@@ -68,7 +69,7 @@ class ConsoleWatchTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "console.conf", "for_you.host=fixture-console\n")
         _ = write_config_fixture(self.root / "review_links.conf", f"server_port={server.server_port}\n"
                                  + "console_down.no_answer_seconds=1\n"
-                                 + "console_down.alert_after_seconds=20\nconsole_down.alert_recipient=fixture-team\n")
+                                 + "console_down.alert_after_seconds=20\nconsole_down.alert_recipient=build-queue-alerts\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             **fixture_zsh_environment(), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root),
             "XDG_RUNTIME_DIR": str(self.root / "runtime"),
@@ -94,6 +95,8 @@ print(result + ": delivery")
 sys.exit({"FAILED": 3, "QUEUED": 1}.get(result, 0))
 """)
         _ = self.enterContext(patch.object(session_send, "SEND_SCRIPT", sender))
+        holder = duty_alert.Recipient(staff.StaffId("fixture-team"))
+        recipient = self.enterContext(patch.object(duty_alert, "recipient", return_value=holder))
         start = datetime(2026, 12, 22, 1, 2, 3, tzinfo=UTC)
         attempts = self.root / "attempts"
 
@@ -123,8 +126,9 @@ sys.exit({"FAILED": 3, "QUEUED": 1}.get(result, 0))
         self.assertEqual([failed, failed], [retry, queued])
         self.assertIn("--once-per-key", retry)
         self.assertNotEqual(retry[retry.index("--key") + 1], second[second.index("--key") + 1])
-        self.assertEqual(retry[retry.index("--to") + 1], "fixture-team")
+        self.assertEqual(retry[retry.index("--to") + 1], "staff:fixture-team")
         self.assertIn("--urgent", retry)
+        self.assertEqual(recipient.call_args.args[0], staff.Duty.BUILD_QUEUE_ALERTS)
         message = retry[retry.index("--text") + 1]
         self.assertIn("2026-12-22 08:03:18 +07", message)
         self.assertIn("does not answer", message)

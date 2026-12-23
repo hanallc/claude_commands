@@ -5968,7 +5968,7 @@ The watch saves the first failure time and delivery state in `$XDG_RUNTIME_DIR/a
 The user runtime folder uses memory so a full disk does not block the watch.
 The default runtime folder is `/run/user/<uid>`.
 For refused or broken connections and disk errors, the watch waits `console_down.alert_after_seconds` (30 seconds) from the first failure.
-Alert 81 sends one urgent message to `console_down.alert_recipient` (builds).
+Alert 81 sends one urgent message to the holder of the duty in `console_down.alert_recipient` (`build-queue-alerts`, held by builds).
 The message gives the first failure time in the user zone, the cause and the state of the console service.
 The watch retries on each tick until the sender delivers or keeps the message.
 Each outage has one message key, so the sender accepts its alert one time.

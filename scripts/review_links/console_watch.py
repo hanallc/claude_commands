@@ -9,12 +9,15 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, process_stop, user_zone
 from scripts.message import send_result, session_send
 from scripts.review_links.for_you import console_address
+
+if TYPE_CHECKING:
+    from scripts.production import duty_alert
 
 CONSOLE_DOWN_ALERT = 81
 
@@ -91,11 +94,11 @@ def service_state() -> str:
         return "unknown"
 
 
-def send_alert(recipient: str, since: datetime, cause: Health, key: str) -> bool:
+def send_alert(recipient: duty_alert.Recipient, since: datetime, cause: Health, key: str) -> bool:
     stamp = since.astimezone(user_zone.user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
     text = f"The console has been down since {stamp}. {cause.value} The console service state is {service_state()}."
-    command = session_send.send_argv("--to", recipient, "--from", "Console watch", "--key", key, "--once-per-key",
-                                     "--text", text, urgent=True)
+    command = session_send.send_argv("--to", recipient.address, "--from", "Console watch", "--key", key, "--once-per-key",
+                                     "--text", recipient.message(text), urgent=True)
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False,
                                 env=session_send.notice_environment())
@@ -127,7 +130,18 @@ def check(now: datetime) -> None:
         delay = timedelta(seconds=settings.whole("console_down.alert_after_seconds"))
         if current.sent or (cause is not Health.READ_TIMEOUT and now - current.since < delay):
             return
-    if switch.allowed(CONSOLE_DOWN_ALERT) and send_alert(settings.text("console_down.alert_recipient"), current.since, cause, key):
+    if not switch.allowed(CONSOLE_DOWN_ALERT):
+        return
+    # Only an alert needs the staff record.
+    from scripts.production import duty_alert
+
+    try:
+        recipient = duty_alert.configured(settings, "console_down.alert_recipient")
+    except (OSError, ValueError) as error:
+        # The next tick tries again.
+        print(f"Cannot route the console alert. {error}", file=sys.stderr)
+        return
+    if send_alert(recipient, current.since, cause, key):
         try:
             Outage(current.since, True).save(path)
         except OSError as error:
