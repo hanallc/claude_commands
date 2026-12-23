@@ -537,8 +537,11 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 
 # Studio sends each Go and No answer through this function.
 GO_SCRIPT = r'''
+function goDeliveryFailed(result){
+ return result.send_failure && !result.delivery_unconfirmed && result.words_delivery!=='unconfirmed';
+}
 function goDeliveryNotice(result,message){
- return result.send_failure && !result.delivery_unconfirmed && result.words_delivery!=='unconfirmed' ?
+ return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
 async function sendGoAnswer(path,data,hide,restore,notice){
@@ -553,8 +556,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
   restore(error.message || String(error),response?.status<500);
   return;
  }
- if(result.applied===false) notice('Your '+result.action+' was not applied. '+result.reason);
- else if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure));
+  if(result.applied===false) notice('Your '+result.action+' was not applied. '+result.reason);
+  else if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
  return result;
 }
 '''
@@ -785,7 +788,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
-  },message=>report(notice,message));
+  },(message,failed)=>report(notice,failed ? message+' The server sends it again until it arrives.' : message));
   pending.delete(key);
   if(result && result.applied!==false){
    cleared.add(key);

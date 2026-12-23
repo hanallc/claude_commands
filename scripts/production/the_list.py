@@ -1155,15 +1155,16 @@ def _log_content(content: LogContent) -> dict[str, object]:
             fields["typed_words"] = True
             if content.choice_ids:
                 fields["choice_ids"] = content.choice_ids
-            if content.recipient_names:
-                fields["recipient_names"] = dict(content.recipient_names)
             if isinstance(content.delivered_at, datetime):
                 fields["delivered_at"] = time_text(content.delivered_at)
+        if content.recipient_names:
+            fields["recipient_names"] = dict(content.recipient_names)
         for name, recipients in (("additional_recipient", content.additional_recipients),
                                  ("confirmed_recipients", content.confirmed_recipients),
                                  ("failed_recipients", content.failed_recipients)):
             if recipients:
-                fields[name] = [staff_id(person, name) for person in recipients]
+                ids = [staff_id(person, name) for person in recipients]
+                fields[name] = ids[0] if name == "additional_recipient" and len(ids) == 1 else ids
         if content.origin is not PageNoticeOrigin.LIST_PAGE:
             fields["origin"] = content.origin
         if content.carries_action_words:
@@ -1720,7 +1721,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 10
+_LIST_PROJECTION_VERSION = 11
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1773,7 +1774,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1822,7 +1823,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
 
 def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each fact missing from that version."""
-    if version == 9:  # Version 9 has each work fact.
+    if version >= 9:  # Version 9 and later have each work fact.
         return True
     if kind == ItemType.QUESTION.value or any(key in content for key in (b"question_kind:", b"design:", b"not_before:")):
         return False
@@ -5823,7 +5824,10 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 notice = PageFeedback(f"list-follower:{keeper}:{identity}:{secrets.token_hex(16)}",
                                       _start_words(keeper, changed, item.blocked_by),
                                       action="follower-start", recipient=changed.owner)
-                changed = replace(changed, log=(*changed.log, ItemChange(moment, notice, PAGE_SOURCE)))
+                saved_notice = ItemChange(moment, notice, PAGE_SOURCE)
+                # Keep the new start as the last event while its notice waits for delivery.
+                changed = replace(changed, log=(*changed.log[:-1], saved_notice, changed.log[-1]) if entries
+                                  else (*changed.log, saved_notice))
             changed = _record_cleared_question_updates(item, changed, moment)
             if _new_model(keeper):
                 changed = step_events.transition(item, changed, moment, source)
@@ -7003,7 +7007,7 @@ def remind_late_producers(store: record_store.NumberedRecords, members: staff.St
             return
         try:
             text = f"Late Working items for {day} ({len(lines)})\n" + "\n".join(lines)
-            _send_assignment_notice(target, text, once_key=f"list-late:{day}:{producer}", accept_deferred=True)
+            _ = _send_assignment_notice(target, text, once_key=f"list-late:{day}:{producer}", accept_deferred=True)
             write_text_atomic(receipt, day + "\n", new_file_mode=0o600)
         except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
             finished = False
@@ -7119,7 +7123,7 @@ def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.St
     receipt = _question_receipt(receipts, order.subject, order.question, order.reminder)
     text = _question_order_text(order, _stored_moment(order.question.asked_at),
                                 owner.name if owner is not None else "its owner")
-    _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+    _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
     receipts.mkdir(mode=0o700, exist_ok=True)
     write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
 
@@ -7780,16 +7784,44 @@ def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_record
             + f"The items before it are done: {done}. {when}")
 
 
+class AssignmentDelivery(Enum):
+    ACCEPTED = "accepted"
+
+
+@dataclass(frozen=True)
+class PendingAssignment:
+    stopped: bool
+    not_arrived: str
+
+
+@dataclass(frozen=True)
+class AssignmentFailure:
+    reason: str
+
+
 def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedback) -> None:
     """Use the same key if the process stops before it saves the receipt."""
     def send(item: ListItem, saved: PageFeedback) -> PageFeedback:
-        owner = staff.snapshot().by_id(saved.recipient_id(keeper))
-        if owner is None:
-            raise ListError("the owner has no staff row")
         if saved.action != "follower-start":
             raise ListError(f"{item.id} has a different notice for this start")
-        _send_assignment_notice(owner, saved.words, once_key=saved.request)
-        return replace(saved, state="sent")
+        recipient = saved.recipient_id(keeper)
+        members = staff.snapshot()
+        owner = members.rows_by_id.get(recipient)
+        try:
+            if owner:
+                result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
+            else:
+                from scripts.review_links import notice_alerts
+                result = (AssignmentDelivery.ACCEPTED if notice_alerts.former_owner_received(saved.request, recipient)
+                          else AssignmentFailure("the owner has no staff row"))
+        except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            result = AssignmentFailure(" ".join(str(error).splitlines()))
+        if isinstance(result, AssignmentFailure) and not saved.failed_recipients:
+            print(f"the_list: {identity} started. The notice to its owner {recipient} failed. {result.reason}", file=sys.stderr)
+        handle = cast(Callable[[staff.StaffId, ListItem, PageFeedback, staff.StaffId,
+                                PendingAssignment | AssignmentFailure | AssignmentDelivery, staff.StaffSnapshot], PageFeedback],
+                      import_module("scripts.review_links.list_page").start_notice_result)
+        return handle(keeper, item, saved, recipient, result, members)
 
     try:
         deliver_feedback(keeper, identity, notice.request, send)
@@ -11598,7 +11630,8 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
 
 def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *, expected: GoState,
-               transition: Callable[[Ask, datetime], AskStatus]) -> Ask:
+               transition: Callable[[Ask, datetime], AskStatus],
+               follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None) -> Ask:
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if expected is GoState.OPEN:
             _open(item)
@@ -11618,7 +11651,7 @@ def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *
     def unread(item: ListItem) -> bool:
         return _item_ask(item, ask_id).is_open or isinstance(item.unread_since, datetime)
 
-    saved = _change(keeper, identity, edit, event, source, unread=unread)
+    saved = _change(keeper, identity, edit, event, source, unread=unread, follow=follow)
     return _item_ask(saved.item, ask_id)
 
 
@@ -11678,9 +11711,17 @@ def close_go_in_tab(keeper: staff.StaffId, identity: str, ask_id: str, *, caller
 
 
 def close_go_no(keeper: staff.StaffId, identity: str, ask_id: str, *, source: str) -> Ask:
-    """Close an open request when nate presses No."""
+    """Close the request and save the notice for the team in one write."""
+    def notify(_before: ListItem, item: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        ask = _item_ask(item, ask_id)
+        team = ask.target if isinstance(ask.team, NoGoDetails) else ask.team
+        text = (f"nate pressed No on the Go request {ask_id} of {item.id} ({item.title}): {ask.what}\n"
+                "Drop this step. Do not do it.")
+        notice = PageFeedback(ask_id + "-no", text, action="go-no", recipient=staff.StaffId(team))
+        return (ItemChange(moment, notice, PAGE_SOURCE),)
+
     return _change_go(keeper, identity, ask_id, source, expected=GoState.OPEN,
-                      transition=lambda _ask, moment: GoClosedNo(moment))
+                      transition=lambda _ask, moment: GoClosedNo(moment), follow=notify)
 
 
 def log_go_not_delivered(keeper: staff.StaffId, identity: str, go_id: str, recipient: staff.StaffId) -> ListItem:
@@ -11978,7 +12019,7 @@ def feedback_requests(item: ListItem) -> dict[str, PageFeedback]:
     grants = {ask.go_id for ask in item.asks if ask.go_id}
     return {request: saved for request, saved in _page_requests(item).items() if isinstance(saved, PageFeedback)
             and not (saved.action == "follower-start" and saved.state == "sent")
-            and (saved.state != "pending" or (go_id := next_step_go_id(request)) is None or go_id in grants)}
+            and (saved.state == "sent" or (go_id := next_step_go_id(request)) is None or go_id in grants)}
 
 
 def has_park_receipt(item: ListItem, request: str) -> bool:
@@ -12026,7 +12067,7 @@ def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRe
     if copy is not None and copy.action == "action-words":
         return copy
     notice = notices.get(request)
-    if notice is not None and not notice.assignment_notice and (notice.carries_action_words or notice.typed_words):
+    if notice is not None and not notice.assignment_notice and notice.has_user_words:
         return notice
     return NoPageRequest.ABSENT
 
@@ -12624,6 +12665,23 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
         return feedback
 
 
+def notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
+    """Keep the first request order even when a later log entry records a failed send."""
+    if notice.action == "follower-start":
+        return item.state is ItemState.CLOSED
+    if notice.action not in ("park", "unpark") or notice.has_user_words:
+        return False
+    # The command line can park or unpark with no page request.
+    if (item.parked_until is NoTimestamp.UNSET) == (notice.action == "park"):
+        return True
+    for request, action in reversed(_page_requests(item).items()):
+        if request == notice.request:
+            return False
+        if isinstance(action, (PageFeedback, PageRequest)) and action.action in ("park", "unpark"):
+            return True
+    return False
+
+
 def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                      send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False) -> None:
     """Claim one request in this process and release the List lock before sending."""
@@ -12645,7 +12703,10 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                                                       or feedback.action is ReportVerdict.NOT_FIXED))
                 or (words_retry and feedback.action_words_unconfirmed)):
             return
-        result = send(item, feedback)
+        if notice_replaced(item, feedback):
+            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="")
+        else:
+            result = send(item, feedback)
         if result == feedback:
             return
         with store.locked():
@@ -12656,11 +12717,11 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             # The delivery result keeps the latest words after cleanup.
             if replace(latest, words=feedback.words, form_words=feedback.form_words) != feedback:
                 return
-            if latest.action == "follower-start" and _new_model(keeper):
+            if latest.action == "follower-start" and result.state == "sent" and _new_model(keeper):
                 _save(store, replace(current, log=tuple(replace(entry, what=result) if entry.what == latest else entry
                                                         for entry in current.log)))
                 return
-            if latest.action == "follower-start" or latest.assignment_notice:
+            if latest.action == "follower-start" and result.state == "sent" or latest.assignment_notice:
                 # Remove the pending notice so the original edit remains the last event.
                 _save(store, replace(current, log=tuple(entry for entry in current.log if entry.what != latest)))
                 return
@@ -12949,7 +13010,7 @@ def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Pat
                   file=sys.stderr)
             continue
         try:
-            _send_assignment_notice(member, words, accept_deferred=True)
+            _ = _send_assignment_notice(member, words, accept_deferred=True)
         except (OSError, ListError, subprocess.SubprocessError) as error:
             print(f"the_list: ETA move request for {name} failed. {error}", file=sys.stderr)
             failed = True
@@ -13402,14 +13463,13 @@ _assignment_request: ContextVar[str] = ContextVar("assignment_request", default=
 
 
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
-                            accept_deferred: bool = False, once_key: str = "") -> None:
+                            accept_deferred: bool = False, once_key: str = "") -> AssignmentDelivery | PendingAssignment | AssignmentFailure:
     """An urgent notice passes the recipient's review hold at once."""
     once_key = once_key or _assignment_request.get()
     if once_key.startswith("list-follower:"):
-        send = cast(Callable[[staff.StaffId, str, str], None],
+        send = cast(Callable[[staff.StaffId, str, str], AssignmentDelivery | PendingAssignment | AssignmentFailure],
                     import_module("scripts.review_links.list_page").send_start_notice)
-        send(recipient.id, text, once_key)
-        return
+        return send(recipient.id, text, once_key)
     if urgent and once_key:
         review_send_options = cast(Callable[[str, str], tuple[str, ...]],
                                    import_module("scripts.review_links.change_page").review_send_options)
@@ -13425,7 +13485,7 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
             and (outcome.header.outcome in ("sent", "kept", "skipped")
                  or accept_deferred and outcome.header.outcome in ("queued", "held", "pending"))):
-        return
+        return AssignmentDelivery.ACCEPTED
     raise ListError((result.stderr or result.stdout).strip() or "message delivery failed")
 
 
@@ -13478,7 +13538,7 @@ def _notify_question_asker(item: ListItem, reservation: Path,
                 write_bytes_atomic(pending, (once_key + "\n").encode(), mode=0o600)
                 message = (f"{caller_name} withdrew the question on List item {item.number}: {item.title}\n"
                            f"{_withdrawal_source(close, members)}'s closing words:\n{item.closing_words}")
-                _send_assignment_notice(recipient, message, once_key=once_key)
+                _ = _send_assignment_notice(recipient, message, once_key=once_key)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
             raise ListError(f"{item.id} close is saved. Repeat the close to send only the notice to {asker_name}. "
@@ -13559,9 +13619,9 @@ def deliver_assignment(keeper: staff.StaffId, identity: str, notice: PageFeedbac
         token = _assignment_request.set(saved.request)
         try:
             if saved.action == "scheduled-assignment":
-                _send_assignment_notice(recipient, words, urgent=True)
+                _ = _send_assignment_notice(recipient, words, urgent=True)
             else:
-                _send_assignment_notice(recipient, words)
+                _ = _send_assignment_notice(recipient, words)
         finally:
             _assignment_request.reset(token)
         return replace(saved, state="sent")
@@ -13593,7 +13653,7 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
             saved = next((entry.what for entry in reversed(item.log) if isinstance(entry.what, PageFeedback)
                           and entry.what.action == action and entry.what.recipient == reference), None)
             if saved is None:
-                _send_assignment_notice(recipient, message)
+                _ = _send_assignment_notice(recipient, message)
             else:
                 deliver_assignment(keeper, item.id, saved, members)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
