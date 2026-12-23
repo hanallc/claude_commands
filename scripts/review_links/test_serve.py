@@ -2530,8 +2530,14 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             ):
                 with self.subTest(page=page, field=field, value=value):
                     form = urlencode({"page": page, "key": field, "value": value, "token": token})
-                    status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
+                    request = send_hold.new_hold_id()
+                    status, body = self.post(console_tune.PAGE_PATH, form, origin=origin,
+                                             headers={send_hold.REQUEST_HEADER: request})
                     self.assertEqual((status, json.loads(body)), (400, {"reason": reason, "live_value": live}))
+                    # The reply leaves before the save closes. An open save makes the next one a held save.
+                    closed = self.server.send_holds.result(request, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(closed, send_hold.HeldResponse), closed
+                    self.assertEqual(closed.status, 400)
             publish.assert_not_called()
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
