@@ -40,7 +40,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
 
 if TYPE_CHECKING:
-    from scripts.production.staff import Kind, StaffId, StaffRow
+    from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot
 
 
 BATCH_READ_ERRORS = (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError, RecursionError)
@@ -1560,6 +1560,43 @@ class PauseFiles:
 
     def reopen(self) -> None:
         self.sealed_path.unlink(missing_ok=True)
+
+
+# This line ends a pause file that had no reader when its notice was saved. A later message makes a new notice.
+PAUSE_FILE_REPORTED = "\n<!-- reported without a reader -->\n"
+
+
+def pause_files_without_reader(members: StaffSnapshot) -> list[Path]:
+    """List each open pause file that belongs to no staff member."""
+    from scripts.production import staff
+
+    files = sorted(_pause_root().glob("*.held.md"))
+    if not files:
+        return []
+    owners: set[str] = set()
+    for row in members.all_rows:
+        owners.add(row.id)
+        # An older pause file has the name of its resume key.
+        if isinstance(row.paused, staff.Paused):
+            owners.add(row.paused.resume_key(row.id))
+        if isinstance(row.resume_pending, staff.ResumePending):
+            owners.add(row.resume_pending.key)
+    names = {hashlib.sha256(owner.encode()).hexdigest() + ".held.md" for owner in owners}
+    return [path for path in files if path.name not in names]
+
+
+def unreported_pause_messages(path: Path) -> str:
+    """Read the file. Return nothing if its last message already has a notice."""
+    contents = path.read_text(encoding="utf-8")
+    return "" if contents.endswith(PAUSE_FILE_REPORTED) else contents
+
+
+def mark_pause_file_reported(path: Path, contents: str) -> None:
+    lock = path.with_name(path.name.removesuffix(".held.md") + ".lock")
+    with file_lock.exclusive_within(lock, 1) as result:
+        # A busy or changed file keeps its state. The notice key prevents a second notice for the same contents.
+        if result is file_lock.LockResult.ACQUIRED and path.read_text(encoding="utf-8") == contents:
+            write_text_atomic(path, contents + PAUSE_FILE_REPORTED, new_file_mode=0o600)
 
 
 @dataclass(frozen=True)

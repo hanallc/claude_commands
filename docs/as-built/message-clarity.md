@@ -136,7 +136,8 @@ For a usual late notice, the worker records the attempt after the send ends.
 A refusal or hold ends that attempt.
 If a busy lock or an error stops the send, the worker tries the notice again on the next retry.
 The worker continues to retry the original message.
-If the sender has no staff row, the worker saves no attempt and checks again on the next retry.
+If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the usual late notice with the sender name.
+With an incomplete staff list, the worker saves no attempt for that message and checks again on the next retry.
 
 For an ordinary message with an ID, the worker checks the complete staff list.
 If neither the staff ID nor the current session matches, the worker sends “Recipient has no staff record”.
@@ -145,16 +146,21 @@ The worker includes the first ten words of the message and names the sender.
 For a saved delivery notice, the worker includes the full text of that notice.
 The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
-If the worker cannot find exactly one holder, it checks again on the next retry.
+If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
+This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
+If `UNROUTED_ALERTS` also has no single holder, the worker checks again on the next retry.
 The worker records this notice after acceptance. A stop before acceptance permits another attempt.
 The same receipt prevents a second notice when the recipient leaves or returns.
 A reservation without a delivery receipt also gives this notice for a saved delivery notice or a message without a known sender.
 Its other messages use the usual late notice.
-A pause transfer gives this notice for each late message except a result message, when a worker checks the group.
-A late result message in a pause transfer gives no notice.
-The startup scan skips a group that has only a pause transfer and a saved pause file. That group gives no notice.
+A pause transfer gives this notice for each late message, when a worker checks the group.
+The startup scan skips a group that has only a pause transfer and a saved pause file.
+The same scan looks for an open pause file that belongs to no staff member.
+If the staff list is complete, the holder of `MESSAGE_OWNER_NOTICES` gets one notice for that file.
+The notice gives the path, the number of messages and the first message.
+The scan then adds a marker line at the end of the file. A later message in the file gives a new notice.
 For a reservation or a pause transfer, the notice says that the message has no delivery receipt.
-Director groups, result messages and incomplete staff lists use the usual late notice.
+Director groups, result messages outside a pause transfer and incomplete staff lists use the usual late notice.
 They give no notice about a saved delivery notice.
 
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.

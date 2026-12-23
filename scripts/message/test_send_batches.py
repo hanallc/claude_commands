@@ -3065,8 +3065,11 @@ class SendTests(SendFixture):
                             first = staff.StaffSnapshot((*rows, second))
                         with mock.patch.object(staff, "authority_snapshot", return_value=first):
                             send.report_overdue_messages(key)
-                        self.assertEqual(self.relayed, [])
+                        # The holder learns of a late message without a sender, and later of the removed reader.
+                        self.assertEqual([message.to for message in self.relayed],
+                                         [f"uds:{self.root / 'owner.sock'}"] if case == "present first" else [])
                         self.assertNotIn(f"group-delay:{case}", send.read_key_states())
+                        self.relayed.clear()
                     if case == "stop":
                         with mock.patch.object(send, "send", side_effect=SystemExit), self.assertRaises(SystemExit):
                             send.report_overdue_messages(key)
@@ -3080,7 +3083,8 @@ class SendTests(SendFixture):
                         continue
                     if case == "shared receipt":
                         send.report_overdue_messages(key)
-                        known, = self.relayed
+                        unknown, known = self.relayed
+                        self.assertEqual(unknown.to, f"uds:{self.root / 'owner.sock'}")
                         self.assertEqual(known.to, f"uds:{self.root / 'fixture.sock'}")
                         self.assertIn("missed the release time", known.text)
                         continue
@@ -3143,8 +3147,11 @@ class SendTests(SendFixture):
                             {"id": "result", "messages": [dict(item, message_id="result", key="detached-run:done")]}]
                         write_text_atomic(key.state_path, json.dumps(record))
                         send.report_overdue_messages(key)
-                        separate, = self.relayed
-                        self.assertIn("has no staff record", separate.text)
+                        separate = next(message for message in self.relayed if "has no staff record" in message.text)
+                        result = next(message for message in self.relayed if message is not separate)
+                        self.assertEqual(result.key, "group-delay:result:no-sender")
+                        self.assertEqual(len(self.relayed), 2)
+                        self.relayed[:] = [separate]
                         write_text_atomic(key.state_path, saved)
                     if case == "refused":
                         with mock.patch.object(send, "relay", return_value=send.RefusedRelayRequest("refused", "no credit")):
@@ -3236,6 +3243,85 @@ class SendTests(SendFixture):
                                 send.report_overdue_messages(key)
                                 self.assertEqual(len(self.relayed), 1)
         self.assertEqual(self.staff_rows["recipient"], producer)
+
+    def test_each_late_message_without_a_reader_or_a_sender_gives_a_notice(self) -> None:
+        at = self.producer_batch()
+        self.session("owner", "owner")
+        self.session("spare", "spare")
+        key = review_hold.BatchRecipientKey("recipient")
+        owner = self.staff_rows["owner"]
+        messages = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        spare = replace(owner, id=staff.StaffId("spare"), name="spare", current_session=staff.StaffId("spare"),
+                        duties=(staff.Duty.UNROUTED_ALERTS,))
+        for case in ("late result", "program sender", "no message holder", "two message holders", "partial record"):
+            with self.subTest(case=case), mock.patch.dict(self.staff_rows, owner=messages, spare=spare):
+                self.relayed.clear()
+                item: dict[str, object] = {
+                    "sender": "nightly check", "sent": at.timestamp(), "text": f"Please read the {case}.",
+                    "native_id": "unavailable", "key_recipient": "staff:recipient", "once_per_key": False,
+                    "key": "detached-run:done" if case == "late result" else "report:first",
+                    "message_id": case, "release_by": at.timestamp() + 60, "notice_at": at.timestamp() + 120,
+                }
+                record: dict[str, object] = {
+                    "typed_at": None, "messages": [item], "releasing": None, "ready": False, "timer": None,
+                    "paused": [], "wait": "group",
+                }
+                if case == "late result":
+                    del self.staff_rows["recipient"]
+                    record |= {"messages": [], "paused": [{
+                        "receipt": "producer-batch:late", "resume_key": "agents-resume:first", "messages": [item]}]}
+                if case == "no message holder":
+                    self.staff_rows["owner"] = owner
+                if case == "two message holders":
+                    self.staff_rows["second"] = replace(messages, id=staff.StaffId("second"), name="second")
+                write_text_atomic(key.state_path, json.dumps(record))
+                rows = staff.StaffSnapshot(
+                    tuple(self.staff_rows.values()),
+                    completeness=staff.StaffCompleteness.INCOMPLETE if case == "partial record" else staff.StaffCompleteness.COMPLETE)
+                with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)),
+                      mock.patch.object(staff, "authority_snapshot", return_value=rows)):
+                    send.report_overdue_messages(key)
+                    send.report_overdue_messages(key)
+                if case == "partial record":
+                    self.assertEqual(self.relayed, [])
+                    continue
+                notice, = self.relayed
+                reader = "spare" if case.endswith("holder") or case.endswith("holders") else "owner"
+                self.assertEqual(notice.to, f"uds:{self.root / (reader + '.sock')}")
+                self.assertIn("nightly check", notice.text)
+                self.assertIn(case, notice.text)
+
+    def test_a_pause_file_without_a_reader_gives_one_notice_for_its_messages(self) -> None:
+        _ = self.producer_batch()
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        hold = review_hold.DirectorPauseHold(staff.StaffId("recipient"), "agents-resume:recipient:first",
+                                             review_hold.PausedDirector())
+
+        def keep(text: str) -> None:
+            hold.keep_review((review_hold.ReviewMessage(
+                sender="fixture", sent=1.0, text=text, native_id="session:fixture", key_recipient="staff:recipient",
+                once_per_key=False, key=text),), 2.0)
+
+        def scan() -> list[str]:
+            for _ in range(3):
+                _ = send.release_waiting_batches()
+            return [message.text for message in self.relayed]
+
+        keep("The first question.")
+        self.assertEqual(scan(), [])
+        del self.staff_rows["recipient"]
+        partial = staff.StaffSnapshot(tuple(self.staff_rows.values()), completeness=staff.StaffCompleteness.INCOMPLETE)
+        with mock.patch.object(staff, "authority_snapshot", return_value=partial):
+            self.assertEqual(scan(), [])
+        first, = scan()
+        self.assertIn(str(hold.path), first)
+        self.assertIn("The first question.", first)
+        self.assertIn("Number of messages: 1.", first)
+        self.assertIn("The first question.", hold.path.read_text())
+        keep("The second question.")
+        _, second = scan()
+        self.assertIn("Number of messages: 2.", second)
 
     def test_late_notices_with_the_same_first_words_each_arrive(self) -> None:
         at = self.producer_batch()

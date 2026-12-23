@@ -10870,9 +10870,20 @@ def reader_matches(reader: staff.StaffRow, target: str) -> bool:
     return target in addresses
 
 
+def message_notice_holder(membership: staff.StaffSnapshot) -> staff.StaffRow:
+    """Use the holder of the unrouted alerts while no single member holds the message notices."""
+    try:
+        return staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    except staff.StaffRefused as refused:
+        try:
+            return staff.require_duty_holder(membership, staff.Duty.UNROUTED_ALERTS)
+        except staff.StaffRefused:
+            raise refused from None
+
+
 def notice_reader(membership: staff.StaffSnapshot, target: str,
                   director: staff.StaffRow | None = None) -> tuple[staff.StaffRow, str]:
-    reader = director or staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    reader = director or message_notice_holder(membership)
     if reader_matches(reader, target):
         reader = staff.require_duty_holder(membership, staff.Duty.UNROUTED_ALERTS)
         if reader_matches(reader, target):
@@ -11642,11 +11653,12 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
             missing = (row is None and membership.completeness is staff.StaffCompleteness.COMPLETE
                        and membership.by_current_session(key.value) is None
                        and state.wait is not review_hold.BatchWait.DIRECTOR)
-        if missing and state.committed:
+        if state.committed:
             states = read_key_states(require_readable=True)
             unconfirmed = {id(item) for group in (*state.reservations, *state.paused)
                            if not accepted_in_state(states, group.receipt) for item in group.messages}
-            messages = (*messages, *late)
+            if missing:
+                messages = (*messages, *late)
         receiver = row.name if row else key.value
     except (OSError, ValueError, staff.StaffRefused):
         return
@@ -11657,10 +11669,10 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
         notice = is_delivery_notice(message.key)
         recipients, _ = director_notice_recipients((message,), membership)
         recipients = [identity for identity in recipients if membership.by_id(identity) is not None]
-        started = id(message) in unconfirmed
-        removed = (missing and (id(message) in waiting and (notice or bool(message.message_id))
-                                or started and (notice or not recipients or id(message) in paused))
-                   and not message.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:")))
+        started = missing and id(message) in unconfirmed
+        result = message.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:"))
+        removed = missing and (started and id(message) in paused or not result and (
+            id(message) in waiting and (notice or bool(message.message_id)) or started and (notice or not recipients)))
         if (notice or id(message) in paused) and not removed:
             continue
         if (not recipients and row and message.message_id and message.native_id == "unavailable"
@@ -11674,16 +11686,24 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
         shown_sender = ""
         if removed:
             shown_sender = message.sender or "unknown sender"
-            if notice or not recipients:
-                try:
-                    recipients = [staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES).id]
-                except staff.StaffRefused:
+        text = message.text
+        receipt = message.message_id or hashlib.sha256(
+            f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
+        if (removed and notice or not recipients and membership.completeness is staff.StaffCompleteness.COMPLETE
+                and (id(message) in waiting or id(message) in unconfirmed)):
+            try:
+                recipients = [message_notice_holder(membership).id]
+                if not removed and once_accepted(f"group-delay:{receipt}"):
                     continue
+            except (OSError, ValueError, staff.StaffRefused):
+                continue
+            if not removed:
+                text = f"From {message.sender or 'unknown sender'}: {text}"
+                # If the reader leaves later, the holder still gets that notice under the receipt alone.
+                receipt += ":no-sender"
         for identity in recipients:
-            receipt = message.message_id or hashlib.sha256(
-                f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
             with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
-                send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}",
+                send_delay_notice(staff_queue_key(identity), receiver, text, f"group-delay:{receipt}",
                                   shown_sender=shown_sender, unconfirmed=started, whole=notice)
 
 
@@ -13588,7 +13608,7 @@ def arrival_reader(source: ArrivalSource, membership: staff.StaffSnapshot) -> st
             return staff_queue_key(member.id)
     if address.startswith(STAFF_PREFIX):
         if membership.by_id(staff.StaffId(address.removeprefix(STAFF_PREFIX))) is None:
-            return staff_queue_key(staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES).id)
+            return staff_queue_key(message_notice_holder(membership).id)
         return address
     return address if address.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
 
@@ -14449,7 +14469,7 @@ class StoppedResultNotice(Message):
 
 
 def queue_stopped_notice(entry: QueuedMessage, key: str, membership: staff.StaffSnapshot) -> None:
-    reader = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    reader = message_notice_holder(membership)
     address = staff_queue_key(reader.id)
     lines = (entry.get("result_details", "") + "\n" + entry["text"]).splitlines()
     run = next((line for line in lines if line.startswith("Detached run: ")), "Detached run: unavailable")
@@ -14709,8 +14729,9 @@ def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: re
             address = message.native_id
         recipients.setdefault(address, []).append(_message_summary(message.text))
     if not recipients:
-        holder = staff.duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
-        if isinstance(holder, staff.NoDutyHolder):
+        try:
+            holder = message_notice_holder(membership)
+        except staff.StaffRefused:
             _ = keep_for_reader(key.value, "send.py", detail, "No sender address.", batch.receipt, membership,
                                 context=OrdinaryMessage.ORDINARY)
             return
@@ -16259,8 +16280,7 @@ def repeat_notice_owner(sender: str) -> str:
     membership = staff.snapshot()
     member = resolve_staff_recipient(sender, membership)
     if isinstance(member, NoStaffRecipient) or isinstance(member, staff.StaffRow) and base_kind(member.kind) in ("producer", "session"):
-        holder = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
-        return f"{STAFF_PREFIX}{holder.id}"
+        return f"{STAFF_PREFIX}{message_notice_holder(membership).id}"
     if isinstance(member, RecipientLookupFailed):
         usage_error(member.reason)
     visited: set[staff.StaffId] = set()
@@ -16641,6 +16661,35 @@ def _run_release_groups(groups: ReleaseGroups, wake: int | None,
                     del groups[owner]
 
 
+def report_pause_files_without_reader() -> None:
+    """Tell the holder of the message notices about each pause file that no staff member reads."""
+    try:
+        paths = review_hold.pause_files_without_reader(staff.snapshot())
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        report_release_error("pause files", f"release scan: pause files without a reader: {error}")
+        return
+    for path in paths:
+        try:
+            contents = review_hold.unreported_pause_messages(path)
+            if not contents:
+                continue
+            membership = staff.authority_snapshot()
+            if (membership.completeness is not staff.StaffCompleteness.COMPLETE
+                    or path not in review_hold.pause_files_without_reader(membership)):
+                continue
+            count = contents.count("<!-- review key ")
+            entry = re.search(r"(?m)^\d+\. (.+)\n(?:   Sent: .*\n)?   Sender native id: .*\n   (.+)$", contents)
+            first = f" The first message is from {entry[1]}: “{_message_summary(entry[2])}”" if entry else ""
+            _ = keep_for_reader("a removed staff member", "send.py",
+                                f"Read {path}. Give each message to the owner of its work.{first}",
+                                f"The messages in a pause file have no reader. Number of messages: {count}.",
+                                f"pause-file:{path.name.partition('.')[0]}:{text_hash(contents)}", membership,
+                                context=OrdinaryMessage.ORDINARY)
+            review_hold.mark_pause_file_reported(path, contents)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            report_release_error("pause files", f"release scan: {path}: {error}")
+
+
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
                             respect_deadlines: bool = False, pending: set[Path] | None = None,
                             collect_into: ReleaseGroups | None = None) -> dict[staff.StaffId, float]:
@@ -16695,6 +16744,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
         if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
             continue
         groups.setdefault(identity, []).append(ScannedRelease(("mailbox", identity), partial(mailbox, identity)))
+    report_pause_files_without_reader()
     for key in review_hold.batches_without_timers():
         groups.setdefault(release_owner(key), []).append(ScannedRelease(("batch", key.value), partial(batch, key)))
     if collect_into is None:
