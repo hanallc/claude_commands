@@ -538,6 +538,7 @@ On main, a send can still fail and require manual recovery.
 4. Fourth row (phase laterun6, postmaster-laterun6-r2 206fda5fed) is on main 070f5cdcd1: the repeat guard no longer holds the notice of a run result to the director. Five old results waited behind the guard.
 5. Fifth row (phase laterun7, postmaster-urgentfast-r2 63e391e408) is on main 0d337c35de: a run result leaves the queue after its director receives it.
 6. Sixth row (phase loadtests, postmaster-loadtests-r1 90e3161b71) is on main 0d337c35de: two tests pass on a slow computer. Send saves the receipt of an accepted relay when the message lock is busy.
+7. Seventh row (phase typekeys, postmaster-typekeys-r1 870c0f6521) is on main a804ee13ca: the type errors in the message programs are repaired.
 
 ## Phase retire — a message to a removed recipient reaches a person (List 5893)  · status: done (on main 2c878c230e)
 1. Cut (phase retire2, postmaster-retire2-r1 60da10732c, main 2c878c230e): when a saved group has no staff recipient, Send uses its late notice to tell the sender. A sender with no staff row gives the notice to the holder of `MESSAGE_OWNER_NOTICES`.
@@ -572,3 +573,6 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase l6077 — an urgent message waits seconds for a busy lock (List 6077)  · status: done (on main 0d337c35de)
 1. Cut (postmaster-urgentfast-r2 63e391e408): an urgent message that meets a busy message lock is tried again in seconds. The text of KEPT gives the real release time.
+
+## Phase l2965e — an end notice of a run arrives in time (List 2965)  · status: done (on main a804ee13ca)
+1. Cut (phases l2965e and typekeys, postmaster-typekeys-r1 870c0f6521): the mailbox timer keeps the time of the ordinary retry and the time of the run result apart. A run result is tried again within one minute, also when an ordinary message waits in the same mailbox. A row that passed its notice deadline is due at once.
