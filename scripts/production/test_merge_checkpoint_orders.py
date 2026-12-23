@@ -497,7 +497,7 @@ class CheckpointUrgentTests(MergeCheckpointFixture):
     def test_only_a_merge_first_order_puts_its_tests_at_place_1_of_the_build_line(self) -> None:
         self.prepare_after_merge_gate()
         commit = self.checkpoint()
-        for kind, expected in ((land_queue.OrderKind.FIRST, placement.MergeFirst("merge this now", "work")),
+        for kind, expected in ((land_queue.OrderKind.FIRST, placement.MergeFirst("merge this now", "fixture")),
                                (land_queue.OrderKind.BYPASS, placement.NotMergeFirst())):
             with self.subTest(kind=kind):
                 words = self.ordered_checkpoint(commit, kind)
