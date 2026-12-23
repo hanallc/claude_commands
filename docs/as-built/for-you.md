@@ -32,6 +32,8 @@ Older actions without the three sentences show their reason.
 
 `for_you_page.action_details` makes the facts and the rebuild history.
 The row shows the request time with its zone.
+A time that has no local date shows “Not recorded”.
+The reason shows its links and commands.
 **Then** explains how the row closes.
 When a tab instruction replaces the location, the facts show the machine and working directory.
 Command rows show the requester roles. **Stops** names the waiting work.
