@@ -500,6 +500,13 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
     if "answer" in fields and (not isinstance(ask.status, list_records.ChoiceAnswered)
                                or ask.status.answer != fields["answer"]):
         return NotDone()
+    if list_page.go_lost(root, ask):
+        # A wait cannot bring the record back. The page reads this answer and sends its words again.
+        if fields.get("delivery-mode") in ("retry", "status"):
+            return Done(dict(serve.LOST_GO_WORDS))
+        return Done({"state": "sent", "detail_unavailable": True,
+                     **({"saved_answer": fields["answer"]} if "answer" in fields else {}),
+                     **(serve.LOST_GO_WORDS if fields.get("words", "").strip() else {})})
     entry = go_ledger.read(root, ask.go_id)
     if entry["ask"] != ask.ask_id or entry["item"] != f"{keeper}/{item.id}":
         return NotDone()

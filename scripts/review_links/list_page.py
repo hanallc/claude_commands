@@ -2240,6 +2240,15 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
             + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
 
 
+def given_go_html(item: list_records.ListItem, ask: list_records.Ask, names: staff_names.StaffNames) -> str:
+    """Show where a Go went, or that its record is lost. A later Go takes the place of a lost one."""
+    if not go_lost(review_link.review_root(), ask) or not isinstance(ask.closed, datetime):
+        return go_sent_html(ask, names)
+    closed = ask.closed
+    replaced = any(later.kind is ask.kind and later.go_id and later.opened >= closed for later in item.asks)
+    return "" if replaced else unapplied_saves.lost_go_html(closed)
+
+
 def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note_id: str = "", note: str = "") -> str:
     """Sign the same ask in the wide row and the item card."""
     token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
@@ -2308,8 +2317,8 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
     Open Go requests show in the Needs me list (go_rows), not in the row.
     """
     given = [ask for ask in entry.item.asks if ask.kind is list_records.AskKind.GO and ask.state is list_records.GoState.GIVEN]
-    lost = unapplied_saves.lost_goes(entry.keeper, entry.item.id) if given else set[str]()
-    boxes = [go_sent_html(ask, names) for ask in given if ask.ask_id not in lost]
+    noted = unapplied_saves.lost_goes(entry.keeper, entry.item.id) if given else set[str]()
+    boxes = [box for ask in given if ask.ask_id not in noted and (box := given_go_html(entry.item, ask, names))]
     row_id = entry.key.replace("/", "-")
     for ask in the_list.needs_me_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
@@ -5007,6 +5016,36 @@ def go_record_gone(ledger: Path, error: Exception) -> bool:
     return isinstance(error, FileNotFoundError) and (ledger / go_ledger.LEDGER_FOLDER).is_dir()
 
 
+def go_lost(ledger: Path, ask: list_records.Ask) -> bool:
+    """Tell if the server had a record of this Go and has it no longer."""
+    if not ask.go_id:
+        return False
+    try:
+        _ = go_ledger.read(ledger, ask.go_id)
+    except (OSError, ValueError) as error:
+        return go_record_gone(ledger, error)
+    return False
+
+
+def go_words_states(root: Path, ledger: Path, goes: Sequence[str]) -> list[str]:
+    """Return the delivery state of each signed Go, in order. One request reads all the Go words that a page holds."""
+    states: list[str] = []
+    for signed in goes:
+        state = "unknown"
+        try:
+            keeper, identity, ask_id, _, _, _ = _signed_go(root, signed)
+            ask = next((ask for ask in list_records.load(keeper, identity).asks if ask.ask_id == ask_id), None)
+            if ask is not None and ask.go_id:
+                if go_lost(ledger, ask):
+                    state = "lost"
+                else:
+                    state = "waiting" if pending_go_recipients(go_ledger.read(ledger, ask.go_id)) else "delivered"
+        except (OSError, ValueError) as error:
+            print(f"review-links List Go words: {error}", file=sys.stderr)
+        states.append(state)
+    return states
+
+
 def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) -> SavedWordsRetries:
     """Return signed retries for the saved words on one List item."""
     if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
@@ -5748,6 +5787,9 @@ def forward_to_producer(producer: staff.StaffId, feedback: list_records.PageFeed
 
     The name of the person who left stays until the producer has the words.
     """
+    if members.completeness is not staff.StaffCompleteness.COMPLETE:
+        # A person that this read missed can still be on the staff.
+        return failures, ()
     left = tuple(failure.recipient for failure in failures
                  if isinstance(failure.recipient, str) and failure.recipient not in members.rows_by_id)
     if not left or producer not in members.rows_by_id:
@@ -6048,16 +6090,24 @@ def saved_go_words(root: Path, ledger: Path, body: str) -> str:
     return go_id
 
 
+def lost_go_words(root: Path, ledger: Path, body: str) -> bool:
+    """Tell if a status or retry request names a Go whose record is lost. The page then sends the words again."""
+    _, ask = _lost_go(root, body)
+    return go_lost(ledger, ask)
+
+
 def lost_go_note(root: Path, ledger: Path, body: str) -> unapplied_saves.Note | unapplied_saves.NoNote:
     """Find the note for the words of a lost Go. The same words of one Go always have the same note."""
     return unapplied_saves.find(ledger, _lost_go(root, body)[0])
 
 
 def _lost_go(root: Path, body: str) -> tuple[str, list_records.Ask]:
-    keeper, identity, ask_id, _, words, _ = _signed_go(root, body)
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, body)
     ask = next((ask for ask in list_records.load(keeper, identity).asks if ask.ask_id == ask_id), None)
     if ask is None or not ask.go_id or not words:
         raise question_record.AnswerRefused("No saved Go with these words was found.")
+    if answer != (ask.status.answer if isinstance(ask.status, list_records.ChoiceAnswered) else ""):
+        raise question_record.AnswerRefused("The answer does not match.")
     return hashlib.sha256(f"lost-go:{ask.go_id}:{words}".encode()).hexdigest()[:24], ask
 
 
@@ -6074,6 +6124,7 @@ def keep_lost_go_words(root: Path, ledger: Path, body: str) -> unapplied_saves.N
     fields = parse_qs(body, keep_blank_values=True)
     closed = the_list.now() if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
     reason = unapplied_saves.LOST_GO_REASON if ask.state is list_records.GoState.GIVEN else unapplied_saves.LOST_WORDS_REASON
+    reason = unapplied_saves.LOST_ANSWER_REASONS.get(ask.kind, reason)
     return unapplied_saves.keep(ledger, fields, hold, unapplied_saves.button_name(go_ledger.GO_PATH, fields), reason, closed)
 
 
@@ -11942,6 +11993,36 @@ function restorePriorityWords(){
  }catch(_){}
 }
 restorePriorityWords();
+// The words of a Go stay in the browser until their delivery, so a page reload or a closed tab does not lose them.
+const goWordsStorage='studio-go-words/';
+const goWordsName=data=>goWordsStorage+data.get('keeper')+'/'+data.get('id')+'/'+data.get('ask');
+function keepGoWords(data){
+ if(!data.get('words')?.trim()) return;
+ try{localStorage.setItem(goWordsName(data),data.toString());}catch(_){}
+}
+function forgetGoWords(data){
+ try{if(localStorage.getItem(goWordsName(data))===data.toString()) localStorage.removeItem(goWordsName(data));}catch(_){}
+}
+function restoreGoWords(){
+ try{
+  for(const name of Object.keys(localStorage)){
+   if(!name.startsWith(goWordsStorage)) continue;
+   const data=new URLSearchParams(localStorage.getItem(name));
+   if(goWordsName(data)!==name || !data.get('token') || !data.get('words')?.trim()) continue;
+   const key=data.get('keeper')+'/'+data.get('id'),records=unresolvedActionWords.get(key) ?? new Map();
+   records.set(data.get('ask'),{data,path:goPath,go:true});
+   unresolvedActionWords.set(key,records);
+  }
+ }catch(_){}
+}
+restoreGoWords();
+function dropGoWords(item,id,record){
+ const key=item.dataset.key,records=unresolvedActionWords.get(key);
+ forgetGoWords(record.data);
+ if(records?.get(id)===record) records.delete(id);
+ if(!records?.size) unresolvedActionWords.delete(key);
+ answerNotice(item,'',true,id,true);
+}
 function bindActionWordsRetries(item,view){
  const rowHost=rowIn(content,item.dataset.key) ?? item;
  const original=rowHost.querySelector('[data-choice-failure]')?.dataset.missing;
@@ -12003,7 +12084,7 @@ function bindActionWordsRetries(item,view){
   button.onclick=async()=>{
    const current=unresolvedActionWords.get(item.dataset.key)?.get(request);
    if(!row.isConnected || !current || current.sending) return;
-   if(current.lost){await sendLostGoWords(item);return;}
+   if(current.lost){await sendLostGoWords(item,true);return;}
    if(current.go) answerNotice(item,'',true,current.data.get('ask'));
    await checkActionWords(item,view.startAction(item),current.data,{...current,view,retry:true});
   };
@@ -12077,6 +12158,7 @@ async function restoreSavedWordsRetries(item,source,retry){
    if(go) data.set('page',location.href);
    const typedTell=kind==='tell';
    if(typedTell) data.set('words',preview.words);
+   if(go) keepGoWords(data);
    records.set(identity,{data,path:go ? goPath : actionPath,go,priority,preview,typedTell,failed:preview.failed});
   }
   const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
@@ -12090,7 +12172,7 @@ async function restoreSavedWordsRetries(item,source,retry){
      continue;
     }
     if(record.typedTell) confirmTell(key,record);
-    if(record.go) answerNotice(item,'',true,id,true);
+    if(record.go){forgetGoWords(record.data);answerNotice(item,'',true,id,true);}
     records.delete(id);
    }
    const host=rowIn(content,key) ?? item;
@@ -12111,7 +12193,7 @@ async function restoreSavedWordsRetries(item,source,retry){
  }
 }
 // The server has no record of this Go, so its words go to the item's producer. They never count as a Go.
-async function sendLostGoWords(item){
+async function sendLostGoWords(item,pressed=false){
  const key=item.dataset.key;
  for(const [id,record] of [...(unresolvedActionWords.get(key) ?? [])]){
   if(!record.lost || record.sending || !record.data.get('words')?.trim()) continue;
@@ -12119,25 +12201,60 @@ async function sendLostGoWords(item){
   bindOpenActionWordsRetries(key);
   const body=new URLSearchParams(record.data);
   body.set('delivery-mode','lost');
+  let refused=false;
   try{
    const response=await heldFetch(record.path,{method:'POST',body,signal:listRequestSignal(),keepalive:false,
     repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
    // A refusal can mean that the record is back. The next refresh reads the status again.
-   if(response.status>=400 && response.status<500) record.lost=false;
-   if(!response.ok) throw new Error('HTTP '+response.status);
-   const records=unresolvedActionWords.get(key);
-   if(records?.get(id)===record) records.delete(id);
-   answerNotice(item,'',true,id,true);
-   if(!records?.size) unresolvedActionWords.delete(key);
+   refused=response.status>=400 && response.status<500;
+   if(refused) record.lost=false;
+   if(!response.ok) throw new Error((await response.json().catch(()=>null))?.reason || 'HTTP '+response.status);
+   dropGoWords(item,id,record);
    refreshAfterListSave(true);
-  }catch(_){record.sending=false;}
+  }catch(error){
+   record.sending=false;
+   if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,id,!pressed);
+  }
   bindOpenActionWordsRetries(key);
  }
+}
+// One request reads the state of all Go words that no open card shows.
+let readingGoWords=false;
+async function sendHiddenGoWords(openKey){
+ if(readingGoWords) return;
+ const held=[];
+ for(const [key,records] of unresolvedActionWords){
+  if(key===openKey) continue;
+  const item=rowIn(content,key) ?? {dataset:{key,number:key.split('/L').at(-1)}};
+  for(const [id,record] of records)
+   if(record.go && !record.sending && record.data.get('words')?.trim()) held.push({key,item,id,record});
+ }
+ const unread=held.filter(({record})=>!record.lost);
+ if(unread.length){
+  const query=new URLSearchParams({'item-state':unread[0].record.data.get('id')});
+  for(const {record} of unread){
+   const signed=new URLSearchParams({page:''});
+   for(const name of ['keeper','id','ask','token']) signed.set(name,record.data.get(name));
+   query.append('go-words',signed);
+  }
+  readingGoWords=true;
+  try{
+   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+   const states=response.ok ? (await response.json()).go_words : [];
+   unread.forEach(({key,item,id,record},index)=>{
+    if(unresolvedActionWords.get(key)?.get(id)!==record || record.sending) return;
+    if(states?.[index]==='lost') record.lost=true;
+    else if(states?.[index]==='delivered') dropGoWords(item,id,record);
+   });
+  }catch(_){}finally{readingGoWords=false;}
+ }
+ for(const item of new Map(held.map(({key,item})=>[key,item])).values()) void sendLostGoWords(item);
 }
 async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,confirmed,
  typedTell=false,priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
  readingSavedWords.get(key)?.add(identity);
+ if(go) keepGoWords(data);
  const latestKey=key+'\n'+identity,latest={};
  latestActionWordsChecks.set(latestKey,latest);
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
@@ -12163,7 +12280,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   path+='?'+query;
   options.cache='no-store';
  }
- let result={},error='';
+ let result={},error='',neverSaved=false;
  try{
   const response=await (go || retry
    ? heldFetch(path,{...options,keepalive:false,repeatable:true,requestTimeoutSeconds:listRequestSeconds()})
@@ -12172,9 +12289,10 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   if(!payload || typeof payload!=='object' || Array.isArray(payload))
    throw new Error('The saved words status is unavailable.');
   result=payload;
+  neverSaved=go && unknown && response.status>=400 && response.status<500;
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
   if(priority && response.status!==200) throw new Error('The priority result is unavailable.');
-  if(go && !result.send_failure && result.words_delivery!=='delivered') throw new Error('The sender has not confirmed delivery.');
+  if(go && !result.send_failure && !['delivered','lost'].includes(result.words_delivery)) throw new Error('The sender has not confirmed delivery.');
   if(!Object.hasOwn(result,'words_receipt')){
    if(checking || go) throw new Error('The saved words status is unavailable.');
    return;
@@ -12185,6 +12303,15 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const records=unresolvedActionWords.get(key) ?? new Map();
  if(checking && records.get(identity)!==checking) return;
  readingSavedWords.get(key)?.add(identity);
+ if(go && result.words_delivery==='lost'){
+  records.set(identity,{data,path,go,preview:previous?.preview,failed:previous?.failed,lost:true});
+  unresolvedActionWords.set(key,records);
+  confirmed?.();
+  await sendLostGoWords(item,retry);
+  return;
+ }
+ // The field still holds the words of a Go that never saved.
+ if(neverSaved || go && !error && !result.send_failure) forgetGoWords(data);
  const priorityProof=priority && !error && result.priority_request===identity;
  const priorityRefused=priorityProof && result.priority_outcome==='not_saved' && result.words_receipt===false;
  const prioritySaved=priorityProof && result.priority_outcome==='saved' && result.words_receipt===true;
@@ -12750,6 +12877,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry);
   void sendLostGoWords(currentCard);
  }
+ void sendHiddenGoWords(currentCard?.dataset.key);
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
   if(!item) return;

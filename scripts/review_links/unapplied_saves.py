@@ -22,6 +22,14 @@ from scripts.review_links import change_page, go_ledger, review_actions, review_
 FOLDER = ".review-link-unapplied"
 LOST_GO_REASON = "The server lost its record."
 LOST_WORDS_REASON = "The team has the Go. The server lost these words."
+# The item holds each of these answers, so only the words are lost.
+LOST_ANSWER_REASONS = {
+    list_records.AskKind.CHOICE: "The item has this answer. The server lost its record. Check that the team has the answer and these words.",
+    list_records.AskKind.APPROVAL: "The item has this approval. The server lost its record. Check that the team has the approval and these words.",
+}
+LOST_WORDS_REASONS = (LOST_WORDS_REASON, *LOST_ANSWER_REASONS.values())
+LOST_GO_MESSAGE = ("The action was not applied. The server lost the record of this Go. The ask stays closed. "
+                   "Open a new ask if the work still needs a Go.")
 
 
 class NoNote(Enum):
@@ -46,8 +54,8 @@ class Note:
 
     @property
     def shown(self) -> bool:
-        """Show no note when the team has the Go, or after a later answer took the place of a lost Go."""
-        return self.reason != LOST_WORDS_REASON and not (self.reason == LOST_GO_REASON and self.replacement)
+        """Show no note when only the words are lost, or after a later answer took the place of a lost Go."""
+        return self.reason not in LOST_WORDS_REASONS and not (self.reason == LOST_GO_REASON and self.replacement)
 
     def reply(self) -> dict[str, object]:
         reply: dict[str, object] = {"state": "saved", "kept": True, "applied": False, "action": self.action,
@@ -59,7 +67,11 @@ class Note:
         return reply
 
     def message(self, reason: str = "") -> str:
-        result = self.reason if self.reason == LOST_WORDS_REASON else "The action was not applied."
+        result = "The action was not applied."
+        if self.reason in LOST_WORDS_REASONS:
+            result = self.reason
+        elif self.reason == LOST_GO_REASON:
+            result = LOST_GO_MESSAGE
         lines = (f"nate pressed {self.action} on {self.identity}. {result}",
                  f"Reason: {reason}" if reason else "", self.words)
         return "\n".join(line for line in lines if line)
@@ -136,19 +148,27 @@ def note_html(keeper: str, identity: str) -> str:
     note = max((entry for entry in _item_notes(keeper, identity) if entry.shown), key=lambda entry: datetime.fromisoformat(entry.time), default=NoNote.ABSENT)
     if not isinstance(note, Note):
         return ""
-    zone = user_zone()
-    time = datetime.fromisoformat(note.time).astimezone(zone).strftime("%H:%M %Z")
-    changed = datetime.fromisoformat(note.changed).astimezone(zone).strftime("%H:%M %Z")
+    changed = datetime.fromisoformat(note.changed).astimezone(user_zone()).strftime("%H:%M %Z")
     reason = html.escape(note.reason)
     if note.replacement:
         reason = f"The request changed at {changed}" + (f": {reason}" if reason else ".")
     elif note.ask and note.reason != LOST_GO_REASON:
         # The time of a lost record is unknown.
         reason = f"{reason} ({changed})"
-    words = f'\nYou wrote: “{html.escape(note.words)}”' if note.words else ""
+    return _box(note.action, datetime.fromisoformat(note.time), reason, note.words)
+
+
+def lost_go_html(time: datetime) -> str:
+    """Show a lost Go that has no saved words."""
+    return _box("Go", time, LOST_GO_REASON)
+
+
+def _box(action: str, time: datetime, reason: str, words: str = "") -> str:
+    stamp = time.astimezone(user_zone()).strftime("%H:%M %Z")
+    text = f'\nYou wrote: “{html.escape(words)}”' if words else ""
     return ('<div class="unapplied-save" style="border-left:3px solid var(--warning);padding:4px 10px;'
             'margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere">'
-            f'<strong style="color:var(--warning)">Your {html.escape(note.action)} at {time} was not applied.</strong> {reason}{words}</div>')
+            f'<strong style="color:var(--warning)">Your {html.escape(action)} at {stamp} was not applied.</strong> {reason}{text}</div>')
 
 
 def _remove(path: Path) -> None:

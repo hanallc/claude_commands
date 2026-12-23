@@ -2201,6 +2201,27 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                                             (OWNER.id,), [left])
             self.assertEqual([failure.recipient for failure in failures], [DWIGHT.id, OWNER.id])
             self.assertEqual(list_page.delivery_alert_targets(MORTY.id, item, members, failures), (MORTY.id,))
+        with self.subTest("A staff read that missed a row proves no absence."):
+            item = self.add("Check the present reader")
+            _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+                uuid4().hex, "Check this.", action="tell", recipient=OWNER.id, typed_words=True))
+            partial = staff.StaffSnapshot((MORTY, DWIGHT), completeness=staff.StaffCompleteness.INCOMPLETE)
+            reached: list[staff.StaffId] = []
+
+            def reach(person: staff.StaffId, _sender: str, _message: str, **_options: str) -> change_page.DeliveryOutcome:
+                reached.append(person)
+                return arrived
+
+            with (patch.object(staff, "snapshot", return_value=partial), patch.object(change_page, "send_to_staff", side_effect=reach),
+                  patch.object(change_page, "alert_delivery_failures", return_value=True), redirect_stderr(io.StringIO())):
+                list_page.recover_notices(root)
+            self.assertNotIn(MORTY.id, reached)
+            notice, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
+            self.assertNotIn(OWNER.id, notice.confirmed_recipients)
+            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, DWIGHT, OWNER))),
+                  patch.object(change_page, "send_to_staff", side_effect=reach), redirect_stderr(io.StringIO())):
+                list_page.recover_notices(root)
+            self.assertEqual(reached[-1:], [OWNER.id], "The reader gets the words at the next complete read.")
 
     def test_start_names_the_owner_after_an_unconfirmed_send(self) -> None:
         item = self.add("Check the start", owner=MORTY.id)

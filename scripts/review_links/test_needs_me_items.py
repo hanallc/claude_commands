@@ -728,6 +728,71 @@ window.refreshChoice=snapshot=>{
             facts, _ = list_page.project_studio_row(MORTY.id, item, "no notice")
         self.assertEqual(facts["feedback"], ("", "", ""))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the Go words of a closed card.")
+    def test_browser_sends_the_lost_go_words_of_closed_cards(self) -> None:
+        for number in (1, 2):
+            _ = self.add(f"Report {number}", number=number)
+        script = list_page.SCRIPT.removesuffix("})();") + """
+window.refreshList=refresh;
+window.checkGo=(item,data,options={})=>checkActionWords(item,null,data,{path:goPath,go:true,...options});
+window.loadPage=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
+})();"""
+        with patch.object(list_page, "SCRIPT", script):
+            self.browser_action_sequence("""
+ const second=document.querySelector('[data-number="2"]');
+ const saved=()=>Object.keys(localStorage).filter(name=>name.startsWith('studio-go-words/'));
+ for(const name of saved()) localStorage.removeItem(name);
+ const goWords=item=>{const [keeper,id]=item.dataset.key.split('/');
+  return new URLSearchParams({keeper,id,ask:'A1',token:'signed',page:'',words:'Keep the total of '+id+'.'});};
+ const lostPosts=()=>requests.filter(request=>request.get('delivery-mode')==='lost');
+ let reads=[],states;
+ const nativeFetch=window.fetch;
+ window.fetch=(path,options={})=>{
+  const query=new URL(path,location.href).searchParams;
+  if(options.method==='POST' || !query.has('go-words')) return nativeFetch(path,options);
+  const asked=query.getAll('go-words').map(text=>new URLSearchParams(text));
+  reads.push(asked.map(fields=>fields.get('id')));
+  check(asked.every(fields=>!fields.has('words')),'The status request holds no words.');
+  return Promise.resolve({ok:true,status:200,json:async()=>({go_words:asked.map(fields=>states[fields.get('id')])})});
+ };
+ row.querySelector('.list-toggle').click();await flush();
+ refreshMarkup=listSnapshot();
+ await refreshList();await flush();
+ check(reads.length===0,'No Go words need a status request.');
+ for(const item of [row,second]){
+  void checkGo(item,goWords(item),{check:'sent'});finishPost({words_receipt:true,words_delivery:'unconfirmed'});await flush();
+ }
+ check(saved().length===2,'Keep the Go words in the browser.');
+ states={L1:'waiting',L2:'waiting'};
+ await refreshList();await flush();
+ check(JSON.stringify(reads)==='[["L1","L2"]]','One request reads both Go: '+JSON.stringify(reads));
+ check(!lostPosts().length,'A waiting Go is not lost.');
+ loadPage();
+ states.L2='lost';
+ await refreshList();await flush();
+ check(reads.length===2 && lostPosts().length===1 && lostPosts()[0].get('words')==='Keep the total of L2.',
+  'After a page load, a refresh sends the lost words of a closed card.');
+ finishPost({status:503,reason:'Try again.'});await flush();
+ check(saved().length===2,'Keep the words after a failed send.');
+ check(document.body.innerText.includes('Not sent: Try again.'),'Show the failed send.');
+ await refreshList();await flush();
+ check(JSON.stringify(reads.at(-1))==='["L1"]' && lostPosts().length===2,'The next refresh sends the words again.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(saved().length===1 && saved()[0].endsWith('/L1/A1'),'Forget the words that the server has.');
+ check(!document.body.innerText.includes('Not sent: Try again.'),'Remove the failure.');
+ void checkGo(row,goWords(row),{retry:true});finishPost({words_receipt:true,words_delivery:'lost'});await flush();
+ check(lostPosts().length===3 && lostPosts()[2].get('id')==='L1','A retry of a lost Go sends its words to the producer.');
+ finishPost({status:503,reason:'Try later.'});await flush();
+ check(document.body.innerText.includes('Not sent: Try later.'),'Show the failed retry.');
+ loadPage();
+ states.L1='delivered';
+ await refreshList();await flush();
+ check(!saved().length,'Forget the delivered words.');
+ const count=reads.length;
+ await refreshList();await flush();
+ check(reads.length===count,'A page with no Go words sends no status request.');
+""", add_item=False, reduced_motion=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")
     def test_choice_retry_after_reload(self) -> None:
         root = self.root / "reviews"

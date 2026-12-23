@@ -3424,7 +3424,7 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | --- | --- |
 | Alert accepted | A stop alert permits one later failure alert. A receipt, Retry words or a new session ends the mark. |
 | Parent has the copy | The name stays. The log says `kept` until the recipient confirms delivery. |
-| Recipient left the staff | A receipt clears the name. The words of nate go to the producer of the item, and the name stays until the producer has them. For a Go or a start notice, or when the producer left too, the page shows the saved name and the timer alerts the showrunner once. |
+| Recipient left the staff | A receipt clears the name. The words of nate go to the producer of the item, and the name stays until the producer has them. Only a complete staff read proves that a recipient left. For a Go or a start notice, or when the producer left too, the page shows the saved name and the timer alerts the showrunner once. |
 | New session | The sender checks receipts first. The next group starts with zero stops and can send a new alert. |
 
 The user or a showrunner sets a pause. The sender saves a RESUME mark when it accepts the words for delivery after the pause.
@@ -5822,8 +5822,13 @@ The server keeps them in the same note and sends the same `not-applied` message.
 The note says `The server lost its record.` and replaces the green Go line of that ask. The server refuses the request when the record exists or the Go has no words. After a refusal, the page reads the status again.
 The note leaves the page after a later Go gets an answer.
 When the team started the Go before the loss, the producer gets the words and the item shows no note.
-The same words of one Go make one message. The page sends them again at each refresh until the server has them.
-A page that loads after the loss no longer has these words.
+The same words of one Go make one message. The page sends them again at each refresh until the server has them, also when the card of that item is closed.
+The browser keeps the words of a Go in `localStorage` under `studio-go-words/` until their delivery. A page reload or a closed tab does not lose them.
+At a refresh, one request with `go-words` reads the state of all Go words that no open card shows. A page without such words sends no request.
+When the page has no words of a lost Go, the card shows the same note without words at its next load. A missing folder is no loss.
+The message to the producer says that the server lost the record, that the ask stays closed and that a new ask is necessary.
+A lost answer or approval stays in the item. The producer gets the words, and the item shows no note.
+A status or retry request for a lost Go gets `words_delivery: lost` and ends. The page then sends the words with `delivery-mode=lost` and shows a failed send.
 A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
 The List shows no log entry for it. The server start sends it again with its own words.
 

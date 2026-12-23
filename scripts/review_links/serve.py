@@ -2016,6 +2016,9 @@ def held_delivery_result(outcome: change_page.DeliveryOutcome, no_message: bool 
     return {}
 
 
+LOST_GO_WORDS: dict[str, object] = {"words_receipt": True, "words_delivery": "lost"}
+
+
 def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, object]:
     state = ("delivered" if isinstance(outcome, change_page.DeliveryConfirmed) else
              "failed" if isinstance(outcome, change_page.FailedDelivery) else "unconfirmed")
@@ -5932,6 +5935,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if fields.get("words-status") == ["1"]:
                 self.list_words_result(server, fields, retry=False)
                 return
+            if "go-words" in fields:
+                with server.list_store_access():
+                    states = list_page.go_words_states(server.root, server.store_folder, fields["go-words"])
+                self.json_response(200, {"go_words": states})
+                return
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
                     retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
@@ -6287,6 +6295,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if mode == "status":
                     server.await_item_delivery(fields.get("delivery", [""])[0])
                 with server.list_store_access():
+                    if list_page.lost_go_words(server.root, server.store_folder, body):
+                        self.json_response(200, LOST_GO_WORDS)
+                        return
                     go_id = list_page.saved_go_words(server.root, server.store_folder, body)
                     if mode == "retry":
                         with change_page.retry_saved_words():
