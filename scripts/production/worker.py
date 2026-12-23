@@ -41,7 +41,7 @@ import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
 from scripts.agents.detached_run_record import stop_committed
-from scripts.agents import detached_runs, pane_record, remote, shutdown_record, worker_lifecycle
+from scripts.agents import detached_runs, pane_record, remote, shutdown_record, stop_results, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
 from scripts.direct import phase_paths, progress_history, recorder_state
@@ -1473,6 +1473,15 @@ class CompletionNotices(Protocol):
 
 def _completion_notices() -> CompletionNotices:
     return cast(CompletionNotices, cast(object, import_module("scripts.herdr.turn_end")))
+
+
+class ProgramSwitch(Protocol):
+    def resume_worker_program(self, row: staff.StaffRow, record: staff.StaffSnapshot,
+                              hold: worker_panes.WorkerLockHold) -> stop_results.ResumeResult | Enum: ...
+
+
+def _program_switch() -> ProgramSwitch:
+    return cast(ProgramSwitch, cast(object, import_module("scripts.agents.stop_resume")))
 
 
 def _require_review_order(owner: staff.StaffRow, role: WorkerRole | worker_panes.WorkerRoleUnavailable,
@@ -4229,6 +4238,22 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                                            launch_account):
                             reason = held.refusal()
                             failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
+                            continue
+                        switched = _program_switch().resume_worker_program(state.row, current_record, hold)
+                        if isinstance(switched, stop_results.ResumeFailed):
+                            failed(state.row, switched.reason)
+                            continue
+                        if isinstance(switched, stop_results.SessionNotFound):
+                            failed(state.row, f"{switched.name} has no session")
+                            continue
+                        if isinstance(switched, stop_results.ClaudeUp):
+                            if isinstance(started_panes, dict):
+                                started_panes[state.row.id] = switched.pane_id
+                            changed = True
+                            worker_panes.wake_worker_results(hold, state.row.id)
+                            if mode is RestoreMode.DIRECT and state.row.id in restart_targets:
+                                shutdown_record.remove_started([str(state.row.id)])
+                            report_restored(state.row)
                             continue
                         before = rows_before_launch()
                         result = worker_panes.start_or_resume(parent, worker_name, role,

@@ -844,15 +844,16 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 - **No open task.** The command saves the model row and the account. The worker starts on the new program at its next assignment.
 - **Early result.** After the stop, the switch reads the old transcript for a `DONE` line that the hook did not record.
   A recorded result closes the pass, and the new session gets no task.
-- **Pane.** The new session starts in the pane of the old session. If that pane is closed, it opens in a split beside the director.
+- **Pane.** The new session starts in the pane of the old session. If that pane is closed or in use, it opens in a split beside the director.
   The worker keeps its agent name and its variables, for example `UNIT_TEAM_ROLE`, `UNIT_RUN_DIR` and `TMPDIR`.
 - **Task.** The open pass keeps its ID and names the new session. The first prompt contains the instruction to read the old conversation,
   the state of each detached run and the saved task line.
   The dispatch receipt of the new session prevents a second copy of the task. Its `DONE` counts one time.
+  If the transcript of the new session is incomplete, the result is `pending` and the switch sends no task.
 - **Way back.** On a definite start failure, the pass names the old session again and that session continues its task.
 
 A retry of the assignment ignores a saved model of the other program.
-A paused worker does not start. `worker.py restore` gives it the task when it starts again.
+A paused worker does not start. If it has an open task, `worker.py restore` or `agents resume` does this change when the worker starts again.
 
 ## Producer launch and admission
 

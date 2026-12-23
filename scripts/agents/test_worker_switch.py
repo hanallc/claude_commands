@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, role_map, test_accounts
-from scripts.agents import detached_runs, member_launch, set_model, stop_resume
+from scripts.agents import detached_runs, member_launch, set_model, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, pane_reader, pass_notices, turn_end, worker_panes
@@ -24,7 +25,7 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import switch_queue
-from scripts.production import staff, worker_admission
+from scripts.production import staff, worker, worker_admission
 
 
 class WorkerSwitchCommandTests(unittest.TestCase):
@@ -90,9 +91,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def connected(self, row: staff.StaffRow) -> Generator[None]:
         world = self.fixture.world
 
-        def stop(identity: str, _family: str, **_options: object) -> stop_resume.Stopped:
-            pane, pid = next((pane, pid) for pane, (pid, _, _) in world.foreground.items()
-                             if world.processes[pid].current_identity == identity)
+        def stop(identity: str, _family: str, **_options: object) -> stop_resume.Stopped | stop_results.NotRunning:
+            found = [(pane, pid) for pane, (pid, _, _) in world.foreground.items()
+                     if world.processes[pid].current_identity == identity]
+            if not found:
+                return stop_results.NotRunning(identity)
+            (pane, pid), = found
             world.end_agent(pane)
             world.stops.append(identity)
             return stop_resume.Stopped(identity, pid)
@@ -240,6 +244,47 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             _ = self.move(source, "codex", "live-runs")
         runs.assert_called_once_with(self.fixture.run_dir / detached_runs.DETACHED_RUNS_DIR, source.id)
         self.assertIn("Detached run gate-1 remains live.\nContinue this task.", self.prompts[0])
+
+    def test_a_restore_after_a_pause_changes_the_program_and_keeps_the_task(self) -> None:
+        source = self.worker("claude")
+        line = progress_history.dispatch_delivery(worker_panes.worker_pass(source, self.fixture.run_dir)).line
+        with self.connected(source), patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+            _ = staff.pause(source.id, "fixture")
+            result = self.move(source, "codex", "paused")
+            self.assertEqual((result.exit_code, result.report.get("status")), (0, "scheduled"), result.report)
+            self.assertEqual((self.prompts, self.fixture.world.stops), ([], []))
+            pane = next(pane for pane, place in self.fixture.world.locations.items() if place["label"] == source.name)
+            self.fixture.world.end_agent(pane)
+            _ = staff.resume(source.id)
+            self.assertEqual(worker.restore(self.fixture.owner_id), worker.ExitCode.OK)
+        moved = self.current(source)
+        self.assertNotEqual(moved.current_session, source.current_session)
+        self.assertIsInstance(staff.backend(moved), staff.CodexBackend)
+        passed = worker_panes.worker_pass(moved, self.fixture.run_dir)
+        self.assertEqual((passed["status"], passed["submitted_worker_thread"]), ("active", moved.current_session))
+        self.assertEqual([prompt.count(line) for prompt in self.prompts], [1])
+
+    def test_a_source_pane_in_use_opens_a_split(self) -> None:
+        source = self.worker("claude")
+        world = self.fixture.world
+        busy = "w1:p1"
+        with (self.connected(source), patch.object(world, "pane_activity", return_value=herdr.PaneRunning(("vim",))),
+              patch.object(time, "monotonic", side_effect=(0.0, float("inf")))):
+            place = world.locations[busy]
+            split = worker_switch.source_split(cast(herdr.Herdr, cast(object, world)), busy, str(place["terminal_id"]))
+        self.assertIs(split, worker_switch.NoSourceSplit.IN_USE)
+
+    def test_an_incomplete_transcript_of_the_new_session_sends_no_second_task(self) -> None:
+        source = self.worker("claude")
+        self.write(source, "user", "Another record.")
+        record = staff.authority_snapshot()
+        task = worker_switch.open_task(source, self.fixture.run_dir, record)
+        published = replace(source, current_session=staff.native_id("019b3a40-4250-7000-8000-000000000777"))
+        with (patch.object(worker, "dispatch_receipt", return_value=worker.DispatchEvidenceUnknown("incomplete record")),
+              patch.object(staff, "backend", return_value=staff.ClaudeBackend()),
+              patch.object(worker_admission, "transcript_source", return_value=self.transcript(source)),
+              self.assertRaisesRegex(ValueError, "cannot prove that the new session has the task")):
+            _ = worker_switch.task_prompt(published, task, source)
 
     def test_a_failed_start_puts_the_old_session_back_on_its_task(self) -> None:
         source = self.worker("claude")

@@ -15,7 +15,7 @@ from scripts.agents import detached_runs
 from scripts.direct import pass_record, progress_history
 from scripts.herdr import herdr, herdr_types, pane_reader, pass_notices, turn_end, worker_panes
 from scripts.lib import conf, models_registry, unit_runs
-from scripts.production import staff, worker
+from scripts.production import staff, worker, worker_admission
 from scripts.production.development_roles import base_kind
 
 
@@ -56,11 +56,18 @@ def task_lock(row: staff.StaffRow) -> Generator[TaskLock]:
         if isinstance(hold, worker_panes.Kept):
             yield hold
             return
-        token = _held.set(hold)
-        try:
+        with use_task_lock(hold):
             yield hold
-        finally:
-            _held.reset(token)
+
+
+@contextmanager
+def use_task_lock(hold: worker_panes.WorkerLockHold) -> Generator[None]:
+    """Let a switch use the worker lock that its caller holds."""
+    token = _held.set(hold)
+    try:
+        yield
+    finally:
+        _held.reset(token)
 
 
 def open_task(row: staff.StaffRow, run: Path, record: staff.StaffSnapshot) -> OpenWorkerTask | NoOpenWorkerTask:
@@ -124,6 +131,17 @@ class TaskPromptSent(Enum):
     EARLIER = "an earlier attempt gave the task to this session"
 
 
+def _has_transcript(row: staff.StaffRow) -> bool:
+    """A session that got no prompt can have no transcript."""
+    backend = staff.backend(row)
+    if isinstance(backend, staff.BackendUnavailable):
+        return False
+    try:
+        return worker_admission.transcript_source(row, backend).is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def task_prompt(published: staff.StaffRow, task: OpenWorkerTask | NoOpenWorkerTask,
                 source: staff.StaffRow) -> TaskPrompt | TaskPromptSent:
     """Send the saved task line only to a new session that does not have it."""
@@ -137,6 +155,8 @@ def task_prompt(published: staff.StaffRow, task: OpenWorkerTask | NoOpenWorkerTa
     if published.current_session == source.current_session:
         return TaskPrompt(f"{runs}Continue the saved dispatch {delivery.completion_id}.")
     receipt = worker.dispatch_receipt(published, delivery.line, delivery.completion_id, run=task.run)
+    if isinstance(receipt, worker.DispatchEvidenceUnknown) and _has_transcript(published):
+        raise ValueError(f"{published.name}: cannot prove that the new session has the task: {receipt.reason}")
     if not isinstance(receipt, (worker.DispatchNotSubmitted, worker.DispatchEvidenceUnknown)):
         return TaskPromptSent.EARLIER
     return TaskPrompt(f"{runs}Continue this task. Look at the worktree first: the old session did a part of it.\n{delivery.line}")
@@ -151,6 +171,7 @@ def confirm_task(published: staff.StaffRow, task: OpenWorkerTask | NoOpenWorkerT
 
 class NoSourceSplit(Enum):
     CLOSED = "the pane of the source is closed"
+    IN_USE = "another program uses the pane of the source"
 
 
 def source_split(client: herdr.Herdr, pane: str, terminal: str) -> herdr.ExistingPane | NoSourceSplit:
@@ -163,5 +184,5 @@ def source_split(client: herdr.Herdr, pane: str, terminal: str) -> herdr.Existin
         if isinstance(client.pane_activity(pane), herdr.PaneAtShell):
             return herdr.ExistingPane(pane, terminal)
         if time.monotonic() >= deadline:
-            raise ValueError(f"{pane}: the source pane does not show an empty shell")
+            return NoSourceSplit.IN_USE
         time.sleep(herdr.PANE_POLL_SECONDS)

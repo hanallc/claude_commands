@@ -3974,8 +3974,9 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
         configured = member_launch.configured_launch(row.id)
         settings = settings_from_profile(member["profile"], configured.service_tier)
         if isinstance(claimed, NoOpenProfileMove):
-            # A worker with no open switch changes its program at its next assignment.
-            if (row.kind == "worker" or member["status"] != "scheduled" or profile_switch_is_terminal(row, operation)
+            from scripts.agents import worker_switch
+
+            if (worker_switch.saves_setting_only(row, staff.authority_snapshot()) or member["status"] != "scheduled" or profile_switch_is_terminal(row, operation)
                     or configured.account.tool != settings.kind or _producer_current_kind(row, entry) == settings.kind):
                 return NoOpenProfileMove.CURRENT
             request = moves.MemberMoveRequest(operation, member["revision"], configured.account.label,
@@ -3992,6 +3993,18 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
                                partial(replace_model_row, key, published, previous),
                                pin_account=bool(saved.request_target()[1].account), submission=saved)
     return NoOpenProfileMove.CURRENT
+
+
+def resume_worker_program(row: StaffRow, record: StaffSnapshot,
+                          hold: worker_panes.WorkerLockHold) -> ResumeResult | NoOpenProfileMove:
+    """Finish the saved program change of a stopped worker that has an open task."""
+    from scripts.agents import worker_switch
+
+    move = _open_profile_move(row, None)
+    if isinstance(move, NoOpenProfileMove):
+        return move
+    with worker_switch.use_task_lock(hold):
+        return _resume_profile_switch(row, record, move, to="", began=monotonic())
 
 
 def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:
