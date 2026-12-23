@@ -483,6 +483,16 @@ def _ref_inputs(path: Path, git_dir: Path, common: Path, track: Callable[[Path],
     raise ValueError("The Git symbolic ref has a cycle.")
 
 
+def _track_tree(path: Path, track: Callable[[Path], FileStamp]) -> None:
+    if not stat.S_ISDIR(track(path)[0]):
+        return
+    if path.is_symlink():
+        raise ValueError("Git must read the linked ref directory.")
+    for child in path.iterdir():
+        if not child.name.endswith(".lock"):
+            _track_tree(child, track)
+
+
 def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
                     history_scope: _HistoryRefs) -> dict[Path, FileStamp]:
     stamps: dict[Path, FileStamp] = {}
@@ -493,15 +503,6 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
                 sources.append(path)
             stamps[path] = file_stamp(path)
         return stamps[path]
-
-    def track_tree(path: Path) -> None:
-        if not stat.S_ISDIR(track(path)[0]):
-            return
-        if path.is_symlink():
-            raise ValueError("Git must read the linked ref directory.")
-        for child in path.iterdir():
-            if not child.name.endswith(".lock"):
-                track_tree(child)
 
     def track_link(path: Path) -> None:
         _ = track(path)
@@ -532,7 +533,7 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
     elif isinstance(history_scope, tuple):
         for ref in history_scope:
             _ref_inputs(common / ref, git_dir, common, track)
-        track_tree(common / "refs/replace")
+        _track_tree(common / "refs/replace", track)
     else:
         _ = track(common / "packed-refs")
         worktrees = common / "worktrees"
@@ -543,7 +544,7 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
             for name in ("HEAD", "gitdir"):
                 _ = track(directory / name)
             for name in ("refs", "reftable"):
-                track_tree(directory / name)
+                _track_tree(directory / name, track)
 
     global_config = os.environ.get("GIT_CONFIG_GLOBAL")
     system_config = os.environ.get("GIT_CONFIG_SYSTEM")
