@@ -22,6 +22,11 @@ from scripts.direct import workers  # noqa: E402
 from scripts.lib import build_copies, build_folders, checkout_safety, removal_guard, scratch  # noqa: E402
 
 
+def scratch_in_use(path: Path, directories: checkout_safety.ProcessDirectoriesRead) -> bool:
+    return checkout_safety.occupied(path, directories) or any(
+        path.is_relative_to(folder) for folder in directories.sealed_folders)
+
+
 def list_pass_end_folders(unit: str, run: Path) -> Path | None:
     """List the unit's idle numbered copies and the run's scratch folders for removal by hand; return the list.
 
@@ -48,7 +53,7 @@ def list_pass_end_folders(unit: str, run: Path) -> Path | None:
     directories = checkout_safety.process_directories()
     if isinstance(directories, checkout_safety.ProcessDirectoriesRead):
         for path in scratch.run_scratch_folders(run, workers.protected_working_directories(run)):
-            if not checkout_safety.occupied(path.resolve(), directories):
+            if not scratch_in_use(path.resolve(), directories):
                 _ = plan.add_manual(removal_guard.Tool.PASS_END, path, run, 0, "scratch folder of a finished pass")
     if not plan.rows:
         return None
