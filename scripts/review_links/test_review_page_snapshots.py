@@ -27,15 +27,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
-from scripts.for_you.action import PRICE_READ_REQUESTER
 from scripts.production.investigation import InvestigationKind
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, record_table, review_items, review_page, image_store,
+    change_browser, change_page, console, record_table, review_items, review_page, image_store,
     page_version, question_path, reply_proofs, studio_cache, review_later,
 )
-from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, wait_for_firefox_load
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
@@ -1539,7 +1537,7 @@ addEventListener('error',event=>window.coldErrors.push(event.message));
 addEventListener('unhandledrejection',event=>window.coldErrors.push(String(event.reason)));
 const measuredFetch=fetch;window.fetch=async(url,options)=>{
  const fields=new URL(url,location.href).searchParams;
- if(fields.has('index') && fields.get('for-you')!=='1') throw new Error('The Review index request must include For you.');
+ if(fields.has('index') && fields.has('for-you')) throw new Error('The Review index request must omit the for-you parameter.');
  if(fields.get('body')==='page-owner/C399' && window.coldBodyMounts===undefined){
   window.coldBodyMounts=document.querySelectorAll('[data-list-item]').length;
   const response=measuredFetch(url,options);
@@ -2615,39 +2613,6 @@ requestAnimationFrame(focusRow);
         _,answer = review_page.submit(self.root,self.body(key,'read'),self.status)
         self.assertEqual(answer,'marked read')
         self.assertEqual(investigation.load(ready.owner,ready.id).state,investigation.InvestigationState.READ)
-
-    def test_for_you_owner_resolves_only_a_unique_staff_reference(self) -> None:
-        owner = replace(self.fixture.unit, current_session=str(uuid4()))
-        first = replace(owner, id=staff.StaffId(str(uuid4())), name='shared-name', current_session=str(uuid4()))
-        second = replace(first, id=staff.StaffId(str(uuid4())), parent=staff.ReportsTo(staff.StaffId(str(uuid4()))),
-                         current_session=str(uuid4()))
-        retained = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
-                                  current_session=staff.StaffId(str(uuid4())), retirement=staff.RetiredProducer('fixture'))
-        retained_collision = replace(retained, id=staff.StaffId(str(uuid4())), name=owner.name)
-        service_collision = replace(first, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
-                                    current_session=staff.StaffId(str(uuid4())))
-        members = staff.StaffSnapshot((owner, first, second, retained, service_collision))
-        shared_name = staff.StaffSnapshot((*members.all_rows, retained_collision))
-        action = ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
-            'natedev', '/fixture', owner.name, 'Confirm the folder.', 'The release check',
-            '2026-11-17T15:00:00+00:00', 'withdrawn', 'manual', '')
-
-        for roster, reference, label, expected in (
-            (members, owner.id, owner.name, owner.id),
-            (members, owner.current_session, owner.name, owner.id),
-            (members, owner.name, owner.name, owner.id),
-            (members, retained.id, retained.name, retained.id),
-            (members, retained.name, retained.name, retained.id),
-            (members, 'Builder-unit', 'Builder-unit', 'Builder-unit'),
-            (members, 'unknown-requester', 'unknown-requester', 'unknown-requester'),
-            (members, first.name, first.name, first.name),
-            (shared_name, owner.name, owner.name, owner.name),
-            (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
-        ):
-            with self.subTest(reference=reference, retained_collision=roster is shared_name):
-                item = for_you.review_item(replace(action, requester_reference=reference, requested_by=label),
-                                                roster)
-                self.assertEqual((item.owner, item.source_unit), (expected, expected))
 
 
 if __name__ == '__main__':

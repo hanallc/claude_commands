@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 import ctypes
+from dataclasses import replace
 import os
 import re
 import struct
@@ -289,10 +290,11 @@ class StudioPageCacheTests(unittest.TestCase):
         page = case.cache._page  # pyright: ignore[reportPrivateUsage]
         warm = case.cache._warm_once  # pyright: ignore[reportPrivateUsage]
 
-        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str) -> studio_cache.StudioPage | None:  # pyright: ignore[reportPrivateUsage]
+        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str,  # pyright: ignore[reportPrivateUsage]
+                             **timing: float) -> studio_cache.StudioPage | studio_cache.PendingRefresh | studio_cache.DiscardedQuery:
             with patch.object(time, "monotonic", return_value=301.0):
                 warm()
-                return page(query, slot, cause)
+                return page(query, slot, cause, **timing)
 
         with periods(60, warm_minutes=5):
             with (patch.object(time, "monotonic", return_value=0.0),
@@ -773,6 +775,187 @@ class StudioPageCacheTests(unittest.TestCase):
             renewed = case.cache.read("show=answered")
         self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
         self.assertNotEqual(renewed.etag, kept.etag)
+
+    def test_a_read_ends_when_a_list_stop_changes_the_view(self) -> None:
+        case = self.fixture()
+        view = record_store.ListView()
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+
+        def inputs() -> studio_cache.StudioInputs:
+            return replace(case.inputs.read(), revision=repr(record_store.list_view()))
+
+        def build(query: str) -> bytes:
+            nonlocal view
+            body = case.renderer.build(query)
+            self.assertLess(case.renderer.renders, 5, "The read does not end.")
+            view = record_store.ListView(released=case.record.parent)
+            return body
+
+        cache = studio_cache.StudioPageCache(build, inputs)
+        page = record_store.stable_list_read(lambda: cache.read(""))
+        self.assertEqual(page.inputs.revision, repr(view))
+        self.assertEqual(case.renderer.renders, 2)
+
+    def pending_read(self, case: Fixture, query: str = "") -> str:
+        case.renderer.go.clear()
+        self.addCleanup(case.renderer.go.set)
+        now = time.monotonic()
+        result = case.cache.refresh(query, now, now)
+        assert isinstance(result, studio_cache.PendingRefresh)
+        self.assertTrue(case.renderer.started.wait(10))
+        future = case.cache._slots[query].rendering  # pyright: ignore[reportPrivateUsage]
+        assert future is not None
+        case.renderer.go.set()
+        _ = future.exception(timeout=10)
+        return result.header
+
+    def test_invalid_refresh_headers_begin_a_new_read(self) -> None:
+        case = self.fixture()
+        other = self.pending_read(self.fixture())
+        server = self.pending_read(case).partition(":")[0]
+        for header in (other, f"{server}:nan", f"{server}:-inf", f"{server}:bad", f"{server}:1e99"):
+            with self.subTest(header=header):
+                write(case.record, header)
+                now = time.monotonic()
+                page = case.cache.refresh("", now, now + 10, header)
+                assert isinstance(page, studio_cache.StudioPage)
+                self.assertIn(header.encode(), page.body)
+
+    def test_refresh_includes_a_save_during_the_first_request(self) -> None:
+        case = self.fixture()
+
+        def build(query: str) -> bytes:
+            body = case.renderer.build(query)
+            if case.renderer.renders == 1:
+                with case.cache.saving():
+                    case.inputs.reviews = "saved"
+                    write(case.record, "saved")
+            return body
+
+        case.cache.build = build
+        now = time.monotonic()
+        page = case.cache.refresh("", now, now + 10)
+        assert isinstance(page, studio_cache.StudioPage)
+        self.assertTrue(page.shows_saves(case.inputs.read()))
+        self.assertEqual(page.body, b":saved:2")
+
+    def test_unchanged_saves_do_not_prolong_a_refresh(self) -> None:
+        case = self.fixture()
+
+        def build(query: str) -> bytes:
+            body = case.renderer.build(query)
+            if case.renderer.renders <= 4:
+                with case.cache.saving():
+                    if case.renderer.renders == 1:
+                        write(case.record, "saved")
+            return body
+
+        case.cache.build = build
+        now = time.monotonic()
+        page = case.cache.refresh("", now, now + 10)
+        assert isinstance(page, studio_cache.StudioPage)
+        self.assertEqual(page.body, b":saved:2")
+        self.assertEqual(case.renderer.renders, 2)
+
+    def test_refresh_accepts_a_later_render_for_another_tab(self) -> None:
+        case = self.fixture()
+        header = self.pending_read(case)
+        write(case.record, "second")
+        second = case.cache.read("")
+        write(case.record, "third")
+        now = time.monotonic()
+        self.assertIs(case.cache.refresh("", now, now + 10, header), second)
+        self.assertEqual(case.renderer.renders, 2)
+
+    def test_refresh_survives_query_pressure_and_slot_replacement(self) -> None:
+        case = self.fixture()
+        with patch.object(studio_cache, "query_slots", return_value=1):
+            header = self.pending_read(case, "delivery")
+            _ = case.cache.read("")
+            write(case.record, "second")
+            now = time.monotonic()
+            page = case.cache.refresh("delivery", now, now + 10, header)
+            assert isinstance(page, studio_cache.StudioPage)
+            self.assertEqual(page.body, b"delivery:first:1")
+        with periods(60, warm_minutes=0):
+            case.cache.check_once()
+        newer = case.cache.read("delivery")
+        write(case.record, "third")
+        now = time.monotonic()
+        self.assertIs(case.cache.refresh("delivery", now, now + 10, header), newer)
+
+    def test_refresh_returns_a_failure_between_requests(self) -> None:
+        case = self.fixture()
+        case.renderer.failure = ValueError("render failed")
+        header = self.pending_read(case)
+        case.renderer.failure = None
+        now = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "render failed"):
+            _ = case.cache.refresh("", now, now + 10, header)
+        self.assertEqual(case.cache.read("").body, b":first:1")
+
+    def test_refresh_skips_source_checks_for_a_new_page_and_after_the_deadline(self) -> None:
+        case = self.fixture()
+        with patch.object(case.cache, "current", wraps=case.cache.current) as check:
+            now = time.monotonic()
+            self.assertIsInstance(case.cache.refresh("", now, now + 10), studio_cache.StudioPage)
+            check.assert_not_called()
+            now = time.monotonic()
+            _ = case.cache.refresh("", now, now)
+            check.assert_not_called()
+
+    def test_refresh_cannot_start_a_render_after_close(self) -> None:
+        case = self.fixture()
+        _ = case.cache.read("")
+
+        def close(_page: studio_cache.StudioPage) -> bool:
+            case.cache.close()
+            return False
+
+        with patch.object(case.cache, "current", side_effect=close):
+            now = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                _ = case.cache.refresh("", now, now + 10)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            _ = case.cache.refresh("other", now, now + 10)
+        self.assertEqual(case.renderer.renders, 1)
+
+    def test_refresh_timeout_differs_from_a_discarded_warm_query(self) -> None:
+        case = self.fixture()
+        slot = case.cache._read_slot("old")  # pyright: ignore[reportPrivateUsage]
+        with periods(60, warm_minutes=0):
+            case.cache.check_once()
+        page = case.cache._page  # pyright: ignore[reportPrivateUsage]
+        discarded = page("old", slot, "change")
+        now = time.monotonic()
+        pending = page("old", slot, "read", started=now, deadline=now)
+        self.assertIsNot(discarded, pending)
+
+    def test_a_read_includes_a_save_even_when_each_render_changes_its_source(self) -> None:
+        case = self.fixture()
+        renderer = case.renderer
+        renderer.go.clear()
+
+        def changing(query: str) -> bytes:
+            if renderer.renders >= 2:
+                self.fail("The read asked for a third render.")
+            body = renderer.build(query)
+            if renderer.renders == 2:
+                write(case.record, "later")
+            return body
+
+        case.cache.build = changing
+        now = time.monotonic()
+        self.assertIsInstance(case.cache.refresh("", now, now), studio_cache.PendingRefresh)
+        self.assertTrue(renderer.started.wait(10))
+        with case.cache.saving():
+            write(case.record, "saved")
+        started = time.monotonic()
+        renderer.go.set()
+        page = case.cache.refresh("", started, started + 10)
+        assert isinstance(page, studio_cache.StudioPage)
+        self.assertEqual(page.body, b":saved:2")
+        self.assertFalse(case.cache.current(page))
 
     def test_a_page_load_gets_the_kept_page_at_once_while_its_new_version_renders(self) -> None:
         case = self.fixture()

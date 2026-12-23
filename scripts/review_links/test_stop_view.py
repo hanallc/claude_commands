@@ -16,7 +16,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy.manifest import Store
 from scripts.list_stop import admission, backup, list_stop
 from scripts.production import list_records, list_settings, obsolete_records, record_store, staff, the_list, update_registration
-from scripts.review_links import change_page, list_page, question_record, review_items, review_page, review_submissions, send_hold, serve, studio_page
+from scripts.review_links import change_page, for_you_page, list_page, question_record, review_items, review_page, review_submissions, send_hold, serve, studio_page
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 
@@ -262,7 +262,8 @@ class StopViewTests(ReviewLinksServerFixture):
                 self.assertIn(b"Move the file", card.body)
                 snapshot = self.server.review_cache.get()
                 self.assertIn(key, snapshot.records)
-                self.assertIn(b"Move the file", self.request("/console/for-you.json").body)
+                self.assertEqual(json.loads(self.request("/console/for-you.json").body)["count"], 1)
+                self.assertIn(b"Move the file", self.request(for_you_page.PAGE_PATH).body)
                 body = case.refusal_answer(snapshot, key, "Keep it").encode()
                 _ = link.write_bytes(saved)
                 stop.start_check()

@@ -2138,7 +2138,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
     @staticmethod
     def for_you_fixture_row(key: str = "action/fixture", reason: str = "The release is waiting.") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore access", "github-warmup", "mac", "/fixture", "release",
-                                 reason, "The release", "", "open", "manual", "")
+                                 reason, "The release", "", "open", "manual")
 
     def check_for_you_refusal_answer_reads(self, *, legacy: bool) -> None:
         case = self.review_fixture()
@@ -2930,8 +2930,6 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
             entry['waitingWhy'] = why
         if len(row) > 13 and row[13] is True:
             entry['type'] = review_items.ReviewType.RESPONSE
-        if len(row) > 14 and isinstance(action_status := row[14], str):
-            entry['actionStatus'] = action_status
         if len(row) > 15 and row[15] is True:
             entry['unreadAnswer'] = True
         if len(row) > 16 and row[16] is True:
@@ -3670,7 +3668,6 @@ class ReviewPageFixture(unittest.TestCase):
         with self.subTest(key=key, boundary='table'):
             self.assertNotIn(key, {entry['key'] for entry in snapshot.entries})
             self.assertNotIn(key.encode(), snapshot.full_index.body)
-            self.assertNotIn(key.encode(), snapshot.legacy_index.body)
         with self.subTest(key=key, boundary='body'):
             with self.assertRaises(review_page.OpenStudioReport) as body:
                 _ = snapshot.body(key)

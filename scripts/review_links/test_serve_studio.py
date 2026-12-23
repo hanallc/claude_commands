@@ -1,7 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
 from scripts.build_queue import kill_action, memory_files
-from scripts.review_links import go_ledger, review_save_bug
+from scripts.review_links import go_ledger, review_save_bug, sequence_unlinks
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
@@ -19,6 +19,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import gzip
 import os
 import queue
@@ -48,7 +49,7 @@ from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import FOR_YOU_QUERY, ActionStore
 from scripts.message import send_result
 from scripts.review_links.browser_test_support import MarionetteFirefox, firefox_probe_results, shared_firefox
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
@@ -146,8 +147,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
                 self.assertIsNot(cache.read(""), page)
             page = cache.read("")
-            target = list_page.SequenceUnlinkTarget(folder, keeper, 1, 2, ())
-            held = list_page.HeldSequenceUnlink("hold", target, time.time())
+            target = sequence_unlinks.SequenceUnlinkTarget(folder, keeper, 1, 2, ())
+            held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time())
             with patch.object(self.server.send_holds, "sequence_unlinks", return_value={folder: (held,)}):
                 self.assertFalse(cache.current(page))
             with patch.object(settings_page, "theme", return_value=settings_page.Theme.DARK):
@@ -164,6 +165,86 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertIs(reviews.get(), fresh)
                 self.assertEqual(fresh.version, snapshot.version)
                 notify.assert_called()
+
+    def test_sequence_undo_during_render_keeps_the_unheld_version(self) -> None:
+        cache = self.server.studio_cache
+        folder = self.root / "list"
+        target = sequence_unlinks.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
+        held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time() + 30)
+        sequence = list_page.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc))
+
+        def render(_root: Path, *, held_unlinks: sequence_unlinks.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
+            shown = replace(sequence, held_unlinks=held_unlinks.get(folder, ()))
+            return shown.version.encode()
+
+        def build(query: str) -> bytes:
+            # The hold starts after the cache reads its inputs. Undo ends it before the source check.
+            with patch.object(self.server.send_holds, "sequence_unlinks", return_value={folder: (held,)}):
+                return self.server.studio_build(query)
+
+        with patch.object(cache, "build", build), patch.object(list_page, "render", side_effect=render):
+            page = cache.read("")
+            self.assertTrue(cache.current(page))
+            self.assertIn(sequence.version.encode(), page.body)
+
+    def test_a_slow_studio_refresh_keeps_rendering_after_202(self) -> None:
+        cache = self.server.studio_cache
+        path = studio_page.PAGE_PATH
+        entered, release = threading.Event(), threading.Event()
+        renders: list[str] = []
+        source = self.root / "studio-source"
+        _ = source.write_bytes(b"kept page")
+
+        def build(query: str) -> bytes:
+            body = source.read_bytes()
+            if body == b"kept page":
+                return body
+            renders.append(query)
+            entered.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise ValueError("The test did not release the render.")
+            return body
+
+        limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        refresh = cache.refresh
+        budgets: list[float] = []
+
+        def expire(query: str, started: float, deadline: float, continuation: str) -> studio_cache.StudioPage | studio_cache.PendingRefresh:
+            budgets.append(deadline - started)
+            return refresh(query, started, started, continuation)
+
+        with (patch.object(cache, "build", build), patch.object(self.server, "item_delivery_pending", return_value=True),
+              patch.object(serve.ReviewLinksHandler, "studio_delivered_seen", return_value='["seen"]')):
+            kept = self.request(path, headers=DOCUMENT_NAVIGATION)
+            self.assertEqual(kept.body, page_frame.complete_detail(b"kept page"))
+            for query in ("", "?delivery=receipt"):
+                with self.subTest(query=query):
+                    _ = source.write_bytes(b"new page")
+                    entered.clear()
+                    release.clear()
+                    previous = len(renders)
+                    try:
+                        with patch.object(cache, "refresh", expire):
+                            pending = self.request(path + query, headers={"X-Studio-Refresh": "new", "Accept-Encoding": "gzip"})
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        self.assertAlmostEqual(budgets.pop(), limit / 2)
+                        self.assertEqual((pending.status, pending.body), (202, b""))
+                        self.assertEqual(pending.headers["cache-control"], "no-store")
+                        if not query:
+                            load = self.request(path, headers=DOCUMENT_NAVIGATION)
+                            self.assertEqual((load.status, load.body), (200, kept.body))
+                        self.assertEqual(pending.headers["x-item-delivery-pending"], "true")
+                        self.assertEqual(pending.headers[list_page.DELIVERED_SEEN_HEADER.lower()], '["seen"]')
+                        _ = source.write_bytes(b"later write")
+                    finally:
+                        release.set()
+                    ready = self.request(path + query, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
+                    self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"new page")))
+                    self.assertEqual(len(renders), previous + 1)
+                    with patch.object(cache, "refresh", wraps=refresh) as read:
+                        plain = self.request(path + query)
+                    self.assertEqual((plain.status, plain.body), (200, page_frame.complete_detail(b"later write")))
+                    self.assertEqual(read.call_args.args[2], math.inf)
 
     def test_studio_refresh_uses_each_tabs_render_as_the_delta_base(self) -> None:
         keeper, first = self.list_keeper_item("Original first title")
@@ -1496,7 +1577,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         snapshot = review_page.build_snapshot(self.review_fixture().root)
         with patch.object(review_page.ReviewSnapshotCache, 'get', return_value=snapshot):
             for kind, show in (('', 'Closed'), ('', 'Waiting'), ('change', 'Validating'),
-                               ('investigations', 'Waiting'), ('response', 'Validating'), ('for-you', 'Validating')):
+                               ('investigations', 'Waiting'), ('response', 'Validating')):
                 with self.subTest(kind=kind, show=show):
                     query = urlencode({'state': show, 'type': kind})
                     reply = self.request(review_page.PAGE_PATH+'?'+query)
@@ -1504,6 +1585,86 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertIn(b'data-show="open"', reply.body)
                     self.assertIn(b'data-filter-value="open" aria-pressed="true"', reply.body)
                     self.assertNotIn(f'data-filter-value="{show}" aria-pressed="true"'.encode(), reply.body)
+
+    def test_review_opens_old_action_filters_without_a_missing_card(self) -> None:
+        snapshot = review_page.build_snapshot(self.review_fixture().root)
+        with patch.object(self.server.review_cache, "get", return_value=snapshot):
+            for show in ("", "open", "all"):
+                with self.subTest(show=show):
+                    reply = self.request(review_page.PAGE_PATH + "?type=for-you" + ("&show=" + show if show else ""))
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(b'data-review data-version=', reply.body)
+                    self.assertIn(b'id="filter-type-all" data-filter-value="all" aria-pressed="true"', reply.body)
+                    self.assertIn(f'data-show="{show or "open"}"'.encode(), reply.body)
+                    self.assertIn(b'<p data-review-notice role="status" hidden></p>', reply.body)
+            for field in ("item", "jump", "row", "key", "filter-key", "body"):
+                for prefix in ("type=for-you&show=open&", ""):
+                    with self.subTest(field=field, prefix=prefix):
+                        key = f"action/{uuid4()}" if field == "item" else "rebuild/mac"
+                        reply = self.request(review_page.PAGE_PATH + "?" + prefix + urlencode({field: key}))
+                        self.assertEqual((reply.status, reply.headers["location"]), (303, "/console/" + FOR_YOU_QUERY))
+            for key in ("action/C1", "rebuild/C1"):
+                link = self.request(review_page.PAGE_PATH + "?" + urlencode({"item": key}))
+                self.assertEqual((link.status, link.headers["location"]), (303, review_page.card_url(key)))
+
+    def assert_page_facts(self, browser: MarionetteFirefox, script: str, expected: list[object]) -> None:
+        """Wait for the expected facts. The load command returns before the page is ready."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (facts := browser.script(script, [])) != expected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(facts, expected)
+
+    def test_browser_old_action_filters_open_review(self) -> None:
+        case = self.review_fixture()
+        question = case.question()
+        origin = f"http://127.0.0.1:{self.port}"
+        review = origin + review_page.PAGE_PATH
+        saved = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + "?type=for-you"})
+        check = r"""
+const frame=document.querySelector('iframe[data-console-page="review"]');
+const doc=frame ? frame.contentDocument : document;
+return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribute('aria-pressed'),
+ doc.querySelector('[data-review]')?.dataset.show,doc.querySelector('[data-review-notice]')?.textContent,
+ !decodeURIComponent(location.href+doc.location.href).match(/for-you|rebuild\/mac|action\//),
+ !frame || !frame.hidden];
+"""
+        with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
+            with browser.page(review + "#type=for-you&show=all", 1440, 900, dark=True):
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});
+location.hash='type=for-you&show=open';""", "args": []})
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[1];addEventListener('hashchange',()=>done(true),{once:true});
+location.hash='type=for-you&show=all&filter-key='+encodeURIComponent(arguments[0]);""", "args": [question]})
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                _ = browser.script("window.consoleNavigate(arguments[0]);", ["?type=for-you&item=action%2F" + str(uuid4())])
+                browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
+                self.assertEqual(browser.script("return new URL(location.href).searchParams.get('page');", []), "studio")
+            for place in ("#item=action%2F" + str(uuid4()) + "&item-kind=key",
+                          "#item=U1&row=rebuild/mac", "#row=U1&row=rebuild/mac", "?key=U1#key=rebuild/mac",
+                          "#type=for-you&jump=rebuild%2Fmac", "?type=for-you&filter-key=rebuild%2Fmac"):
+                framed = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + place})
+                for url in (review + place, framed):
+                    with self.subTest(url=url), browser.page(url, 1440, 900):
+                        if url.startswith(review):
+                            browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
+                        self.assert_page_facts(browser, """
+const frame=document.querySelector('iframe[data-console-page=studio]:not([hidden])');
+return [new URL(location.href).searchParams.get('page'),
+ frame?.contentDocument.querySelector('#filter-show-needs-me')?.getAttribute('aria-pressed'),
+ [...document.querySelectorAll('iframe')].some(child=>child.contentDocument.querySelector('#console-shell'))];
+""", ["studio", "true", False])
+            with browser.page(saved, 1440, 900, dark=True):
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[0],frame=document.querySelector('iframe[data-console-page=review]');
+delete frame.openNeedsMe;
+delete frame.dataset.reviewPath;
+frame.contentWindow.addEventListener('hashchange',()=>done(true),{once:true});
+frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
 
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:
         case = self.review_fixture()
@@ -1525,14 +1686,14 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             index=self.request(review_page.PAGE_PATH+'?index=1')
             self.assertEqual(index.status,200)
             self.assertEqual(json.loads(index.body)['version'],snapshot.version)
-            legacy_rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-            self.assertIn(key, {entry['key'] for entry in legacy_rows})
-            self.assertTrue(all(entry['type'] != review_items.ReviewType.FOR_YOU for entry in legacy_rows))
-            current = self.request(review_page.PAGE_PATH+'?index=1&for-you=1')
-            self.assertEqual(current.status, 200)
-            current_rows = test_review_page.unpack_index(json.dumps(json.loads(current.body)['index']))
-            self.assertIn(action.key, {entry['key'] for entry in current_rows if entry['type'] == review_items.ReviewType.FOR_YOU})
-            self.assertEqual(legacy_rows, [entry for entry in current_rows if entry['type'] != review_items.ReviewType.FOR_YOU])
+            rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertIn(key, {entry['key'] for entry in rows})
+            self.assertNotIn(action.key, {entry['key'] for entry in rows})
+            for query in ('?' + urlencode({'item': action.key}),
+                          '?' + urlencode({'body': action.key, 'view': 'card'})):
+                with self.subTest(query=query):
+                    link = self.request(review_page.PAGE_PATH + query)
+                    self.assertEqual((link.status, link.headers['location']), (303, '/console/' + FOR_YOU_QUERY))
             card=self.request(review_page.PAGE_PATH+'?'+urlencode({'body':key}))
             self.assertEqual(card.status,200)
             self.assertIn(b'data-review-form',card.body)
@@ -2106,11 +2267,10 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertNotIn(b'data-filter-value="change"', shell.body)
             embedded = shell.body.split(b'data-review-index>', 1)[1].split(b'</script>', 1)[0]
             self.assertEqual({entry['key'] for entry in test_review_page.unpack_index(embedded.decode())}, {question})
-            for query in ('?index=1', '?index=1&for-you=1'):
-                index = self.request(review_page.PAGE_PATH + query)
-                self.assertEqual(index.status, 200)
-                entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-                self.assertEqual({entry['key'] for entry in entries}, {question})
+            index = self.request(review_page.PAGE_PATH + '?index=1')
+            self.assertEqual(index.status, 200)
+            entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertEqual({entry['key'] for entry in entries}, {question})
             link = self.request(review_page.PAGE_PATH + '?' + urlencode({'item': key}))
             self.assertEqual((link.status, link.headers['location']), (303, review_page.card_url(key)))
             lookup = self.request(review_page.PAGE_PATH + '?' + urlencode({'filed': key}))
@@ -2147,7 +2307,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         response = connection.getresponse()
                         wire = response.read()
                         self.assertEqual(response.getheader('Content-Encoding') == 'gzip', compressed)
-                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.legacy_index.body)
+                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.full_index.body)
                     finally:
                         connection.close()
 

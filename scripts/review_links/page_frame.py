@@ -916,7 +916,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
  if(first){const navigation=performance.getEntriesByType('navigation')[0];
   void present(first,navigation?.requestStart || started,request,true);}
- return {restart,refresh,changed,abandon,setBusy,setStatusLimits};
+ return {restart,refresh,changed,abandon,setBusy,setStatusLimits,pageHidden};
 }
 '''
 
