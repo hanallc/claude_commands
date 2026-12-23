@@ -12163,7 +12163,8 @@ function bindOpenActionWordsRetries(key){
  }
 }
 function confirmTell(key,record){
- const sent=record.preview?.words ?? record.data.get('words');
+ // The saved words can name the pictures that the box shows only as pictures.
+ const sent=record.data.get('words') ?? record.preview?.words;
  if(!sent) return;
  const draft=drafts.get(key);
  const clear=draft?.words?.trim()===sent.trim();
