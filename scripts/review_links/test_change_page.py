@@ -2184,15 +2184,17 @@ class ChangePageTests(unittest.TestCase):
         self.messages = []
         self.raw_messages = []
         self.delivery_done = threading.Event()
-        deliver = change_page.deliver
+        deliver = change_page.deliver_with_outcome
 
-        def finish_delivery(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery, status: change_page.DeliveryStatus) -> None:
+        def finish_delivery(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                            status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
             try:
-                deliver(delivery, status)
+                return deliver(delivery, status)
             finally:
                 self.delivery_done.set()
 
-        _ = self.enterContext(patch.object(change_page, "deliver", side_effect=finish_delivery))
+        # A save that waited for an earlier save calls this function directly. All other saves reach it through deliver.
+        _ = self.enterContext(patch.object(change_page, "deliver_with_outcome", side_effect=finish_delivery))
         _ = self.enterContext(patch.object(change_page, "send_message", side_effect=self.capture_message))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         if legacy_links:
