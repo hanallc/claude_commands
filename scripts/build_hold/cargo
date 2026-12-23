@@ -61,6 +61,12 @@ fi
 
 cargo_word_in "$subcommand" "${build_subcommands[@]}" || exec "$real_cargo" "$@"
 
+# Builds in a FIFO pool share memory. Each mold process waits for the same
+# lock in $XDG_RUNTIME_DIR so that only one program links at a time.
+if [[ "${CARGO_MAKEFLAGS:-}" == *--jobserver-auth=fifo:* ]]; then
+    export MOLD_JOBS=1
+fi
+
 # The shared sccache server belongs in sccache.service, in builds.slice. A client that finds no server starts
 # one in its own cgroup, which can be an agent pane with a memory limit (List 890). So a build starts the
 # service first when its unit is loaded and not active. The service stops a stray server before it starts.
