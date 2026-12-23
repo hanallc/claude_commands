@@ -98,7 +98,18 @@ Stored references keep the staff id and resolve current staff facts when used.
 ## Test-role routes
 
 `is_test_kind` in `scripts/production/development_roles.py` checks the stored staff kind.
-Live rows use the legacy route.
+Live and test members use the same claim and recovery path for account moves.
+`moves.is_profile_member` selects continuing members of either kind and excludes document workers.
+`moves.is_test_profile_member` limits pilot role moves and scheduled moves to test members.
+The registry uses the production name to distinguish live units with the same name.
+A transfer or role change moves named settings with the director and affected units of the same kind.
+A mixed group of live and test members keeps its registry rows unchanged.
+A retry uses the saved operation and notice ID. A demotion restore also restores the saved settings.
+A director with no named settings keeps the role default.
+Resume finishes a pending profile publication on the receipt host before it forwards the launch.
+Final retirement removes the member’s own model row and account pins.
+A stop, pause, pane close or account move keeps the named profile.
+A cleanup scan without selected members removes only test state.
 
 A new child takes its test status from its parent's stored kind.
 A test producer can start a root showrunner with `add_showrunner.py --production NAME --doc PATH`.
@@ -128,7 +139,9 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/message/send.py` | `_submit_codex_pane`, `_submit_codex_batch_pane`, `_save_transport_proof`, `_release_codex_pane_claim` | Save transport proof and classify a released claim by its staff reservation. |
 | `scripts/message/notifier.sh` | `cmd_new`, `instance_tick`, `cmd_tick` | Store the test role and read its recorded owner at fire time. Start notice recovery for a pending live or test document job. |
 | `scripts/production/broadcast.py` | `_recorded_test_recipient`, `_broadcast`, `_orchestrate`, `_remote_broadcast`, `_retry_delivery_id`, `main` | Use a delivery ID for recorded test recipients. Share it with the peer for a selected test recipient or a retry. |
-| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Use the recorded owner to recover a test unit. |
+| `scripts/accounts/accounts.py` | `_member_pin_command`, `move`, `quota_recovery_target` | Use the staff kind to select permitted accounts. Limit test pin expiry to test members. |
+| `scripts/accounts/moves.py` | `move_member`, `development_move_member` | Read local staff on the authority. Use the stored kind for account routes, paused profile pins and test pin expiry. |
+| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Check the recorded owner. Match the native claim to the pending request for a live or test unit. |
 | `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
 | `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a live or test document job. |
 
@@ -588,8 +601,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
 | `scripts/production/workflow_scan.py` | read | The `StaffId` type identifies the List keeper. The scan reads no staff row. |
+| `scripts/production/workflow_scan_job.py` | read | `snapshot` supplies the List keeper and question identities. `by_id` finds the owner in `workflow_scan.owner`. |
 | `scripts/review_links/accounts_page.py` | read | `local_snapshot`, `initial_snapshot`, `active`, `by_id`, `native_id`, and `row_activity` supply move and role evidence. `duty_holder` and `snapshot` resolve the Accounts fault duty holder. |
-| `scripts/review_links/alerts_page.py` | write | `snapshot` supplies receiver names and eligible staff. `move_duty` saves the selected holder. |
+| `scripts/review_links/alerts_page.py` | write | `snapshot` supplies receiver names and eligible staff. `duty_holder` and `producer_map.producer_for` name the producer of a duty holder. `move_duty` saves the selected holder. |
 | `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
 | `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |

@@ -772,28 +772,47 @@ TARGET_HELD = "build hold"
 TARGET_HOLD_CHANGING = "build hold changing"
 
 
+class SpendingRun(Enum):
+    """The kind of AWS run whose booking a spending check adds."""
+    GATE = "gate"
+    HANA = "hana"
+
+
+def spending_refusal(destination: PlacementDestination, reason: str) -> bool:
+    """The AWS place of a Hana step refused for a spending limit. A new cost day or month can give room again."""
+    if destination.provider != "ssh" or destination.target not in ("hana-gpu", "cargo-aws"):
+        return False
+    from scripts.aws_target.ledger import LIMIT_REASONS
+
+    return reason in LIMIT_REASONS
+
+
 def _retry_closed_scaler(reason: str) -> bool:
+    from scripts.aws_target.ledger import LIMIT_REASONS
+
     # The worker uses aws_closed for both a temporary closure and a settings refusal.
     words = reason.removeprefix("AWS gate took no run. ").removeprefix("The AWS scaler is ")
-    return words in ("off", CLOUD_GATE_OFF_REASON, "daily_limit", "monthly_limit", "AWS daily limit reached",
+    return words in LIMIT_REASONS or words in ("off", CLOUD_GATE_OFF_REASON, "AWS daily limit reached",
                      "Spot capacity is unavailable in every configured region") or words.startswith((
                          "The Spot interruption retry limit is reached", "The box failure retry limit is reached"))
 
 
 def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused,
                    now: float, wait_seconds: float, kind: DeclineKind = "temporary", *,
-                   gate_pin: GatePin = NO_PIN) -> RetryDecision:
+                   gate_pin: GatePin = NO_PIN, pinned_host: bool = False) -> RetryDecision:
     """Keep the remote decline wait separate from evidence age.
 
     An AWS decline can close the target for wait_seconds. The run uses another target or waits.
     """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
+    if kind == "run_ends":
+        return DoNotRetry(reason)
+    if spending_refusal(destination, reason) and not pinned_host:
+        return RetryAt(now + wait_seconds)
     if destination.target == "cargo-aws":
         return DoNotRetry(reason)
     if destination.target == "hana-gpu" and reason not in ("busy", "blocked", HANA_GPU_RUN_LIMIT_WAIT):
-        return DoNotRetry(reason)
-    if kind == "run_ends":
         return DoNotRetry(reason)
     if kind == "aws_closed":
         if destination.provider == "scaler" and not gate_pin.pinned and _retry_closed_scaler(reason):
