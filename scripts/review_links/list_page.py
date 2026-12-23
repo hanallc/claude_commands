@@ -5513,8 +5513,9 @@ def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, m
                 failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
         else:
             notice_alerts.start_group(key, person, members)
-            failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,
-                                                   confirm=confirm, pending_recipients=pending))
+            with unrouted_alert.limited_list_sends():
+                failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,
+                                                       confirm=confirm, pending_recipients=pending))
     return failures
 
 
@@ -5558,7 +5559,8 @@ NOTICE_LOCK_SECONDS = 2
 def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: staff.StaffSnapshot,
                   key: str, recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure],
                   message: str, *, title: str = "List feedback needs attention", no: bool = False,
-                  studio: review_actions.StudioNoticeDelivery | None = None) -> tuple[str, set[staff.StaffId]]:
+                  studio: review_actions.StudioNoticeDelivery | None = None,
+                  lock_busy: bool = False) -> tuple[str, set[staff.StaffId]]:
     source = list_records.folder(keeper) / f"{item.id}.md"
     missed = {failure.recipient: failure for failure in failures}
     targets = (tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in missed)
@@ -5572,13 +5574,14 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
             saved = change_page.MessageDelivery(page, row, recipients, message, attempt)
             owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
             try:
-                with file_lock.wait_limit(NOTICE_LOCK_SECONDS):
+                with file_lock.wait_limit(NOTICE_LOCK_SECONDS), unrouted_alert.limited_list_sends():
                     targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
             except file_lock.LockWaitExpired:
                 return False
             return bool(targets)
-        return change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
-            recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
+        with unrouted_alert.limited_list_sends():
+            return change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
+                recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
 
     reached = ""
     no_new_name: set[staff.StaffId] = set()
@@ -5591,34 +5594,43 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
     skip_stops = False
     if stopped:
         try:
-            with review_hold.limit_message_wait(deadline), message_send.locked():
+            try:
+                if not lock_busy:
+                    with review_hold.limit_message_wait(deadline), message_send.locked():
+                        states = message_send.read_key_states(require_readable=True)
+                        rows = notice_alerts.active_rows()
+            except review_hold.MessageStateBusy:
+                lock_busy = True
+            if lock_busy:
+                # Each save replaces the whole file, so a read without the lock gets complete states.
                 states = message_send.read_key_states(require_readable=True)
-                rows = notice_alerts.active_rows()
-        except review_hold.MessageStateBusy:
-            no_new_name.update(stopped)
-            skip_stops = True
         except (OSError, ValueError) as error:
             print(f"List notice {key}: {error}", file=sys.stderr)
             skip_stops = True
     for person in recipients:
         try:
             evidence = notice_alerts.NO_STOP
+            busy = lock_busy
             if person in stopped:
                 if skip_stops:
                     continue
                 row = members.by_id(person)
                 session = str(row.current_session) if row else ""
                 try:
-                    with review_hold.limit_message_wait(deadline):
-                        evidence = notice_alerts.stop_evidence(key, person, session, states, rows)
+                    if not busy:
+                        with review_hold.limit_message_wait(deadline):
+                            evidence = notice_alerts.stop_evidence(key, person, session, states, rows)
                 except review_hold.DirectorReleaseLockBusy:
-                    no_new_name.add(person)
-                    continue
+                    busy = True
+                if busy:
+                    evidence = notice_alerts.busy_evidence(key, person, session, states)
                 if not evidence.sender_alerted and evidence.path in (notice_alerts.DeliveryPath.QUEUE, notice_alerts.DeliveryPath.GROUP):
                     no_new_name.add(person)
             accepted, stops = notice_alerts.apply(key, person, members, missed.get(person), alert, evidence=evidence)
             if evidence.reserved and not evidence.sender_alerted and stops < message_send.delivery_copy_limit():
                 no_new_name.add(person)
+            if busy and person in stopped and stops == message_send.delivery_copy_limit():
+                print(f"List notice {key} for {person}: a lock was busy at check {stops} without a delivery.", file=sys.stderr)
             if accepted:
                 reached = missing_names(targets, members)
         except (OSError, ValueError) as error:
@@ -5630,7 +5642,8 @@ def send_start_notice(owner: staff.StaffId, words: str, key: str
                       ) -> the_list.AssignmentDelivery | the_list.PendingAssignment | the_list.AssignmentFailure:
     members = staff.snapshot()
     notice_alerts.start_group(key, owner, members)
-    failures = change_page.send_once(the_list.list_sender_name(members), (owner,), words, key=key, confirm=True)
+    with unrouted_alert.limited_list_sends():
+        failures = change_page.send_once(the_list.list_sender_name(members), (owner,), words, key=key, confirm=True)
     if not failures:
         return the_list.AssignmentDelivery.ACCEPTED
     if isinstance(failures[0], change_page.UnconfirmedDelivery):
@@ -5965,12 +5978,57 @@ def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
 
 
 def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
-               wait_seconds: float | None = None) -> change_page.DeliveryOutcome:
+               timer_check: bool = False) -> change_page.DeliveryOutcome:
     """Serialize delivery of one Go across browser retries, startup and timer recovery."""
-    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=wait_seconds) as lock:
-        if lock is file_lock.LockResult.BUSY:
-            return change_page.DeliveryUnconfirmed()
-        return _deliver_go(ledger, go_id, retry_words=retry_words)
+    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=NOTICE_LOCK_SECONDS) as lock:
+        if lock is not file_lock.LockResult.BUSY:
+            return _deliver_go(ledger, go_id, retry_words=retry_words)
+    return _count_busy_go(ledger, go_id) if timer_check else change_page.DeliveryUnconfirmed()
+
+
+def _go_alert_title(ask: list_records.Ask) -> str:
+    return "List answer needs attention" if ask.kind is list_records.AskKind.CHOICE else "List Go needs attention"
+
+
+def _count_busy_go(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
+    """Another send holds this Go. The check counts as a stop for each recipient, so the Go is never silent."""
+    entry = go_ledger.read(ledger, go_id)
+    found = go_ledger.closed_ask(entry, for_delivery=True)
+    if found is None:
+        return change_page.DeliveryUnconfirmed()
+    keeper, item, ask = found
+    members = staff.snapshot()
+    recipients = pending_go_recipients(entry)
+    target = members.by_id(ask.target)
+    source = list_records.folder(keeper) / f"{item.id}.md"
+    failures: list[change_page.DeliveryFailure] = [change_page.UnconfirmedDelivery(person, "The Go lock is busy.", stopped=True)
+                                                   for person in recipients]
+    _, no_new_name = apply_notices(keeper, item, members, change_page.review_delivery_key(source, item.id, go_id), recipients, failures,
+                                   go_ledger.message(item, ask, entry, target.name if target is not None else ask.target),
+                                   title=_go_alert_title(ask), lock_busy=True)
+    failures = [failure for failure in failures if failure.recipient not in no_new_name or entry["reported"].get(str(failure.recipient))]
+    if not failures:
+        return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
+    return _report_go_failures(ledger, go_id, entry, (keeper, item, ask), recipients, failures, members)
+
+
+def _report_go_failures(ledger: Path, go_id: str, entry: go_ledger.GoRecord,
+                        found: tuple[staff.StaffId, list_records.ListItem, list_records.Ask],
+                        recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure],
+                        members: staff.StaffSnapshot) -> change_page.FailedDelivery:
+    """Report each failed recipient to nate once per Go."""
+    keeper, item, ask = found
+    reason = failures[-1].error
+    if ask.kind is list_records.AskKind.CHOICE:
+        missed_people = (failure.recipient for failure in failures if isinstance(failure.recipient, str))
+        reason = missing_names(missed_people, members, ((ask.target, entry.get("target_name", staff.NAME_UNAVAILABLE)),)) + ": " + reason
+    reported = tuple(staff.StaffId(failure.recipient) for failure in failures if isinstance(failure.recipient, str)
+                     and failure.recipient in recipients and not entry["reported"].get(failure.recipient, False))
+    for recipient in reported:
+        _ = the_list.log_go_not_delivered(keeper, item.id, go_id, recipient)
+    if reported:
+        go_ledger.mark_reported(ledger, go_id, reported)
+    return change_page.FailedDelivery(go_id, list_records.folder(keeper) / f"{item.id}.md", item.id, reason)
 
 
 def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.DeliveryOutcome:
@@ -6009,9 +6067,9 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         with unrouted_alert.saved_list_status(targets, reported):
             failures = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
                                           pending=pending_words)
-        title = "List answer needs attention" if ask.kind is list_records.AskKind.CHOICE else "List Go needs attention"
         pending_results = [change_page.UnconfirmedDelivery(person, "", held=True) for person in targets if person in pending_words]
-        _, no_new_name = apply_notices(keeper, item, members, key, targets, failures + pending_results, text, title=title)
+        _, no_new_name = apply_notices(keeper, item, members, key, targets, failures + pending_results, text,
+                                       title=_go_alert_title(ask))
         unconfirmed.update(failure.recipient for failure in failures
                            if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str)
                            and not failure.not_arrived and failure.recipient not in reported
@@ -6044,20 +6102,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         go_ledger.mark_sent(ledger, go_id, sent, pending_words)
     if pending and with_next_step is not None and with_next_step not in entry["sent"]:
         deliver(ListFeedbackDelivery(keeper, item.id, next_step))
-    # Report each failed recipient to nate once per Go.
-    new = [failure for failure in failures
-           if failure.recipient in recipients and not entry["reported"].get(str(failure.recipient), False)]
-    reason = failures[-1].error if failures else ""
-    if failures and ask.kind is list_records.AskKind.CHOICE:
-        missed_people = (failure.recipient for failure in failures if isinstance(failure.recipient, str))
-        reason = missing_names(missed_people, members, ((ask.target, entry.get("target_name", staff.NAME_UNAVAILABLE)),)) + ": " + reason
-    reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
-    for recipient in reported:
-        _ = the_list.log_go_not_delivered(keeper, item.id, go_id, recipient)
-    if reported:
-        go_ledger.mark_reported(ledger, go_id, reported)
     if failures:
-        return change_page.FailedDelivery(go_id, source, item.id, reason)
+        return _report_go_failures(ledger, go_id, entry, found, recipients, failures, members)
     if unconfirmed:
         return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
     if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
@@ -6087,7 +6133,7 @@ def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
                     keeper, _, identity = go_ledger.read(ledger, go_id)["item"].partition("/")
                     if _remove_unheld_go(ledger, staff.StaffId(keeper), identity, go_id):
                         continue
-                _ = deliver_go(ledger, go_id, retry_words=True, wait_seconds=NOTICE_LOCK_SECONDS)
+                _ = deliver_go(ledger, go_id, retry_words=True, timer_check=True)
         except ListRecoveryStopped:
             raise
         except Exception as error:

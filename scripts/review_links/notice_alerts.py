@@ -120,13 +120,26 @@ class StopEvidence:
 NO_STOP = StopEvidence()
 
 
+def notice_slots(person: staff.StaffId, session: str) -> tuple[str, str, str]:
+    return person, f"staff:{person}", f"session:{session}"
+
+
+def sender_alerted(key: str, slots: tuple[str, ...], states: send.KeyStates) -> bool:
+    notices = states.get(key, {"last": {}}).get("review_notices", {})
+    return any(send.accepted_in_state(states, "kept-handoff:" + notices[slot]) for slot in slots if notices.get(slot))
+
+
+def busy_evidence(key: str, person: staff.StaffId, session: str, states: send.KeyStates) -> StopEvidence:
+    """A check that cannot get a lock counts as a stop. The name shows at the stop limit."""
+    return StopEvidence(DeliveryPath.NONE, sender_alerted(key, notice_slots(person, session), states), reserved=True)
+
+
 def stop_evidence(key: str, person: staff.StaffId, session: str, states: send.KeyStates,
                   rows: list[send.QueuedMessage]) -> StopEvidence:
     state = states.get(key, {"last": {}})
-    slots = (person, f"staff:{person}", f"session:{session}")
+    slots = notice_slots(person, session)
     notices = state.get("review_notices", {})
-    alerted = any(send.accepted_in_state(states, "kept-handoff:" + notices[slot])
-                  for slot in slots if notices.get(slot))
+    alerted = sender_alerted(key, slots, states)
     for slot in slots:
         stamp = state["last"].get(slot)
         if stamp and send.accepted_wait(state, slot, stamp) is HandoffWait.RESUME:
@@ -159,6 +172,8 @@ def set_sender_alert(key: str, person: staff.StaffId, *, accepted: bool) -> bool
         with review_hold.limit_message_wait(time.monotonic() + SENDER_LOCK_SECONDS):
             send.set_list_alert(key, person, accepted=accepted)
         return True
+    except review_hold.MessageStateBusy:
+        return False
     except (OSError, ValueError, RuntimeError) as error:
         print(f"List alert for {person} is not in the message state: {error}", file=sys.stderr)
         return False
@@ -234,7 +249,7 @@ def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
         return reported, 0 if reported else stops
     fact = Accepted.STOP if unconfirmed else Accepted.FAILURE
     if unconfirmed:
-        failure = change_page.DeliveryFailure(person, "The List timer stopped the send.")
+        failure = change_page.DeliveryFailure(person, "The List stopped the send.")
     if not alert(failure, stops or 1, f"{group.group}:{person}:{fact}"):
         return False, stops
     with group_lock(path):

@@ -3391,8 +3391,8 @@ A repost, a Retry and automatic recovery use the same key.
 While a copy waits, the sender reports the wait.
 A repeat within the key window confirms delivery only if no copy waits and the sender reports no missing copy.
 A postmaster delivery receipt also confirms delivery if no copy waits and the sender reports no missing copy.
-The List timer limits each List send to `delivery_timeout` plus `caller_margin_seconds`.
-Startup recovery and page actions have no such limit.
+The List limits each send of the timer, startup recovery and a page action to `delivery_timeout` plus `caller_margin_seconds`.
+`unrouted_alert.limited_list_sends` holds this limit for all of them. Its alerts have the same limit.
 The List timer applies the same rules to feedback, start notices, Go and choice answers.
 Each cell gives the page result, copy count, alert receiver and `log.jsonl` outcome, in that order.
 **Name** means “Not sent to <name>.” on the row and the open card.
@@ -3438,12 +3438,14 @@ The List skips unreadable rows and keeps readable rows in the same file.
 If the List cannot read or decode a file, it uses no rows from that file. It reports each unreadable path once.
 An unreadable row gives no proof of delivery. The List counts the stop if it finds no delivery path.
 The message and group locks share a two-second limit for each delivery check.
-A busy message lock preserves the names, counts and alert records of all stopped recipients until the next check.
-An unreadable key state shows the name. This difference is wanted: the lock is free again in the next minute, and an unreadable state gives no proof of delivery.
-The timer waits two seconds for the delivery lock of a Go. A page action has no such limit for a Go.
+If the message lock, a group lock or the lock of a Go is busy, the check counts as a stop.
+The name shows at `delivery_copy_limit` such checks. The List then sends one alert and writes one error line.
+The List reads the key file without the lock to find an accepted alert of the sender.
+An unreadable key state shows the name. This difference is wanted: a busy lock is usually free again in the next minute, and an unreadable state gives no proof of delivery.
+The timer and the page actions wait two seconds for the delivery lock of a Go. A press that finds the lock busy adds no stop, and the timer sends the Go.
 The timer and the page actions wait two seconds for each lock of a Studio alert.
-If a lock stays busy, the timer continues with the next notice and tries again the next minute. A busy lock gives no error line.
-A busy group lock has this effect only for its recipient. The timer tries again the next minute.
+If a lock stays busy, the timer continues with the next notice and tries again the next minute. A busy lock gives no error line before the stop limit.
+A busy group lock has this effect only for its recipient.
 A fault in one alert file keeps the notice open. The timer continues with the other recipients.
 The timer reports the fault on stderr and tries again with the same saved alert key.
 For each review notice that a peer keeps or queues, the log says `kept` until a receipt arrives.

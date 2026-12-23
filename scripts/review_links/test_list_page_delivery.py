@@ -2150,6 +2150,20 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                     list_page.recover_notices(root)
 
+    def test_a_page_send_has_the_limit_of_the_timer(self) -> None:
+        item = self.add("Check the limit", owner=MORTY.id)
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\ndelivery_timeout=40\ncaller_margin_seconds=15\n")
+        notice = list_records.PageFeedback(uuid4().hex, "Check the total.", recipient=MORTY.id, typed_words=True)
+        _ = the_list.save_feedback(MORTY.id, item.id, notice)
+        wire = mock.Mock(side_effect=subprocess.TimeoutExpired("send.py", 55))
+        with patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+            for count in (1, 2):
+                list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
+                self.assertEqual(wire.call_count, count)
+        self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
+        saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[notice.request]
+        self.assertEqual((saved.state, saved.failed_recipients), ("pending", (MORTY.id,)))
+
     def test_start_names_the_owner_after_an_unconfirmed_send(self) -> None:
         item = self.add("Check the start", owner=MORTY.id)
         key = f"list-follower:{MORTY.id}:{item.id}:{uuid4().hex}"
@@ -2234,6 +2248,23 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.assertEqual(alert.call_count, count)
                 self.assertEqual(len({call.kwargs["attempt"] for call in alert.call_args_list}), expected[-1])
 
+    def saved_go(self, root: Path, kind: list_records.AskKind = list_records.AskKind.GO) -> tuple[list_records.ListItem, str, Path]:
+        """Save one Go for OWNER. The result has the item, the Go id and the alert file."""
+        item = self.add("Check the Go")
+        details = (list_records.ChoiceDetails(("Wide", "Narrow"), "Set the width.")
+                   if kind is list_records.AskKind.CHOICE else list_records.NoGoDetails.LEGACY)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Set the width.", why="Choose the layout.",
+                             config=False, requester=MORTY.id, source="morty", details=details)
+        ask, = list_records.load(MORTY.id, item.id).asks
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+        fields = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page="/console/list.html")
+        if kind is list_records.AskKind.CHOICE:
+            fields["answer"] = "Wide"
+        go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
+        source = list_records.folder(MORTY.id) / f"{item.id}.md"
+        key = change_page.review_delivery_key(source, item.id, go_id)
+        return item, go_id, root / notice_alerts.FOLDER / notice_alerts.filename(key, OWNER.id)
+
     def test_go_reports_an_ended_group_once_until_the_receipt(self) -> None:
         root = self.root / "reviews"
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\n")
@@ -2241,22 +2272,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             for case in ("ended", "stopped", "refused after stop", "saved copy", "owner left"):
                 stopped = case != "ended"
                 with self.subTest(kind=kind, case=case):
-                    item = self.add("Check the Go")
-                    details = (list_records.ChoiceDetails(("Wide", "Narrow"), "Set the width.")
-                               if kind is list_records.AskKind.CHOICE else list_records.NoGoDetails.LEGACY)
-                    _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Set the width.",
-                                           why="Choose the layout.", config=False, requester=MORTY.id,
-                                           source="morty", details=details)
-                    ask, = list_records.load(MORTY.id, item.id).asks
-                    token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id,
-                                                   go_ledger.token_prefix(ask.ask_id))
-                    fields = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page="/console/list.html")
-                    if kind is list_records.AskKind.CHOICE:
-                        fields["answer"] = "Wide"
-                    go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
-                    source = list_records.folder(MORTY.id) / f"{item.id}.md"
-                    key = change_page.review_delivery_key(source, item.id, go_id)
-                    path = root / notice_alerts.FOLDER / notice_alerts.filename(key, OWNER.id)
+                    item, go_id, path = self.saved_go(root, kind)
                     missing = (change_page.DeliveryUnconfirmed(stopped=True) if stopped else
                                change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt."))
 
@@ -2453,7 +2469,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.assertEqual(alert.call_count, 2)
                     self.assertFalse(records[1].exists())
 
-    def test_busy_notice_locks_preserve_the_previous_result(self) -> None:
+    def test_busy_notice_locks_show_the_name_at_the_third_check(self) -> None:
         import fcntl
 
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")
@@ -2466,7 +2482,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         for lock in ("message", "group"):
             for previous in ((), (MORTY.id,)):
                 with (self.subTest(lock=lock, previous=previous), patch.object(message_send, "STATE", self.root / uuid4().hex),
-                      patch.object(list_page, "NOTICE_LOCK_SECONDS", 0),
+                      patch.object(list_page, "NOTICE_LOCK_SECONDS", 0), patch.object(notice_alerts, "SENDER_LOCK_SECONDS", 0),
                       patch.object(review_hold, "_batch_directory", return_value=message_send.STATE / "batches"),
                       patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
                     key = uuid4().hex
@@ -2474,7 +2490,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     records = [folder / notice_alerts.filename(key, person.id) for person in (MORTY, DWIGHT, OWNER)]
                     for record, person in zip(records, (MORTY, DWIGHT, OWNER), strict=True):
                         notice_alerts.Group(uuid4().hex, person.current_session, 1).save(record)
-                    before = records[0].read_bytes()
                     path = message_send.STATE / ".lock"
                     if lock == "group":
                         batch = review_hold.BatchRecipientKey(MORTY.id).state_path
@@ -2491,16 +2506,44 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                     with ThreadPoolExecutor(1) as pool, ExitStack() as held:
                         self.assertEqual(pool.submit(held.enter_context, file_lock.exclusive(path)).result(), file_lock.LockResult.ACQUIRED)
-                        with patch.object(fcntl, "flock", bounded):
-                            _, unchanged = list_page.apply_notices(MORTY.id, item, members, key, people, failures, "Check.")
-                    missing = list_page.missing_recipients(people, previous, failures, unchanged)
-                    self.assertEqual(missing, previous + (() if lock == "message" else (DWIGHT.id,)) + (OTHER.id,))
-                    self.assertEqual(records[0].read_bytes(), before)
-                    self.assertEqual(notice_alerts.read(records[1]).stops, 1 if lock == "message" else 2)
-                    self.assertFalse(records[2].exists())
-                    self.assertEqual(alert.call_count, 1)
-                    _ = list_page.apply_notices(MORTY.id, item, members, key, people, failures, "Check.")
-                    self.assertEqual(notice_alerts.read(records[0]).stops, 2)
+                        with patch.object(fcntl, "flock", bounded), redirect_stderr(io.StringIO()) as errors:
+                            # The files have one earlier stop. Each check with a busy lock adds one.
+                            for stops, alerts in ((2, 1), (3, 3), (4, 3)):
+                                _, unchanged = list_page.apply_notices(MORTY.id, item, members, key, people, failures, "Check.")
+                                missing = list_page.missing_recipients(people, previous, failures, unchanged)
+                                shown = (MORTY.id, DWIGHT.id) if stops > 2 else previous if lock == "message" else (*previous, DWIGHT.id)
+                                self.assertEqual(missing, (*shown, OTHER.id))
+                                self.assertEqual(notice_alerts.read(records[0]).stops, stops)
+                                self.assertFalse(records[2].exists())
+                                self.assertEqual(alert.call_count, alerts)
+                    lines = errors.getvalue().splitlines()
+                    self.assertEqual(len(lines), 2 if lock == "message" else 1, lines)
+                    self.assertIn("a lock was busy at check 3", lines[0])
+
+    def test_a_busy_go_lock_shows_the_name_at_the_third_timer_check(self) -> None:
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")
+        root = self.root / "reviews"
+        _, go_id, path = self.saved_go(root)
+        reported = go_ledger.read(root, go_id)["reported"]
+        with (go_ledger.delivery_lock(root, go_id), patch.object(list_page, "NOTICE_LOCK_SECONDS", 0),
+              patch.object(change_page, "send_to_staff") as wire,
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
+              patch.object(the_list, "log_go_not_delivered") as log, redirect_stderr(io.StringIO()) as errors):
+            for check in range(1, 5):
+                # A press waits for the timer and adds no check.
+                self.assertIsInstance(list_page.deliver_go(root, go_id, retry_words=True), change_page.DeliveryUnconfirmed)
+                list_page.recover_goes(root)
+                self.assertEqual(notice_alerts.read(path).stops, check)
+                reported = go_ledger.read(root, go_id)["reported"]
+                self.assertEqual(set(reported.values()), {check > 2})
+                # Each person gets one alert and one log entry.
+                self.assertEqual((alert.call_count, log.call_count), (len(reported) if check > 2 else 0,) * 2)
+            wire.assert_not_called()
+        self.assertEqual(len(errors.getvalue().splitlines()), len(reported), errors.getvalue())
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            list_page.recover_goes(root)
+        self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryConfirmed)
+        self.assertFalse(path.exists())
 
     def test_alert_faults_keep_the_name_and_retry_the_same_alert(self) -> None:
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")

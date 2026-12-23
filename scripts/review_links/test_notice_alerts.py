@@ -207,7 +207,8 @@ class NoticeAlerts(ListPageFixture):
         with (file_lock.exclusive(send.STATE / ".lock"), patch.object(notice_alerts, "SENDER_LOCK_SECONDS", 0.05),
               patch("builtins.print") as report, change_page.retry_saved_words()):
             notice_alerts.start_group("key", OWNER.id, members)
-        report.assert_called_once()
+        # A busy lock is no error.
+        report.assert_not_called()
         self.assertTrue(notice_alerts.read(path).clear_mark)
         with notice_alerts.group_lock(path):
             self.assertTrue(notice_alerts.apply("other", OWNER.id, members, change_page.DeliveryFailure(OWNER.id, "offline"),
