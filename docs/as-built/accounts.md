@@ -1097,8 +1097,9 @@ For Codex, a later record with a missing value keeps the last confirmed pair if 
 When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
 For Claude, the account folder, session ID, process ID and process start must match the saved pair.
 If a Codex footer shows multiple models, the reader reports `unknown`.
-If the footer shows no model, Codex producers and test directors use the pair from a verified rollout for that process.
-Workers, Codex producers and Codex test directors use the launch arguments if upkeep has no matching pair.
+Codex producers, showrunners and units use a verified rollout for the same process when the footer shows no model.
+This rule also applies to test directors.
+Workers and Codex directors use the launch arguments if upkeep has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
@@ -1514,10 +1515,13 @@ A test pin write cannot use the base command.
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.
-Claude and Codex producers count under `producers` with the same hold and activity rules.
-A live producer counts on the account from its process environment.
-Without a live Claude session, producers count on their launch account.
-Without a live Codex session, producers count on their recorded home or the selected workers account.
+The page checks the live Claude sessions first.
+For each remaining local producer, showrunner and unit, the page checks the current Codex thread.
+A live Codex member counts under its role on the account from its process environment.
+An unreadable Claude registry does not hide a live Codex member.
+The page omits a live Codex member if it cannot read the process environment.
+Exited units, showrunners and Claude producers count on the account of their group.
+Exited Codex producers count on their recorded home or the selected workers account.
 Claude producers use the producers move group.
 Codex producers retain their workers move group.
 The board uses local counts for each assigned role and for the total.

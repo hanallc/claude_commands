@@ -1455,7 +1455,8 @@ class AccountsTests(unittest.TestCase):
         cases: tuple[tuple[staff.Kind, accounts.ClaudeGroup, str, str, str], ...] = (
             ("unit", "units", "claude", "", ""), ("producer", "producers", "claude", "", ""),
             ("producer", "producers", "codex", "", ""),
-            ("unit", "units", "claude", "live", ""), ("unit", "units", "claude", "stopped", ""),
+            ("unit", "units", "claude", "live", ""), ("unit", "units", "claude", "codex", ""),
+            ("unit", "units", "claude", "stopped", ""),
             ("unit", "units", "claude", "", "paused"),
             ("showrunner", "showrunners", "claude", "", "paused"),
             ("unit", "units", "claude", "", "wrapped"),
@@ -1490,10 +1491,13 @@ class AccountsTests(unittest.TestCase):
                 owner = sessions.SessionRecord(pid=990901, sessionId=member.current_session, name=member.name,
                     messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy")
                 members = [member]
+                processes: dict[str, accounts.CodexRoleProcess] = {}
                 live = [owner]
                 if missing_settings:
                     invalid = fixture_member("producer", name="excluded-producer")
                     members.append(invalid)
+                    if missing_settings == "codex":
+                        processes[invalid.current_session] = accounts.CodexRoleProcess(990903, "idle")
                     if missing_settings == "live":
                         live.append(sessions.SessionRecord(pid=990902, sessionId=invalid.current_session, name=invalid.name,
                             messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], status="busy"))
@@ -1505,6 +1509,13 @@ class AccountsTests(unittest.TestCase):
                       patch.object(inventory, "listing", side_effect=AssertionError("timer membership was read")),
                       patch.object(accounts, "move_sessions", side_effect=AssertionError("preview moved a session"))):
                     reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    if missing_settings:
+                        observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+                        with (patch.object(accounts, "_local_codex_processes", return_value=processes),
+                              patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(self.home / ".codex2")),
+                              redirect_stderr(io.StringIO()) as board_errors):
+                            _ = observe(accounts.GroupAccounts())
+                        self.assertIn("producers: producer_defaults.model: no configured assigned model", board_errors.getvalue())
                     with (redirect_stderr(io.StringIO()) as errors,
                           patch.object(session_state, "running_detached_work",
                                        side_effect=AssertionError("move read board activity"))):
@@ -1882,20 +1893,23 @@ class AccountsTests(unittest.TestCase):
 
     def test_standalone_codex_process_counts_without_a_proved_conversation_id(self) -> None:
         from scripts.agents import pane_record
+        from scripts.production.staff_test_support import unit_membership
 
         folder = self.home / ".codex2"
-        process = process_table.Process(990, 1, "codex", "/bin/codex --no-daemon resume thread")
-        native = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument("thread"), "start", {})
+        unit = unit_membership("fixture", "unproved")
+        process = process_table.Process(990, 1, "codex", f"/bin/codex --no-daemon resume {unit.current_session}")
+        native = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(unit.current_session), "start", {})
         started = datetime(2026, 11, 15, 14, tzinfo=timezone.utc)
         observe = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
         with (patch.object(accounts, "_local_codex_processes", new=local_codex_processes),
-              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit,))),
               patch.object(sessions, "running_sessions", return_value=[]),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(herdr.Herdr, "agents", return_value=[]),
               patch.object(process_table, "snapshot", return_value={process.pid: process}),
               patch.object(pane_record, "process_arguments", return_value=process.arguments.split()),
-              patch.object(pane_reader, "native_process", return_value=native),
+              patch.object(pane_reader, "native_process", side_effect=[native, PermissionError("denied"), native]),
+              patch.object(pane_reader, "codex_launch_identity", return_value=pane_reader.LaunchArgument(unit.current_session)),
               patch.object(process_start, "process_start", side_effect=[
                   process_start.Started("start"), process_start.Started("start"),
                   process_start.Started("start"), process_start.Started("reused PID"), process_start.Started("start")]),
@@ -1903,9 +1917,10 @@ class AccountsTests(unittest.TestCase):
                   account.ProcessCodexHome(folder), account.ProcessEnvironmentUnread("denied")]),
               patch.object(accounts, "session_started_at", return_value=started) as start,
               patch.object(codex_daemon, "read_daemons", return_value=[])):
-            self.assertEqual(observe({}, include_session_starts=True).running_since, {folder: started})
-            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
-            self.assertEqual(observe({}, include_session_starts=True).running_since, {})
+            for expected in ({folder: started}, {}, {}):
+                observed = observe(accounts.GroupAccounts(units="claude1"), include_session_starts=True)
+                self.assertEqual(observed.running_since, expected)
+                self.assertEqual(observed.counts, {})
         start.assert_called_once_with(process.pid, "start")
 
     def test_codex_inventory_excludes_administrative_commands_without_a_conversation(self) -> None:
