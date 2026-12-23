@@ -4355,7 +4355,7 @@ const reviewSaveFailurePath=''' + json.dumps(SAVE_FAILURE_PATH) + r''';
 const reviewWordsUnsent='Saved. Your words are still unsent.';
 const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' ? result.send_failure : '';
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
-const reviewUnreadableSave='The server response is unreadable.';
+const reviewUnreadableSave=''' + json.dumps(page_frame.UNREADABLE_SAVE) + r''';
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
 function createReviewSaveReports(drafts,requestSignal,changed){
@@ -4780,17 +4780,7 @@ function reviewRequestSeconds(){
   Number(page?.dataset.requestTimeoutSeconds) || 10;
 }
 const appendWords=(current,returned)=>[current,returned].filter(Boolean).join('\n\n');
-// Only the outbox owns submitted words. A second reload keeps their original IDs.
-function followSentWords(sent,settle){
- for(const entry of [...sent]) void (async()=>{
-  const response=await saveOutbox.resumeHold(entry[1].requestId);
-  const result=await response.json().catch(()=>null);
-  const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state===reviewHeldUndone;
-  const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
-  sent.splice(sent.indexOf(entry),1);
-  settle(entry,saved ? null : undone ? new SendUndone().message : result?.reason || reviewUnreadableSave,result);
- })();
-}
+''' + page_frame.SENT_WORDS_SCRIPT + r'''
 function returnReviewWords(map,key,sent,message){
  const record=map.get(key) ?? {};
  const draft=record.edit?.draft;
@@ -4832,7 +4822,7 @@ async function reviewFetch(url,options){
  return response;
 }
 async function saveReviewAction(data,{
- form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,confirmedSave,kept,saved,failed,
+ form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,itemDraft,confirmedSave,kept,saved,failed,
  unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
@@ -4867,7 +4857,7 @@ async function saveReviewAction(data,{
    buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds};
   if(edit?.draft.feedback && edit.draft.feedback===data.get('feedback')){
    options.onRequestId=id=>{edit.requestId=id;reviewDraftsChanged();};
-  }
+  }else if(itemDraft) options.onRequestId=itemDraft.sending;
   const pending=new Promise(resolve=>{
    if(form.dataset.reviewType==='response') options.onPending=reply=>{
     if(!reply.words_saved || !reply.detail_closed) return false;
@@ -4880,6 +4870,7 @@ async function saveReviewAction(data,{
    response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
   }finally{
    if(edit?.requestId){delete edit.requestId;reviewDraftsChanged();}
+   itemDraft?.returned();
   }
   void flushReviewSaveReports();
   conflict=response.status===409;

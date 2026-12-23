@@ -1680,6 +1680,15 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 })()""", "awaitPromise": True, "returnByValue": True}, browser.session)
         self.assertNotIn("exceptionDetails", loaded, loaded)
 
+    def reload_studio(self) -> None:
+        browser = self.chrome()
+        browser.loaded.clear()
+        _ = browser.command("Page.reload", {}, browser.session)
+        deadline = time.monotonic() + 20
+        while not browser.loaded:
+            _ = browser.read(deadline)
+        self.studio_wait("!document.querySelector('[data-studio-old]')")
+
     def studio_review_check(self, steps: str) -> None:
         browser = self.chrome()
         script = r"""(async()=>{

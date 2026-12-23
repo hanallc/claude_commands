@@ -1769,6 +1769,24 @@ function createSendUndoStack(host){
 return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoStack(document);
 })();'''
 
+UNREADABLE_SAVE = "The server response is unreadable."
+
+# A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.
+SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.
+function followSentWords(sent,settle){
+ for(const entry of [...sent]) void (async()=>{
+  const response=await saveOutbox.resumeHold(entry[1].requestId);
+  const result=await response.json().catch(()=>null);
+  const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state==='UNDONE';
+  const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
+  // A page read can confirm the words first.
+  if(!sent.includes(entry)) return;
+  sent.splice(sent.indexOf(entry),1);
+  settle(entry,saved ? null : undone ? new SendUndone().message : result?.reason || 'UNREADABLE_SAVE',result);
+ })();
+}
+'''.replace("'UNDONE'", json.dumps(send_hold.HoldState.UNDONE.value)).replace("'UNREADABLE_SAVE'", json.dumps(UNREADABLE_SAVE))
+
 HELD_SEND_SCRIPT = save_outbox.SCRIPT + (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
                     f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
