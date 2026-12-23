@@ -187,40 +187,22 @@ The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` 
 
 ### Phase 5 — The scan as a daily Scheduled item, off (step 28B)  · status: done
 
-**Depends on:** Phase 1. Outside this plan: steps 23B and 25 on main, for the merge only.
+#### As-built
 
-#### Work Order
-
-**Goal:** the scheduled job can run the scan each day, make one Bug for each cause and end the scan. It is off.
-
-**Spec:**
-
-1. Put the code into the new module `workflow_scan_job.py`. `the_list.py` gets one call, at the run of a due Scheduled item.
-2. A state file in the List folder, `.workflow-scan.json`, names the Scheduled item, the first day, the day results, the item of each cause and the end. With no file or with `Model.OLD`, the job does nothing.
-3. `workflow_scan_job.py start` makes one Scheduled item with a daily repeat and writes the file. Only the cutover (step 31) runs it on the real List. A second start makes no second item.
-4. When the run of that item is due, the job scans, saves the day result and settles the run. It sends no start message to an owner.
-5. Each new cause gives one Bug that names the cause and its records. A cause with an open Bug gives no second Bug; the job adds the new records to the log of that Bug. When a cause comes back after its Bug closed, the job reopens that same Bug with the present reopen operation and adds the new records (workqueue, Dec 22). Two causes never share a Bug.
-6. Write the reserved item number of a Bug, the Task and the question into the state file through `before_save` of `the_list.add`. After a stop between two writes, the next turn finds the item and makes no second one.
-7. On `REMOVE`, the job makes one Task that removes only the scan and reports to nate. It ends the Scheduled item. The Task names the files of Phases 1 and 5, and it does not name old code.
-8. On `ASK`, nate gets one question, through the present question path of an agent.
-9. simone approves the words of the Bug, the Task, the report and the question before the checkpoint. The owner of the Bugs and of the Task is the config value `workflow_scan.owner`, with the value simone (approved by simone, Dec 22). After step 37 the owner changes on the word of morty.
-10. The scan runs outside the List write lock and obeys `operation_deadline`. A scan that does not end in its time saves no day result, and the next turn runs it again.
+- `_fire_scheduled_item` in `the_list.py` calls `workflow_scan_job.run_due(keeper, identity, moment) -> bool` before it takes the List write lock. `False` means that the item is not the scan, or that no scan exists, and the scheduler handles it as before.
+- `workflow_scan_job.py start` makes one daily Scheduled item and `.workflow-scan.json` in the List folder. A second start returns the same item. Under `Model.OLD` or with no state file, the job does nothing.
+- `ScanState` holds the item, the first day, the day results, the Bug of each cause, the Task, the question, the end and the groups that still wait for a Bug write. Each reserved item number goes into the file before the item write, so a stop makes no second item.
+- One cause has one Bug. New item numbers go to its log, and a closed Bug opens again. `REMOVE` makes one Task and closes the Scheduled item. `ASK` files one question for nate.
+- The job has its own lock, `.workflow-scan.lock`. The time limit covers the whole turn. It can interrupt the scan, but a write ends first. A turn with no result stays due.
 
 **Files:**
-- `scripts/production/workflow_scan_job.py`, `scripts/production/test_workflow_scan_job.py` — new: the job
+- `scripts/production/workflow_scan_job.py` — the job, its words and its state file
 - `scripts/production/the_list.py` — the one call
-- `config/the_list.conf` — the owner key
-- `docs/as-built/the-list.md`, `docs/as-built/staff-accessors.md` — the behavior and the accessor row
+- `config/the_list.conf` — `workflow_scan.owner=simone`, `workflow_scan.time_limit=15`
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `workflow_scan_job.py`, `the_list.py`, the config file and the documents; hub: `the_list.py`
-- `test` — opens as impl: `test_workflow_scan_job.py`
+**Binds later work:** only the cutover (step 31) runs `start` on the real List. The merge waits for step 23B on main, and the affected gate runs on the join with main. After step 37 the owner changes on the word of morty.
 
-**State:** `.workflow-scan.json`, one Scheduled item, Bugs, one Task, one question
-
-**Constraints from prior phases:** `workflow_scan.scan` gives the findings with their cause. `scan_days.decide` gives the end. The two limits are in `config/the_list.conf`.
-
-**Acceptance gate:** on a fresh sealed copy with a given clock: a clean day, a day with a finding, the same cause on two days with one Bug, a cause that comes back after its Bug closed and reopens it, the end after 14 clean days, the question at 30 days, and a stop between two writes. With no state file, `fire_scheduled` gives the same records and sends as before. The affected gate passes.
+**Gotchas:** a question that is missing gets a new number, because its old exchange key exists. A missed day settles its due date and does not count as clean.
 
 ### Phase 6 — The cull report and the New list (steps 36 and 38, tools)  · status: todo
 
@@ -254,37 +236,23 @@ The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` 
 
 ### Phase 7 — The pages show the backup during a List stop  · status: done
 
-**Depends on:** none. It is its own commit on main, before the code of Phase 3 (workqueue, Dec 22 22:51 +07). The work is on branch `dopey-stop-view` in `/home/natepiano/worktrees/claude/dopey/stop-view`.
+#### As-built
 
-#### Work Order
-
-**Goal:** from the first item write of a List stop to the release, each page shows the complete List from before the stop.
-
-**Spec:**
-
-1. In the states changing, checking, switched and restoring, the page server reads the List items, the routes and the model mark from the `list` store of the backup. In each other state it reads the live files. A stop whose tool died keeps its state, thus the pages keep the backup.
-2. This is one read folder for all families. `NumberedRecords.folder()` of the collection `list` gives it. No family has its own rule. Only the page server installs the rule; the change, its check and each command read and write the live files.
-3. No write uses the backup. The locks, the counter and the projection files of a List folder always have their live path. A page read in the view writes no handoff index and no projection.
-4. A page or a cache that came from the backup does not show after the release or the recovery.
-5. A held action applies one time after the release, also when its form came from a page of the view.
-6. Change no file of `scripts/list_stop/`. bashful owns them.
-7. The files that a move names in its stop (the plan, the inventory and the report of `family_move.py`) need no rule. A page reads the plan only when the route is moved, and the backup holds the route from before the stop.
+- `stop_view.current() -> record_store.ListView` gives the backup in the states changing, checking, switched and restoring, and the live List in each other state. A stopped change tool or a new page server keeps this result.
+- Only the page server installs it, with `record_store.show_lists_from`. `NumberedRecords.folder()`, `list_root()` and `view_store_path(path)` select the read folder for all families. Commands and the change tool read the live files.
+- `live_list_folder(folder)` keeps locks, counters, projections and item writes on the live List. A page read in the view writes no index and no projection.
+- `stable_list_read(read)` reads again when the view changed during the read, so no page mixes two Lists. The caches of the view end at the release and at the recovery.
+- A held action applies one time after the release.
 
 **Files:**
-- `scripts/review_links/stop_view.py`, `scripts/review_links/test_stop_view.py` — new: the state of the view and its tests
-- `scripts/production/record_store.py` — the one read folder
-- `scripts/production/the_list.py` — the projection folder and the handoff index in the view
-- `scripts/review_links/serve.py`, `scripts/review_links/studio_cache.py`, `scripts/review_links/review_page.py` — install the rule and end the caches of the view
-- `docs/as-built/list-stop.md` — the behavior
+- `scripts/review_links/stop_view.py` — the state of the view
+- `scripts/production/record_store.py` — the read folder and the stable read
+- `scripts/production/the_list.py` — the projections and the handoff index in the view
+- `scripts/review_links/serve.py`, `studio_cache.py`, `review_page.py` — the installation and the end of the caches
 
-**Workers:** 1 writer — the change is small and its files depend on each other.
-- `impl` — all files; hub: `record_store.py`
+**Binds later work:** a page read of a List store uses `list_root()` or `view_store_path()`, never `state_root()` directly. The commit is on branch `dopey-stop-view` (`da4f755b05`) and must be on main before the investigations stop, Dec 24 09:00 +07.
 
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** one test for each case: a page read in changing, in switched, after the release, after a restore, and after a stopped tool. One test sends a held action from a page of the view and finds it applied one time after the release. The affected gate passes.
+**Gotchas:** a scan keeps one view from its start to its end; a read of the state for each row made the Studio slower. A server that starts during a stop leaves the reply proofs for its next start.
 
 ### Phase 8 — The pages read the queue and the new records from the backup  · status: todo
 
