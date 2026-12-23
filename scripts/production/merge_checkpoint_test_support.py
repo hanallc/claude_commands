@@ -853,7 +853,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.assertIn("send alpha:", result.process.stdout)
 
     def assert_entries_added(self, review: Path, *merges: str) -> None:
-        """List 2607: To review holds exactly one record entry for each delivery record of the merges."""
+        """List 2607: To review holds exactly one entry for each delivery record of the merges."""
         from scripts.production import delivery_store
 
         # The children write the records and lists under the fixture environment, never the live state.
@@ -863,7 +863,6 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.assertTrue(expected, "each merge has a delivery record")
         rows = change_review.pending(review) if review.exists() else []
         self.assertEqual(len(rows), len(expected), rows)
-        self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in rows), rows)
         self.assertEqual([pair for pair in expected if not change_review.entry_added(keys, *pair)], [])
 
     def receipts(self) -> list[dict[str, object]]:

@@ -228,8 +228,9 @@ class StylePlanTests(StylePlanFixture):
     def test_refill_holds_when_the_synced_tip_is_missing(self) -> None:
         _ = self.rule("read")
         self.sync()
-        with mock.patch.object(style_plan, "synced_tip", return_value="0" * 40):
-            code, output, errors = self.run_next()
+        with closing(sqlite3.connect(self.ledger().database)) as connection, connection:
+            _ = connection.execute("UPDATE sync SET tip=? WHERE id=1", ("0" * 40,))
+        code, output, errors = self.run_next()
         self.assertEqual(code, 3, errors)
         self.assertIn("waiting for sync: touched set unknown:", output)
         self.assertEqual(self.count_tickets(), 0)

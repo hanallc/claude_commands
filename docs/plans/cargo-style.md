@@ -47,7 +47,13 @@ The reader phases 1 to 5 ran verify.sh directly in scratch clones, so they built
 
 Production refill selection uses `cargo style next`. The Python adapter applies its effects and writes phases.
 
-Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The Python gate runs without a Rust toolchain or an installed `cargo-style`. The cargo-liner gate tests `cargo-style` in its own workspace.
+Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The refill tests run only where `cargo-style` is installed.
+Use Rust commit `9ef289049b2b164fe3532cdfd9eb27fa85b9b900` or later for the AWS pack.
+The older reader fails five tests.
+
+Refill prints `dropped <id>` when the selector requests removal of a queued ticket.
+It prints `skipped <id>` when the ledger refuses the reservation during assignment.
+Both paths release the queued ticket. After a refusal, refill selects again.
 
 ## Part 1: the move
 
