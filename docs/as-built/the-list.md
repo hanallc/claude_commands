@@ -129,7 +129,7 @@ Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
 The saved recipient can answer from the List command.
 
-A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and to a question on an open change.
+A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and to a question or feedback on an open change.
 
 - The owner gets the first order after `question_answer.owner_minutes`.
 - The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
@@ -137,7 +137,8 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - For a change with no owner at work, the producer gets the only order, at the time of the first order. If the producer is not at work, the List producer gets it.
 - The wait on a change starts at the hand-over time of the question. Each new question has this time. If the time is absent or bad, the question is old: the first order goes at once and its text shows no time.
 - An answered question gets no order. A question on a List item gets no order when the item is closed or parked.
-- A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
+- A question on a change gets no order when the change has a verdict or its List item is parked. The same rules apply to feedback on a change.
+- An order for feedback asks for the time when the repair will be finished, not for the finished repair. A reply with that time ends the orders.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
 - A fault in the change read does not stop the orders for List items.
 - `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.

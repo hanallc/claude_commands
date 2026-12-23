@@ -996,10 +996,45 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(the_list.due_change_question_orders(
             list_records.item_store(MORTY.id), staff.snapshot(), START + timedelta(days=1)), [])
 
-    def test_feedback_on_a_change_gets_no_order(self) -> None:
-        _ = self.change_question(kind="feedback")
-        self.assertEqual(the_list.due_change_question_orders(
-            list_records.item_store(MORTY.id), staff.snapshot(), START + timedelta(days=1)), [])
+    def test_feedback_on_a_change_orders_the_unit_then_the_producer_until_a_reply(self) -> None:
+        item = self.change_question(kind="feedback")
+        store = list_records.item_store(MORTY.id)
+        delivery = next((self.root / "reviews").iterdir())
+        opened = delivery.read_text()
+        for name, replied, expected in (("no reply", None, [(OWNER.id, 10), (BOB.id, 20)]),
+                                        ("a reply after the first order", 15, [(OWNER.id, 10)])):
+            with self.subTest(name=name):
+                _ = delivery.write_text(opened)
+                sent: list[tuple[staff.StaffId, int]] = []
+                texts: list[str] = []
+                minutes = 0
+
+                def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
+                           sent: list[tuple[staff.StaffId, int]] = sent, texts: list[str] = texts) -> None:
+                    self.assertTrue(urgent and once_key)
+                    sent.append((recipient.id, minutes))
+                    texts.append(text)
+
+                with (patch.object(the_list, "_question_receipts", return_value=self.root / name),
+                      patch.object(the_list, "_send_assignment_notice", side_effect=record)):
+                    for minutes in (9, 10, 15, 20, 60):
+                        if minutes == replied:
+                            saved = cast(dict[str, object], json.loads(opened))
+                            question = cast(dict[str, object], saved["question"])
+                            _ = delivery.write_text(json.dumps(saved | {"question": {
+                                "question_id": question["question_id"], "text": question["text"], "kind": "feedback",
+                                "answer": "The repair will be finished at 18:00."}}))
+                        with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                            the_list.remind_unanswered_questions(store, staff.snapshot())
+                self.assertEqual(sent, expected)
+                self.assertTrue(texts[0].startswith(
+                    f"URGENT: nate sent feedback on change runner/C11 (List item {item.number}) at "))
+                self.assertIn(", and it has no reply. Reply now with the time when the repair will be finished. "
+                              + "Do not wait for the finished repair. Run this command:\n", texts[0])
+                self.assertIn("answer-question --item runner/C11 --question 14ea165c ", texts[0])
+                self.assertIn("\nnate's feedback: ", texts[0])
+                if replied is None:
+                    self.assertIn(f"still has no reply from {OWNER.name}. ", texts[1])
 
     def test_question_on_a_change_with_a_parked_item_gets_no_order(self) -> None:
         item = self.change_question()

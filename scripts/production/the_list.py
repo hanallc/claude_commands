@@ -6611,15 +6611,21 @@ class QuestionOrder:
     owner: staff.StaffId | None
     producer: staff.StaffId
     answer_command: str
+    feedback: bool = False
 
 
 def _question_order_text(order: QuestionOrder, asked: datetime | None, owner_name: str) -> str:
-    waited = ("has no answer" if order.reminder is QuestionReminder.OWNER or order.owner is None
-              else f"still has no answer from {owner_name}")
+    """For feedback, the order asks for the finish time of the repair, not for the finished repair."""
+    sent, reply, noun, action = (
+        ("sent feedback", "reply", "feedback",
+         "Reply now with the time when the repair will be finished. Do not wait for the finished repair.")
+        if order.feedback else ("asked a question", "answer", "question", "Answer it now."))
+    waited = (f"has no {reply}" if order.reminder is QuestionReminder.OWNER or order.owner is None
+              else f"still has no {reply} from {owner_name}")
     asked_at = f" at {shown_time(asked, labeled=True)}" if asked is not None else ""
-    return (f"URGENT: nate asked a question on {order.place}{asked_at}, and it {waited}. Answer it now. Run this command:\n"
+    return (f"URGENT: nate {sent} on {order.place}{asked_at}, and it {waited}. {action} Run this command:\n"
             f"{order.answer_command}\n"
-            f"nate's question: {order.question.words}")
+            f"nate's {noun}: {order.question.words}")
 
 
 def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.StaffSnapshot) -> None:
@@ -6687,8 +6693,8 @@ def _change_question_producer(item: ListItem | None, owner: staff.StaffId | None
 
 def change_question_order(store: record_store.NumberedRecords, key: str, item_id: str,
                           question: question_record.Question, owner: staff.StaffId | None, members: staff.StaffSnapshot,
-                          moment: datetime) -> QuestionOrder | None:
-    """Return the order that is due for one open question on a change, or None.
+                          moment: datetime, *, feedback: bool = False) -> QuestionOrder | None:
+    """Return the order that is due for one open question or feedback on a change, or None.
 
     The receipt has the number of the List item of the change, so a move of the change sends no second order.
     A change with no item uses its own key. A missing or unreadable item never stops the order.
@@ -6715,27 +6721,28 @@ def change_question_order(store: record_store.NumberedRecords, key: str, item_id
     reply_command = cast(Callable[[str, str], str], import_module("scripts.review_links.change_page").reply_command)
     place = f"change {key}" + (f" (List item {item.number})" if item is not None else "")
     return QuestionOrder(subject, place, question, reminder, owner,
-                         _change_question_producer(item, owner, members, store.owner), reply_command(key, question.question_id))
+                         _change_question_producer(item, owner, members, store.owner), reply_command(key, question.question_id),
+                         feedback)
 
 
 def _delivery_question_order(store: record_store.NumberedRecords, key: str, row: Mapping[str, str], delivery: Path,
                              members: staff.StaffSnapshot, moment: datetime) -> QuestionOrder | None:
-    """Read the open question from the delivery file of a change."""
+    """Read the open question or feedback from the delivery file of a change."""
     from scripts.production import delivery_state
     from scripts.review_links import review_items
     fields = cast(object, json.loads(delivery.read_text(encoding="utf-8")))
     asked = review_items.decode_change_delivery(fields).question
-    if not isinstance(asked, delivery_state.OpenQuestion) or isinstance(asked, review_items.OpenFeedback):
+    if not isinstance(asked, delivery_state.OpenQuestion):
         return None
     handed_at = review_items.delivery_time(fields, "handed_at")
     question = question_record.Question(asked.question_id, handed_at.isoformat() if handed_at is not None else "", asked.text)
     return change_question_order(store, key, row.get("Item", ""), question, _change_question_owner(row, members),
-                                 members, moment)
+                                 members, moment, feedback=isinstance(asked, review_items.OpenFeedback))
 
 
 def due_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
                                moment: datetime) -> list[QuestionOrder]:
-    """Return the due orders for the questions on open changes.
+    """Return the due orders for the questions and the feedback on open changes.
 
     A change with a verdict gets no order. After the move of the changes, the List items hold the questions.
     """
