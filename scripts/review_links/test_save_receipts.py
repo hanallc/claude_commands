@@ -618,7 +618,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
         self.assertEqual(status, 200, reply)
         self.assertIn(list_records.Tag("work"), list_records.load(keeper.id, item.id).tags)
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (status, reply))
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{key}")[::2], (status, reply))
 
     def interrupted_review(self, root: Path, body: str, attempt: str) -> str:
         holds = self.server.send_holds

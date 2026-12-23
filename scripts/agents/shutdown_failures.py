@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -61,16 +61,21 @@ def _sender_accepted(key: str) -> bool:
         address not in pending or pending[address]["started"] != at for address, at in state["last"].items())
 
 
-def _read(path: Path) -> dict[str, ActiveRestartFailure]:
+def _saved(path: Path) -> dict[str, object]:
+    """Return every saved entry, also one that is no longer active."""
     try:
         raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return {}
     if not isinstance(raw, dict):
         raise ValueError("invalid restart failures")
+    return cast(dict[str, object], raw)
+
+
+def _read(path: Path) -> dict[str, ActiveRestartFailure]:
     now = datetime.now(timezone.utc).timestamp()
     failures: dict[str, ActiveRestartFailure] = {}
-    for session, entry in cast(dict[str, object], raw).items():
+    for session, entry in _saved(path).items():
         if _ACCOUNT_RECORD.fullmatch(session):
             continue
         if isinstance(entry, dict):
@@ -154,6 +159,21 @@ def close(identity: str, failure_id: str) -> None:
         failure = failures.get(identity)
         if failure is not None and failure.id == failure_id:
             del failures[identity]
+
+
+def forget(identities: Collection[str]) -> bool:
+    """Delete the records of removed sessions. Report if a record was deleted."""
+    path = _path()
+    # Most removed sessions have no record. Those take no lock and write nothing.
+    if _saved(path).keys().isdisjoint(identities):
+        return False
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        saved = _saved(path)
+        kept = {session: entry for session, entry in saved.items() if session not in identities}
+        if len(kept) == len(saved):
+            return False
+        write_text_atomic(path, json.dumps(kept), new_file_mode=0o600)
+    return True
 
 
 def end_at(identity: str, failure_id: str, at: datetime) -> None:

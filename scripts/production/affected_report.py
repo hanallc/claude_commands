@@ -14,7 +14,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 
-from scripts.buildlog import index
+from scripts.buildlog import index, store
 from scripts.production import affected_modules as affected
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.test_times.gate_record import ModuleReadRecord
@@ -114,7 +114,7 @@ def main(argv: Sequence[str] = ()) -> int:
             completed_before = affected.CompletedBefore(cutoff)
         else:
             completed_before = args.reads_before
-        path = args.reads_index or index.index_path()
+        path = args.reads_index or index.read_path_in(store.root())
         with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
             reads = affected.full_run_reads(connection, completed_before=completed_before)
         selection = replay(args.repo.resolve(), args.base, args.head, reads)

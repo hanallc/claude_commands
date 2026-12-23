@@ -35,7 +35,9 @@ from scripts.review_links import (
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import (
+    setUpModule as setUpModule, set_at_end, ReviewLinksServerFixture,
+)
 
 AUTHORITY_SNAPSHOT_READ = staff.snapshot
 
@@ -711,19 +713,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         finished = threading.Event()
         recover = list_page.recover_pending
 
-        def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
-                            stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
-            finally:
-                finished.set()
-
         with (patch.object(change_page, "send_to_staff", return_value=None) as send,
               patch.object(change_page, "alert_delivery_failures") as alert,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated")),
               patch.object(the_list, "give_go", side_effect=AssertionError("Go repeated")),
-              patch.object(list_page, "recover_pending", side_effect=finish_recovery),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted):
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(recover, finished)),
+              self.restarted_server() as restarted):
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(restarted.store_folder, self.root)
             list_page.recover_goes(self.root)
@@ -1087,13 +1082,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             before = [list_records.load(keeper.id, item.id) for item in (source, target)]
             endpoint = f"{send_hold.HOLD_PATH}/{empty['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, refused = self.held_http("GET", endpoint)
+            status, _, refused = self.held_result(endpoint)
             self.assertEqual((status, refused.get("reason")), (400, "Use the Sequence shown on this page."), refused)
             self.assertEqual([list_records.load(keeper.id, item.id) for item in (source, target)], before)
             endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
             self.assertCountEqual(self.hold_states(), ["joined", "pending", "released"])
             self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
+            self.assertEqual(self.held_result(endpoint)[2].get("hold_state"), "undone")
             self.assertCountEqual(self.hold_states(), ["joined", "released", "undone"])
         self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
 
@@ -1116,7 +1111,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 reopened.recover()
                 status, hold, retried = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
                 self.assertEqual((status, hold, retried), (202, "held", {"hold": first["hold"], "seconds": 0}))
-                status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{joined_request}")
+                status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{joined_request}")
                 self.assertEqual((status, result.get("hold_state")), (404, "undone"))
                 self.assertEqual(reopened.sequence_unlinks(), {})
         self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
@@ -1136,7 +1131,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual((status, state, joined.get("hold")), (202, "held", first.get("hold")), joined)
             endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
         saved = list_records.load(keeper.id, after.id)
         self.assertEqual(the_list.after_numbers(saved), ())
         self.assertEqual(saved.related_to, (related.number,))
@@ -1157,7 +1152,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertIn("replacement links", str(refused.get("reason")))
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
         self.assertEqual(list_records.load(keeper.id, first.id).related_to, (last.number,))
         self.assertEqual(list_records.load(keeper.id, last.id).related_to, ())
 
@@ -1200,7 +1195,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             finally:
                 finish.set()
                 _ = self.server.send_holds.undo(unrelated["hold"])
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
             self.assertNotIn(f'data-sequence-number="{target.number}"'.encode(), detail(source))
             self.assertTrue(initial.same(self.server.studio_inputs()))
 

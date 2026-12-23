@@ -109,7 +109,7 @@ The trial part is `waiting, <reason>` or `failed, <step>: <reason>` for the othe
 - The state file is written atomically. The check exits 1 only for a failed fetch or a failed text, and one hourly job raising never stops the others.
 - Tests-per-edit chains start before the window. Narrowing the query to the 7 days would miscount the first call of each worker.
 - Nothing sits directly under a report table but its one `Source:` line, which carries any explanation of the table; both Tests per edit tables have that line (`docs/as-built/build-followups.md` lists the rest). `report.py` keeps one style: `table()`, `seconds()`, `count()`, `gib()`.
-- `cli.py report` and `cli.py query` run `index.update()`, which writes the live index. Code that only reads the real log uses `index.read_only()`.
+- `cli.py report` and `cli.py query` run `index.refresh()`, which writes the live index. On natedev it builds no missing index (`docs/as-built/buildlog-memory-stalls.md`). Code that only reads the real log uses `index.read_only()`.
 - Python: every signature annotated, no `Any` (a `TypedDict` for known keys), no file-level type ignores.
 
 ## Calibration / gotchas

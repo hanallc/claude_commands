@@ -308,7 +308,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/worktree/worktree_lifecycle_test_support.py` | write | The worktree fixture reads and writes private records with `StaffSnapshot`. |
 | `commands/plan/shrink.md` | read | runtime_id; unit_runs.open_run reads the run pointer |
 | `commands/show_image.md` | read | staff.py get (shell) |
-| `commands/showrunner/promote_unit.md` | read | staff.py get (shell) |
 | `commands/showrunner/units.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
 | `docs/producer/list-producer-operations.md` | read | staff.json (shell) |
 | `docs/as-built/showrunner-automation.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
@@ -350,7 +349,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/buildlog/mac_idle.py` | read | Duty selects the Mac idle and repair notices. |
 | `scripts/buildlog/mac_idle_test_support.py` | read | snapshot |
 | `scripts/buildlog/machine_watch.py` | read | Duty selects the machine outage and idle block notices. |
-| `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
+| `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane or direct test stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
 | `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
 | `scripts/copies/copies.py` | read | `local_snapshot`, `caller_identity`, and `by_id` resolve copy owners. `snapshot` checks cleanup permission. `mirror_authority_snapshot` verifies the retirement receipt. |
 | `scripts/copies/copy_order_test_support.py` | write | `caller_identity` identifies the caller. `fixture_member` calls `ensure` in the private staff file. |
@@ -488,7 +487,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/completion_receipt.py` | read | native_id |
 | `scripts/production/delegate.py` | read | `snapshot` and `by_current_session` identify the producer and target. `qualified_name` and `worktree_host` check the name and machine. |
 | `scripts/production/delivery_state.py` | read | staff.json path |
-| `scripts/production/demote_showrunner.py` | write | by_id, change_director, cli_result, move, operation, snapshot |
+| `scripts/production/demote_showrunner.py` | write | authority_snapshot, by_id, change_director, cli_result, initial_snapshot, move, operation, restore_profile_directors, snapshot |
 | `scripts/production/document_job.py` | read and write | snapshot, resolve_owner, resolve_document_job, publish_document_job, publish_document_job_reply, retire_document_job, delivery_recorded |
 | `scripts/production/duty_alert.py` | read | Duty, snapshot, duty_holder, resolve_member_reference, active |
 | `scripts/production/exclusions_check.py` | read | snapshot, find |
@@ -527,7 +526,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/checkpoint_run_test_support.py` | write | `showrunner_owner`, `snapshot`, and `caller_identity` read staff data. `fixture_member` calls `ensure` in the private staff file. |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
-| `scripts/production/bump_gate.py` | read | read_production.owner.id |
+| `scripts/production/after_merge_gate.py` | read | The gate uses the saved `owner_id`. |
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/family_move.py` | read | snapshot gives the staff names for the moved question history; StaffId names the keeper of the List. |
 | `scripts/production/family_move_proof.py` | read | StaffId names the keeper of the List in the sealed copy. |
@@ -554,7 +553,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
 | `scripts/production/production_lifecycle.py` | write | defer_retire, operation, retire_pending, retire_unit, set_doc, snapshot |
 | `scripts/production/production_lifecycle_test_support.py` | read | find, pane, register_production, session_transcript |
-| `scripts/production/promote_showrunner.py` | read | cli_result, find, native_id, operation, promote_unit, runtime_id, snapshot |
+| `scripts/production/promote_showrunner.py` | write | authority_snapshot, by_id, by_path, cli_result, find, native_id, operation, parent_of, promote_unit, promotion_profiles, row_operation, snapshot |
 | `scripts/production/promotion.py` | read | snapshot, LiveDoc; identifies the owner of the live document |
 | `scripts/production/proposal_issue.py` | read | snapshot, StaffId |
 | `scripts/production/proposals_folder.py` | read | initial_snapshot |

@@ -116,7 +116,7 @@ class StopViewTests(ReviewLinksServerFixture):
         self.assertEqual(list_stop.main(["release"]), 0)
         hold = str(result["hold"])
         _ = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
         self.check_pages("Final")
         folder = list_records.folder(self.keeper)
         self.assertIs(list_settings.read_routes(folder)[family], list_settings.Route.MOVED)
@@ -223,7 +223,7 @@ class StopViewTests(ReviewLinksServerFixture):
         self.assertEqual([entry.hold for entry in self.server.send_holds.sequence_unlinks()[self.live]], [hold])
         self.assertEqual(list_stop.main(["release"]), 0)
         _ = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
         self.assertEqual(list_records.load(self.keeper, source.id).related_to, ())
 
     def test_question_link_and_held_answer(self) -> None:
@@ -274,7 +274,7 @@ class StopViewTests(ReviewLinksServerFixture):
             self.assertEqual(list_stop.main(["release"]), 0)
             hold = str(result["hold"])
             _ = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
-            self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+            self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
             self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, "closed")
             self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(len(case.fixture.messages), 1)

@@ -181,8 +181,8 @@ TREE_CHANGED_INSTRUCTION = "Resubmit after your edits."
 SUPERSEDED_INSTRUCTION = ("A newer call of the same verb replaced this one before it built. "
                           + "Nothing failed and nothing needs a repair. Read the newer call's result.")
 # The verdict of a run whose supervisor is gone: it reported no exit status.
-ORPHAN_VERDICT = ("FAIL (no exit status): the run's supervisor process is gone, so the command was killed or "
-                  + "crashed before it reported. Start the run again if you still need its result.")
+ORPHAN_VERDICT = ("FAIL (no exit status): the run program died, so it did not save the exit status of the command. "
+                  + "Read the log. Start the run again only if the log does not show the result.")
 # Preserve the stop reason in records from the pipe watcher.
 SUPERVISOR_GONE_REASON = "the supervisor ended before the command, so its watcher stopped the command"
 WAITER_LOSS_NOTE = "Recovery: the waiter ended before it finished the run."
@@ -220,6 +220,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     waiter_stop_requested: Literal[True]
     scope_attempted: Literal[True]
     copies_source_released: Literal[True]
+    late_notice: Literal[True]
     item: ItemPayload
     temp_owner: str
     temp_folder: str
@@ -239,7 +240,7 @@ def _recorded_item(raw: object) -> ItemRecord:
 
 def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
     return (all(key not in fields or fields[key] is True
-                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
+                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested", "late_notice"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
             and isinstance(fields.get("temp_folder", ""), str)
@@ -1335,6 +1336,60 @@ def reap_orphan(path: Path) -> None:
     result.complete()
 
 
+def recover_lost_runs(run: Path) -> None:
+    """Act on each run whose waiter died. Deliver an ended run, or say once that a running one is late."""
+    runs = _runs_dir(str(run))
+    if not _local_run_path(runs):
+        return
+    for marker in sorted(runs.glob("*" + COMMAND_ACTIVE_SUFFIX)):
+        path = marker.with_suffix(".json")
+        try:
+            record = _read_record_if_present(path)
+            if (record is None or record["status"] != "running" or record["pid"] <= 0
+                    or _supervisor_alive(path, record) or _finish_can_run(path)):
+                continue
+            if _command_has_ended(record, record["pid"]):
+                reap_orphan(path)
+            elif "late_notice" not in record and not stop_committed(record):
+                _send_late_notice(path, record)
+        except (Exception, SystemExit) as error:
+            print(f"detached_runs: {path.stem}: lost run recovery failed: {' '.join(str(error).splitlines())}",
+                  file=sys.stderr)
+
+
+def _finish_can_run(path: Path) -> bool:
+    """The waiter saves the exit status, ends, and starts the finish step. Give that step time to end."""
+    try:
+        saved_at = path.with_suffix(".exit").stat().st_mtime
+    except FileNotFoundError:
+        return False
+    return time.time() - saved_at < DETACHED_RUN_START_GRACE_SECS
+
+
+def _send_late_notice(path: Path, record: RunRecord) -> None:
+    """Tell the session that waits for the run. A parked worker does not wait, so its director hears it."""
+    from scripts.message import send, session_send
+
+    membership = staff.local_snapshot()
+    reader = membership.by_id(staff.StaffId(record["staff_id"]))
+    if reader is not None and base_kind(reader.kind) == "worker":
+        reader = membership.parent_of(reader)
+    if reader is None:
+        return
+    text = (f"The run program of {send.one_line(record['label'])} died. The result is late.\n"
+            f"The command still runs. Its result arrives after the command ends, possibly with no exit status.\n"
+            f"Run: {record['run_id']}\nLog: {record['log']}")
+    result = send.send(send.parse(session_send.send_arguments(
+        "--to", f"staff:{reader.id}", "--from", "detached-runs", "--summary", "Late result",
+        "--key", f"late-result:{record['run_id']}", "--once-per-key", "--text", text, urgent=False)))
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+        raise ValueError(f"late notice {result.outcome}: {result.detail}")
+    with record_lock(path):
+        current = _read_record(path)
+        current["late_notice"] = True
+        write_text_atomic(path, json.dumps(current, indent=2, sort_keys=True))
+
+
 def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     """Recover results after the command and owned group processes end.
 
@@ -1951,10 +2006,33 @@ def run_execution_blocker(run: Path, *, admission_lock_held: bool = False) -> un
         return _detached_execution_blocker(runs)
 
 
+def _start_ended_before_its_run(path: Path) -> bool:
+    """Tell if the start of an empty record ended and left no run. Return False without a full proof.
+
+    The proof has three parts. No live supervisor names the record. No process holds the record lock.
+    The start process in the file name is gone, or its number belongs to a process that started after the record.
+    """
+    name = _RUN_ID.fullmatch(path.stem)
+    supervisors = detached_run_process.supervisor_records()
+    if (name is None or isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
+            or path.resolve() in supervisors):
+        return False
+    lock = path.with_suffix(".record.lock")
+    with run_file_lock(path, lock, blocking=False, create=False) as claimed:
+        if not claimed and lock.exists():
+            return False
+        starter = process_start.process_start(int(name["pid"]))
+        if isinstance(starter, process_start.Started):
+            return staff.session_started_at(starter.start).timestamp() > path.stat().st_mtime
+        return isinstance(starter, (process_start.Gone, process_start.Zombie))
+
+
 def _detached_execution_blocker(runs: Path) -> unit_runs.RunExecutionBlocker | unit_runs.NoRunExecutionBlocker:
     for path in _run_record_paths(runs):
         raw = worker_lifecycle.read_json_object(path)
         if not raw and not path.exists():
+            continue
+        if not raw and _start_ended_before_its_run(path):
             continue
         status = raw.get("status")
         if status not in ("running", "finished"):
@@ -2472,6 +2550,10 @@ def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, ru
         value, verify_run = copies.verify_item_options(arguments, value, run)
         return copies.resolve_item(value, command, run=verify_run)
     return copies.resolve_item(value, command, run=run)
+
+
+# The run ID that _new_supervisor_log makes.
+_RUN_ID = re.compile(r"\d{8}T\d{6}-(?P<pid>\d+)-[0-9a-f]{4}(@.*)?")
 
 
 def _new_supervisor_log(runs: Path, owner: str) -> IO[str]:

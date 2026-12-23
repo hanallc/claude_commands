@@ -615,7 +615,7 @@ class OrgChartTests(ListPageFixture):
                         self.assertNotIn(b"data-script-version", html)
                 _ = damaged_path.write_text(saved_damaged)
                 _ = empty_log_path.write_text(saved_log)
-                server.publish_list_projections()
+                _ = server.publish_list_projections()
                 with patch.object(Path, "open", counted_open):
                     html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
                     self.assertIn(b"data-script-version", html)
@@ -640,7 +640,7 @@ class OrgChartTests(ListPageFixture):
                     previous = seen.read_bytes()
                     _ = request("/console/news", body="open=studio")
                     self.assertEqual(seen.read_bytes(), previous)
-                server.publish_list_projections()
+                _ = server.publish_list_projections()
                 with patch.object(Path, "open", counted_open):
                     html = request(serve.LEGACY_DELIVERED_PATH, legacy_refresh=True)
                     self.assertIn(b"data-script-version", html)

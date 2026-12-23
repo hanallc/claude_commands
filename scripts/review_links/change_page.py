@@ -1809,7 +1809,9 @@ class DeliveryStatus:
         fields["failed_delivery"] = {"attempt": delivery.attempt, "review_list": str(page.review_list.resolve()),
                                      "row": row, "last_error": failures[-1].error}
         alerts = fields.setdefault("pending_alerts", [])
-        alerts.extend(studio_failure_alerts(delivery, failures, tries, message, item_owner, title, question=question))
+        keys = {alert["key"] for alert in alerts if "failed_recipient" in alert}
+        alerts.extend(alert for alert in studio_failure_alerts(delivery, failures, tries, message, item_owner, title, question=question)
+                      if alert["key"] not in keys)
         self.write_closeout(self.closeout_path(page, row), fields)
 
     def alert_studio_failure(self, delivery: MessageDelivery, failures: list[DeliveryFailure], tries: int, *,

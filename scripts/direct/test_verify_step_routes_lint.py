@@ -31,6 +31,30 @@ class VerifyStepRoutesTests(StepSequenceFixture):
         self.assertFalse(any("mend" in words or "clippy" in words for words in local), local)
         self.assert_removed()
 
+    def test_refused_replacement_stops_lint_check_at_the_first_request(self) -> None:
+        (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
+        self.fixture.environment["BUILDLOG_UNIT"] = "queue"
+        admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
+        handle = admission.server.handle_request
+        requests: list[wire.PlacementRequest] = []
+
+        def observe(request: wire.Request,
+                    connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest):
+                requests.append(request)
+            return handle(request, connection)
+
+        with mock.patch.object(admission.server, "handle_request", side_effect=observe):
+            result = self.run_verify("lint", "--check", "--replace", "111:222")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertEqual(len(requests), 1, output)
+        self.assertEqual(output.count("--replace 111:222 names no waiting run"), 1, output)
+        self.assertNotIn("admission service unavailable", output)
+        self.assertNotIn("rustfmt start", output)
+        self.assertNotIn("taplo start", output)
+        self.assertFalse(self.mac_rows())
+
     def test_refused_held_judgment_returns_to_lint(self) -> None:
         holder = Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other"
         holder.unlink()

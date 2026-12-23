@@ -562,6 +562,17 @@ The runner uses `rsync -rlp --safe-links` and publishes the completed copy throu
 Files return to `~/.local/state/mac-test/fetched/<call id>/<folder>`. Existing destinations are refused. A failure or signal removes the partial copy.
 A fetch result adds `fetch=fetched|missing|too_large|failed|not_run` to the result file.
 
+A forwarded variable can name a folder or a file outside the work folder. The Mac has no such path.
+`named_paths.py` gives the Mac run its own copy, except in a `--copy` run:
+
+1. A value counts when it is an absolute path that exists, or that the caller can create. A value with `:` and a path in `/dev`, `/proc` or `/sys` do not count. `/dev/shm` counts.
+2. The source copy also sends the content to `.mac-named-paths` at the top of the mirror. The variable gets that path on the Mac.
+3. The content of all paths together has the limit `fetch_limit_mib`. The runner stops the count at the limit. It then sends no content of that path and prints this before the test. The same applies to file names that the Mac disk cannot store or keep apart. The new content that comes back has the same limit.
+4. After the test, the fetch code brings `.mac-named-paths` back. Each new or changed file goes to its own name in the named folder.
+5. A file that the test did not change is not touched. No file is deleted on the calling machine. Links to folders are not followed. An absolute link that the test makes does not come back.
+6. When the files do not come back, the run prints the reason. The test result and the result file stay the same.
+7. The cleanup after the fetch removes `.mac-named-paths` on the Mac. After a failed fetch, the next source copy removes it.
+
 Linux cleanup reads the real UID from `/proc/<pid>/status` before it reads process ownership evidence.
 It excludes processes from other users.
 Cleanup excludes processes that started before the recorded run and ancestors of the checking process.
@@ -674,6 +685,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 - A cleanup timeout preserves the verdict and records unconfirmed cleanup.
   This applies to each routed Mac command and to the cleanup stream after a fetch.
   A timeout retains the claim for recovery.
+  A release of the claim without proof also keeps a passed or failed verdict (List 6146).
+  The run prints the reason once, and the claim watcher releases the claim after it proves that the Mac is clear.
   If a stream ends without a usable cleanup marker, `claimed_run` checks for leftovers.
   In that case, it releases the claim only after `LeftoversEnded`.
 - When launch authorization has no confirmed reply, one deadline covers the exact release.

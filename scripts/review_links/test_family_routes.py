@@ -82,7 +82,7 @@ class FamilyRouteTests(ReviewLinksServerFixture):
             self.assertEqual(status, 202, body)
             self.assertTrue(self.server.send_holds.has_hold(held))
             self.assertTrue(self.server.send_holds.send_now(held))
-            status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{held}")
+            status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{held}")
             self.assertEqual(status, 200, result)
             self.assertEqual(result["studio_url"], reply["studio_url"])
             _ = self.post(review_page.PAGE_PATH, form, headers={send_hold.REPLAY_HEADER: "1",

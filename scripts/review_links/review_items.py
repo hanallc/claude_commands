@@ -2099,7 +2099,12 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     references: dict[Path | staff.StaffId, dict[str, set[Path]]] = {scope:{} for scope in scopes}
     selected_issues: dict[Path | staff.StaffId, list[Issue]] = {scope:[] for scope in scopes}
 
+    linked_issues: list[Issue] = []
+
     def add_issue(issue: Issue, candidates: Iterable[Path | staff.StaffId]) -> None:
+        if (isinstance(selection, ReviewRecordPaths) and selection.includes(issue.path)
+                and issue.value('record_type') != 'question'):
+            linked_issues.append(issue)
         sent = isinstance(sent_proposal_origin(issue, sources), new_item_dialog.ReviewSubmission)
         if not sent and not is_open_proposal(issue):
             return
@@ -2164,6 +2169,15 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                         source_loaded(sources, path, row.proposal)
                         if ReviewState.OPEN in states and selection.includes(path, item.key) and item.key not in found:
                             found[item.key] = item
+    for issue in linked_issues:
+        # A List link needs the status after the author leaves the staff and after the proposal closes.
+        if proposal_record_key(issue.path) in found:
+            continue
+        with guard_record(issue.path, sources) as readable:
+            if readable and proposal_state(issue) in states:
+                item = issue_item(issue, proposal_issue.proposal_owner(issue, members=members), members, zone=zone, sources=sources)
+                source_loaded(sources, issue.path)
+                found[item.key] = item
     if owner_options is not None:
         for item in found.values():
             owner_options[item.owner] = owner_name(item.owner, members)

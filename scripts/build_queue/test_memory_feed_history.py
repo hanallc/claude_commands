@@ -1012,7 +1012,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertNotIn("Errno", value.reason)
 
     def test_history_shorter_than_the_recent_window_names_the_configuration_error(self) -> None:
-        _ = (self.root / "buildlog.conf").write_text("# whole: 1..\ntop_cost_recent_days=8\n")
+        _ = write_config_fixture(self.root / "buildlog.conf", "top_cost_recent_days=8\n")
         with (mock.patch.object(charts, "page_data") as provider,
               mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reservation_reading()))):
             page = memory_feed.reading()
@@ -3104,10 +3104,10 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual([
             state(group, view, running=True, line=line({}, {}, 0)),
             state(held, view, running=False, line=line(stops, {}, 0)),
-            state(group, view, running=False, line=line(stops, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line(stops, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, {}, 0)),
             state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, {}, 0)),
-            state(group, view, running=False, line=line({}, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({}, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({}, {"other": "other x"}, 63)),
             state(group, view, running=False, line=line({}, {}, 0))], [
             f"The merge unit prepares test run {group.run_count + 1}.",
@@ -3115,7 +3115,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             "stopped, because the copy to the Mac failed at the last step",
             "stopped, because the copy to the live folders failed at the last step",
             "stopped, because the merge run failed in its run step",
-            "waits for the bump of linus x to merge first",
+            "waits for Merge first of linus x",
             "waits for the merge group of 63 changes to finish",
             "waits for its first test run"])
         words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]

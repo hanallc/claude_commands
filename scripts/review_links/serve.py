@@ -13,6 +13,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache, partial
+from uuid import uuid4
 import html
 import gzip
 import hashlib
@@ -69,7 +70,8 @@ from scripts.review_links import stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, profile_move_runs, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
@@ -119,6 +121,27 @@ def _scheduled_accounts_profile_preview(request: console.AccountsMoveRequest) ->
     if report["profile"]["family"] != request.family:
         raise ValueError("The selected model belongs to a different family.")
     return report
+
+
+def _accounts_error_reply(request: console.AccountsMoveRequest, error: Exception) -> profile_move_runs.MoveReply:
+    reason = str(error) or "The Accounts move failed."
+    print(f"review-links accounts POST: {reason}", file=sys.stderr)
+    if not isinstance(error, (ValueError, staff.StaffRefused)):
+        return profile_move_runs.MoveReply(503, {"state": "unknown", "reason": reason})
+    status = 409 if isinstance(request, console.AccountsMoveSubmission) else 400
+    return profile_move_runs.MoveReply(status, {"state": "refused", "reason": reason})
+
+
+def _accounts_move_error(request: console.AccountsMoveSubmission, error: Exception) -> profile_move_runs.MoveReply:
+    """Give the saved pending move, or the error reply, for a move that raised."""
+    reply = _accounts_error_reply(request, error)
+    reason = str(reply.payload["reason"])
+    try:
+        pending = console.pending_accounts_move(request, reason)
+    except Exception as read_error:
+        print(f"review-links accounts POST: {read_error}", file=sys.stderr)
+        return profile_move_runs.MoveReply(503, {"state": "unknown", "reason": reason})
+    return reply if pending is None else profile_move_runs.MoveReply(200, pending)
 
 
 def _queue_accounts_profile(request: console.AccountsMoveSubmission,
@@ -2866,16 +2889,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         super().flush_headers()
 
     @override
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_GET(self) -> None:
         super().do_GET()
 
     @override
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_HEAD(self) -> None:
         super().do_HEAD()
 
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_POST(self) -> None:
         route = urlsplit(self.path)
         request_id = ''
@@ -4296,7 +4319,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_document(self, path: str, query: str, request_started: float) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
-        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
+        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY,
+                     list_page.CLOSED_REVIEWS_QUERY):
             if query != list_page.COUNTS_QUERY:
                 server.studio_cache.readers.read_studio()
             self.list_counts(query, request_started)
@@ -5724,9 +5748,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def accounts_move_data(self) -> None:
         server = cast(ReviewLinksServer, self.server)
+        # Read the runs first. A move that ends during this read shows its result at the next read.
+        runs = server.profile_moves.entries()
         try:
             with server.staff_read_scope():
                 payload = console.accounts_move_data()
+                payload["moves"] = server.profile_moves.current(
+                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]))
                 registry = models_registry.registry_path()
                 if moves.is_profile_pilot_registry(registry):
                     try:
@@ -5811,24 +5839,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 report = _scheduled_accounts_profile_preview(request)
                 self.json_response(200, console.accounts_move_reply(report, scope=request.scope))
                 return
-            payload = console.accounts_move(request)
+            if not isinstance(request, console.AccountsMoveSubmission):
+                self.json_response(200, console.accounts_move(request))
+                return
         except Exception as error:
-            reason = str(error) or "The Accounts move failed."
-            try:
-                pending = None if timed or trigger is not None else console.pending_accounts_move(request, reason)
-            except Exception as read_error:
-                self.accounts_post_failure(503, str(read_error), {"state": "unknown", "reason": reason})
-                return
-            if pending is None:
-                refusal = isinstance(error, (ValueError, staff.StaffRefused))
-                status = (409 if isinstance(request, console.AccountsMoveSubmission) else 400) if refusal else 503
-                self.accounts_post_failure(status, reason, {"state": "refused" if refusal else "unknown", "reason": reason})
-                return
-            payload = pending
-        if isinstance(request, console.AccountsMoveSubmission):
-            server.reset_accounts_cache()
-            server.clear_staff_snapshot()
-        self.json_response(200, payload)
+            status, refused = _accounts_error_reply(request, error)
+            self.json_response(status, refused)
+            return
+        posted = cast(dict[str, object], fields)
+        run = server.profile_moves.start(posted["scope"], posted["target"], request.request_id,
+                                         partial(server.run_profile_move, request), server.start_capture_worker)
+        if run is None:
+            self.json_response(409, {"state": "refused", "reason": "The server stops now. Try again."})
+            return
+        self.json_response(202, run.entry())
 
     def accounts_post(self, query: str) -> None:
         """Apply one Accounts page action."""
@@ -5982,7 +6006,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
                     retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
-                self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete, "missing": retries.missing})
+                self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete,
+                                         "missing": retries.missing, "lost": retries.lost})
                 return
             (identity,) = fields["item-state"]
             (keeper,) = fields.get("keeper", [])
@@ -7583,11 +7608,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         self.receipt_reader: ReceiptReader = ReceiptReader()
         self._list_projection_lock: threading.Lock = threading.Lock()
-        self._list_projection_thread: threading.Thread | None = None
+        self.list_projection_repair: threading.Thread | None = None
+        self._list_projection_check: RepairCheck = RepairCheck(the_list.list_index_version)
         self._stopping: threading.Event = threading.Event()
         self._shutdown_timeout: float = settings.whole("page_request_timeout_seconds")
         self._startup_workers: list[threading.Thread] = []
         self._capture_workers: set[threading.Thread] = set()
+        self.profile_moves: profile_move_runs.ProfileMoveRuns = profile_move_runs.ProfileMoveRuns()
         self._capture_workers_lock: threading.Lock = threading.Lock()
         self.delivered_draft_keys: DeliveredDraftKeys = DeliveredDraftKeys()
         self.bound_address: str = address[0]
@@ -7597,6 +7624,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
         self.refusal_index: refusal_answer_index.RefusalAnswerIndexMaintenance = (
             refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
+        self.refusal_index_check: RepairCheck = RepairCheck(self.refusal_index.folder_stamps)
         self._item_deliveries: dict[str, threading.Event] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
@@ -7642,6 +7670,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
             else None)
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
+        # The Closed rows link other Review records, so their reads have their own copy.
+        self.closed_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
@@ -7667,6 +7697,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.image_answer_maintenance: image_store.AnswerMaintenance = image_store.AnswerMaintenance()
+        self.image_answer_check: RepairCheck = RepairCheck(
+            partial(record_store.file_stamp, images.images_root(self.root)))
         self.verdict_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_fault_retry: float = 0.0
@@ -7704,7 +7736,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if mode is ServerMode.LIST_FIXTURE:
                 with list_admission.operation(wait=False) as entered:
                     if entered is list_admission.Admission.ADMITTED:
-                        self.publish_list_projections()
+                        _ = self.publish_list_projections()
             try:
                 _ = self.image_answer_maintenance.refresh(images.images_root(self.root))
             except (OSError, ValueError) as error:
@@ -8080,7 +8112,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         with self.staff_read_scope():
             try:
                 members = staff.snapshot()
-                live_counts = self.mode is ServerMode.LIVE and query != list_page.LINKS_QUERY
+                live_counts = self.mode is ServerMode.LIVE and query in (list_page.COUNTS_QUERY,
+                                                                        list_page.COUNTS_AND_LINKS_QUERY)
                 content = list_page.counts_strip() if live_counts else ""
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
@@ -8088,9 +8121,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if query != list_page.COUNTS_QUERY:
                 try:
                     with self.list_store_access():
-                        content += list_page.render_review_updates(
-                            self.root, members, self.list_review_records(fresh_for=members),
-                            disk_cache=self.list_review_cache)
+                        if query == list_page.CLOSED_REVIEWS_QUERY:
+                            content = list_page.render_closed_review_updates(
+                                self.root, members, disk_cache=self.closed_review_cache)
+                        else:
+                            content += list_page.render_review_updates(
+                                self.root, members, self.list_review_records(fresh_for=members),
+                                disk_cache=self.list_review_cache)
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
@@ -8224,6 +8261,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
             print(f"AWS image read: {error}", file=sys.stderr)
             result = ImageReadResult(ImageReadState.FAILED)
         self.image_read.set_result(result)
+
+    def run_profile_move(self, request: console.AccountsMoveSubmission) -> profile_move_runs.MoveReply:
+        """Do one submitted move and report a fault that is not a refusal."""
+        try:
+            reply = profile_move_runs.MoveReply(200, console.accounts_move(request))
+        except Exception as error:
+            reply = _accounts_move_error(request, error)
+            if not isinstance(error, (ValueError, staff.StaffRefused)):
+                try:
+                    _ = review_save_bug.save_failed(review_save_bug.SavePage.ACCOUNTS, "", str(reply.payload["reason"]), uuid4().hex)
+                except (OSError, ValueError, RuntimeError) as report_error:
+                    print(f"review-links Accounts move report: {report_error}", file=sys.stderr)
+        else:
+            if not reply.failure():
+                try:
+                    review_save_bug.save_succeeded(review_save_bug.SavePage.ACCOUNTS)
+                except (OSError, ValueError, RuntimeError) as report_error:
+                    print(f"review-links Accounts move report: {report_error}", file=sys.stderr)
+        self.reset_accounts_cache()
+        self.clear_staff_snapshot()
+        return reply
 
     def start_capture_worker(self, name: str, operation: Callable[[], None]) -> bool:
         def run() -> None:
@@ -8382,7 +8440,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         with self._capture_workers_lock:
             captures = tuple(self._capture_workers)
         # Delivery recovery also writes receipts and closeout files.
-        for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
+        for worker in (self.refusal_index_recovery, self.list_projection_repair, *self._startup_workers,
                        self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery, self.verdict_recovery,
                        self.question_resend, self.list_words_resend, self.review_words_recovery, *captures):
             if worker is not None:
@@ -8445,32 +8503,35 @@ class ReviewLinksServer(ThreadingHTTPServer):
         except OSError as error:
             print(f"review-links Review receipt expiry: {error}", file=sys.stderr)
 
-    def publish_list_projections(self) -> None:
-        """Repair the index and publish draft keys only after a complete read."""
+    def publish_list_projections(self) -> bool:
+        """Repair the index and publish draft keys only after a complete read. Return True for a complete read."""
         scan = the_list.refresh_list_projections(stopping=self._stopping.is_set)
         if self._stopping.is_set():
-            return
+            return False
         ready = not scan.unindexed and not scan.unreadable
         if ready or not self.delivered_draft_keys.ready:
             self.delivered_draft_keys = DeliveredDraftKeys(frozenset(row.summary.key for row in scan.rows), ready)
+        return ready
 
     def refresh_list_projections(self) -> None:
-        """Start one background index repair."""
-        def rebuild() -> None:
+        """Start one background index repair when a List folder changed or work is left."""
+        def rebuild() -> bool:
             try:
                 with self.list_operation(wait=True) as entered:
                     if entered is list_admission.Admission.ADMITTED:
                         with self.list_store_access(wait=True):
-                            self.publish_list_projections()
+                            return self.publish_list_projections()
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links List projection repair: {error}", file=sys.stderr)
+            return False
 
         with self._list_projection_lock:
-            previous = self._list_projection_thread
-            if previous is not None and previous.is_alive():
+            previous = self.list_projection_repair
+            if (previous is not None and previous.is_alive()) or not self._list_projection_check.due():
                 return
-            self._list_projection_thread = threading.Thread(target=rebuild, name="List projection repair", daemon=True)
-            self._list_projection_thread.start()
+            self.list_projection_repair = threading.Thread(
+                target=self._list_projection_check.run, args=(rebuild,), name="List projection repair", daemon=True)
+            self.list_projection_repair.start()
 
     def resend_list_words(self) -> None:
         """Release List admission between items so a stop waits for at most one item."""
@@ -8507,8 +8568,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if isinstance(self.accounts_program, ReadyProgram):
             self.accounts_program.reap()
         cleaned = full_cleanup.PAGE_SERVER.run_if_due()
-        if cleaned is not None:
-            journal_line(cleaned.text())
+        for line in full_cleanup.PAGE_SERVER.journal_lines(cleaned) if cleaned is not None else ():
+            journal_line(line)
         now = time.monotonic()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
@@ -8555,15 +8616,16 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if now >= self.next_code_check:
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
-            if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
-                self.refusal_index_recovery = threading.Thread(
-                    target=self.refusal_index.maintain, kwargs={"stopping": self._stopping.is_set},
-                    name="Refusal answer index repair", daemon=True)
-                self.refusal_index_recovery.start()
-            if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
+            if ((self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive())
+                    and self.refusal_index_check.due()):
+                self.refusal_index_recovery = self.start_recovery_thread("Refusal answer index repair", partial(
+                    self.refusal_index_check.run, partial(self.refusal_index.maintain, stopping=self._stopping.is_set)))
+            if ((self.image_answer_recovery is None or not self.image_answer_recovery.is_alive())
+                    and self.image_answer_check.due()):
                 self.image_answer_recovery = self.recovery_thread("Image answer recovery", partial(
-                    images.recover_answers, self.root, self.image_answer_retries, self.image_answer_maintenance,
-                    stopping=self._stopping.is_set))
+                    self.image_answer_check.run, partial(
+                        images.recover_answers, self.root, self.image_answer_retries, self.image_answer_maintenance,
+                        stopping=self._stopping.is_set)))
             stamps = loaded_module_stamps()
             path = first_changed_module(stamps, self.module_stamps)
             if path is not None:
@@ -8575,6 +8637,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                         return
                 delivery = self.last_zone_delivery
                 if delivery is not None and not delivery.done():
+                    return
+                if self.profile_moves.running():
                     return
                 # A restart waits for each replay, and no replay starts after this stop.
                 if not self.send_holds.stop_if_idle():

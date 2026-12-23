@@ -59,7 +59,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import rebuild_row
 from scripts.review_links.review_links_test_support import (
-    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerFixture,
+    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, set_at_end, ReviewLinksServerFixture,
 )
 
 
@@ -417,7 +417,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
             self.assertEqual(list_records.load(keeper.id, answered.id), answered)
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, result = self.held_http("GET", endpoint)
+            status, _, result = self.held_result(endpoint)
             self.assertEqual(status, 200, result)
             self.assertIs(result["words_saved"], True)
             self.assertEqual(result["item_state"], "Closed")
@@ -659,7 +659,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(status, 202, fields)
                     endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-                status, _, saved = self.held_http("GET", endpoint)
+                status, _, saved = self.held_result(endpoint)
                 self.assertEqual((status, saved.get("open_followup")), (200, "true"), saved)
                 self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
                 self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
@@ -2277,7 +2277,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertFalse(image_store.is_removed(picture))
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
-        status, _, result = self.held_http("GET", held)
+        status, _, result = self.held_result(held)
         self.assertEqual(status, 200, result)
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
@@ -2299,7 +2299,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         with patch.object(list_records, "load", side_effect=load_source):
             self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
-            status, _, result = self.held_http("GET", held)
+            status, _, result = self.held_result(held)
         self.assertEqual(status, 200, result)
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
@@ -2316,7 +2316,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
-        status, _, result = self.held_http("GET", held)
+        status, _, result = self.held_result(held)
         self.assertEqual(status, 200, result)
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
@@ -3073,7 +3073,7 @@ const until=async(test,message)=>{
             partial = cast(dict[str, object], json.loads(self.request("/console/for-you.json").body))
             self.assertIs(partial.get("partial"), True)
             folder.unlink()
-            index.maintain()
+            self.assertTrue(index.maintain())
             self.assertIn(b"Sending answer.", self.request(for_you_page.PAGE_PATH).body)
             self.assertEqual(json.loads(self.request("/console/for-you.json").body)["count"], 1)
 
@@ -3688,11 +3688,11 @@ const until=async(test,message)=>{
         original = path.read_bytes()
         _ = path.write_bytes(b'---\n\xff\n')
         with patch.object(self.server, 'root', case.root):
-            self.server.publish_list_projections()
+            self.assertFalse(self.server.publish_list_projections())
             response = self.request(studio_page.PAGE_PATH)
             updates = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}')
             _ = path.write_bytes(original)
-            self.server.publish_list_projections()
+            self.assertTrue(self.server.publish_list_projections())
             repaired = self.request(studio_page.PAGE_PATH)
         self.assertEqual(response.status, 200)
         self.assertIn(open_item.title.encode(), response.body)
@@ -3705,6 +3705,46 @@ const until=async(test,message)=>{
         self.assertEqual(repaired.status, 200)
         self.assertIn(damaged.title.encode(), repaired.body)
         self.assertNotIn(b'<p data-list-source-failure', repaired.body)
+
+    def test_index_repairs_run_again_only_after_a_change_of_their_files(self) -> None:
+        keeper = self.configure_list_keeper()
+        server = self.server
+        directory = images.images_root(server.root)
+        directory.mkdir(exist_ok=True)
+
+        def tick() -> None:
+            server.next_list_projection_check = server.next_code_check = 0
+            serve.ReviewLinksServer.service_actions(server)
+            for worker in (server.list_projection_repair, server.refusal_index_recovery, server.image_answer_recovery):
+                if worker is not None:
+                    worker.join(TEST_HANG_GUARD_SECS)
+                    self.assertFalse(worker.is_alive())
+
+        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(the_list, "refresh_list_projections", wraps=the_list.refresh_list_projections) as list_index,
+              patch.object(server.refusal_index, "maintain", wraps=server.refusal_index.maintain) as refusal_index,
+              patch.object(images, "recover_answers", wraps=images.recover_answers) as image_answers):
+            def runs() -> tuple[int, int, int]:
+                before = list_index.call_count, refusal_index.call_count, image_answers.call_count
+                tick()
+                return (list_index.call_count - before[0], refusal_index.call_count - before[1],
+                        image_answers.call_count - before[2])
+
+            # The first repairs write their own index files, so the second repairs check these writes.
+            tick()
+            tick()
+            self.assertEqual(runs(), (0, 0, 0))
+            item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
+                                source="nate", changes={})
+            self.assertEqual(runs()[0], 1)
+            self.assertIn(f"{keeper.id}/{item.id}", server.delivered_draft_keys.keys)
+            tick()
+            self.assertEqual(runs(), (0, 0, 0))
+            _ = (server.root / f"{change_routing.DELIVERY_PREFIX}{'0' * 64}").write_text("{}")
+            self.assertEqual(runs(), (0, 1, 0))
+            (directory / "new-answer").touch()
+            self.assertEqual(runs(), (0, 0, 1))
+            self.assertEqual(runs(), (0, 0, 0))
 
     def test_studio_top_priority_post_names_the_item_and_refuses_other_requests(self) -> None:
         morty, item = self.list_keeper_item("Make this the top item")
@@ -4202,6 +4242,18 @@ const until=async(test,message)=>{
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
 
+    def test_closed_rows_read_the_status_of_their_reviews_from_their_own_address(self) -> None:
+        _ = self.review_fixture(changes=1)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Closed work", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        _ = the_list.link(owner, item.id, (f"proposal/{self.root / 'removed proposal.md'}",), source="nate")
+        _ = the_list.close(owner, item.id, "The work is complete.", source="nate")
+        with patch.object(list_page, "counts_strip", side_effect=AssertionError("The Closed rows read the counts.")):
+            updates = self.request(f"{studio_page.PAGE_PATH}?{list_page.CLOSED_REVIEWS_QUERY}")
+        self.assertEqual(updates.status, 200)
+        self.assertIn(f'data-list-review-key="{owner}/{item.id}"'.encode(), updates.body)
+        self.assertIn(b"<span data-list-review-summary>Reviews done</span>", updates.body)
+
     def test_studio_reuses_linked_review_projection_until_a_source_changes(self) -> None:
         case = self.review_fixture(changes=1)
         members = staff.snapshot()
@@ -4532,6 +4584,7 @@ const until=async(test,message)=>{
             browser.navigate(f'http://127.0.0.1:{self.port}{url}')
             words = 'Keep these words after the copy changes.'
             _ = browser.command('Runtime.evaluate', {'expression': r"""
+ const heldReply=Promise.withResolvers();
  const selectedForm=document.querySelector('[data-review-form]');
  const draft=selectedForm.elements.feedback;
  draft.value=WORDS;
@@ -4552,7 +4605,10 @@ const until=async(test,message)=>{
    const response=await fetchBefore(...args);
    if(response.headers.get('Content-Type')?.includes('application/json')){
     const reply=await response.clone().json();
-    if(reply.kept || !response.ok) resolve([response.status,reply.applied,reply.words_saved]);
+    if(reply.kept || !response.ok){
+     resolve([response.status,reply.applied,reply.words_saved]);
+     await heldReply.promise;
+    }
    }
    return response;
   };
@@ -4564,6 +4620,12 @@ const until=async(test,message)=>{
             self.assertNotIn('exceptionDetails', result, result)
             value = cast(dict[str, object], result['result']).get('value')
             self.assertEqual(value, [200, False, True])
+            # The page reloads when it gets the saved reply, so the test releases the reply and waits for that load.
+            browser.loaded.clear()
+            _ = browser.command('Runtime.evaluate', {'expression': 'heldReply.resolve()'}, browser.session)
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not browser.loaded:
+                _ = browser.read(deadline)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_called_once()
             saved = list_records.load(keeper, identity)
@@ -5382,20 +5444,10 @@ const until=async(test,message)=>{
             _ = list_page.submit(self.root, urlencode(fields))
             sent.clear()
             recovered = threading.Event()
-            recover = list_page.recover_pending
-            def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                                   stopping: Callable[[], bool]) -> None:
-                try:
-                    recover(ledger, send_notice=send_notice, stopping=stopping)
-                finally:
-                    recovered.set()
-            with patch.object(list_page, "recover_pending", side_effect=recover_and_finish):
-                restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-                try:
-                    self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-                    self.assertTrue(sent.is_set())
-                finally:
-                    restarted.server_close()
+            with (patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+                  self.restarted_server()):
+                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(sent.is_set())
 
     def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
         _ = self.enterContext(patch.object(self.server, "service_actions"))
@@ -5419,7 +5471,7 @@ const until=async(test,message)=>{
                 self.assertEqual((status, marker, preview.get("item_state")), (202, "pending", "Working"))
             finally:
                 release.set()
-            status, _, reply = self.held_http("GET", endpoint)
+            status, _, reply = self.held_result(endpoint)
             self.assertEqual(status, 200)
             self.assertEqual(reply["not_fixed_receipt"], {"request": fields["request"],
                                                         "state": "delivered"})
@@ -5433,7 +5485,7 @@ const until=async(test,message)=>{
         with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
               patch.object(change_page, "alert_delivery_failures", return_value=False)):
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
         restarted = send_hold.Holds(self.root / send_hold.HOLD_FOLDER, Mock())
         restarted.recover()
         reply = restarted.result(hold, wait=0)
@@ -5447,7 +5499,7 @@ const until=async(test,message)=>{
         with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
               patch.object(change_page, "alert_delivery_failures", return_value=False)):
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, reply = self.held_http("GET", endpoint)
+            status, _, reply = self.held_result(endpoint)
             self.assertEqual(status, 200)
             check = reply.get("delivery", hold)
             query = urlencode({"item-state": fields["id"], "keeper": fields["keeper"],
@@ -5457,7 +5509,7 @@ const until=async(test,message)=>{
                 self.server.service_actions()
                 current = self.request(f"{studio_page.PAGE_PATH}?{query}")
                 self.assertNotIn("send_failure", cast(dict[str, object], json.loads(current.body)))
-                self.assertEqual(self.held_http("GET", endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
+                self.assertEqual(self.held_result(endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
 
     def test_list_works_closes_bugs_and_sends_words_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()

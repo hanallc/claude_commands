@@ -85,7 +85,7 @@ from uuid import UUID, uuid4
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
-from scripts.lib import berth_board, build_folders, copy_record, git_files, session_folder, unit_runs
+from scripts.lib import berth_board, berth_release, build_folders, copy_record, git_files, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.verify_script_pin import VerifyScriptPin, from_code_root
@@ -2294,13 +2294,10 @@ def release_claim(root: Path, reservation: str, name: str, *, keep_work: bool) -
     result = subprocess.run(["cargo-berth", "release", "--json", *options, "--", reservation], cwd=root,
                             env=environment, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                             timeout=CHECK_TIMEOUT_SECONDS)
-    try:
-        reply = _object(cast(object, json.loads(result.stdout))) if result.stdout else {}
-    except ValueError:
-        reply = {}
-    status = _string(reply.get("status"))
-    if result.returncode == 0 and reply.get("reservations") == [reservation] and status in ("integrated", "released"):
-        return status
+    reply = berth_release.read_reply(result.stdout)
+    if (reply.get("reservations") == [reservation]
+            and berth_release.read_result(result.returncode, reply) is berth_release.ReleaseResult.ENDED):
+        return "integrated" if reply.get("status") == "integrated" else "released"
     raise StateRefused(_string(reply.get("message")) or result.stderr.strip() or "Berth did not confirm release")
 
 
@@ -2404,24 +2401,23 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
                                     timeout=CHECK_TIMEOUT_SECONDS)
         except (OSError, subprocess.SubprocessError) as error:
             raise StateRefused(f"reservation {reservation}: {error}") from error
-        try:
-            reply = _object(cast(object, json.loads(result.stdout)))
-        except ValueError:
-            reply = {}
+        reply = berth_release.read_reply(result.stdout)
+        outcome = berth_release.read_result(result.returncode, reply)
         status = _string(reply.get("status"))
         payload = _object(reply.get("payload"))
         data = _object(payload.get("data"))
-        if (result.returncode == 0 and reply.get("verb") == "release" and reply.get("reservations") == [reservation]
+        if (reply.get("verb") == "release" and reply.get("reservations") == [reservation]
                 and payload.get("kind") == "release" and data.get("reservation_id") == reservation):
             disposition = _object(data.get("disposition"))
-            if status == "integrated":
+            if outcome is berth_release.ReleaseResult.ENDED and status != "released":
                 return False
-            if status == "released" and data.get("status") in ("released", "already_settled"):
+            if outcome is berth_release.ReleaseResult.ENDED and data.get("status") in ("released", "already_settled"):
                 if disposition.get("kind") == "abandoned":
                     return True
                 if disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
                     return False
-            if status == "outstanding" and discard and not options and _pending_integration(data):
+            if (outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options
+                    and _pending_integration(data)):
                 options = ["--abandon", "--why", discard]
                 continue
         detail = _string(reply.get("message")) or result.stderr.strip() or status or "Berth did not confirm release"
@@ -2576,11 +2572,15 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         if not root.is_dir():
             root = repository or home or root
         commit = commit_id(root, pending.checkpoint_commit)
-        if commit != commit_id(root, checkpoint):
-            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
-        merged_commit = commit_id(root, merged)
+        merged_checkpoint = commit_id(root, checkpoint)
         reservation = pending.reservation_id
         found = _lifecycle(root, reservation)
+        if commit != merged_checkpoint:
+            if _is_ancestor(root, merged_checkpoint, commit) and found.get("status") == ACTIVE:
+                # The phase recorded a later checkpoint. The merge of that checkpoint releases the reservation.
+                return ""
+            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
+        merged_commit = commit_id(root, merged)
         if (not _checkpoint_matches(root, found, commit, merged_commit)
                 or (original != root and found.get("status") not in CHECKPOINT_RELEASED)):
             if original != root:
@@ -3353,7 +3353,7 @@ def _order_arguments(unit: str, phase: str, order: ClaimOrder) -> list[str]:
 def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) -> str:
     if not reservation:
         return ""
-    unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
+    unit = _run_unit(run_directory(phase.directory), staff.snapshot())
     entries = _phase_files(phase)
     files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
     command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
@@ -3989,7 +3989,7 @@ def main(argv: list[str]) -> int:
                 raise StateRefused("the bound checkpoint owner is unavailable")
             commit = cast(str, args.commit)
             reservation = release_bound_checkpoint(owner, cast(str, args.phase), commit, commit)
-            print(f"released reservation {reservation}" if reservation else "no pending bound reservation")
+            print(f"released reservation {reservation}" if reservation else "no bound reservation released")
             return 0
         except (OSError, StateRefused) as refused:
             print(f"phase_reservation: {refused}", file=sys.stderr)
