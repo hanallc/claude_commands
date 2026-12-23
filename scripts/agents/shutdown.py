@@ -4095,9 +4095,13 @@ def unit_workspace_use(folder: Path, names: tuple[build_folders.PublicationName,
     if reason := build_folders.publication_removal_use(names):
         return reason
     resolved = folder.resolve()
-    for home in staff_folders.authority_published_folders():
+    published = staff_folders.authority_published_folders()
+    for home in published.homes:
         if home.is_relative_to(folder) or home.resolve().is_relative_to(resolved):
             return "an active staff home uses this folder"
+    for checkout in published.retirements:
+        if checkout.is_relative_to(folder) or checkout.resolve().is_relative_to(resolved):
+            return "an open retirement holds this folder"
     return ""
 
 

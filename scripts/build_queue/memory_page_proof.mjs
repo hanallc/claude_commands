@@ -2016,18 +2016,21 @@ try {
             const chart = document.querySelector('.wrow.wait');
             chart.scrollIntoView({block:'center'});
             fitLabels();
-            const note = chart.querySelector('[data-candidate-reasons]');
+            const notes = [...chart.querySelectorAll('[data-inline-wait-reason], [data-candidate-reasons]')];
             const cells = document.querySelector('tr.wait');
             const box = chart.getBoundingClientRect();
             const right = cells.getBoundingClientRect().right;
             // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
-            const words = note.cloneNode(true);
-            words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
-            return {text:words.textContent, fits:note.scrollWidth <= note.clientWidth,
+            const text = notes.map(note => {
+              const words = note.cloneNode(true);
+              words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+              return words.textContent;
+            });
+            return {text, fits:notes.every(note => note.scrollWidth <= note.clientWidth),
               width:innerWidth, scale:devicePixelRatio, dark:matchMedia('(prefers-color-scheme: dark)').matches,
               clip:{x:box.left + scrollX,y:box.top + scrollY,width:right - box.left,height:box.height,scale:1}};
           })()`);
-          assert.equal(row.text, '[natedev] memory pressure · [mac] busy');
+          assert.deepEqual(row.text, ['[natedev] memory pressure', '[mac] busy']);
           assert.deepEqual([row.fits, row.width, row.scale, row.dark], [true, 1440, 1, true], JSON.stringify(row));
           const {data} = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:row.clip});
           await writeFile(join(folder, 'waiting-reasons-dark.png'), Buffer.from(data, 'base64'));
