@@ -1,6 +1,7 @@
 """Test shutdown cli cleanup."""
 from __future__ import annotations
 from typing import final
+import fcntl
 import io
 import json
 import os
@@ -10,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -19,9 +20,9 @@ from unittest import mock
 from scripts.agents import worker_lifecycle
 from scripts.agents.shutdown import retirement_production_of
 from scripts.copies import copies
-from scripts.herdr import pane_reader, pane_launch, worker_panes
+from scripts.herdr import herdr, herdr_types, pane_reader, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
-from scripts.lib import build_folders, conf, merged_branch, origin_deletion, process_group, process_start
+from scripts.lib import build_folder_lock, build_folders, conf, merged_branch, origin_deletion, process_group, process_start
 from scripts.lib import session_move
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf import UseConfiguredValue
@@ -128,7 +129,8 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_retirement_removes_only_empty_test_unit_folders(self) -> None:
         for scenario in ("empty", "file", "interrupted", "live", "replaced", "renamed", "unverifiable", "reassigned",
-                         "unit file", "shared", "unit retry", "outside", "linked root"):
+                         "unit file", "shared", "unit retry", "outside", "linked root", "lock", "held lock", "foreign lock",
+                         "changed lock"):
             with self.subTest(scenario=scenario), ExitStack() as stack:
                 case = RetireUnitTests()
                 case.setUp()
@@ -165,6 +167,26 @@ class RetireUnitTests(RetireUnitFixture):
                 output = layout.output
                 self.assertTrue(output.is_relative_to(root))
                 output.mkdir(parents=True)
+                lock = output.with_name(output.name + ".lock")
+                if scenario in ("lock", "held lock", "changed lock"):
+                    with lock.open("xb+") as marker:
+                        build_folder_lock.mark_lock(marker.fileno())
+                    if scenario == "held lock":
+                        holder = stack.enter_context(lock.open("rb+"))
+                        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    elif scenario == "changed lock":
+                        hold_lock = build_folder_lock.hold_named_lock
+
+                        @contextmanager
+                        def change_after_lock(path: Path, root: Path, *, mode: int, create: bool,
+                                              busy: BlockingIOError, changed: Exception) -> Generator[int | None]:
+                            with hold_lock(path, root, mode=mode, create=create, busy=busy, changed=changed) as descriptor:
+                                _ = lock.write_text("other-folder-lock\n")
+                                yield descriptor
+
+                        _ = stack.enter_context(mock.patch.object(build_folder_lock, "hold_named_lock", change_after_lock))
+                elif scenario == "foreign lock":
+                    _ = lock.write_text("keep")
                 record = worktrees.new_record(case.worktree, "alpha-branch", case.checkout,
                                               git(case.checkout, "rev-parse", "main"), row.name, "main")
                 if scenario == "unverifiable":
@@ -239,6 +261,18 @@ class RetireUnitTests(RetireUnitFixture):
                                   report.splitlines())
                 elif scenario == "reassigned":
                     self.assertEqual(list(output.parent.iterdir()), [output])
+                elif scenario == "held lock":
+                    self.assertCountEqual(output.parent.iterdir(), [output, lock])
+                    self.assertIn(f"Keeping {output}. another process holds the build folder lock. It stays.", report.splitlines())
+                elif scenario == "changed lock":
+                    self.assertTrue(output.is_dir())
+                    self.assertCountEqual(output.parent.iterdir(), [output, lock])
+                    self.assertEqual(lock.read_text(), "other-folder-lock\n")
+                    self.assertIn(f"Keeping {output}. the build folder lock changed. It stays.", report.splitlines())
+                elif scenario == "foreign lock":
+                    self.assertEqual(list(output.parent.iterdir()), [lock])
+                    self.assertEqual(lock.read_text(), "keep")
+                    self.assertIn(f"Keeping {output.parent}. {lock.name}: unexpected name or file type. It stays.", report.splitlines())
                 elif scenario == "live":
                     self.assertTrue(output.is_dir())
                 else:
@@ -1063,13 +1097,15 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_a_finished_berth_reservation_is_released_on_replay(self) -> None:
         unit = shutdown.retirement_find_unit("alpha", "alpha")
-        for stdout, stderr in (("already has a final disposition", ""),
-                               ("", "already has a final disposition")):
-            with self.subTest(stdout=stdout, stderr=stderr):
+        ended = json.dumps({"output_contract_version": 7, "payload": {"kind": "no_facts", "reservation_state": "already_ended"}})
+        for code, stdout, stderr in ((5, "already has a final disposition", ""),
+                                     (5, "", "already has a final disposition"),
+                                     (5, ended, ""), (0, "", ""), (8, "", ""), (9, "", "")):
+            with self.subTest(code=code, stdout=stdout, stderr=stderr):
                 output = io.StringIO()
                 with (mock.patch.object(shutdown, "retirement_reservations", return_value=("reservation-1",)),
                       mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess(
-                          ["cargo-berth"], 5, stdout, stderr)), redirect_stdout(output)):
+                          ["cargo-berth"], code, stdout, stderr)), redirect_stdout(output)):
                     shutdown.retirement_release_reservations(unit, settings=conf.read("production"))
                 self.assertEqual(output.getvalue(), "")
         output = io.StringIO()
@@ -1109,6 +1145,183 @@ class RetireUnitTests(RetireUnitFixture):
                     self.assertEqual(left, [])
                     send.assert_called_once_with(child.pid, signal.SIGTERM)
                 self.assertIsNone(child.poll(), "the test patches the signal; the child still runs")
+
+    def checkout_tab(self) -> int:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        world = self.pane_world
+        world.add(row, "w1:p3", live=False, label="shell", tab="w1:t3")
+        world.screens["w1:p3"] = "previous command\ncheckout% "
+        result = world.result
+
+        def read(*arguments: str, **limits: float) -> dict[str, object]:
+            if arguments[:2] == ("tab", "list"):
+                return {"tabs": [{"tab_id": "w1:t3", "label": "notes"}]}
+            if arguments == ("pane", "process-info", "--pane", "w1:p3") and "w1:p3" in world.foreground:
+                if world.foreground["w1:p3"][1] == "sleep":
+                    # The descendant reader sees sleep. The foreground group still belongs to the shell.
+                    with mock.patch.dict(world.foreground):
+                        del world.foreground["w1:p3"]
+                        return result(*arguments, **limits)
+            return result(*arguments, **limits)
+
+        _ = self.enterContext(mock.patch.object(world, "result", side_effect=read))
+        _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]))
+        return pane_record.pane_shell_pid(HerdrPlace("agents", "w1:p3"))
+
+    def test_retirement_closes_only_empty_tabs_inside_the_checkout_after_the_check(self) -> None:
+        shell = self.checkout_tab()
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        world = self.pane_world
+        world.add(row, "w1:p4", live=False, label="outside", tab="w1:t4")
+        world.screens["w1:p4"] = "elsewhere% "
+        parent = staff.snapshot().parent_of(row)
+        assert parent is not None
+        world.record(parent, "w1:p3")
+        self.assertIn("w1:p3", pane_record.read(world.session))
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        world.add(row, "w1:p5", live=False, label="logs", tab="w1:t5")
+        world.screens["w1:p5"] = "checkout%"
+        world.record(parent, "w1:p5")
+        logs = pane_record.pane_shell_pid(HerdrPlace("agents", "w1:p5"))
+        retire_launch = pane_launch.retire_launch
+
+        def remove_launch(path: Path, pane: str, original: pane_launch.PaneLaunch) -> None:
+            if pane == "w1:p5":
+                raise OSError("cannot save launch records")
+            retire_launch(path, pane, original)
+
+        with (mock.patch.object(unit_move, "processes_inside", return_value=[shell, logs]),
+              mock.patch.object(pane_launch, "retire_launch", side_effect=remove_launch)):
+            result = shutdown.retire_local_unit(unit, settings=conf.read("production"), record=staff.snapshot(),
+                                                saved={}, run=shutdown.RetirementRun.CHECK)
+            self.assertEqual(result, shutdown.RetirementResult.COMPLETE)
+            self.assertEqual(world.closed, [])
+            self.assertTrue(self.worktree.exists())
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(self.worktree.exists(), output)
+        self.assertIn('closed the empty tab "notes" (agents:w1:p3)', output)
+        self.assertIn(("w1:p3", "terminal-w1:p3"), world.closed)
+        self.assertNotIn("w1:p3", pane_record.read(world.session))
+        self.assertIn(("w1:p5", "terminal-w1:p5"), world.closed)
+        self.assertIn("anomaly: agents:w1:p5: cannot save launch records", output.splitlines())
+        self.assertNotIn("stays open", output)
+        self.assertIn("w1:p4", world.locations)
+        self.assertNotIn("outside", output)
+
+    def test_retirement_names_the_checkout_tab_that_has_work_or_unknown_facts(self) -> None:
+        shell = self.checkout_tab()
+        world = self.pane_world
+        for case, reason in (("editor", f"a program runs in the foreground: vim (process {shell + 88})"),
+                             ("job", "background job"), ("agent", "agent runs"),
+                             ("text", "unsent text"), ("screen", "cannot read the screen")):
+            with self.subTest(case=case), ExitStack() as changes:
+                inside = [shell]
+                if case == "editor":
+                    world.foreground["w1:p3"] = (shell + 88, "vim", ["vim"])
+                    inside.insert(0, shell + 88)
+                if case == "agent":
+                    world.activate("TEST-visitor", "w1:p3", "claude")
+                if case == "job":
+                    world.foreground["w1:p3"] = (shell + 88, "sleep", ["sleep", "60"])
+                if case == "text":
+                    changes.enter_context(mock.patch.dict(world.screens, {"w1:p3": "checkout% echo hello"}))
+                if case == "screen":
+                    _ = changes.enter_context(mock.patch.object(world, "read", side_effect=herdr_types.HerdrFailure("offline")))
+                _ = changes.enter_context(mock.patch.object(unit_move, "processes_inside", return_value=inside))
+                code, output = self.retire()
+                _ = world.foreground.pop("w1:p3", None)
+                self.assertEqual(code, 1, output)
+                self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
+                self.assertIn(reason, output)
+                self.assertIn(f"End its work or close the tab, then run agents retire {self.unit_staff_id}.", output)
+                self.assertEqual(world.closed, [])
+                self.assertTrue(self.worktree.exists())
+                self.assertIsNotNone(staff.by_id(self.unit_staff_id))
+
+    def test_retirement_keeps_the_checkout_when_a_program_starts_after_the_check(self) -> None:
+        shell = self.checkout_tab()
+        world = self.pane_world
+
+        def inside(folder: Path) -> list[int]:
+            self.assertEqual(folder, self.worktree)
+            if self.unit_staff_id in staff.authority_snapshot().retirement_cleanup:
+                world.foreground["w1:p3"] = (shell + 88, "vim", ["vim"])
+                return [shell + 88, shell]
+            return [shell]
+
+        with mock.patch.object(unit_move, "processes_inside", side_effect=inside):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
+        self.assertIn(f"a program runs in the foreground: vim (process {shell + 88})", output)
+        self.assertIn(f"agents retire {self.unit_staff_id}", output)
+        self.assertIn("Cleanup journal retained", output)
+        self.assertIn("w1:p3", world.locations)
+        self.assertTrue(self.worktree.exists())
+
+    def test_retirement_skips_orphan_signals_when_a_pane_is_unreadable(self) -> None:
+        shell = self.checkout_tab()
+        child = self.orphan_child(DIRECTOR)
+        world = self.pane_world
+
+        def inside(folder: Path) -> list[int]:
+            self.assertEqual(folder, self.worktree)
+            if self.unit_staff_id in staff.authority_snapshot().retirement_cleanup:
+                world.shells["w1:p3"] = child.pid
+                world.unknown["w1:p3"] = "process info unavailable"
+                return [child.pid]
+            return [shell]
+
+        with (mock.patch.object(unit_move, "processes_inside", side_effect=inside),
+              mock.patch.object(process_group, "send_process_group") as send,
+              mock.patch.object(shutdown, "retirement_stop_orphan", wraps=shutdown.retirement_stop_orphan) as stop):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        stop.assert_not_called()
+        send.assert_not_called()
+        self.assertIn('Cannot read tab "notes" (agents:w1:p3)', output)
+        self.assertIn("Cleanup journal retained", output)
+        self.assertTrue(self.worktree.exists())
+        self.assertIn("w1:p3", world.locations)
+
+    def test_retirement_checks_the_checkout_again_before_it_closes_a_tab(self) -> None:
+        for change in ("folder", "lock", "reused pid"):
+            with self.subTest(change=change), ExitStack() as stack:
+                case = RetireUnitTests()
+                case.setUp()
+                _ = stack.callback(case.doCleanups)
+                shell = case.checkout_tab()
+                inside = [shell]
+                remove = copies.remove_trees
+
+                def change_checkout(owner: str) -> None:
+                    remove(owner)
+                    if change == "folder":
+                        inside.clear()
+                    elif change == "reused pid":
+                        case.pane_world.shells["w1:p3"] = shell + 88
+                    else:
+                        lease = case.worktree.with_name(case.worktree.name + ".lease.json")
+                        _ = lease.write_text("{}\n")
+                        lock = case.worktree.with_name(case.worktree.name + ".lock")
+                        descriptor = stack.enter_context(lock.open("w+"))
+                        fcntl.flock(descriptor, fcntl.LOCK_EX)
+
+                with (mock.patch.object(unit_move, "processes_inside", return_value=inside),
+                      mock.patch.object(copies, "remove_trees", side_effect=change_checkout)):
+                    code, output = case.retire()
+                self.assertEqual(code, 0, output)
+                self.assertIn("w1:p3", case.pane_world.locations, output)
+                self.assertEqual(case.worktree.exists(), change != "folder", output)
+                if change == "lock":
+                    self.assertIn("the worktree lock is held", output)
+                elif change == "reused pid":
+                    self.assertIn("live processes remain", output)
+                else:
+                    self.assertNotIn("notes", output)
 
     def test_unowned_or_live_sessions_process_is_named_and_never_signalled(self) -> None:
         unit = shutdown.retirement_find_unit("alpha", "alpha")
@@ -1175,8 +1388,8 @@ class RetireUnitTests(RetireUnitFixture):
                         return close(identity, terminal=terminal)
                     remove = shutdown.retirement_remove
                     def remove_worktree(unit: shutdown.RetiringUnit, checked: shutdown.RetirementCheck, *,
-                                         settings: conf.ConfigRead) -> list[str]:
-                        return ["TEST-removal failed"] if removal_fails else remove(unit, checked, settings=settings)
+                                         close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
+                        return ["TEST-removal failed"] if removal_fails else remove(unit, checked, close_tabs=close_tabs, settings=settings)
                     with (mock.patch.object(unit_move, "processes_inside", side_effect=inside),
                           mock.patch.object(shutdown, "retirement_process_session", return_value=""),
                           mock.patch.object(shutdown, "retirement_proc_start", return_value="TEST-start"),
@@ -1247,8 +1460,8 @@ class RetireUnitTests(RetireUnitFixture):
                         pane_record.write("alpha", observed)
 
                     def replace_after_cleanup(unit: shutdown.RetiringUnit, checked: shutdown.RetirementCheck, *,
-                                         settings: conf.ConfigRead) -> list[str]:
-                        result = remove(unit, checked, settings=settings)
+                                         close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
+                        result = remove(unit, checked, close_tabs=close_tabs, settings=settings)
                         case.assertEqual(result, [])
                         replace_pane()
                         return result

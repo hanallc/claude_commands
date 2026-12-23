@@ -36,14 +36,13 @@ from pathlib import Path, PurePosixPath
 from types import TracebackType
 from typing import Concatenate, Literal, TypedDict, cast, overload
 
-from scripts.production.issues import Issue, frontmatter
 from scripts.lib import berth_board, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.recorder_snapshot import OldRecorderState
 from scripts.lib.user_zone import user_zone
-from scripts.production import staff, session_staff
+from scripts.production import proposal_issue, staff, session_staff
 
 from scripts.style.git_process import (CheckCouldNotRun as CheckCouldNotRun, GitReadFailed as GitReadFailed,
                          LedgerError as LedgerError, GitExitAnswers, SUCCESS_ONLY, run_git,
@@ -5657,7 +5656,7 @@ class Ledger:
                 if rules is not None:
                     for path, rule in style_reader.json_object(rules).items():
                         issue = Path(path)
-                        if Issue(issue, frontmatter(issue)).value("style_rule") != rule:
+                        if proposal_issue.read_proposal(issue).value("style_rule") != rule:
                             raise ChangedBeforeLock(f"{id}: the decision changed before release")
                 self._rust_ticket_edit(ticket, "refuse", _now(), edit)
             self._binding_proofs = {key: proof for key, proof in self._binding_proofs.items() if key[0] != id}
@@ -5731,7 +5730,7 @@ class Ledger:
             if keep_decisions:
                 remaining = self.named_held(tuple(identity for identity in ticket["finding_ids"] if identity not in pending))
                 for issue in self.ticket_proposals(id):
-                    rule = Issue(issue, frontmatter(issue)).value("style_rule")
+                    rule = proposal_issue.read_proposal(issue).value("style_rule")
                     if not any(isinstance(finding.state, Filed) and finding.state.proposal == issue
                                and base_rule(finding.rule) == rule for finding in remaining):
                         raise LedgerError(f"{id}: refusal leaves issue {issue} without a finding of its rule {rule}")

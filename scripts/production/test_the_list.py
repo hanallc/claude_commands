@@ -46,7 +46,7 @@ from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
-from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, new_records, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import list_question_delivery
@@ -560,7 +560,9 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (10, "copy", 0), (10, "same", 0), (10, "title", 1),
+            (11, "copy", 0), (11, "same", 0), (11, "title", 1),
+            (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
+            (10, "feedback", 1), (10, "legacy", 1), (10, "parked", 1), (10, "old alert", 1), (10, "title", 1),
             (9, "copy", 0), (9, "same", 0), (9, "step", 0), (9, "part_of", 0), (9, "not_before", 0), (9, "keyless", 0),
             (9, "feedback", 1), (9, "legacy", 1), (9, "parked", 1), (9, "old alert", 1), (9, "title", 1),
             (8, "copy", 0), (8, "same", 0), (8, "step", 0), (8, "part_of", 0),
@@ -622,7 +624,7 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 10:
+                if version < 11:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if change in ("feedback", "legacy"):
@@ -637,7 +639,8 @@ class TheListTests(unittest.TestCase):
                         lines[-1] = "- " + json.dumps(last)
                         _ = path.write_text("\n".join(lines) + "\n")
                         cast(dict[str, object], data["studio_facts"])["revision"] = hashlib.sha256(path.read_bytes()).hexdigest()
-                    del cast(dict[str, object], data["studio_facts"])["answer_deliveries"]
+                    if version < 10:
+                        del cast(dict[str, object], data["studio_facts"])["answer_deliveries"]
                     if version == 8:
                         work = cast(dict[str, object], data["work"])
                         del work["not_before"], work["is_question"]
@@ -672,7 +675,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 10)
+                self.assertEqual(repaired["version"], 11)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -1181,6 +1184,7 @@ class TheListTests(unittest.TestCase):
                                          + f"item {second.number} (Second item). The item is Working now.")])
 
     def test_a_failed_start_notice_keeps_the_started_item(self) -> None:
+        alert = self.enterContext(patch.object(change_page, "alert_delivery_failures", return_value=True))
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
         follower = self.add("Waits", changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.BLOCKED}), "blocked_by": (
             list_records.ItemDependency(first.number, list_records.AFTER_CONDITION),)})
@@ -1191,6 +1195,21 @@ class TheListTests(unittest.TestCase):
         self.assertIs(list_records.load(MORTY.id, follower.id).state, list_records.ItemState.WORKING)
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
+
+        saved = list_records.load(MORTY.id, follower.id)
+        notice, = the_list.feedback_requests(saved).values()
+        self.assertEqual(notice.failed_recipients, (RUNNER.id,))
+        self.assertEqual(notice.state, "pending")
+        self.assertIsInstance(saved.log[-1].what, list_records.FieldChange)
+        with (patch.object(the_list, "_send_assignment_notice", side_effect=OSError("no delivery")),
+              redirect_stderr(errors)):
+            list_page.recover_notices(self.root / "reviews")
+        self.assertEqual(list_records.load(MORTY.id, follower.id), saved)
+        alert.assert_called_once()
+        list_page.recover_notices(self.root / "reviews")
+        delivered = list_records.load(MORTY.id, follower.id)
+        self.assertFalse(the_list.feedback_requests(delivered))
+        self.assertEqual(delivered.log[-1], saved.log[-1])
 
     def test_server_start_sends_a_saved_follower_notice_once_after_a_stop(self) -> None:
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
@@ -5827,6 +5846,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
             row, = the_list.handoff_list_records({report.evidence_key})
         self.assertEqual(row.item.number, destination.number)
 
+    def test_a_change_task_keeps_the_handoff_index_current(self) -> None:
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            saved = the_list.change_task("Show the margin", RUNNER.id, list_exchange.Nate.USER, "runner/C{}".format,
+                                         lambda item: item, 0, merge="a" * 40, check="Open the page", live=False)
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(list_records.load(MORTY.id, saved.item.id).reviews, saved.item.reviews)
+
+    def test_a_record_number_keeps_the_handoff_index_current(self) -> None:
+        first = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            destination = the_list.reserve_record_number(MORTY.id, self.root / "reservation.json")
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+        self.assertEqual(destination, list_destination.ListDestination(MORTY.id, first.number + 1))
+
+    def test_the_number_of_a_moved_efficiency_keeps_the_handoff_index_current(self) -> None:
+        """The row write of the move makes the index old on purpose, so the index is read before that write."""
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        key = "efficiency/ledger.md/0"
+        report = list_records.ListReport(list_records.ReportKind.EFFICIENCY, key, "Save tokens")
+        details: new_records.EfficiencyDetails = {"night": "", "scope": "", "kind": "", "gain": "", "source_unit": "",
+                                                  "source_report": ""}
+        identity, _, save = the_list.prepare_efficiency_item(MORTY.id, RUNNER.id, report, details, ())
+        write = record_store.NumberedRecords.write
+
+        def read_then_write(store: record_store.NumberedRecords, record: str, fields: dict[str, str], body: str) -> None:
+            with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+                self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+            write(store, record, fields, body)
+
+        with patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=read_then_write) as written:
+            save()
+        written.assert_called_once()
+        row, = the_list.handoff_list_records({key})
+        self.assertEqual(row.item.id, identity)
+
     def test_a_report_filing_decodes_only_the_rows_that_name_the_report(self) -> None:
         others = [self.add(f"Other item {number}").id for number in range(3)]
         key, scope = "investigation/runner/I1", "runner/draft-1"
@@ -6838,6 +6896,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
             changed = the_list.update(MORTY.id, item.id, {"latest_status": "Morty acts."}, source="owner report")
         self.assertIs(the_list.feedback_notice_time(changed), list_records.NoTimestamp.UNSET)
+
+        for others in ((OWNER.id,), (OWNER.id, BOB.id)):
+            with self.subTest(others=others):
+                saved = self.add()
+                note = list_records.PageFeedback("copies", words, recipient=MORTY.id, additional_recipients=others)
+                _ = the_list.save_feedback(MORTY.id, saved.id, note)
+                path = list_records.folder(MORTY.id) / f"{saved.id}.md"
+                value = json.dumps(others[0] if len(others) == 1 else others)
+                self.assertIn(f'"additional_recipient": {value}', path.read_text())
+                self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, saved.id))["copies"], note)
 
         stale = "/console/images.html#image=abcdef123456"
         reviews = self.root / "reviews"

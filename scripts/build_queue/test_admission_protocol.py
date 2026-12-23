@@ -212,6 +212,17 @@ class ProtocolTests(unittest.TestCase):
             self.assertNotIn("memory_kill_retry", sent["data"])
             self.assertEqual(wire.parse_request(wire.encode_request(first)), first)
 
+    def test_a_merge_first_order_survives_the_request_wire_and_a_plain_merge_test_keeps_its_shape(self) -> None:
+        with AdmissionFixture() as fixture:
+            first = fixture.request()
+            merge = replace(first, identity=replace(first.identity, run_kind=placement.MERGE_TEST_RUN))
+            ordered = replace(first, identity=replace(first.identity, run_kind=placement.MergeTestRun(
+                placement.MergeFirst("merge this first", "work"))))
+            self.assertEqual(wire.parse_request(wire.encode_request(ordered)), ordered)
+            sent = cast(dict[str, dict[str, dict[str, object]]], json.loads(wire.encode_request(merge)))
+            self.assertEqual(sent["data"]["identity"]["run_kind"], {"kind": "MergeTestRun"})
+            self.assertEqual(wire.parse_request(wire.encode_request(merge)), merge)
+
     def test_placement_exchanges_preserve_identity_without_replaying_authority(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request, coordinator_holder
 
@@ -552,9 +563,7 @@ printf '%s\\n' "$BUILDLOG_ADMISSION_CODE_VERSION"
                     records.HistoryPeakSizing(18 * GIB, records.MeasuredProgramPeak(7 * GIB, 5), NOW))),
                 wire.ReleaseRequest("release", "/tmp/stem", 137),
                 wire.WidthRequest("width", "/tmp/stem", 4), wire.ViewRequest(),
-                wire.ExplainRequest(), wire.MineRequest("session"),
-                wire.PrioritySetRequest("priority", "queue-unit", "urgent", "actor"),
-                wire.PriorityClearRequest("clear", "actor"), wire.TokenWaitRequest("token", "stem")]
+                wire.ExplainRequest(), wire.MineRequest("session"), wire.TokenWaitRequest("token", "stem")]
             for width in (records.RequestedTestWidth(3), records.UnspecifiedTestWidth(), records.NoTestWidth()):
                 for call in (test_phase.CallRecord("a-call"), test_phase.NoCallRecord()):
                     requests.append(replace(request, test_width=width, call=call))
@@ -591,21 +600,13 @@ printf '%s\\n' "$BUILDLOG_ADMISSION_CODE_VERSION"
                         self.assertEqual(wire.parse_request_envelope(json.dumps(envelope)), (version, shaped))
                         self.assertEqual(wire.parse_record(json.dumps(data), wire.AdmitRequest), shaped)
 
-    def test_priority_set_refuses_a_target_field(self) -> None:
-        request = wire.PrioritySetRequest("priority", "queue-unit", "urgent", "actor")
-        envelope = cast(dict[str, object], json.loads(wire.encode_request(request)))
-        self.assertEqual(envelope["type"], "priority_set")
-        data = cast(dict[str, object], envelope["data"])
-        self.assertNotIn("target", data)
-        data["target"] = {"kind": "OneRun", "run": codec.snapshot_value(wire.RunIdentity(41, "900")),
-                          "step": "nextest"}
-        for name in ("priority_set", "priority_run_set"):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^priority applies to a unit$"):
-                envelope["type"] = name
-                _ = wire.parse_request(json.dumps(envelope))
-        del data["target"]
-        with self.assertRaisesRegex(ValueError, "^priority applies to a unit$"):
-            _ = wire.parse_request(json.dumps(envelope))
+    def test_the_retired_priority_requests_are_refused(self) -> None:
+        # List 408: an old client cannot set or clear a queue priority.
+        for name, data in (("priority_set", {"request_id": "p", "unit": "queue-unit", "why": "urgent", "actor": "a"}),
+                           ("priority_run_set", {"request_id": "p", "unit": "queue-unit", "why": "urgent", "actor": "a"}),
+                           ("priority_clear", {"request_id": "c", "actor": "a"})):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^invalid admission envelope$"):
+                _ = wire.parse_request(json.dumps({"v": wire.VERSION, "type": name, "data": data}))
 
     def test_verify_metadata_is_optional_and_older_decoders_ignore_it(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request

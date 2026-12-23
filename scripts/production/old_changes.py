@@ -28,7 +28,7 @@ from scripts.list_stop.admission import admitted
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
-    change_reasons, change_review, item_refs, list_destination, list_records, producer_names, staff, the_list,
+    change_reasons, change_review, item_refs, list_destination, list_records, list_settings, producer_names, staff, the_list,
 )
 from scripts.review_links import review_events
 
@@ -327,6 +327,8 @@ def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
 
 def run(production: Path, names: ListNames, *, write: bool, examples: int, every_item: bool = False) -> list[str]:
     """Plan and write the rows (or rehearse them). Return the report lines."""
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return ["The List items already hold the finished work. There are no changes to add."]
     folder = change_review.lists_directory()
     paths = sorted(folder.glob(change_review.PREFIX + "*.md"))
     plan = planned(paths, names, every_item=every_item)

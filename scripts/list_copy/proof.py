@@ -27,6 +27,7 @@ from scripts.lib import conf, live_settings
 from scripts.list_copy import manifest
 from scripts.list_copy.box import HOME, INSTALLED, LIBRARY, REPORT
 from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox, proof_roles
+from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import image_store, page_frame, send_hold, workflow_page
 from scripts.review_links.browser_test_support import MarionetteFirefox
@@ -67,21 +68,9 @@ class Report(TypedDict):
     writable: list[str]
 
 
-class Failed(Exception):
-    """An operation did not have its result."""
-
-
 def need(condition: bool, reason: str) -> None:
     if not condition:
         raise Failed(reason)
-
-
-def wait_for(reason: str, condition: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + manifest.read_proof().wait_seconds
-    while not condition():
-        if time.monotonic() >= deadline:
-            raise Failed(reason)
-        time.sleep(0.1)
 
 
 @dataclass
@@ -208,6 +197,7 @@ class Operations:
                 self.held_restart(page)
                 self.failed_send(page)
                 self.unpause(page)
+                self.timer_retry(page)
                 self.question(page)
                 self.go(page)
                 self.queue(page)
@@ -298,6 +288,35 @@ class Operations:
                 page.press_action(item, "unpause")
                 wait_for("the item is still Paused",
                          lambda: list_records.ItemMark.PAUSED not in item.record.marks)
+
+    def timer_retry(self, page: Page) -> None:
+        with self.checks.step("page: a failed send goes again without a server start"):
+            item, words = self.add("Timer"), f"Timer retry {self.marker}"
+
+            def requests() -> list[tuple[str, str, str]]:
+                sends: list[tuple[str, str, str]] = []
+                for line in outbox():
+                    args = line["arguments"]
+                    if line["program"] != "send" or "--to" not in args:
+                        continue
+                    text = args[args.index("--text") + 1] if "--text" in args else line["text"]
+                    if words in text:
+                        sends.append((args[args.index("--to") + 1], text, line["answer"]))
+                return sends
+
+            answer_sends("failed 3")
+            try:
+                with page.item(item):
+                    page.type(item, words)
+                    page.press_action(item, "tell")
+                    wait_for("no send reached the outbox", lambda: bool(requests()))
+                    recipient, message, answer = requests()[0]
+                    need(answer.startswith("FAILED"), "the first send did not fail")
+            finally:
+                answer_sends("")
+            wait_for("the timer did not deliver the same words to the same person",
+                     lambda: any(person == recipient and text == message and result.startswith("SENT")
+                                 for person, text, result in requests()))
 
     def question(self, page: Page) -> None:
         with self.checks.step("page: a question, its answer and a reply"):
