@@ -553,7 +553,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
   restore(error.message || String(error),response?.status<500);
   return;
  }
- if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure));
+ if(result.applied===false) notice('Your '+result.action+' was not applied. '+result.reason);
+ else if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure));
  return result;
 }
 '''

@@ -3247,7 +3247,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
    reject(new Error('Fixture lost response'));
   };
   failPostBody=()=>resolve({headers:new Headers(),ok:true,status:200,json:async()=>{throw new Error('The response is unreadable.');}});
-  finishPost=result=>resolve({headers:new Headers(),ok:!result.reason,status:result.status ?? (result.reason ? 400 : 200),
+  finishPost=result=>resolve({headers:new Headers(),ok:result.status ? result.status<400 : !result.reason,status:result.status ?? (result.reason ? 400 : 200),
    json:async()=>({unread:'true',...result})});
  });
 });

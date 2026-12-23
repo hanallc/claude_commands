@@ -1065,6 +1065,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         words = "Merge the changes."
         with capture_sender("send_to_staff") as sent:
             self.repeat_direct_save(go_ledger.GO_PATH, (body + "&" + urlencode({"words": words})).encode())
+            for recipient in (unit.id, keeper.id):
+                sent.wait_until_any_call_with(recipient, ANY, ANY)
         saved = list_records.load(keeper.id, item.id)
         go_id = next(row.go_id for row in saved.asks if row.ask_id == ask.ask_id)
         self.assertEqual([path.stem for path in self.go_ledger_records()], [go_id])

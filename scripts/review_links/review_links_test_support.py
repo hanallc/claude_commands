@@ -245,7 +245,7 @@ def setUpModule() -> None:
 @contextmanager
 def capture_sender(name: str) -> Generator[ThreadingMock]:
     """Capture the recipient, sender, and message of a keyed send."""
-    send = ThreadingMock()
+    send = ThreadingMock(timeout=TEST_HANG_GUARD_SECS)
 
     def capture(recipient: str, sender: str, message: str, **_options: str) -> None:
         _ = cast(object, send(recipient, sender, message))

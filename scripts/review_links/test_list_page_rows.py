@@ -1824,10 +1824,10 @@ class ListPageTests(ListPageFixture):
             _ = self.studio_evaluate(refresh)
             self.studio_wait("document.querySelector('[data-for-you-sources]').textContent.includes('List:')")
             _ = self.studio_evaluate("document.querySelector('[data-go-box-form=go] button').click()")
-            self.studio_wait("document.querySelector('[data-go-failure]')?.textContent.includes('Not sent: This ask is no longer open.')")
+            self.studio_wait("document.querySelector('[data-for-you-notice]').textContent.includes('Your Go was not applied. This ask is no longer open.')")
             _ = path.write_bytes(original)
-            _ = self.studio_evaluate(refresh)
-            self.studio_wait("!document.querySelector('[data-go-box-form=go]')")
+            # The read after the answer can still run and take in this event, so send it again.
+            self.studio_wait(f"({refresh},!document.querySelector('[data-go-box-form=go]'))")
 
     def test_go_requests_show_as_needs_me_rows_and_no_closes_one(self) -> None:
         # List 3193: open Go requests show oldest first in the rows that stop work now.
