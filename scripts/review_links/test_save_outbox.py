@@ -390,7 +390,7 @@ saveOutbox.stage(id,saveOutbox.describe(pictures,5),pictures);
 
     def check_pictures(self, attempts: int, *, word_posts: int = 1) -> None:
         try:
-            self.until("!saveOutbox.active.size")
+            self.until("window.saveOutbox && !saveOutbox.active.size")
         except AssertionError as error:
             pending = self.browser.script("return Array.from(saveOutbox.active.values(),entry=>entry.pictures);", [])
             self.fail(f"{error}. Pending {pending}. Uploads {self.uploads}")
