@@ -35,7 +35,9 @@ from scripts.review_links import (
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import (
+    setUpModule as setUpModule, set_at_end, ReviewLinksServerFixture,
+)
 
 AUTHORITY_SNAPSHOT_READ = staff.snapshot
 
@@ -711,19 +713,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         finished = threading.Event()
         recover = list_page.recover_pending
 
-        def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
-                            stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
-            finally:
-                finished.set()
-
         with (patch.object(change_page, "send_to_staff", return_value=None) as send,
               patch.object(change_page, "alert_delivery_failures") as alert,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated")),
               patch.object(the_list, "give_go", side_effect=AssertionError("Go repeated")),
-              patch.object(list_page, "recover_pending", side_effect=finish_recovery),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted):
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(recover, finished)),
+              self.restarted_server() as restarted):
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(restarted.store_folder, self.root)
             list_page.recover_goes(self.root)

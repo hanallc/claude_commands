@@ -330,6 +330,16 @@ class HandlerCalls:
             return self._changed.wait_for(lambda: self._running == 0, TEST_HANG_GUARD_SECS)
 
 
+def set_at_end[**P, R](call: Callable[P, R], ended: threading.Event) -> Callable[P, R]:
+    """Set the event when the real call ends, so a wrong call fails at once and no test waits for it."""
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return call(*args, **kwargs)
+        finally:
+            ended.set()
+    return run
+
+
 class FailedHoldDelivery(NamedTuple):
     """Keep one failed delivery that two attempts on one Undo hold share."""
 
@@ -2613,43 +2623,39 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             messages.setdefault(cast(str, sent_call.args[0]), []).append(cast(str, sent_call.args[2]))
         return messages
 
+    @contextmanager
+    def restarted_server(self) -> Generator[serve.ReviewLinksServer]:
+        """Start a second server on the same root that answers requests, because a recovery sends each held action to it.
+
+        Its periodic work stays off, so only the recovery changes the records."""
+        with serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions"):
+            answering = threading.Thread(target=restarted.serve_forever, daemon=True)
+            answering.start()
+            try:
+                yield restarted
+            finally:
+                restarted.shutdown()
+                answering.join(TEST_HANG_GUARD_SECS)
+                self.assertFalse(answering.is_alive(), "The second server did not stop.")
+
     def restart_and_recover_all(self, send: Callable[..., None] | None = None) -> list[tuple[str, str]]:
         """Start a second server that runs the Go and List Tell recoveries; return each send and its message."""
         recovered = threading.Event()
-        recover = list_page.recover_pending
-        def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                               stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"),
-              patch.object(list_page, "recover_pending", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+              self.restarted_server()):
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [(cast(str, sent_call.args[0]), cast(str, sent_call.args[2])) for sent_call in delivery.call_args_list]
 
     def restart_and_recover_goes(self, send: Callable[..., None] | None = None) -> list[str]:
         """Start a second server on the same root and return the recipients of its Go resend."""
         recovered = threading.Event()
-        recover = list_page.recover_goes
-        def recover_and_finish(ledger: Path, *, stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, stopping=stopping)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
-              patch.object(list_page, "recover_goes", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_goes", side_effect=set_at_end(list_page.recover_goes, recovered)),
+              self.restarted_server()):
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list]
 
     def post_sequence_hold(self, keeper: staff.StaffId, item: list_records.ListItem, number: int, *,
