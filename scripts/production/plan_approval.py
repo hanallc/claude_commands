@@ -65,6 +65,30 @@ def approved_text(keeper: staff.StaffId, revision: str) -> Path:
     return record_store.state_root() / keeper / "approved-plans" / f"{revision}.md"
 
 
+def save_producer_notice(keeper: staff.StaffId, identity: str, lines: tuple[ProducerLine, ...],
+                         request: str) -> list_records.PageFeedback | the_list.NoPageRequest:
+    """Keep the first list of corrections for this request."""
+    if list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.OLD:
+        return the_list.NoPageRequest.ABSENT
+    plan = list_records.load(keeper, identity)
+    key = request + "-words"
+    saved = the_list.feedback_requests(plan).get(key)
+    if saved is not None:
+        return saved
+    if not lines:
+        return the_list.NoPageRequest.ABSENT
+    count = "1 line needs" if len(lines) == 1 else f"{len(lines)} lines need"
+    words = [f"Plan item {plan.number}: {count} a change."]
+    for line in lines:
+        title = line.title.splitlines()[0] if line.title else ""
+        words.append(f"- {title}: {line.reason}")
+    words.append("Correct the plan, then save it with plan_tool.py save.")
+    message = "\n".join(words)
+    notice = list_records.PageFeedback(key, message, action="action-words", form_words=message,
+                                       recipient=plan.producer, origin=list_records.PageNoticeOrigin.STUDIO)
+    return the_list.save_feedback(keeper, identity, notice)
+
+
 def _maker(number: int, revision: str) -> str:
     return f"plan {number}, revision {revision}"
 
