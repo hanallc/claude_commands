@@ -908,7 +908,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         _ = write_config_fixture(self.config, "".join(settings))
         text = io.StringIO()
         # A fixed process scan: on a busy machine a thread in exit can make the live scan unreadable.
-        scan = checkout_safety.ProcessDirectoriesRead((self.base,))
+        scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
         with (mock.patch.object(checkout_safety, "linux_process_directories", return_value=scan),
               mock.patch.object(checkout_safety, "mac_process_directories", return_value=scan),
               private_mac_process_reads(),
@@ -1102,7 +1102,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         _ = staff_file.write_text(staff_file.read_text().replace(str(unit / "home"), str(alias / "landed")))
         _ = write_config_fixture(self.config, "".join((
             f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n", "removal.mode=remove\n")))
-        scan = checkout_safety.ProcessDirectoriesRead((self.base,))
+        scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
         with (mock.patch.object(checkout_safety, "linux_process_directories", return_value=scan),
               mock.patch.object(checkout_safety, "mac_process_directories", return_value=scan),
               mock.patch.object(sweep, "send_sweep_keep"), redirect_stdout(io.StringIO()) as printed):
@@ -1140,7 +1140,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             _ = self.enterContext(mock.patch.object(
                 tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
             _ = self.enterContext(mock.patch.object(checkout_safety, "process_directories",
-                                                    return_value=checkout_safety.ProcessDirectoriesRead((self.root,))))
+                                                    return_value=checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.root),))))
         _ = self.enterContext(private_mac_process_reads())
         self.source = self.root / "proof"
         self.source.mkdir()
