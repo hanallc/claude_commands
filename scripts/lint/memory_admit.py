@@ -2283,12 +2283,15 @@ def folder_holder_names(holders: Mapping[str, Sequence[str]], folder: placement.
 
 
 def reserved_repository_runs(inputs: QueueInputs, limits: records.RepositoryRunLimits) -> dict[str, set[str]]:
-    """Count distinct runs from local reservations and Verify slots."""
+    """Count distinct runs from local reservations and Verify slots. A slot counts each step of its Verify run."""
     runs = {repository: set(owners) for repository, owners in inputs.verify_run_owners.items()}
     for row in inputs.reservations:
         waiter = row.get("queue_waiter")
+        if row.get("uses_verify_slot"):
+            continue
         repository = waiter.get("repository_name", row["repo"]) if waiter is not None else row["repo"]
-        if isinstance(limits.for_step(inputs.local_machine, repository, row["step"]), records.RepositoryRunLimit):
+        ci_job = waiter is not None and bool(waiter.get("ci_runner"))
+        if isinstance(limits.for_step(inputs.local_machine, repository, row["step"], ci_job=ci_job), records.RepositoryRunLimit):
             runs.setdefault(repository, set()).add(repository_run_owner(row))
     return runs
 
@@ -2416,11 +2419,11 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         limit: records.RepositoryRunLimit | records.NoRepositoryRunLimit = records.NoRepositoryRunLimit()
         if local and not remote_start_pending:
             limit = (limits.for_repository(inputs.local_machine, repository) if verify_owner is not None
-                     else limits.for_step(inputs.local_machine, repository, row.get("step", "")))
+                     else limits.for_step(inputs.local_machine, repository, row.get("step", ""), ci_job=bool(row.get("ci_runner"))))
         runs = repository_runs.setdefault(repository, set()) if isinstance(limit, records.RepositoryRunLimit) else None
         run_owner = verify_owner if verify_owner is not None else repository_run_owner(row)
-        exempt = bool(limits.exempt_unit and
-                      (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners))
+        exempt = owner in inputs.user_command_owners or bool(limits.exempt_unit and
+            (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners))
         # A run that already holds a place does not wait behind a new run of its repository (rule 7).
         follows_run_limit = runs is not None and not exempt and run_owner not in runs
         run_wait: records.RunLimitFree | records.RunLimitWait = records.RunLimitFree()
@@ -2484,18 +2487,19 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
                         else placement.CargoFolderFree())
         # A row that waits for its own repository limit holds back no other repository, also when it is
-        # not ready, does not fit in memory, or waits for a GPU test slot. A row that waits for the GPU
-        # test slot does the same, also when it does not fit in memory (List 5996), and so does each row
-        # behind such a row. When the slot is free, a row that does not fit holds all later rows.
+        # not ready, does not fit in memory, or waits for a GPU test slot or its Cargo folder. A row that
+        # waits for the GPU test slot does the same, also when it does not fit in memory (List 5996), and so
+        # does each row behind such a row. When the slot is free, a row that does not fit holds all later rows.
         # Its place as memory head starts only when neither wait holds it (rule 8).
         own_line: OwnLine = NoOwnLine()
-        if not can_start and local and not folder_busy:
+        if not can_start and local:
             if isinstance(order_hold, HeldBehindHead):
                 line_ahead = own_lines.get(records.waiter_owner(order_hold.waiter))
                 own_line = own_line if line_ahead is None else line_ahead[1]
             elif isinstance(run_wait, records.RunLimitWait):
                 own_line = HeldByRunLimit()
-            elif isinstance(gpu_wait, GpuSlotWait) and fresh and wait is None and not remote_start_pending:
+            elif (isinstance(gpu_wait, GpuSlotWait) and fresh and wait is None and not remote_start_pending
+                  and not folder_busy):
                 own_line = HeldByGpuSlot()
         decisions.append(WaiterAdmission(row, decision, state, cargo_folder, own_line))
         if can_start:
@@ -2519,7 +2523,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             memory_head_seen = True
             remaining -= extra
         elif local or folder_busy:
-            if folder_busy and isinstance(first_folder_wait, NoWaiter):
+            if folder_busy and isinstance(own_line, NoOwnLine) and isinstance(first_folder_wait, NoWaiter):
                 first_folder_wait = records.stored_waiter(row)
             if not isinstance(own_line, NoOwnLine):
                 own_lines[owner] = repository, own_line

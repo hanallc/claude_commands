@@ -70,6 +70,7 @@ from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
@@ -2852,16 +2853,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         super().flush_headers()
 
     @override
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_GET(self) -> None:
         super().do_GET()
 
     @override
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_HEAD(self) -> None:
         super().do_HEAD()
 
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_POST(self) -> None:
         route = urlsplit(self.path)
         request_id = ''
@@ -5933,7 +5934,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
                     retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
-                self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete, "missing": retries.missing})
+                self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete,
+                                         "missing": retries.missing, "lost": retries.lost})
                 return
             (identity,) = fields["item-state"]
             (keeper,) = fields.get("keeper", [])
@@ -7534,7 +7536,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         self.receipt_reader: ReceiptReader = ReceiptReader()
         self._list_projection_lock: threading.Lock = threading.Lock()
-        self._list_projection_thread: threading.Thread | None = None
+        self.list_projection_repair: threading.Thread | None = None
+        self._list_projection_check: RepairCheck = RepairCheck(the_list.list_index_version)
         self._stopping: threading.Event = threading.Event()
         self._shutdown_timeout: float = settings.whole("page_request_timeout_seconds")
         self._startup_workers: list[threading.Thread] = []
@@ -7548,6 +7551,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
         self.refusal_index: refusal_answer_index.RefusalAnswerIndexMaintenance = (
             refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
+        self.refusal_index_check: RepairCheck = RepairCheck(self.refusal_index.folder_stamps)
         self._item_deliveries: dict[str, threading.Event] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
@@ -7618,6 +7622,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.image_answer_maintenance: image_store.AnswerMaintenance = image_store.AnswerMaintenance()
+        self.image_answer_check: RepairCheck = RepairCheck(
+            partial(record_store.file_stamp, images.images_root(self.root)))
         self.verdict_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_fault_retry: float = 0.0
@@ -7655,7 +7661,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if mode is ServerMode.LIST_FIXTURE:
                 with list_admission.operation(wait=False) as entered:
                     if entered is list_admission.Admission.ADMITTED:
-                        self.publish_list_projections()
+                        _ = self.publish_list_projections()
             try:
                 _ = self.image_answer_maintenance.refresh(images.images_root(self.root))
             except (OSError, ValueError) as error:
@@ -8333,7 +8339,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         with self._capture_workers_lock:
             captures = tuple(self._capture_workers)
         # Delivery recovery also writes receipts and closeout files.
-        for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
+        for worker in (self.refusal_index_recovery, self.list_projection_repair, *self._startup_workers,
                        self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery, self.verdict_recovery,
                        self.question_resend, self.list_words_resend, self.review_words_recovery, *captures):
             if worker is not None:
@@ -8396,32 +8402,35 @@ class ReviewLinksServer(ThreadingHTTPServer):
         except OSError as error:
             print(f"review-links Review receipt expiry: {error}", file=sys.stderr)
 
-    def publish_list_projections(self) -> None:
-        """Repair the index and publish draft keys only after a complete read."""
+    def publish_list_projections(self) -> bool:
+        """Repair the index and publish draft keys only after a complete read. Return True for a complete read."""
         scan = the_list.refresh_list_projections(stopping=self._stopping.is_set)
         if self._stopping.is_set():
-            return
+            return False
         ready = not scan.unindexed and not scan.unreadable
         if ready or not self.delivered_draft_keys.ready:
             self.delivered_draft_keys = DeliveredDraftKeys(frozenset(row.summary.key for row in scan.rows), ready)
+        return ready
 
     def refresh_list_projections(self) -> None:
-        """Start one background index repair."""
-        def rebuild() -> None:
+        """Start one background index repair when a List folder changed or work is left."""
+        def rebuild() -> bool:
             try:
                 with self.list_operation(wait=True) as entered:
                     if entered is list_admission.Admission.ADMITTED:
                         with self.list_store_access(wait=True):
-                            self.publish_list_projections()
+                            return self.publish_list_projections()
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links List projection repair: {error}", file=sys.stderr)
+            return False
 
         with self._list_projection_lock:
-            previous = self._list_projection_thread
-            if previous is not None and previous.is_alive():
+            previous = self.list_projection_repair
+            if (previous is not None and previous.is_alive()) or not self._list_projection_check.due():
                 return
-            self._list_projection_thread = threading.Thread(target=rebuild, name="List projection repair", daemon=True)
-            self._list_projection_thread.start()
+            self.list_projection_repair = threading.Thread(
+                target=self._list_projection_check.run, args=(rebuild,), name="List projection repair", daemon=True)
+            self.list_projection_repair.start()
 
     def resend_list_words(self) -> None:
         """Release List admission between items so a stop waits for at most one item."""
@@ -8458,8 +8467,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if isinstance(self.accounts_program, ReadyProgram):
             self.accounts_program.reap()
         cleaned = full_cleanup.PAGE_SERVER.run_if_due()
-        if cleaned is not None:
-            journal_line(cleaned.text())
+        for line in full_cleanup.PAGE_SERVER.journal_lines(cleaned) if cleaned is not None else ():
+            journal_line(line)
         now = time.monotonic()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
@@ -8506,15 +8515,16 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if now >= self.next_code_check:
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
-            if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
-                self.refusal_index_recovery = threading.Thread(
-                    target=self.refusal_index.maintain, kwargs={"stopping": self._stopping.is_set},
-                    name="Refusal answer index repair", daemon=True)
-                self.refusal_index_recovery.start()
-            if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
+            if ((self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive())
+                    and self.refusal_index_check.due()):
+                self.refusal_index_recovery = self.start_recovery_thread("Refusal answer index repair", partial(
+                    self.refusal_index_check.run, partial(self.refusal_index.maintain, stopping=self._stopping.is_set)))
+            if ((self.image_answer_recovery is None or not self.image_answer_recovery.is_alive())
+                    and self.image_answer_check.due()):
                 self.image_answer_recovery = self.recovery_thread("Image answer recovery", partial(
-                    images.recover_answers, self.root, self.image_answer_retries, self.image_answer_maintenance,
-                    stopping=self._stopping.is_set))
+                    self.image_answer_check.run, partial(
+                        images.recover_answers, self.root, self.image_answer_retries, self.image_answer_maintenance,
+                        stopping=self._stopping.is_set)))
             stamps = loaded_module_stamps()
             path = first_changed_module(stamps, self.module_stamps)
             if path is not None:

@@ -887,7 +887,7 @@ class MergeBisectTests(unittest.TestCase):
         self._no_extra_attempts(fixture)
 
     def test_main_move_sends_back_a_row_that_does_not_merge_alone_before_any_gate(self) -> None:
-        # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each bump moved main and the
+        # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each urgent moved main and the
         # group ran only main checks, so a row that no longer merged never went back. The move sends it back at once.
         fixture = _GateTable(("A", "B", "C"), bad={"A": "X"}, contains={"C": frozenset({"B"})})
         plan = fixture.start()

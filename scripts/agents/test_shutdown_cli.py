@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 from unittest import mock
 from scripts.accounts import accounts, role_map
-from scripts.agents import set_model, shutdown_record, status_entry, test_stop_resume
+from scripts.agents import set_model, shutdown_failures, shutdown_record, status_entry, test_stop_resume
 from scripts.agents.shutdown import retirement_production_of
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
@@ -1097,6 +1097,8 @@ class ShowrunnerStateTests(unittest.TestCase):
             saved = shutdown.CompletedShowrunnerCleanup(shutdown.ShowrunnerCleanupMembers(row, token, ()))
             if mount:
                 shutdown.save_showrunner_retirement(saved)
+            elif case == "valid":
+                _ = shutdown_failures.reserve_notice_key(row.current_session)
             with (mock.patch.object(staff, "authority_snapshot", side_effect=[record, staff.StaffSnapshot((neighbour,))]),
                   mock.patch.object(shutdown, "showrunner_retirement_machine", return_value="natedev"),
                   mock.patch.object(shutdown, "unit_machine_is_local", return_value=True),
@@ -1109,6 +1111,7 @@ class ShowrunnerStateTests(unittest.TestCase):
                 if case == "valid":
                     self.assertTrue(shutdown.finish_showrunner_retirement(saved, record))
                     finish.assert_called_once()
+                    self.assertFalse(shutdown_failures.any_active())
                 else:
                     with self.assertRaises((OSError, ValueError, staff.StaffRefused), msg=case) as refused:
                         _ = shutdown.finish_showrunner_retirement(saved, record)

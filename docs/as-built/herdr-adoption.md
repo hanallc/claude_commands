@@ -533,7 +533,7 @@ Every pane keeps its shell when its agent ends.
 - Darwin server readiness waits `min(10 s, timeout)`. `restore_server`'s Mac window waits `min(15 s, timeout)`. Conductor and fixer readiness is 15 s. `list --on` is 15 s.
 - Agent exit detection polls the CLI every 0.05 s and asks herdr at most every 0.5 s.
 - Session names are at most 64 bytes. Agent names are at most 32 characters.
-- `add_showrunner` waits 180 s and polls every 2 s. Promotion waits 60 s for `/exit`. Mac restart windows are spaced 1.2 s apart.
+- `add_showrunner` waits 180 s and polls every 2 s. Promotion uses the shared stop, then waits up to `stop_grace_seconds` plus `kill_grace_seconds` from `shutdown.conf` for the shell of the director. Mac restart windows are spaced 1.2 s apart.
 - `fake_herdr.py` startup can pass 100 ms under load, so tests that bound a herdr call need at least 10 000 ms. Prove that launches overlap with a barrier, never a wall-clock bound.
 
 **herdr behavior.**

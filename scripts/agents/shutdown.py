@@ -132,7 +132,7 @@ from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import (
-    process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
+    process_group, process_start, conf, berth_board, berth_release, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
 )
 from scripts.lib import names as display_names
@@ -172,6 +172,7 @@ from scripts.agents import (
     producer_transfer,
     restart,
     restart_support,
+    shutdown_failures,
     shutdown_record,
     stop_resume,
     status_entry,
@@ -496,6 +497,7 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
             sync_folder(transcript.parent)
         except FileNotFoundError:
             pass
+    _ = shutdown_failures.forget((cleanup.session,))
     cleanup = replace(cleanup, step=ProducerCleanupStep.COMPLETE)
     save_producer_cleanup(path, cleanup)
     path.unlink()
@@ -595,7 +597,8 @@ def remove_stray_producer(name: str, session: str) -> int:
             terminals.append(ProvedStrayTerminal(pane.pane, pane_reader.json_text(current.get("tab_id"), "stray tab"), pane.terminal))
         transcripts = tuple(sessions.transcript_locations(identity))
         if not processes and not panes and not transcripts and not admission_matches:
-            print(f"{identity}: unchanged")
+            forgotten = shutdown_failures.forget((identity,))
+            print(f"{identity}: {'removed the record of its failed start' if forgotten else 'unchanged'}")
             return 0
         cleanup = PendingProducerCleanup(name, identity, client.session, tuple(processes), tuple(terminals),
                                          admission_matches, saved, transcripts)
@@ -1498,10 +1501,10 @@ def main(argv: list[str] | None = None) -> int:
             if arguments[0] == "promote":
                 from scripts.production import promote_showrunner
 
-                return promote_showrunner.main(arguments[1:], agents=True)
+                return promote_showrunner.main(arguments[1:])
             from scripts.production import demote_showrunner
 
-            return demote_showrunner.main(arguments[1:], agents=True)
+            return demote_showrunner.main(arguments[1:])
         except herdr.RebootLockBusy as error:
             print(error, file=sys.stderr)
             return 1
@@ -1931,6 +1934,69 @@ def retirement_session_owns_process(pid: int, roots: set[int]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class CheckoutTab:
+    client: herdr.Herdr
+    pane: str
+    terminal: str
+    title: str
+    refusal: str
+
+    def description(self) -> str:
+        return f'tab "{self.title}" ({self.client.session}:{self.pane})'
+
+    def retained(self, member: staff.StaffRow, reason: str = "") -> str:
+        reason = reason or self.refusal or "Herdr could not confirm closure"
+        return (f"{self.description()} stays open: {reason.rstrip('.')}."
+                + f" End its work or close the tab, then run agents retire {member.id}.")
+
+
+def retirement_checkout_tabs(processes: set[int], recorded: RetiringPane | pane_reader.NoPane
+                             ) -> tuple[dict[int, CheckoutTab], list[str]]:
+    """Match unexplained checkout processes to local shells without closing a pane."""
+    tabs: dict[int, CheckoutTab] = {}
+    unknown: list[str] = []
+    if not processes:
+        return tabs, unknown
+    try:
+        sessions_here = herdr.live_sessions()
+    except RETIREMENT_IO_ERRORS as error:
+        return tabs, [f"Cannot read Herdr sessions: {error}"]
+    for session in sessions_here:
+        name = session["name"]
+        try:
+            client = herdr.Herdr(name)
+            rows = client.panes()
+            titles = {item["tab_id"]: label for item in client.listed("tab")
+                      if "tab_id" in item and isinstance(label := item.get("label"), str)}
+        except RETIREMENT_IO_ERRORS as error:
+            unknown.append(f"Cannot read panes in {name}: {error}")
+            continue
+        for row in rows:
+            pane = row["pane_id"]
+            title = titles.get(row.get("tab_id", "")) or row.get("label") or pane
+            if isinstance(recorded, RetiringPane) and (name, pane) == (recorded.session, recorded.pane):
+                continue
+            try:
+                info = showrunner_pane_info(client, pane)
+                pid = info.get("shell_pid")
+                if type(pid) is not int or pid <= 0:
+                    raise ValueError("the shell PID is unknown")
+            except RETIREMENT_IO_ERRORS as error:
+                unknown.append(f'Cannot read tab "{title}" ({name}:{pane}): {error}')
+                continue
+            if pid not in processes:
+                continue
+            terminal = row.get("terminal_id", "")
+            refusal = ""
+            try:
+                client.check_empty_shell_pane(row, info, terminal=terminal)
+            except RETIREMENT_IO_ERRORS as error:
+                refusal = str(error) or "the pane state is unknown"
+            tabs[pid] = CheckoutTab(client, pane, terminal, title, refusal)
+    return tabs, unknown
+
+
 def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
                                pane: RetiringPane | pane_reader.NoPane, *, settings: conf.ConfigRead) -> None:
     inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
@@ -1964,10 +2030,14 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
                             owned.add(shell)
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                 pass
-    for pid in inside:
-        if pid == os.getpid():
-            raise RetirementBeforeRemoval(f"Run retirement from outside {unit.worktree}.")
-        if pid in owned or retirement_idle_shell(pane, pid) or retirement_session_owns_process(pid, session_roots):
+    if os.getpid() in inside:
+        raise RetirementBeforeRemoval(f"Run retirement from outside {unit.worktree}.")
+    unexplained = [pid for pid in inside if pid not in owned and not retirement_idle_shell(pane, pid)
+                   and not retirement_session_owns_process(pid, session_roots)]
+    tabs, unknown = retirement_checkout_tabs(set(unexplained), pane)
+    for pid in sorted(unexplained, key=lambda pid: pid not in tabs):
+        tab = tabs.get(pid)
+        if pid in owned or (tab is not None and not tab.refusal):
             continue
         try:
             if not director_stopped or retirement_process_session(pid) != director:
@@ -1978,8 +2048,12 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
         except ProcessLookupError:
             continue
         except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-            description = retirement_process_description(pid, settings=settings)
-            raise RetirementBeforeRemoval(f"{description} works inside {unit.worktree}; stop it first: {error}") from error
+            if tab is not None:
+                reason = tab.retained(unit.staff_member)
+            else:
+                description = retirement_process_description(pid, settings=settings)
+                reason = f"{description} works inside {unit.worktree}; stop it first: {error}"
+            raise RetirementBeforeRemoval(" ".join([reason, *unknown])) from error
 
 def retirement_live_claims(claims: tuple[MacClaim, ...]) -> tuple[MacClaim, ...]:
     live: list[MacClaim] = []
@@ -2462,7 +2536,8 @@ def retirement_checkout_head(unit: RetiringUnit) -> git_files.OnBranch | git_fil
 def retirement_members(unit: RetiringUnit, record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     return [unit.staff_member, *record.children(unit.staff_member.id, "worker")]
 
-def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings: conf.ConfigRead) -> list[str]:
+def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *,
+                      close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
     if checked.refusals:
         return checked.refusals
     if not unit.branch and not os.path.lexists(unit.worktree):
@@ -2509,6 +2584,8 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
                     head = retirement_checkout_head(unit)
                     if isinstance(head, git_files.DetachedHead) and head.commit != checked.detached_commit:
                         raise retirement_branch_race(unit, "local")
+                if reason := close_tabs():
+                    return [reason]
                 result = retirement_git(unit, "worktree", "remove", *force, str(unit.worktree), settings=settings)
                 if result.returncode:
                     return [retirement_failure(result)]
@@ -2591,7 +2668,8 @@ def require_retirement_branch_tips(unit: RetiringUnit, tips: merged_branch.Branc
 def retirement_release_reservations(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
     for key in retirement_reservations(unit.worktree):
         result = retirement_run(["cargo-berth", "release", key, "--json"], cwd=unit.worktree, settings=settings)
-        if result.returncode and not (result.returncode == 5 and "already has a final disposition" in result.stdout + result.stderr):
+        if (result.returncode not in (0, berth_release.RELEASE_OPEN, berth_release.RELEASE_BLOCKED)
+                and not berth_release.ended_before(result.returncode, result.stdout, result.stderr)):
             print(f"anomaly: {retirement_failure(result)}")
 
 class LocalUnitOutcome(TypedDict):
@@ -3476,6 +3554,19 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
         raise RetirementRefused(f"cannot check branch {branch} on {location.machine}: {reason}")
     raise RetirementRefused(f"unmerged commits on {branch} ({location.machine})")
 
+def retirement_empty_tabs(unit: RetiringUnit, pane: RetiringPane | pane_reader.NoPane) -> list[CheckoutTab] | str:
+    """Return the current empty tabs or the reason to keep the checkout."""
+    inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
+    processes = {pid for pid in inside if not retirement_idle_shell(pane, pid)}
+    tabs, unknown = retirement_checkout_tabs(processes, pane)
+    for tab in tabs.values():
+        if tab.refusal:
+            return " ".join([tab.retained(unit.staff_member), *unknown])
+    if processes.difference(tabs):
+        return " ".join([f"live processes remain in {unit.worktree}", *unknown])
+    return list(tabs.values())
+
+
 def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, record: staff.StaffSnapshot,
                              pane_workers: list[worker_panes.WorkerPane], pane: RetiringPane | pane_reader.NoPane,
                              cleanup_token: str) -> RetirementResult:
@@ -3494,14 +3585,16 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
     classified = retirement_run_processes(row, inside, record=record, settings=settings)
     for reason in retirement_terminate(list(classified), classified, settings=settings):
         print(f"anomaly: {reason}")
-    for pid in inside:
-        if pid != os.getpid() and pid not in classified and not retirement_idle_shell(pane, pid):
+    unexplained = {pid for pid in inside if pid != os.getpid() and pid not in classified
+                   and not retirement_idle_shell(pane, pid)}
+    tabs, unknown = retirement_checkout_tabs(unexplained, pane)
+    if not unknown:
+        for pid in unexplained.difference(tabs):
             for reason in retirement_stop_orphan(unit, pid, row.current_session, settings=settings):
                 print(f"anomaly: {reason}")
-    processes = unit.worktree.exists() and any(
-        not retirement_idle_shell(pane, pid) for pid in unit_move.processes_inside(unit.worktree))
-    if processes:
-        report_retirement_cleanup(row, "Checkout retained", f"live processes remain in {unit.worktree}")
+    current = retirement_empty_tabs(unit, pane)
+    if isinstance(current, str):
+        report_retirement_cleanup(row, "Checkout retained", current)
         return RetirementResult.PENDING
     if retirement_holds({member.id for member in owned}) or retirement_live_claims(retirement_mac_claims(unit.worktree)):
         report_retirement_cleanup(row, "Checkout retained", f"live holds or claims remain in {unit.worktree}")
@@ -3537,7 +3630,28 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
         except (staff.StaffRefused, staff.StaffUnreadable) as error:
             report_retirement_cleanup(row, "Session cleanup is incomplete", str(error))
             return RetirementResult.PENDING
-    failed = retirement_remove(unit, checked, settings=settings)
+
+    def close_tabs() -> str:
+        empty = retirement_empty_tabs(unit, pane)
+        if isinstance(empty, str):
+            return empty
+        for tab in empty:
+            try:
+                path = pane_launch.record_directory() / f"{tab.client.session}.json"
+                original = pane_launch.read_strict(path).get(tab.pane)
+                tab.client.require_empty_shell_close(tab.pane, terminal=tab.terminal)
+            except RETIREMENT_IO_ERRORS as error:
+                return tab.retained(row, str(error))
+            print(f"closed the empty {tab.description()}")
+            if original is not None:
+                try:
+                    pane_launch.retire_launch(path, tab.pane, original)
+                except RETIREMENT_IO_ERRORS as error:
+                    reason = " ".join(str(error).splitlines())
+                    print(f"anomaly: {tab.client.session}:{tab.pane}: {reason}")
+        return ""
+
+    failed = retirement_remove(unit, checked, close_tabs=close_tabs, settings=settings)
     if failed:
         report_retirement_cleanup(row, "Checkout cleanup is incomplete", ". ".join(failed))
         return RetirementResult.PENDING
@@ -4665,6 +4779,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if not groups_delivered:
         return False
     cleanup_retired_test_state((row, *members.workers))
+    _ = shutdown_failures.forget([member.current_session for member in (row, *members.workers)])
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])

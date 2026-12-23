@@ -28,7 +28,7 @@ from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, unrouted_alert, workflow
 from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_item_answer, plan_approval, record_store
@@ -4930,6 +4930,8 @@ class SavedWordsRetries:
     retries: list[SavedWordsRetry]
     complete: bool
     missing: tuple[str, ...] = ()
+    lost: tuple[str, ...] = ()
+    """The Go requests whose record no longer exists. The browser keeps the words that it has for them."""
 
     def __iter__(self) -> Iterator[SavedWordsRetry]:
         return iter(self.retries)
@@ -4944,6 +4946,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     secret = form_secret(root)
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
+    lost: list[str] = []
     complete = True
     missing = notice_failures(the_list.feedback_requests(item).values())
     for request, notice in unconfirmed_list_words(item):
@@ -4962,6 +4965,14 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
             continue
         try:
             entry = go_ledger.read(ledger, ask.go_id)
+        except FileNotFoundError as error:
+            # Another read cannot find a record that is gone. A missing folder can come back.
+            if (ledger / go_ledger.LEDGER_FOLDER).is_dir():
+                lost.append(ask.ask_id)
+            else:
+                print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
+                complete = False
+            continue
         except (OSError, ValueError) as error:
             print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
             complete = False
@@ -4979,7 +4990,8 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         if isinstance(ask.status, list_records.ChoiceAnswered):
             retry_fields["answer"] = ask.status.answer
         retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
-    return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()))
+    return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()),
+                             tuple(lost))
 
 
 @dataclass(frozen=True)
@@ -5570,7 +5582,11 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
             page = change_page.ReviewPage(source, source.parent, (row,), "")
             saved = change_page.MessageDelivery(page, row, recipients, message, attempt)
             owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-            targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            try:
+                with file_lock.wait_limit(NOTICE_LOCK_SECONDS):
+                    targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            except file_lock.LockWaitExpired:
+                return False
             return bool(targets)
         return change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
             recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
@@ -5754,8 +5770,12 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             status = studio.alert_status
             if status.closeout_path(page, row).exists():
                 saved = change_page.MessageDelivery(page, row, recipients, message, feedback.request)
-                with status.locked():
-                    status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                try:
+                    with file_lock.wait_limit(NOTICE_LOCK_SECONDS), status.locked():
+                        status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                except file_lock.LockWaitExpired:
+                    # The next check closes the alert. It sends no second copy to a confirmed recipient.
+                    return replace(feedback, state="pending")
         outcome = change_page.DeliveryConfirmed()
         return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
 
@@ -5953,9 +5973,12 @@ def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     return change_page.DeliveryUnconfirmed()
 
 
-def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
+               wait_seconds: float | None = None) -> change_page.DeliveryOutcome:
     """Serialize delivery of one Go across browser retries, startup and timer recovery."""
-    with go_ledger.delivery_lock(ledger, go_id):
+    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=wait_seconds) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return change_page.DeliveryUnconfirmed()
         return _deliver_go(ledger, go_id, retry_words=retry_words)
 
 
@@ -6060,7 +6083,7 @@ type ItemAdmission = Callable[[], AbstractContextManager[object]]
 
 def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
                  admit: ItemAdmission = nullcontext) -> None:
-    """Retry unsent Go messages and unconfirmed words.
+    """Retry unsent Go messages and unconfirmed words. The next check retries a Go that another send holds.
 
     Remove each record whose item a read shows with no ask that holds its go id.
     """
@@ -6073,7 +6096,7 @@ def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
                     keeper, _, identity = go_ledger.read(ledger, go_id)["item"].partition("/")
                     if _remove_unheld_go(ledger, staff.StaffId(keeper), identity, go_id):
                         continue
-                _ = deliver_go(ledger, go_id, retry_words=True)
+                _ = deliver_go(ledger, go_id, retry_words=True, wait_seconds=NOTICE_LOCK_SECONDS)
         except ListRecoveryStopped:
             raise
         except Exception as error:
@@ -6138,6 +6161,9 @@ def clear_closed_alerts(ledger: Path) -> None:
                 if path not in _reported_go_errors:
                     _reported_go_errors.add(path)
                     print(f"List alert cleanup: {path}: {error}", file=sys.stderr)
+                if isinstance(error, ValueError):
+                    # No send uses a damaged record.
+                    continue
                 return
             owner, _, identity = record["item"].partition("/")
             source = list_records.folder(staff.StaffId(owner)) / f"{identity}.md"
@@ -6553,8 +6579,8 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
     missing = notice_failures(notices)
     feedback = ("", "", "")
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        latest = next(notice for notice in reversed(notices) if notice.can_deliver() and not notice.assignment_notice)
-        if latest.state == "alerted" and not latest.retry_after_alert:
+        latest = next((notice for notice in reversed(notices) if notice.can_deliver() and not notice.assignment_notice), None)
+        if latest is not None and latest.state == "alerted" and not latest.retry_after_alert:
             feedback = (sent.isoformat(), latest.recipient_id(keeper), latest.alerted_to)
     if not feedback[0]:
         for notice in reversed(notices):
@@ -11895,7 +11921,7 @@ async function restoreSavedWordsRetries(item,source,retry){
  try{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) return;
-  const {words_retries:retries,complete,missing=[]}=await response.json();
+  const {words_retries:retries,complete,missing=[],lost=[]}=await response.json();
   if(!Array.isArray(retries)) return;
   source?.toggleAttribute('data-loaded',complete===true);
   const records=unresolvedActionWords.get(key) ?? new Map();
@@ -11922,6 +11948,7 @@ async function restoreSavedWordsRetries(item,source,retry){
   if(complete===true){
    for(const [id,record] of records){
     if(record.sending || checked.has(id) || pendingIds.has(id)) continue;
+    if(record.go && lost.includes(id)){record.lost=true;continue;}
     if(record.priority){
      if(!latestActionWordsChecks.has(key+'\n'+id))
       void checkActionWords(item,null,record.data,{priority:true});
@@ -12278,9 +12305,16 @@ async function readListCounts(source){
 async function refreshListCounts(source){
  const pendingRows=()=>[...content.querySelectorAll('[data-list-review-version]')];
  const versions=new Map(pendingRows().map(row=>[row.dataset.key,row.dataset.listReviewVersion]));
- const saveVersion=reviewSaveVersion;
- const wasRequested=row=>saveVersion===reviewSaveVersion &&
-  versions.get(row.dataset.key)===row.dataset.listReviewVersion;
+ const saveVersion=reviewSaveVersion,listVersion=listSaveVersion,savingAtStart=saving;
+ let updates=new Map();
+ const covers=row=>{
+  if(saveVersion!==reviewSaveVersion) return false;
+  const {key,listReviewVersion:version}=row.dataset;
+  if(versions.get(key)===version) return true;
+  // A row that came during the read takes the answer for its version if no save ran.
+  return !savingAtStart && !saving && listVersion===listSaveVersion &&
+   updates.get(key)?.dataset.listReviewVersion===version;
+ };
  try{
   const markup=await readListCounts(source);
   await waitForStudioPointerHold();
@@ -12288,17 +12322,17 @@ async function refreshListCounts(source){
   if(markup===undefined) return;
   // A refresh during a slow read replaces the source. Show the status that the read found and read again.
   const latest=source===listCountsSource();
-  const rows=pendingRows().filter(wasRequested);
   const failure=content.querySelector('[data-list-linked-read-failure]');
   tableView.preserveRecordRowTop(()=>{
-   const updates=fillListCounts(source,markup);
+   updates=fillListCounts(source,markup);
+   const rows=pendingRows().filter(covers);
    if(latest && failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
    updateLinkedRows(rows,updates,latest);
   });
   return latest;
  }catch(_){}finally{
   listCounts=null;
-  if(source!==listCountsSource() || pendingRows().some(row=>!wasRequested(row))) await loadListCounts();
+  if(source!==listCountsSource() || pendingRows().some(row=>!covers(row))) await loadListCounts();
  }
 }
 function fillListCounts(footer,markup){
@@ -12488,7 +12522,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(fresh) decodeListKeys(fresh);
  const currentCard=activeListCard()?.item ?? tableView.openItem;
  if(currentCard){
-  const retry=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>!record.sending);
+  const retry=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>!record.sending && !record.lost);
   void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry);
  }
  if(listOverlayBlocksRefresh()){

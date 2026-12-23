@@ -674,6 +674,8 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 - A cleanup timeout preserves the verdict and records unconfirmed cleanup.
   This applies to each routed Mac command and to the cleanup stream after a fetch.
   A timeout retains the claim for recovery.
+  A release of the claim without proof also keeps a passed or failed verdict (List 6146).
+  The run prints the reason once, and the claim watcher releases the claim after it proves that the Mac is clear.
   If a stream ends without a usable cleanup marker, `claimed_run` checks for leftovers.
   In that case, it releases the claim only after `LeftoversEnded`.
 - When launch authorization has no confirmed reply, one deadline covers the exact release.

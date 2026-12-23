@@ -146,8 +146,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                   mock.patch.object(add_showrunner, "main", return_value=0) as promote_launch,
                   mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(promote_showrunner.main([name, "--doc", str(case.child_doc), "--log", "child.log",
-                                                          "--model", "opus", "--effort", "high"]), 0, errors.getvalue())
+                self.assertEqual(promote_showrunner.main([f"{case.parent.name}/{name}", "--doc", str(case.child_doc), "--log", "child.log"]), 0, errors.getvalue())
             promotion_args = cast(list[str], promote_launch.call_args.args[0])
             self.assertIn(owner.current_session, promotion_args)
             if family == "codex":
