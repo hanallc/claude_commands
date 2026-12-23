@@ -477,7 +477,8 @@ The submitted command uses `--repo '{tree}'` for the prepared checkout.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, type checks, all tests, affected tests, or selected modules from the arguments.
-Targeted tests select modules by direct imports, file tokens, changed test modules, and folders of changed Python source files.
+The gate selects tests by direct imports, file tokens, changed test modules, and folders of changed Python files.
+When a test or fixture uses `module_budget.loaded_modules`, the gate also checks directly imported scripts for the dotted names of changed modules.
 File tokens can occur in a test or its imported test-support modules.
 A changed shell script (a non-Python file under `scripts/` that ends in `.sh` or has an execute bit) also selects the tests that name any script that calls it, directly or through other scripts.
 A script calls another when it names its path by the test rule, by a token that ends in `/` and the full path, or by a token that ends in `/` and the name in the same folder (`"$SCRIPT_DIR/board.sh"`).

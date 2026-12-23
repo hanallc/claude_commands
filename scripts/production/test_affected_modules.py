@@ -2099,6 +2099,34 @@ def shadow(root):
                                        ("checks/test_direct.py", "component/test_named.py",
                                         "component/test_plain.py", "component/test_comment.py")])
 
+    def test_loaded_modules_selects_only_checks_of_the_stated_modules(self) -> None:
+        changed = "scripts/component/subject.py"
+        script = "scripts/tools/command.py"
+        self.write(changed, "VALUE = 1\n")
+        self.write("scripts/adapters/adapter.py", "import scripts.component.subject\n")
+        self.write(script, "import scripts.adapters.adapter\nMODULES = ['scripts.component.subject']\n")
+        self.write("scripts/lib/module_budget.py", "")
+        command = "from scripts.tools import command\n"
+        budget = command + "from scripts.lib import module_budget\n"
+        self.add_test("checks/test_loaded.py", budget + "module_budget.loaded_modules(command.__file__, [], {})\n")
+        self.write("scripts/checks/load_test_support.py", command
+                   + "from scripts.lib.module_budget import loaded_modules\nloaded_modules(command.__file__, [], {})\n")
+        self.add_test("checks/test_fixture.py", "from scripts.checks import load_test_support\n")
+        self.add_test("checks/test_memory.py", budget + "module_budget.process_memory(1)\n")
+        self.add_test("checks/test_command.py", command)
+        self.certify()
+        self.write(changed, "VALUE = 2\n")
+        _ = self.commit()
+        plain = self.selection()
+        self.assertCountEqual([module.name for module in plain.modules], ["test_loaded.py", "test_fixture.py"])
+        explained = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(explained, affected.AffectedSelection)
+        self.assertEqual(explained.modules, plain.modules)
+        self.assertCountEqual([row.module for row in explained.evidence], plain.modules)
+        for row in explained.evidence:
+            self.assertIn(affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, changed, script,
+                                                  "scripts.component.subject"), row.matches)
+
     def test_complete_path_tokens_select_only_the_test_that_names_the_path(self) -> None:
         self.write("config/custom.json", "{}\n")
         self.write("verify.sh", "true\n")

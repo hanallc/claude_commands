@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 import fcntl
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from hashlib import sha256
 from heapq import heapreplace
 from importlib.metadata import packages_distributions
@@ -1740,6 +1740,11 @@ class AffectedEvidence:
     has_folder_records: bool
     has_content_records: bool
 
+    @cached_property
+    def changed_module_names(self) -> dict[str, str]:
+        return {path: path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+                for path in self.changed if path.endswith(".py")}
+
     def matches(self, path: str, reads: ModuleReadRecord, evidence: SelectionEvidence) -> bool:
         if path in self.changed:
             if evidence is SKIP_EVIDENCE:
@@ -1758,6 +1763,15 @@ class AffectedEvidence:
                 evidence.append(SelectionMatch(EvidenceKind.FIXTURE_IMPORT, source, source, "changed fixture"))
             imported = self.graph.imports.get(source, set())
             tokens = self.graph.tokens.get(source, frozenset())
+            if ("scripts/lib/module_budget.py" in imported
+                    and ("module_budget.loaded_modules" in tokens or "loaded_modules" in tokens)):
+                for script in imported:
+                    stated = self.graph.tokens.get(script, frozenset())
+                    for changed, name in self.changed_module_names.items():
+                        if name in stated:
+                            if evidence is SKIP_EVIDENCE:
+                                return True
+                            evidence.append(SelectionMatch(EvidenceKind.NAMED_PATH, changed, script, name))
             if evidence is SKIP_EVIDENCE:
                 if not self.named.isdisjoint(imported) or names_path(tokens, source, self.named, self.folder_names):
                     return True
