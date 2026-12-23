@@ -8619,6 +8619,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         self.add_ticket("1001", [rule])
         database = self.ledger().database
         with closing(sqlite3.connect(database)) as connection:
+            _ = connection.execute("BEGIN")  # Without a transaction, each statement below waits for the disk.
             _ = connection.execute("DROP TABLE IF EXISTS sync_waits")
             _ = connection.execute("DROP TABLE IF EXISTS ticket_yields")
             _ = connection.execute("DROP TABLE IF EXISTS ticket_widened_paths")
