@@ -1,6 +1,7 @@
 """Test shutdown cli cleanup."""
 from __future__ import annotations
 from typing import final
+import fcntl
 import io
 import json
 import os
@@ -21,7 +22,7 @@ from scripts.agents.shutdown import retirement_production_of
 from scripts.copies import copies
 from scripts.herdr import pane_reader, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
-from scripts.lib import build_folders, conf, merged_branch, origin_deletion, process_group, process_start
+from scripts.lib import build_folder_lock, build_folders, conf, merged_branch, origin_deletion, process_group, process_start
 from scripts.lib import session_move
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf import UseConfiguredValue
@@ -128,7 +129,7 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_retirement_removes_only_empty_test_unit_folders(self) -> None:
         for scenario in ("empty", "file", "interrupted", "live", "replaced", "renamed", "unverifiable", "reassigned",
-                         "unit file", "shared", "unit retry", "outside", "linked root"):
+                         "unit file", "shared", "unit retry", "outside", "linked root", "lock", "held lock", "foreign lock"):
             with self.subTest(scenario=scenario), ExitStack() as stack:
                 case = RetireUnitTests()
                 case.setUp()
@@ -165,6 +166,15 @@ class RetireUnitTests(RetireUnitFixture):
                 output = layout.output
                 self.assertTrue(output.is_relative_to(root))
                 output.mkdir(parents=True)
+                lock = output.with_name(output.name + ".lock")
+                if scenario in ("lock", "held lock"):
+                    with lock.open("xb+") as marker:
+                        build_folder_lock.mark_lock(marker.fileno())
+                    if scenario == "held lock":
+                        holder = stack.enter_context(lock.open("rb+"))
+                        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                elif scenario == "foreign lock":
+                    _ = lock.write_text("keep")
                 record = worktrees.new_record(case.worktree, "alpha-branch", case.checkout,
                                               git(case.checkout, "rev-parse", "main"), row.name, "main")
                 if scenario == "unverifiable":
@@ -239,6 +249,13 @@ class RetireUnitTests(RetireUnitFixture):
                                   report.splitlines())
                 elif scenario == "reassigned":
                     self.assertEqual(list(output.parent.iterdir()), [output])
+                elif scenario == "held lock":
+                    self.assertCountEqual(output.parent.iterdir(), [output, lock])
+                    self.assertIn(f"Keeping {output}. another process holds the build folder lock. It stays.", report.splitlines())
+                elif scenario == "foreign lock":
+                    self.assertEqual(list(output.parent.iterdir()), [lock])
+                    self.assertEqual(lock.read_text(), "keep")
+                    self.assertIn(f"Keeping {output.parent}. {lock.name}: unexpected name or file type. It stays.", report.splitlines())
                 elif scenario == "live":
                     self.assertTrue(output.is_dir())
                 else:
