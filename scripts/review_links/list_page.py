@@ -10815,11 +10815,11 @@ function bindFeedbackForm(form,view=tableView){
     scheduleEditor.showError('Clear the instruction to park until delivery.');return;
    }
    const schedule=scheduleEditor?.data(action);
-   const pictures=window.selectPastedPictures?.(action==='schedule' ? form.querySelector('[data-schedule-words]') : words);
    if(scheduleEditor?.repeating && (changesParking || action==='remove')){
     schedule.scope=action==='start-now' ? 'this' : await scheduleEditor.scope(action,schedule);
     if(!schedule.scope || closedKeys.has(key) && !sendsDraft || !view.canSubmit(form,formKey) || !form.isConnected) return;
    }
+   const pictures=window.selectPastedPictures?.(action==='schedule' ? form.querySelector('[data-schedule-words]') : words);
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
    const workAction=['work-on-now','add-to-queue','choose-mockup'].includes(action);

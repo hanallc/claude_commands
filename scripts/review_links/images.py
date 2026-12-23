@@ -1604,26 +1604,20 @@ def attach_question_picture(root: Path, identity: str, question: str, key: str, 
         return staff.StaffId(record["owner"])
 
 
-class JoinedAnswer(Enum):
-    PENDING = "The answer includes the picture."
-
-
-def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> staff.StaffId | JoinedAnswer:
-    """Choose one delivery while the answer sender cannot change its state."""
+def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> tuple[staff.StaffId, ...]:
+    """Add the line to the answer. Return each recipient that already got the answer without it."""
     directory = images_root(root)
     lock = _answer_receipt(directory, identity, key).with_suffix(".lock")
     with file_lock.exclusive(lock), file_lock.exclusive(directory / LOCK):
         answers = image_store.read_answers(directory, identity)
         attempt = answers["attempts"][key]
-        recipient = attempt["recipients"][-1] if attempt["recipients"] else answers["owner"]
-        if line not in attempt["message"].splitlines():
+        sent = attempt.setdefault("picture_recipients", {})
+        if line not in sent:
             attempt["message"] += "\n" + line
-            if recipient not in attempt["confirmed"] and not attempt.get("pending") and recipient not in attempt.get("waits", {}):
-                attempt.setdefault("joined_pictures", []).append(line)
+            sent[line] = [recipient for recipient in attempt["recipients"] if recipient in attempt["confirmed"]
+                          or attempt.get("pending") or recipient in attempt.get("waits", {})]
             image_store.write_answers(directory, answers)
-        if line in attempt.get("joined_pictures", []):
-            return JoinedAnswer.PENDING
-        return staff.StaffId(recipient)
+        return tuple(staff.StaffId(recipient) for recipient in sent[line])
 
 
 def deliver_saved_answer(saved: SavedImageAnswer) -> None:

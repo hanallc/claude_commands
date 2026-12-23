@@ -78,7 +78,7 @@ class PastedImageTests(unittest.TestCase):
 window.fetch=(url,options)=>{
  if(url!=='/console/pasted-image') return realFetch(url,options);
  posts.push(options.body);
- return Response.json({}, {status:400});
+ return window.savePasted ? window.savePasted(options) : Response.json({}, {status:400});
 };</script>"""
         probe = r"""<form id="form"><textarea id="words" name="words" data-paste-image>Look at this.</textarea><textarea data-paste-image id="schedule">Later</textarea></form>
 <textarea id="title"></textarea><textarea id="drawn" data-paste-image>Seen
@@ -134,7 +134,7 @@ Image: __PATH__
   sent=submit(words.value,selectPastedPictures(words));
  });
  await new Promise(requestAnimationFrame);
- check(!posts.length && !reads.length && !pictures.length,'Paste leaves the file in the box.');
+ check(!reads.length && !pictures.length,'Paste leaves the file in the box.');
  words.form.requestSubmit();
  check(sends.length===1 && sends[0].words==='Look at this.' && !words.form.getClientRects().length &&
        !reads.length && !pictures.length,'The form leaves before a picture read.');
@@ -142,7 +142,7 @@ Image: __PATH__
  check(sends[0].count==='1' && pictures.length===1 && pictures[0].hold===sends[0].id && pictures[0].number==='1' &&
        btoa(String.fromCharCode(...pictures[0].bytes))==='__PNG__','The outbox sends the picture with its original bytes.');
  words.form.hidden=false;
- check(!document.hasUnresolvedImagePaste(words) && !posts.length,'The box releases the sent picture.');
+ check(!document.hasUnresolvedImagePaste(words),'The box releases the sent picture.');
  words.value='Look at this.\nImage: __PATH__\n';
  check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box value gets one image line: ' + JSON.stringify(words.value));
  check(words.textLength === 'Look at this.'.length, 'the box shows only the words (List 2553)');
@@ -150,7 +150,7 @@ Image: __PATH__
  const drawn = document.getElementById('drawn');
  check(drawn.textLength === 'Seen'.length && drawn.value === 'Seen\nImage: __PATH__\n' &&
        !drawn.nextElementSibling.hidden, 'a box drawn with an image line shows its words and a preview');
- check(!posts.length && pictures.length===1,'The image goes to the server once.');
+ check(pictures.length===1,'The outbox sends the image once.');
  check(inputs >= 1, 'the box sends an input event');
  const previews = words.nextElementSibling;
  check(previews?.matches('[data-paste-image-previews]') && !previews.hidden, 'the preview row shows');
@@ -172,7 +172,7 @@ Image: __PATH__
  check(!zoom?.open && document.activeElement === link, 'Escape closes the zoom and returns focus to the preview');
  paste(title, png);
  await new Promise(r => setTimeout(r, 50));
- check(title.value === '' && !posts.length && pictures.length===1, 'a box without the mark takes no image');
+ check(title.value === '' && !document.hasUnresolvedImagePaste(title) && pictures.length===1, 'a box without the mark takes no image');
  paste(words, new File(['x'], 'a.bmp', {type: 'image/bmp'}));
  await new Promise(r => setTimeout(r, 50));
  check(previews.nextElementSibling.textContent === 'Paste PNG, JPEG, GIF or WebP images.', 'a BMP is refused');
@@ -230,6 +230,27 @@ Image: __PATH__
  words.value = '';
  words.value = 'Image:';
  check(!words.textLength && !words.value, 'A restored draft has no marker without a picture.');
+ const saved = '/srv/attachments/pasted/' + 'b'.repeat(20) + '.png';
+ const stored = async () => { while (document.hasUnresolvedImagePaste(words)) await new Promise(requestAnimationFrame); };
+ let draft = '';
+ words.addEventListener('input', () => { draft = words.value; });
+ window.savePasted = () => Response.json({path: saved});
+ words.value = 'Keep this.';
+ const stale = posts.length;
+ upload();
+ await stored();
+ check(posts.length === stale + 1 && draft === 'Keep this.\nImage: ' + saved + '\n' && words.textLength === 'Keep this.'.length,
+       'The draft gets the saved path before Send: ' + JSON.stringify(draft));
+ words.value = draft;
+ check(previews.querySelector('img')?.src.includes('b'.repeat(20)), 'A restored draft shows the picture.');
+ words.value = 'Keep this.';
+ upload();
+ const early = words.value, choiceBeforeSave = selectPastedPictures(words);
+ await stored();
+ const late = choiceBeforeSave();
+ check(early === 'Keep this.' && late.pictures[0] === png && words.value === early,
+       'A selected picture stays with its send when the upload ends first.');
+ words.value = '';
  await fetch('/accounts', {method: 'POST', body: JSON.stringify(failures)});
 })();</script>"""
         url = pasted_image.PATH + "?name=" + "a" * 20 + ".png"
