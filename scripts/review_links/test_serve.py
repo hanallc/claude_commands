@@ -234,6 +234,34 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn(words, str(item))
         self.assertTrue(image_store.is_removed(picture))
 
+    def test_mac_stored_picture_answer(self) -> None:
+        """A picture form of the Mac has two signatures. natedev applies it one time and refuses a wrong token one time."""
+        from scripts.review_links.test_review_submissions import PNG
+
+        directory = images.images_root(self.server.root)
+        shot = self.root / "answer.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        picture = image_store.register_file(shot, directory, "Layout")
+        mac = self.mac_server(self.root.parent / "mac")
+        secret = images.console_token(mac.root)
+        self.assertNotEqual(secret, images.console_token(self.server.root))
+        fields = {"image": picture["id"], "token": images.request_token(secret, picture["id"]), "action": "feedback",
+                  "feedback": "Use a & b = c.",
+                  "owner_reference": images._owner_reference(secret, picture)}  # pyright: ignore[reportPrivateUsage]
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}"}
+        assert mac.forward is not None
+        for token, status, saves in ((fields["token"], 200, 1), ("0" * 64, 400, 0)):
+            with (self.subTest(status=status), redirect_stderr(StringIO()),
+                  patch.object(images, "save_answer", return_value=images.ImageAnswerSent()) as save,
+                  patch.object(mac.forward, "send", wraps=mac.forward.send) as send):
+                key = mac.send_holds.hold(images.PAGE_PATH, headers, urlencode({**fields, "token": token}).encode(), 60)["hold"]
+                self.assertTrue(mac.send_holds.send_now(key))
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], status)
+                self.assertEqual((save.call_count, send.call_count), (saves, 1))
+                if saves:
+                    self.assertIn("Use a & b = c.", save.call_args.args)
+                    self.assertEqual(save.call_args.args[-1]["id"], picture["id"])
+
     def test_mac_open_form_tokens(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
         path = studio_page.PAGE_PATH + "?" + list_page.DELIVERED_SEEN_QUERY

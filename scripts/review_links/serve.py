@@ -2123,21 +2123,24 @@ class RecordForwarder:
                 self.cached = owner_tokens(self.timeout)
             return self.cached
 
-    def translate(self, path: str, fields: dict[str, str]) -> str:
+    def translate(self, path: str, fields: dict[str, str]) -> dict[str, str]:
+        """Give the new value of each field that the Mac signed."""
         token = fields.get("token", "")
         if not token or not token.isascii():
-            return token
+            return {}
         if secrets.compare_digest(token, self.page):
-            return self.tokens()[0]
-        if "row" in fields:
+            return {"token": self.tokens()[0]}
+        if "row" in fields or "image" in fields:
             match = re.fullmatch(change_browser.FOLDER + "/" + re.escape(change_page.PAGE_NAME), path)
             folder = self.root / (match[1] if match else change_page.CONSOLE_FOLDER)
             try:
                 local = change_page.ReviewBrowser(*change_browser.browser_manifest(folder))
             except FileNotFoundError:
-                return token
+                return {}
+            if "image" in fields:
+                return images.sign_form_again(fields, local.token, lambda: self.tokens()[1])
             if secrets.compare_digest(token, change_browser.row_token(local, fields["row"])):
-                return change_browser.row_token(change_page.ReviewBrowser(self.tokens()[1], ""), fields["row"])
+                return {"token": change_browser.row_token(change_page.ReviewBrowser(self.tokens()[1], ""), fields["row"])}
         elif "keeper" in fields and "id" in fields:
             if "ask" in fields:
                 prefix = go_ledger.token_prefix(fields["ask"])
@@ -2145,15 +2148,15 @@ class RecordForwarder:
                 try:
                     prefix = list_page.ListFormRequestPrefix.parse(fields["request"])[0].format()
                 except question_record.AnswerRefused:
-                    return token
+                    return {}
             else:
-                return token
+                return {}
             def sign(secret: str) -> str:
                 return list_page.signed_token(secret, fields["keeper"], fields["id"], prefix)
             if any(secrets.compare_digest(token, sign(secret)) for secret in
                    (list_page.form_secret(self.root), list_page.bootstrap_form_secret(self.root))):
-                return sign(self.tokens()[1])
-        return token
+                return {"token": sign(self.tokens()[1])}
+        return {}
 
     def form(self, path: str, body: bytes, content_type: str) -> bytes:
         if "application/json" in content_type:
@@ -2174,10 +2177,10 @@ class RecordForwarder:
                 return body
             fields = dict(pairs)
             if (sum(name == "token" for name, _ in pairs) == 1
-                    and all(sum(name == key for name, _ in pairs) <= 1 for key in ("row", "keeper", "id", "request", "ask"))):
-                token = self.translate(path, fields)
-                if token != fields["token"]:
-                    return urlencode([(name, token if name == "token" else value) for name, value in pairs]).encode()
+                    and all(sum(name == key for name, _ in pairs) <= 1 for key in
+                            ("row", "keeper", "id", "request", "ask", "image", "owner_reference"))):
+                if signed := self.translate(path, fields):
+                    return urlencode([(name, signed.get(name, value)) for name, value in pairs]).encode()
         return body
 
     def send(self, method: str, route: SplitResult, headers: Headers, body: bytes, *,
@@ -7526,7 +7529,7 @@ class MacSendHolds(StudioSendHolds):
         fields = {name.lower(): value for name, value in received}
         result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""))
         # natedev can hold the press. The same ID then reads its final result.
-        if result.needs_retry() or fields.get("x-send-hold") == "held" or token_refused(status, body):
+        if result.needs_retry() or fields.get("x-send-hold") == "held":
             return self._keep(hold_id, f"natedev returned HTTP {status}.")
         self._reported.discard(hold_id)
         if status >= 400:
