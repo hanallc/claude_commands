@@ -5570,6 +5570,11 @@ with open(sys.argv[1], "a") as log:
                 notice, = self.relayed
                 self.relayed.clear()
                 self.assertEqual(notice.text, f"not delivered: session:retired no longer exists\nMessage: Probe {kept}.")
+        entry: send.QueuedMessage = {"time": "", "turn_order": 0, "to": "session:retired", "from": "send.py in unit",
+                                     "key": None, "summary": "", "text": "Report.", "reason": "", "sender_staff_id": origin.id}
+        self.assertEqual(send.queued_reader(entry, staff.StaffSnapshot((origin,))), "staff:origin")
+        retired = replace(origin, kind="producer", unknown_fields={staff.LEGACY_PRODUCER_MARK: {}})
+        self.assertEqual(send.queued_reader(entry, staff.StaffSnapshot((retired,))), "")
 
         owners = {staff.StaffId(f"session:ended-{i}"): staff.StaffId(f"session:origin-{i}") for i in range(7)}
         start = send.now()

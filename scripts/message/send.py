@@ -10646,9 +10646,9 @@ def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
     if address := reader_address(entry["from"], membership, native):
         return address
     # A free name such as "send.py in unit" is no address. The saved IDs still identify its sender.
-    saved = entry.get("sender_staff_id")
-    row = membership.by_id(saved) if saved else _relay_sender_row(read_sender_stamp(native), membership)
-    return staff_queue_key(row.id) if isinstance(row, staff.StaffRow) else ""
+    # A retired sender reads no mailbox, so it gives no reader.
+    row = membership.by_member_reference(entry.get("sender_staff_id") or native.partition(":")[2])
+    return staff_queue_key(row.id) if row is not None and row.kind != "session" else ""
 
 
 def origin_stamp(origin: RuntimeSender | ForwardedSender | BatchSender) -> SenderStamp:
