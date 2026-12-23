@@ -594,12 +594,17 @@ class Holds:
         del saved
         return frozenset()
 
+    def order_values(self, hold_id: str, saved: PendingFile) -> frozenset[str]:
+        """Return the values that put this request behind each earlier request with one of them."""
+        item = self._targets[hold_id].item
+        shared = self.shared_values(saved)
+        return shared | {item} if item else shared
+
     def _schedule(self, hold_id: str, saved: PendingFile) -> None:
         self._active[hold_id] = saved
         if hold_id not in self._targets:
             self._targets[hold_id] = save_log.target(saved["path"], base64.b64decode(saved["body"]))
-        item = self._targets[hold_id].item
-        self._order[hold_id] = self.shared_values(saved) | (frozenset((item,)) if item else frozenset())
+        self._order[hold_id] = self.order_values(hold_id, saved)
         if saved["state"] == "applying":
             self._recovering.add(hold_id)
         self._start_timer(hold_id, 0 if saved["state"] == "applying" else max(0.0, saved["due"] - time.time()))

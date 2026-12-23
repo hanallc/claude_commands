@@ -530,6 +530,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     @override
     def tearDown(self) -> None:
+        # A held send goes through this server, so each one finishes before the server stops, as in the live server.
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         # Finish writes before test cleanups restore the state folders.
         self.server.shutdown()
         self.finish_background_writes()

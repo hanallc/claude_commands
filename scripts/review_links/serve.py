@@ -7122,6 +7122,18 @@ class StudioSendHolds(send_hold.Holds):
         return frozenset((f"priority/{item.producer}",))
 
     @override
+    def order_values(self, hold_id: str, saved: send_hold.PendingFile) -> frozenset[str]:
+        """A request that only sends saved words again changes no record, so it has no place in the order."""
+        path = urlsplit(saved["path"]).path
+        if path in LIST_ACTION_PATHS or path == go_ledger.GO_PATH:
+            fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
+            # A priority retry can refuse a priority that is not saved yet, so it keeps its place.
+            repeats = fields.get("action") == "retry-words" and "priority-words" not in fields
+            if repeats or fields.get("delivery-mode") in ("status", "retry"):
+                return frozenset()
+        return super().order_values(hold_id, saved)
+
+    @override
     def _ready(self, hold_id: str) -> bool:
         """Resolve missing owners before a later request can change the same queue or priority."""
         if any(self._outside_list(key) == self._outside_list(hold_id) for key in self._recovering if key in self._active):
