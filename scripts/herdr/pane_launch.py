@@ -19,6 +19,7 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from scripts.production.session_labels import StaffLabels
 
+from scripts.agents import codex_status_line
 from scripts.production.development_roles import base_kind
 from scripts.message import sessions
 from scripts.herdr.place import HerdrPlace
@@ -1225,7 +1226,8 @@ def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, st
             option, equals, value = argument.partition("=")
             if option in {"--sandbox", "--ask-for-approval", "-c"}:
                 value = value if equals else next(options, "")
-                if option != "-c" or not value.startswith("projects="):
+                # The next launch makes these settings for its own folder.
+                if option != "-c" or value.partition("=")[0] not in ("projects", codex_status_line.SETTING):
                     policy.extend((option, value))
         entry["codex_policy"] = policy
     return _record_home(entry, environment)

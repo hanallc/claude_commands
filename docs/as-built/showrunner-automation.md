@@ -1351,6 +1351,11 @@ Pane labels do not identify a consultation.
   The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
   The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
   It passes `-c 'import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)'` and the selected checkout path.
+  Codex reads `.codex/config.toml` in the launch folder as project settings, and refuses this server if a field comes from a project.
+  In the home folder, `~/.codex/config.toml` is such a project file for `codex1` and `codex2` (List 6054).
+  `accounts.py exec` then passes the full server table of the selected Codex home as one `-c mcp_servers.local-statusline=...` option.
+  `scripts/agents/codex_status_line.py` adds the option only if the launch folder holds another Codex home that defines the server.
+  Other starts get no option, because the read-only proof of a worker pane accepts no extra setting.
   Merge the provider to main, then check the footer in a fresh Codex session.
   After the check passes, remove the worktree fallback from `~/.codex/config.toml` and `~/.chatgpt-app/codex/config.toml`.
   Codex draws its own shortcut hints and limits the space for status rows.
