@@ -4687,15 +4687,30 @@ class PaneRunDeliveryTests(unittest.TestCase):
             queue = send.queue_path(send.staff_queue_key(row.id))
             if case in ("write-error", "parked-queue"):
                 original = queue.read_bytes()
-                with (patch.object(review_hold, "request_kept_delivery", self.real_request),
-                      patch.object(review_hold, "start_kept_delivery", self.real_start),
-                      patch.object(review_hold, "release_inbox", return_value=self.fixture.root / "failed-inbox"),
-                      patch.object(review_hold, "write_text_atomic", side_effect=OSError("request write failed"))):
+                requests = self.fixture.root / "failed-inbox"
+                failed: list[Path] = []
+                real_now = send.now
+
+                def write(target: Path, text: str, *, new_file_mode: int | None = None) -> None:
+                    if case == "parked-queue" or requests in target.parents:
+                        failed.append(target)
+                        raise OSError("request write failed")
+                    write_text_atomic(target, text, new_file_mode=new_file_mode)
+
+                def after_retry_time() -> datetime:
+                    return real_now() + timedelta(seconds=2 if self.inputs else 0)
+
+                with patch.object(send, "now", side_effect=after_retry_time):
+                    with (patch.object(review_hold, "request_kept_delivery", self.real_request),
+                          patch.object(review_hold, "start_kept_delivery", self.real_start),
+                          patch.object(review_hold, "release_inbox", return_value=requests),
+                          patch.object(review_hold, "write_text_atomic", side_effect=write)):
+                        self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                    self.assertTrue(failed)
+                    if case == "parked-queue":
+                        self.assertEqual(queue.read_bytes(), original)
+                        return
                     self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
-                if case == "parked-queue":
-                    self.assertEqual(queue.read_bytes(), original)
-                    return
-                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
                 self.assertEqual(len(self.inputs), 1)
                 return
             if case in ("active", "unlinked"):
