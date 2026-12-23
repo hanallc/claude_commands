@@ -11,6 +11,7 @@ from scripts.style.ledger_test_support import add_saved_reservation_path, legacy
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
 import ast
+from collections import Counter
 import unittest
 import uuid
 import io
@@ -403,7 +404,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("reserve-id", "reserve-id", "add", "add", "reserve-id"), exercise,
                                     proves=("decide-add", "reserve-id", "add"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_combined_creation(self) -> None:
@@ -443,7 +443,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(seed, ("add", "add"), exercise,
                                     proves=("add", "decide-add-scope", "decide-shared/issues", "decide-shared/merged",
                                             "decide-shared/proposals", "decide-shared/origin"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_sequence(self) -> None:
@@ -467,18 +466,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = self.git("branch", "review", start)
         seed = self.ledger()
         seed.set_tip(start, "main")
-        snapshots: list[tuple[str, ...]] = []
-
-        stages: list[list[tuple[str, ...]]] = []
         replies: list[list[object]] = []
         ids: list[str] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
             rows: list[tuple[str, ...]] = []
-            stages.append(rows)
+            previous = Counter(self.ledger_contents(copy))
 
             def observe() -> None:
-                rows.append(tuple(sorted(self.ledger_contents(copy))))
+                nonlocal previous
+                current = Counter(self.ledger_contents(copy))
+                rows.append(tuple("- " + row for row in sorted((previous - current).elements()))
+                            + tuple("+ " + row for row in sorted((current - previous).elements())))
+                previous = current
 
             # Give both trigger sets the same sequence of revision values.
             connection = cast(sqlite3.Connection, getattr(copy, "_connection"))
@@ -551,11 +551,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.withdraw_duplicates((duplicate,))
             observe()
             self.assertIsInstance(copy.named_held((ids[1],))[0].state, style_ledger.Withdrawn)
-            snapshots.append(tuple(sorted(row for row in self.ledger_contents(copy) if row.startswith("INSERT INTO"))))
+            snapshot = self.ledger_contents(copy)
             copy.withdraw_duplicates((duplicate,))
             observe()
-            self.assertEqual(tuple(sorted(row for row in self.ledger_contents(copy) if row.startswith("INSERT INTO"))),
-                             snapshots[-1])
+            self.assertEqual(self.ledger_contents(copy), snapshot)
             return tuple(rows)
 
         def finish(copy: style_ledger.Ledger) -> object:
@@ -587,16 +586,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                         proves=("add", "assign", "base", "hold", "record", "file-held",
                                                 "decide-shared/queued", "decide-shared/open", "decide-shared/assigned",
                                                 "decide-shared/files", "decide-shared/unit_open", "decide-shared/last_issued"))
-            self.assertEqual(len(replies), 4)
-            for reply in replies[1:]:
-                self.assertEqual(reply, replies[0])
             return
         actions += ("checkpoint", "merge") + assign + ("set-tip", "checkpoint", "merge", "handoff", "handoff", "duplicate")
         self.compare_ticket_writers(seed, actions, exercise,
                                     proves=("add", "assign", "checkpoint", "merge", "duplicate", "handoff/add",
                                             "handoff/send"))
-        self.assertEqual(snapshots[0], snapshots[1])
-        self.assertEqual(stages[0], stages[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_drop_retry(self) -> None:
@@ -731,7 +725,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",) + ("split",) * 3, exercise,
                                     proves=("split",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_holder_retry(self) -> None:
@@ -793,7 +786,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                     proves=("merge", "berth-finish-release"))
         self.compare_ticket_writers(seed, ("merge", "merge", "berth-finish-release"), exercise,
                                     proves=("merge", "berth-finish-release"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_empty_catalog(self) -> None:
@@ -832,8 +824,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("handoff",) * 3, exercise,
                                     proves=("handoff/add", "decide-summary"))
-        self.assertEqual(replies[0], replies[1])
-        self.assertEqual(outputs[0], outputs[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_status(self) -> None:
@@ -886,11 +876,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(db.execute(
                     "SELECT outcome,split_at,ready,changed,structure,other FROM refill_results WHERE unit='names'"
                 ).fetchone(), ("saved", split.measured_at, 3, 2, 1, 0))
-            return copy.tip_seen(self.initial_tip)
-
-        self.compare_ticket_writers(seed, ("tip-done",) * 2 + ("split",) * 3, exercise,
-                                    proves=("tip-done", "split", "decide-shared/seen", "decide-shared/run_references",
-                                            "decide-shared/require_split_table"))
+            report = style_units.read_snapshot(legacy, datetime.fromisoformat(split.measured_at), self.root, {})
+            self.assertEqual(report.tickets["unit"].id, "2")
+            self.assertEqual(report.splits["unit"], split)
+            self.assertEqual(report.counts["names"].recent, 1)
+            self.assertEqual(legacy.read_bytes(), legacy_bytes)
+            return copy.tip_seen(self.initial_tip), report
 
         legacy = self.root / "legacy-report.sqlite"
         with closing(sqlite3.connect(legacy)) as db, db:
@@ -908,16 +899,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.executemany("""INSERT INTO tickets VALUES (?, 'unit','read','names','','.','[]','[]','[]','[]',
                                                               ?, 'start','2026-12-20T00:00:00+00:00')""",
                                [("1", "merged"), ("3", "assigned"), ("2", "checkpointed")])
-        before = legacy.read_bytes()
-        reports: list[style_units.LedgerSnapshot] = []
-        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-            with mock.patch.object(style_config, "ticket_source", return_value=source):
-                reports.append(style_units.read_snapshot(legacy, datetime.fromisoformat(split.measured_at), self.root, {}))
-        self.assertEqual(reports[0], reports[1])
-        self.assertEqual(reports[1].tickets["unit"].id, "2")
-        self.assertEqual(reports[1].splits["unit"], split)
-        self.assertEqual(reports[1].counts["names"].recent, 1)
-        self.assertEqual(legacy.read_bytes(), before)
+        legacy_bytes = legacy.read_bytes()
+
+        self.compare_ticket_writers(seed, ("tip-done",) * 2 + ("split",) * 3 + ("decide-shared",), exercise,
+                                    proves=("tip-done", "split", "decide-shared/seen", "decide-shared/run_references",
+                                            "decide-shared/require_split_table", "decide-shared/unit_report"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_decisions(self) -> None:
@@ -965,7 +951,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("set-tip",) * 3 + ("split",), exercise,
                                     proves=("set-tip", "decide-sync"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_sync_branch(self) -> None:
@@ -988,7 +973,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("set-tip",) * 3, exercise,
                                     proves=("set-tip", "decide-sync"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_waits(self) -> None:
@@ -1091,7 +1075,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("candidate",) * 3, exercise,
                                     proves=("candidate", "decide-record-candidate"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_candidate_owner(self) -> None:
@@ -1115,7 +1098,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("candidate",) * 3 + ("drop-candidates",), exercise,
                                     proves=("candidate", "drop-candidates"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_candidates(self) -> None:
@@ -1200,7 +1182,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("lookup-footprint", "save-footprint"))
-        self.assertEqual(results[:2], results[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_cell_reads(self) -> None:
@@ -1303,7 +1284,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("lookup-counts", "save-counts"))
-        self.assertEqual(failures[0], failures[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refill_cells(self) -> None:
@@ -1351,7 +1331,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                       if tip == added else nullcontext()):
                     self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise, coverage=True,
                                                 proves=("save-result",))
-                self.assertEqual(results[:2], results[2:])
                 if tip == added:
                     self.assertIn(extra, {cell.path for cell in results[-1][0]})
                     self.assertEqual(results[-1][1][extra], 1)
@@ -1374,7 +1353,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
             self.compare_ticket_writers(seed, ("listed-sites", "listed-sites", "set-tip"), exercise,
                                         proves=("listed-sites", "set-tip", "save-partition"))
-        self.assertEqual(sites[0], sites[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_membership(self) -> None:
@@ -1403,7 +1381,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
             self.compare_ticket_writers(seed, ("listed-sites",) + ("listed-sites", "set-tip") * 2, exercise,
                                         proves=("listed-sites", "set-tip", "lookup-membership"))
-        self.assertEqual(differences[0], differences[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_listing(self) -> None:
@@ -1449,7 +1426,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("lint",) * 3, exercise, coverage=True,
                                     proves=("lint", "decide-coverage/workspace"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_locked_lint(self) -> None:
@@ -1476,7 +1452,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("lint",) * 3, exercise, coverage=True,
                                     proves=("lint", "decide-coverage/lint", "lookup-lint", "save-lint"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_lint_coverage(self) -> None:
@@ -1619,7 +1594,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True,
                                     proves=("lookup-counts", "save-counts"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_crate_status(self) -> None:
@@ -1670,7 +1644,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True,
                                     proves=("decide-coverage/history", "decide-coverage/members"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_locked_history(self) -> None:
@@ -1714,7 +1687,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done", "listed-sites"), exercise, coverage=True,
                                     proves=("decide-coverage/counts", "decide-coverage/history"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_judgment_history(self) -> None:
@@ -1834,7 +1806,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("generation", "record") * 2, exercise,
                                     proves=("record", "generation"))
-        self.assertEqual(replies[:11], replies[11:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_foreign_edit_splits_carry(self) -> None:
@@ -1939,7 +1910,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("decide-history/deleted",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_named_rule(self) -> None:
@@ -1970,7 +1940,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("generation", "record") * 3, exercise,
                                     proves=("record", "generation"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_catalog(self) -> None:
@@ -2018,7 +1987,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("generation", "record") * 3, exercise,
                                     proves=("record", "generation"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_record_reads(self) -> None:
@@ -2045,7 +2013,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("generation", "record") * 3, exercise,
                                     proves=("record", "generation"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_record(self) -> None:
@@ -2225,7 +2192,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("migrate-staff",) * 2, exercise,
                                     proves=("migrate-staff",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_staff_cli(self) -> None:
@@ -2285,7 +2251,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("migrate-staff",), exercise,
                                     proves=("migrate-staff",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_first_merge(self) -> None:
@@ -2315,7 +2280,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("handoff",) * 2, exercise,
                                     proves=("handoff/merge",))
-        self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_handoff(self) -> None:
@@ -2590,7 +2554,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("waive-held", "waive-held"), exercise,
                                     proves=("waive-held", "decide-finding-list/all"))
-        self.assertEqual(outputs[0], outputs[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_follow_summary(self) -> None:
@@ -2627,7 +2590,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("follow", "follow"), exercise,
                                     proves=("follow",))
-        self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_follow(self) -> None:
@@ -2732,8 +2694,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 refills.clear()
                 self.compare_ticket_writers(ledger, ("follow",), exercise,
                                             proves=("follow",))
-                self.assertEqual(comparisons[0], comparisons[1])
-                self.assertEqual(refills[0], refills[1])
 
         missing = "crates/alpha/src/z.rs"
         mention = "crates/beta/src/mention.rs"
@@ -2766,7 +2726,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     readings.clear()
                     self.compare_ticket_writers(ledger, ("tip-done",), without_blob,
                                                 proves=("tip-done",))
-                    self.assertEqual(readings[0], readings[1])
         finally:
             _ = held_blob.rename(blob)
 
@@ -2796,7 +2755,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("follow", "follow"), exercise,
                                     proves=("follow", "decide-follow-effects"))
-        self.assertEqual(replies[:2], replies[2:])
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -2977,7 +2935,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("move-issue", "generation", "generation", "move-issue"), exercise,
                                     proves=("move-issue", "decide-finding-paths"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_proposal_filters_and_move_refusals(self) -> None:
@@ -3040,7 +2997,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("build-change",) * 3, exercise,
                                     proves=("build-change/recheck", "decide-finding-recheck"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_recheck(self) -> None:
@@ -3217,7 +3173,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-search-matches", "decide-search-plan"))
-        self.assertEqual(results[0], results[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_name_domain(self) -> None:
@@ -3240,8 +3195,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                     proves=("decide-search-domain",))
         self.assertTrue(results[0])
         self.assertEqual(results[2], ())
-        self.assertEqual(results[:8], results[8:])
-        self.assertEqual(pages[:2], pages[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_applied_single(self) -> None:
@@ -3264,8 +3217,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-build-inputs/named",))
-        self.assertEqual(replies[:2], replies[2:])
-        self.assertEqual(pages[:2], pages[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_rename_batch(self) -> None:
@@ -3312,8 +3263,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
                                     proves=("decide-build-inputs/named",))
-        self.assertEqual(changed[0], changed[1])
-        self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build_cli(self) -> None:
@@ -3355,7 +3304,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("build-change",) * 3, exercise,
                                     proves=("build-change/built", "build-change/unbuilt"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build_marks(self) -> None:
@@ -3376,7 +3324,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("build-change",) * 3, exercise,
                                     proves=("build-change/confirm", "decide-finding-marks/mark_unbuilt",
                                             "decide-finding-marks/record_person_applied"))
-        self.assertEqual(replies[0], replies[1])
         self.assertEqual(replies[0][0], 0)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -3456,7 +3403,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("finding-need", "finding-need"), exercise,
                                     proves=("finding-need", "decide-reservation-need"))
-        self.assertEqual(replies[:4], replies[4:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_blocked_need(self) -> None:
@@ -3552,7 +3498,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("generation",) * 2 + ("generation", "record") * 2 + ("waive-held",) * 2, exercise,
                                     proves=("waive-held",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_decline_manifest(self) -> None:
@@ -3587,7 +3532,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("waive-held",) * 4, exercise,
                                     proves=("waive-held", "decide-finding-decline-cells"))
-        self.assertEqual(replies[0], replies[1])
 
         manifest = "crates/alpha/Cargo.toml"
         self.write(manifest, (self.repo / manifest).read_text() + "\n# New input\n")
@@ -3650,7 +3594,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("checkpoint",) * 2, exercise,
                                     proves=("checkpoint",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_decline_cells(self) -> None:
@@ -3811,7 +3754,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("hold",) * 3, exercise,
                                     proves=("hold", "decide-finding-origin", "decide-finding-list/structure"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_hold(self) -> None:
@@ -3937,7 +3879,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(seed, ("hold", "hold", "generation", "record", "file-held",
                                            "generation", "record", "waive-held"), exercise,
                                     proves=("hold", "file-held"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_retry(self) -> None:
@@ -4093,7 +4034,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(ledger, ("merge", "merge"), exercise,
                                     proves=("merge", "decide-pipeline-merge-output"))
-        self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_merge(self) -> None:
@@ -4300,7 +4240,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("prepare-publication",) * 2 + ("finish-publication",) * 2, exercise,
                                     proves=("prepare-publication", "finish-publication", "decide-publication"))
-        self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_publication_restart(self) -> None:
@@ -4344,7 +4283,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("prepare-publication",) * 2 + ("checkpoint",) + ("finish-publication",) * 4, exercise,
                                     proves=("prepare-publication", "finish-publication", "checkpoint"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_checkpoint_cli(self) -> None:
@@ -4371,7 +4309,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("generation", "record") * 2 + ("checkpoint",) * 2, exercise,
                                     proves=("checkpoint", "record"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_checkpoint(self) -> None:
@@ -4474,8 +4411,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(ledger, ("restore-checkpoint",) * 2 + ("handoff",) * 2, exercise,
                                     proves=("restore-checkpoint", "handoff/add"))
-        self.assertEqual(replies[:2], replies[2:])
-        self.assertEqual(outputs[0], outputs[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_restore(self) -> None:
@@ -4514,7 +4449,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("berth-worktrees-table", "berth-save-worktree", "assign") * 2, exercise,
                                     proves=("assign", "decide-pipeline-assign"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_assignment_and_drop(self) -> None:
@@ -4619,7 +4553,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp):
             self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                         proves=("decide-pipeline-snapshots",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pipeline_gate(self) -> None:
@@ -4646,7 +4579,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("decide-pipeline-snapshots",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pipeline(self) -> None:
@@ -4674,7 +4606,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("decide-pipeline-snapshots",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_split_paths(self) -> None:
@@ -4703,7 +4634,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done", "checkpoint"), exercise,
                                     proves=("checkpoint", "decide-history/changed"))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_paths(self) -> None:
@@ -4777,7 +4707,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         actions = ("berth-worktrees-table", "berth-save-worktree") * 2 + ("tip-done",)
         self.compare_ticket_writers(seed, actions, exercise,
                                     proves=("decide-reservation-plan/assign",))
-        self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_reservation_plans(self) -> None:
@@ -4850,7 +4779,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(seed, actions[:2] * 6 + actions * 2, exercise,
                                     proves=("assign", "decide-reservation-plan/plan", "decide-reservation-finish/plan",
                                             "decide-reservation-plan/assign", "decide-reservation-finish/assign"))
-        self.assertEqual(replies[:8], replies[8:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_reservation_retry(self) -> None:
@@ -4908,7 +4836,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(seed, ("yield-path", "yield-findings", "yield-path", "reservation"), exercise,
                                     proves=("yield-path", "reservation", "decide-proof-rows/yield_path",
                                             "decide-reservation-finish/update"))
-        self.assertEqual(results[0], results[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yields(self) -> None:
@@ -5093,7 +5020,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise,
                                     proves=("refuse",))
-        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_widen_and_release(self) -> None:
