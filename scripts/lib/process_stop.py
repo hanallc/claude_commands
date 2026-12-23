@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum, auto
 import fcntl
 import json
@@ -304,6 +304,37 @@ def gate_controller_lock(folder: Path) -> Path:
 
 
 @dataclass(frozen=True)
+class GateCleanupNotice:
+    invocation: str
+    expires: int
+    message: str
+
+    @classmethod
+    def save(cls, expires: int, message: str) -> None:
+        if saved := _gate_controller_invocation():
+            record, invocation = saved
+            notice = cls(invocation, expires, message)
+            atomic_file.write_text_atomic(record.with_suffix(".notice"), json.dumps(asdict(notice)), new_file_mode=0o600)
+
+    @staticmethod
+    def discard() -> None:
+        if saved := _gate_controller_invocation():
+            saved[0].with_suffix(".notice").unlink(missing_ok=True)
+
+    @staticmethod
+    def current_message(record: Path, invocation: str) -> str:
+        with suppress(OSError, ValueError, RecursionError):
+            value = cast(object, json.loads(record.with_suffix(".notice").read_text()))
+            match value:
+                case {"invocation": str(owner), "expires": int(end), "message": str(message)} if (
+                        owner == invocation and time.time() < end):
+                    return message
+                case _:
+                    pass
+        return ""
+
+
+@dataclass(frozen=True)
 class GateController:
     unit: str
     timeout: float
@@ -363,7 +394,7 @@ class GateController:
     def _forget(self) -> None:
         self._forget_index()
         self.record.unlink(missing_ok=True)
-        for suffix in (".stop", ".started", ".clean", ".ended"):
+        for suffix in (".stop", ".started", ".clean", ".ended", ".notice"):
             self.record.with_suffix(suffix).unlink(missing_ok=True)
 
     def _has_receipt(self, invocation: str) -> bool:
@@ -498,6 +529,8 @@ class GateController:
                 return
         except (OSError, subprocess.SubprocessError) as error:
             raise GateControllerStopFailed(f"{self.unit}: {error}") from error
+        if message := GateCleanupNotice.current_message(self.record, invocation):
+            raise GateControllerCleanupUnconfirmed(message)
         log_path = f" Read {self.log_path}." if self.unit.startswith("cloud-gate-") else ""
         raise GateControllerCleanupUnconfirmed(
             "No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: " + f"{self.unit}.{log_path}")

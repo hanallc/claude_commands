@@ -2648,7 +2648,8 @@ The option refuses a name or ID that does not resolve to exactly one current pro
 New assignments, batch creation, and reopen require a current producer staff row.
 Morty's adds without `--producer` assign the item to morty.
 Another producer's adds without `--producer` assign the item to the caller.
-That producer can name only itself in `--producer`.
+On `add`, that producer can name only itself in `--producer`.
+On `update`, a producer can assign its own item to a different producer.
 Old records without the field use their record keeper.
 The terminal list shows a Producer column after Owner.
 The CLI shows producers only their assigned items. Morty can see every item.

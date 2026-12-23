@@ -909,7 +909,9 @@ class MoveRegistryTests(unittest.TestCase):
                         pass
         finally:
             moves.member_step_times.reset(timing)
-        member_times[moves.MoveStep.EXIT_TO_SUBMIT] = 3.25
+        member_times.update({moves.MoveStep.EXIT_TO_SUBMIT: 3.25, moves.MoveStep.RESUME_SETUP: 0.25,
+                             moves.MoveStep.PANE_OPEN: 1.0, moves.MoveStep.COMMAND_BUILD: 0.75,
+                             moves.MoveStep.EXIT_TO_SUBMIT_GAP: 0.5})
         timed = replace(legacy, progress=replace(progress, step_times=batch_times,
                         members=(replace(row, step_times=member_times),)))
         moves.write_move_progress(timed)
@@ -919,7 +921,8 @@ class MoveRegistryTests(unittest.TestCase):
         member_data, = cast(list[dict[str, object]], data["members"])
         self.assertEqual(member_data["step_times"], {"row_lock": 0.015625, "claim": 0.03125,
             "source_read": 0.0625, "first_signal": 0.5, "confirmed_exit": 0.0,
-            "registry_read": 0.75, "exit_to_submit": 3.25})
+            "registry_read": 0.75, "exit_to_submit": 3.25, "resume_setup": 0.25,
+            "pane_open": 1.0, "command_build": 0.75, "exit_to_submit_gap": 0.5})
         self.assertEqual(moves.read_tracked_move(batch), timed)
 
     def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:
