@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
@@ -175,9 +176,9 @@ sys.exit({"FAILED": 3, "QUEUED": 1}.get(result, 0))
         self.assertIn("does not answer", alerts[-1])
 
     def test_a_slow_connection_is_not_a_refused_connection(self) -> None:
-        with patch.object(console_watch.HTTPConnection, "request", side_effect=TimeoutError):
+        with patch.object(HTTPConnection, "request", side_effect=TimeoutError):
             self.assertIs(console_watch.health(1), console_watch.Health.READ_TIMEOUT)
-        with patch.object(console_watch.HTTPConnection, "request", side_effect=ConnectionRefusedError):
+        with patch.object(HTTPConnection, "request", side_effect=ConnectionRefusedError):
             self.assertIs(console_watch.health(1), console_watch.Health.NO_ANSWER)
         errors = StringIO()
         with (patch.object(console_watch, "console_address", side_effect=subprocess.TimeoutExpired("tailscale", 2)),
