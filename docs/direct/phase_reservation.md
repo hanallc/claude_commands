@@ -202,24 +202,28 @@ Do not dispatch until this contract reaches one of its four persisted states.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
+   A stop only for an overlap with another holder is a notice, and the worker continues.
    When cargo-berth has nothing to report, the hook claims nothing for a read.
    A newer cargo-berth then sets `berth.stop` to false with no message. An older one exits 0 and prints nothing.
    It still applies the refusals of `check_edit` that need no claim to each new changed path.
    One example is a path that no files list covers.
-   It reads the board. A path that another worktree blocks goes to `cargo-berth check`.
+   It reads the board. When only another worktree holds a changed path, this is an overlap.
+   An overlap does not stop the worker, and both changes stay in the file. The hook records no claim and no order.
+   The notice names the paths, the other unit, its branch and its reservation. The worker sends this to the director.
+   The director decides the order with item 2, or with `cargo-berth claim --reservation` for an active phase.
+   The next shell command checks these paths again, so the notice repeats until the order is recorded.
+   This is the same in each repository. The `default_answer` key in its `berth.toml` does not change it.
+   A path that this worktree and another one hold goes to `cargo-berth check`, which is clear after an order.
    A path that this worktree released and then wrote again also goes there, and the check claims it.
    This applies to a plain, a kept (`--keep-work`) and an abandoned release.
    For the last two, the board can state the time of the last claim and not of the release.
    A write between that claim and the release then also goes to the check.
    The hook records the content of a released path. A `touch` or a `chmod` that Git does not record makes no claim.
    The first check of a Codex session has no recorded content, so there the change time decides.
-   When a claim after a silent answer needs an order with another holder, the hook records no claim and no order.
-   It does not stop the worker. It names the paths and the holders, and the director decides.
-   The next shell command checks these paths again.
    A path whose change time is not readable also gets a check at the next shell command.
    When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
-   A refusal of that check stops the turn.
+   A refusal of that check stops the turn. An overlap is a notice here too.
    Codex ends the hook after 30 seconds. The hook ends its steps after 25 seconds and tells the worker.
    The next shell command does the check again.
    At this limit, cargo-berth can hold a claim that the run state does not record.
