@@ -233,18 +233,18 @@ raise SystemExit(1)
             self.assertEqual(os.environ["BUILDLOG_UNIT"], "fixture-merge-unit")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
             tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
-            self.assertEqual(command[2:16], [
+            self.assertEqual(command[2:17], [
                 "run", "--repo", str(self.gate_checkout), "--commit", tip, "--merge-test",
-                "env", "HERDR_BIN=/nonexistent/herdr", "--",
+                "env", "HERDR_BIN=/nonexistent/herdr", f"{checkpoint_gate.MAIN_GATE_ENV}=1", "--",
                 "python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
             ])
             _ = self.git("merge-base", "--is-ancestor", main, tip)
             tested.append(tip)
             if len(tested) < 3:
                 _ = self.git("merge-base", "--is-ancestor", checkpoint, tip)
-                self.assertEqual(command[16:], [])
+                self.assertEqual(command[17:], [])
                 return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
-            self.assertEqual(command[16:], ["--module", "lib/test_fixture.py"])
+            self.assertEqual(command[17:], ["--module", "lib/test_fixture.py"])
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):

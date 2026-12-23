@@ -951,15 +951,25 @@ The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
-`/console/review.html` is the Review navigation page.
-Old Questions and Investigations addresses redirect to Review with their type filter.
-The redirect retains the owner, filters, sort and open item.
-The old Changes address redirects to Review. A Changes address with a record key opens its card.
-Legacy `row` fields become `item` fields.
-Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
-Old Investigations links with `show=open` select Open.
-Old Investigations links with `show=all` select All.
-Legacy investigation owner filters retain the exact record owner.
+`/console/review.html` accepts Review links, including old notices and evidence.
+The server checks the family route for each selected record.
+For a source family, Review handles the link.
+The old Questions and Investigations pages select the Review type.
+The old Changes page opens Review or the selected card.
+
+For a moved family, `old_addresses.py` reads the query or the saved place in the console address.
+A small page sends fragment fields to the same server on the same origin.
+The Review lookup uses the owner or source unit to select a short ID.
+A verified key opens its Studio item or stored question.
+An unfiled record opens the shared Studio card by full key.
+A missing or ambiguous ID shows a message and a link to Studio.
+
+Studio keeps the supported type, owner, search, Show, sort and selection fields.
+The source owner supplies the owner when the link has no owner.
+The server translates each key in a linked set to its Studio item key.
+It omits filters that have no Studio equivalent.
+A filter without a type or record opens Studio only when all five families use the List.
+The Review body, filed, index and version reads keep their response formats.
 The Review navigation entry uses the Lucide `inbox` icon.
 Selected-row snapshots retain their signed legacy forms.
 
@@ -2694,7 +2704,7 @@ The review card shows its own title above its metadata.
 Opening a review from the State cell expands that item.
 Close and Escape restore the open item's position in the viewport after a refresh.
 They return focus to the source link and scroll it into view if necessary.
-Review links outside a List item keep their Review page destination.
+Review links outside a List item follow the route of the record family.
 The metadata shows the Waiting reason and urgency when available.
 The header reserves a 52 px row for the save status and Show updates.
 A revision conflict keeps the current body and draft until the user selects Show updates.
@@ -5236,6 +5246,7 @@ The following actions wait so the user can undo them.
 The browser marks the send with `X-Undo-Hold: 1` and sets `X-Undo-Request` to a new request ID.
 If the browser loses the response, a retry of the same action uses the same request ID.
 The browser allows POST retries for two minutes after the first POST. After two minutes, it shows a failure.
+A List action that never offers Undo, a Go and a No have no such limit. Their body names the action, so a late repeat is safe.
 The server uses this ID for the hold. A repeated POST returns the same hold and the remaining Undo time.
 The server saves the body, with the Content-Type, Origin, Host and Accept headers, in `<root>/.review-link-holds/<id>.json`.
 Only the owner can read the folder and its files. The server answers 202 with `X-Send-Hold: held`.
@@ -5246,10 +5257,14 @@ The page sets the countdown start time to the time it shows the toast. A busy pa
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
 A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
-A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
+Each pending answer gives the next read a new timeout.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
-Nothing is saved and nothing is sent before the time ends.
-When `undo_seconds` is zero, the server handles the send at once.
+The server stores the request immediately. It waits for the Undo time to end before it applies the action.
+When `undo_seconds` is zero, the server stores the request and applies it immediately.
+Go and No use the same store.
+If a stored List, Go or No request has an ID and needs a retry, the server returns the result or the hold.
+The page follows the hold until it gets the result.
+A request with no ID ends with its reply. The server does not repeat it, because its next press is a new save.
 In a List stop (`docs/as-built/list-stop.md`), the server also saves a List POST that has no Undo hold, with no Undo time.
 It answers 202 with the hold ID and the reason "The server saved your action. It applies when the List is released."
 Each held request stays pending until the release, also after a server restart, and then applies one time.
@@ -5364,14 +5379,10 @@ The server keeps one record for each save. Review and the List use it to check t
 The server refuses the action if it cannot persist the pending attempt before the save.
 Before it admits a hold, the server records the hold ID in the pending attempt.
 Browser attempts for the same hold refer to the same record.
-If a Review hold fails before replay sends any bytes, the server records a refusal.
-The save report uses that refusal in the alert.
-If the hold folder rejects the release write, the server records the result in the adjacent refusal folder.
-Recovery uses this result to block replay even if the pending file remains.
-If transmission fails after it starts, Review reports an unknown outcome until the save has a confirmed result.
-On restart, the replay guard marks an unresolved hold as interrupted.
-Review shows the interrupted outcome as unknown.
-The guard prevents another replay.
+If the connection fails during replay, the request stays on disk.
+Review reports the request as pending until the server confirms the result.
+A result from an older server can report an interrupted send without a request body.
+The server reads this result without another send. Review reports the outcome as unknown.
 A page refresh or reconnect can check a pending report before its timer expires.
 A report ends when the server confirms the outcome and there is no pending alert.
 A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
@@ -5424,27 +5435,87 @@ The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks 
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
 It then gives the saved response, so each page shows its normal result.
 A read that loses its connection tries again each second. After 30 failed reads, the page shows the error.
-A failed connection to itself gives a 503 result.
-Before the replay, the server writes a 503 result: "The send may have left. Check before you send again."
-A server that stops during a replay keeps that result, so it never sends the request two times.
-A handler that runs longer than 5 minutes gives the same result, because it can still finish.
+The server checks the address, page token and size before it stores a held request.
+If the server cannot read the signature key, it stores the List request and retries until it can check the signature.
+The server applies the action only if the signature is correct.
+It syncs the file and its folder before it answers 202.
+If the request write fails, the server answers 503 with the code `console_down`.
+The server keeps the first request if another request uses the same ID with different words.
+It derives the second ID from the first ID, the path and the original browser body.
+Fields that the server adds for replay do not change the digest.
+The List form keeps the signed prefix and gets a retry suffix.
+A Review attempt or a New item draft gets a separate ID.
+A repeat with the same body uses the same ID.
 
-Each saved request is a file, so a server restart sends each request it finds when its time ends.
-A code change restarts the server only when no replay runs and no hold request waits for its answer.
-After that check, no replay starts, and a new held send gets 503: "The console is restarting. Send again."
-A hold file that the server cannot read gets a stderr line, and the sweep deletes it.
-The sweep also deletes undone marks after 10 minutes, and other files in the folder after 10 minutes.
-If the server cannot write before a replay, it deletes the saved request and keeps a failed result in memory.
-If the server cannot write the result after a replay, the page reads that result from memory.
-After a restart, that page reads "may have left".
-If the server cannot write the undone mark, the Undo answers 503 and the send still leaves.
-A page can read a result again until the sweep deletes it, 10 minutes after the send.
+1. In `pending`, the file holds the path, headers, body, request ID and due time.
+   Early release updates the due time on disk. If that write fails, the server still starts the send.
+   Undo can replace the request with an `undone` mark.
+2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
+3. In `released`, the file holds the response. A failed result write leaves the request on disk. The page can read the result from memory.
+4. In `confirmed`, the file keeps only the request digest and the confirmation time. A repeat starts no new action.
+
+On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
+List requests and other requests have separate groups. A List stop delays only List actions.
+A complete receipt supplies the result. A partial receipt lets the handler finish the missing steps with the same ID.
+The handler uses the signed request ID when the form supplies one.
+For an action that needs 32 hexadecimal digits, the server adds leading zeros to the 24-digit hold ID.
+The server applies requests in due time order for each item, picture, owner queue, producer priority and setting.
+The server retries failed reads and List admission. It reports incomplete requests on stderr and keeps their files.
+A failed attempt delays later requests for the same item or shared value. The server tries again after `save.retry_seconds` in `config/review_links.conf` (5 seconds).
+The server stores new requests during shutdown. The next process applies them.
+
+A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/confirm`.
+Confirmation removes the result from disk or memory and cancels any retry of the result write.
+A result read then returns 404. A repeated confirmation returns 200 without another change.
+The sweep removes unconfirmed results, confirmation marks and Undo marks after `save.result_keep_days` in `config/review_links.conf` (30 days).
+The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
+When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
+The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
+The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note.
+The page gets its reply when the item has the words. An unconfirmed producer message goes again and does not delay a later save of the item.
+The server start puts each pending producer message into the same retry worker, so the message needs no second restart.
+When the Review record is gone, the message keeps the key of its first send. Without a first send, the server saves a delivery record that the start can repeat.
+Only a confirmed message or a message that the sender keeps durably is complete. An unknown result stays pending.
+The next answer to the changed ask removes its note. The words stay in the item.
+A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
+The List shows no log entry for it. The server start sends it again with its own words.
+
+The log states are `stored`, `applied`, `refused`, `kept by rule 3` and `undone`.
+A 4xx response records `refused`. The log excludes the words and the page token.
+If the server cannot write the Undo mark, Undo answers 503 and the send still leaves.
 The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
 The token stays the same after a restart, so an open page can save and a held New item can leave.
 If the file is not valid, the server makes a new token. The journal shows the fault, but not the token.
 A page with an old token then gets the stale token answer.
 The New item window loads the new token and sends again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
+Review checks the family route when it saves a form, including a send after Undo or a List stop.
+After a move, Studio saves nate’s words, the button name and the old link as one message on the item.
+It sends the message to the owner. It keeps the state, marks, owner and queue position, even for a closed item.
+For a closed record without an item, New item files a task with the List owner.
+The reply includes `studio_url`. The save notice links to **List item <number>**.
+A second send with the same request ID returns the same result. Startup recovery sends any pending message.
+The move map identifies the item. The server also accepts the original submission key.
+A request ID identifies one save across retries and restarts.
+The server keeps the old question file intact.
+
+| Writer | Record with an item | Record without an item |
+| --- | --- | --- |
+| Review or the old browser | Save one message for the owner. | File one task with the List owner. |
+| Screenshot | Attach the image to the registered submission. For history alone, send the saved image path. | File a task with the saved image path. |
+| Reply proof | Save the missing proof under the original identity. | Use the same proof store. |
+| For you **Close item** | Save the button and link. Keep the open or closed state. | File a task with the button and link. |
+| `close_questions` | Close eligible open registrations. Skip old files. | The old record reads as closed. |
+| `close_refusal_questions` | Close open registrations. Skip old files. | The old record reads as closed. |
+| `save_studio_refusal_end` | Update the open registration with the close. | No Studio item can start this close. |
+| Staff withdrawal | Save the withdrawal with the List close. | No List item can start this close. |
+| Delivery recovery | Resume the saved delivery. Send an unclaimed message to the item owner. | Resume the saved delivery or file a task for the unclaimed message. |
+| `move_question_history` | Save the history on the item. | Skip the record. |
+
+New staff questions, refusals and page questions use List paths.
+The outstanding list reserves a source name before it allocates the List path.
+
+An old address of a withdrawn change opens the item in the Item column of its row. With no item, it shows the stored change.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.
 It still checks the current item state and action requirements.
@@ -5746,6 +5817,10 @@ The check sends no message.
 | Go, `status` | The ask stores the Go ID. The ledger stores the ask ID, item key and words. | Check each recipient, unconfirmed words and any next step feedback. |
 | Go, `retry` | The ask stores the Go ID. The ledger stores the ask ID, item key and words. | Check each recipient, unconfirmed words and any next step feedback. |
 | Go, `No` | The ask stores `GoClosedNo`. | Check the team receipt for the delivery key with the suffix `-no`. |
+| Builds, Kill | The stop file for the run reference holds the result with the offered kill number plus one. | `KillActions.resume` completes the stop and its notice. |
+| Change browser, verdict | The change row holds the verdict and words. | Delivery recovery sends any pending message. |
+| Change browser, validation, question or feedback | The delivery record for the change row holds the request and words. | Delivery recovery completes the message. |
+| Change browser, answer, follow-up or Skip | The question delivery record holds the saved action and message. | Delivery recovery completes the message. |
 | Builds, `QueueMoveRequest` | The admission ledger in `state.json` stores the reply under `queue-move:<request_id>`. | None |
 | Builds, `QueueUndoRequest` | The admission ledger in `state.json` stores the reply under `queue-move:<request_id>`. | None |
 | Mockups, `approved` | The answer store uses the draft key and round or the retry key. | Check for missing recipients and confirmations. |

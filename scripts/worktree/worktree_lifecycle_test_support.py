@@ -573,7 +573,8 @@ class WorktreeLifecycleFixture(unittest.TestCase):
     def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = (),
                         discard: bool = False) -> subprocess.CompletedProcess[str]:
         """Run worktrees.py finish with a fixed process scan."""
-        scan = checkout_safety.ProcessDirectoriesRead(directories)
+        scan = checkout_safety.ProcessDirectoriesRead(tuple(
+            checkout_safety.ProcessDirectory(42, path) for path in directories))
         with patch.object(checkout_safety, "process_directories", lambda: scan):
             return self.command(self.repository, [sys.executable, str(WORKTREES), "finish", str(tree),
                                                   *(("--discard",) if discard else ())])
