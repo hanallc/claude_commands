@@ -84,6 +84,56 @@ class HanaGpuPlacementTests(unittest.TestCase):
             _ = publish_candidate(fixture, request)
             self.assertEqual(assignment_for(fixture, request).destination, destination)
 
+    def test_a_refused_hana_aws_try_returns_to_natedev_before_a_later_step(self) -> None:
+        # An upload to AWS can outlast the remote start hold. The step then returns with its old arrival time (List 6037).
+        hold_seconds = 600
+        with PlacementFixture() as fixture:
+            fixture.configure(estimate_refresh_seconds=hold_seconds + 60, remote_start_hold_seconds=hold_seconds)
+            fixture.free(0)
+            local = local_candidate(fixture)
+            box = placement.PlacementCandidate(placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+                RepositoryScope("hana", HANA_REPOSITORY), 1))
+            step = placement_request(fixture, since=fixture.clock.now() - 60)
+            step = replace(step, constraints=replace(step.constraints, candidates=(box, local)))
+            _ = publish_candidate(fixture, step)
+            remote = assignment_for(fixture, step)
+            self.assertEqual(remote.destination, box.destination)
+            claim = adopt_assignment(fixture, step, remote)
+            authorized, = fixture.server.handle_request(consume_permission("hana-aws", remote, claim))
+            self.assertIsInstance(authorized, wire.FirstAuthorization)
+
+            later = placement_request(fixture)
+            later = replace(later, constraints=replace(later.constraints, candidates=(local,)))
+            _ = publish_candidate(fixture, later)
+            self.assertIsInstance(fixture.server.handle_request(later)[0], wire.PlacementWait)
+            fixture.clock.advance(hold_seconds + 1)
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.queue_pids(), [later.owner.pid])
+
+            reported, = fixture.server.handle_request(wire.ExecutionReport("daily-limit", remote, claim,
+                execution_identity.ExecutionEvidenceUnavailable("daily_limit", fixture.clock.now()),
+                placement.AttemptDeclined("daily_limit"), placement.DispatchPathSettled()))
+            self.assertIsInstance(reported, wire.DispatchStatus)
+            # The next reading has no claim of the try, so the queue ends the try.
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("daily_limit"))
+            _ = fixture.run_pass()
+            self.assertNotIn(step.episode, fixture.server.current_assignments)
+            for request in (step, later):
+                local_only = replace(request, constraints=replace(request.constraints, candidates=(local,)))
+                _ = publish_candidate(fixture, local_only)
+            waiting, = fixture.server.handle_request(step)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.since, step.since)
+            self.assertEqual(fixture.queue_pids(), [step.owner.pid, later.owner.pid])
+
+            fixture.free(64 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            started, = fixture.server.handle_request(step)
+            assert isinstance(started, wire.LocalPlacementGranted), started
+            self.assertEqual((started.assignment.destination, started.assignment.since), (local.destination, step.since))
+
     def test_hana_gpu_waits_for_both_assignment_limits(self) -> None:
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
