@@ -106,6 +106,8 @@ The copy gets one library file, `library_address` in `config/list_copy.conf`, be
 
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --report <folder>`.
 It makes a fresh copy and prints one line for each check. Exit 0 means that each check passed.
+The proof checks that the server retries a failed send without a restart.
+It compares the recipient and the full message with the first failed send.
 The folder gets `report.json`, the outbox, the server log and the pictures.
 
 1. The proof commits the marker in hanadocs and reads it with `git log`.

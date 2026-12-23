@@ -3819,6 +3819,10 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
             restore_request.held_workers[row.id] = held
         return held.refusal()
     if restore_request is None:
+        # A run result starts this worker. A restore command starts it on any account.
+        exhausted = accounts.exhausted_start_account(row.id, datetime.now(timezone.utc), worker_family=policy.settings.kind)
+        if isinstance(exhausted, accounts.ExhaustedAccount):
+            return exhausted.reason
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy)
     else:
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy,

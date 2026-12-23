@@ -18,7 +18,7 @@ def member(number: int, kind: staff.Kind, name: str, *duties: staff.Duty) -> sta
 
 class PushSampleTests(TestCase):
     def test_an_example_takes_the_current_name_of_the_duty_holder(self) -> None:
-        entry = next(entry for entry in push_texts.catalog() if entry.id == "shutdown.restart_failed")
+        entry = next(entry for entry in push_texts.catalog() if entry.id == "accounts.restart_failed")
         for name in ("kestrel", "osprey"):
             with self.subTest(name=name):
                 record = staff.StaffSnapshot((member(1, "showrunner", name, push_samples.DUTY),))

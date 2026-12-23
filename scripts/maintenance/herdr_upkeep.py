@@ -209,6 +209,8 @@ def _upkeep_herdr() -> None:
                 if isinstance(result, stop_resume.StoppedOnPurpose):
                     print(f"herdr-upkeep: {result.name}: stopped on purpose; agents resume brings it back",
                           file=sys.stderr)
+                elif isinstance(result, stop_resume.WaitingForQuota):
+                    print(f"herdr-upkeep: {result.name}: waits: {result.reason}", file=sys.stderr)
                 elif isinstance(result, stop_resume.ResumeFailed):
                     print(f"herdr-upkeep: {row.name}: {result.reason}", file=sys.stderr)
                 elif isinstance(result, stop_resume.SessionNotFound):

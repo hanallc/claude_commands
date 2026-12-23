@@ -62,21 +62,24 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_delivery_status_below_the_selected_chip(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=1\npage_request_timeout_seconds=4\npage_delivery_window_seconds=1\n")
         reason = "The owner cannot receive messages."
         outcomes = (
-            (change_page.UnconfirmedSend("Sender timed out."), "Saved. The sender has not confirmed delivery."),
+            (change_page.DeliveryUnconfirmed(held=True), "Saved. The sender has not confirmed delivery."),
             (RuntimeError(reason), f"Delivery failed: {reason}"),
         )
         status = 'document.querySelector("[data-hidden-action-status]")'
-        for error, message in outcomes:
+        for outcome, message in outcomes:
             with self.subTest(message=message):
                 item = self.file_repaired_report("Fix the menu")
                 release = threading.Event()
 
-                def send(*_args: object, **_options: object) -> None:
+                def send(*_args: object, **_options: object) -> change_page.DeliveryUnconfirmed:
                     self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
-                    raise error
+                    if isinstance(outcome, RuntimeError):
+                        raise outcome
+                    return outcome
 
                 with (patch.object(change_page, "send_to_staff", side_effect=send),
                       patch.object(change_page, "alert_delivery_failures", return_value=False),
@@ -134,7 +137,7 @@ class ListPageDeliveryTests(ListPageFixture):
     def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
         item = self.file_repaired_report("Fix the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
-        with (patch.object(change_page, "send_to_staff", side_effect=change_page.UnconfirmedSend("Sender timed out.")),
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(held=True)),
               self.studio_review_server() as origin):
             self.open_not_fixed_probe(origin, item)
             _ = self.studio_evaluate("repairButton().click()")
