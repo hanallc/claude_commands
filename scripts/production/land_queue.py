@@ -1908,7 +1908,11 @@ def _announce_order(items: list[LineItem], serves: Callable[[str], bool]) -> Non
 def interruption(group_id: str) -> str:
     from scripts.production import merge_group_record
 
-    group = merge_group_record.load(group_id)
+    try:
+        group = merge_group_record.load(group_id)
+    except (OSError, ValueError):
+        # With no readable record, the caller still reports the stop.
+        return ""
     if _publishing(group):
         return ""
     with edited(skip_unchanged=True) as items:

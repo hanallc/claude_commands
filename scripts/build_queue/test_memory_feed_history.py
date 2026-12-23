@@ -3104,10 +3104,10 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual([
             state(group, view, running=True, line=line({}, {}, 0)),
             state(held, view, running=False, line=line(stops, {}, 0)),
-            state(group, view, running=False, line=line(stops, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line(stops, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, {}, 0)),
             state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, {}, 0)),
-            state(group, view, running=False, line=line({}, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({}, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({}, {"other": "other x"}, 63)),
             state(group, view, running=False, line=line({}, {}, 0))], [
             f"The merge unit prepares test run {group.run_count + 1}.",
@@ -3115,7 +3115,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             "stopped, because the copy to the Mac failed at the last step",
             "stopped, because the copy to the live folders failed at the last step",
             "stopped, because the merge run failed in its run step",
-            "waits for the bump of linus x to merge first",
+            "waits for Merge first of linus x",
             "waits for the merge group of 63 changes to finish",
             "waits for its first test run"])
         words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]
