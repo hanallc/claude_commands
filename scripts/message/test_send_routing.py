@@ -388,22 +388,56 @@ class SendTests(SendFixture):
     def test_scan_retries_a_message_lock_collision_between_due_directors(self) -> None:
         at = self.director_batch()
         self.session("other", "Other director", listen=True)
-        self.assertEqual(self.send_director("First director.").outcome, "kept")
-        self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+        recipient = review_hold.BatchRecipientKey.director("recipient")
         resume = review_hold.record_resumed_producer_batches
-        collision = [review_hold.BatchRecipientKey.director("recipient")]
+        for index, collisions in enumerate((1, 5, "deadline")):
+            start = at + timedelta(hours=index)
+            with self.subTest(collisions=collisions), mock.patch.object(send, "now", return_value=start) as clock:
+                self.relayed.clear()
+                self.assertEqual(self.send_director("First director.").outcome, "kept")
+                self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+                clock.return_value = start + timedelta(minutes=16)
+                attempts = 0
+                pauses: list[float] = []
+                blocked_thread = 0
 
-        def resume_group(key: review_hold.BatchRecipientKey, stamp: float, folder: Path, *, schedule: bool) -> None:
-            if collision and key == collision[0]:
-                collision.clear()
-                raise review_hold.MessageStateBusy("Another director holds the message lock.")
-            resume(key, stamp, folder, schedule=schedule)
+                def resume_group(key: review_hold.BatchRecipientKey, stamp: float, folder: Path, *, schedule: bool) -> None:
+                    nonlocal attempts, blocked_thread
+                    if key == recipient:
+                        attempts += 1
+                        if isinstance(collisions, str) or attempts <= collisions:
+                            blocked_thread = threading.get_ident()
+                            raise review_hold.MessageStateBusy("Another director holds the message lock.")
+                    resume(key, stamp, folder, schedule=schedule)
 
-        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
-              mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group)):
-            self.assertEqual(shutdown.scan_director_group_recovery(), 0)
-        self.assertCountEqual([item.to for item in self.relayed],
-                              [f"uds:{self.root / 'recipient.sock'}", f"uds:{self.root / 'other.sock'}"])
+                def pause(seconds: float) -> None:
+                    if threading.get_ident() == blocked_thread:
+                        pauses.append(seconds)
+
+                def monotonic() -> float:
+                    if collisions == "deadline" and pauses and threading.get_ident() == blocked_thread:
+                        return math.inf
+                    return time.monotonic()
+
+                with (mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group),
+                      mock.patch.object(send, "time", wraps=time) as timer):
+                    timer.monotonic.side_effect = monotonic
+                    timer.sleep.side_effect = pause
+                    if collisions == "deadline":
+                        with redirect_stderr(io.StringIO()):
+                            self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+                        self.assertTrue(review_hold.has_producer_batch(recipient))
+                        self.assertEqual([item.to for item in self.relayed], [f"uds:{self.root / 'other.sock'}"])
+                    else:
+                        self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+                        self.assertGreater(attempts, collisions)
+                if collisions == "deadline":
+                    self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+                if collisions != 1:
+                    self.assertTrue(pauses)
+                    self.assertGreater(min(pauses), 0)
+                self.assertCountEqual([item.to for item in self.relayed],
+                                      [f"uds:{self.root / 'recipient.sock'}", f"uds:{self.root / 'other.sock'}"])
 
     def test_scan_reports_each_unowned_group_once_and_skips_an_empty_retired_mailbox(self) -> None:
         at = self.director_batch()
