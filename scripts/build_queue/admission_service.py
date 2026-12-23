@@ -4453,6 +4453,7 @@ class AdmissionServer:
         if not isinstance(child, gate.ProcessIdentity) or child.start != owner.start_time:
             return (owner,)
         lineage = {owner.pid: child}
+        own_run: tuple[wire.Owner, ...] = ()
         while child.parent > 0 and child.parent not in lineage:
             pid = child.parent
             parent = self.proc.owner_process(pid)
@@ -4460,13 +4461,18 @@ class AdmissionServer:
                 break
             lineage[pid] = parent
             ancestor = VerifyRunSlot(repository, wire.Owner(pid, parent.start))
-            if (ancestor.key in self.verify_run_slots or
-                    isinstance(run, wire.RunIdentity) and run == wire.RunIdentity(pid, parent.start)):
+            holds_slot = ancestor.key in self.verify_run_slots
+            if holds_slot or isinstance(run, wire.RunIdentity) and run == wire.RunIdentity(pid, parent.start):
                 # Check for process exit or reparenting during the walk.
-                if all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
+                if not all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
+                    return own_run or (owner,)
+                if holds_slot:
                     return (ancestor.owner,)
-                return (owner,)
+                # A run above this run can hold the slot, as a merge run does for its push check.
+                own_run = (ancestor.owner,)
             child = parent
+        if own_run:
+            return own_run
         if save_lineage and all(self.proc.owner_process(pid) == identity for pid, identity in lineage.items()):
             return tuple(wire.Owner(pid, identity.start) for pid, identity in lineage.items())
         return (owner,)

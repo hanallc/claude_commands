@@ -16389,6 +16389,34 @@ class VerifyRunSlotTests(unittest.TestCase):
                 fixture.release(other)
                 fixture.end_owner(owner)
 
+    def test_a_command_of_a_run_below_a_verify_run_uses_the_place_of_the_outer_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        for verify_child in (False, True):
+            with self.subTest(verify_child=verify_child), PlacementFixture(private_child_starts=True) as fixture:
+                self.configure(fixture, 1)
+                verify = self.verify_step(fixture)
+                outer = wire.Owner(verify.owner.pid, verify.owner.start_time)
+                fixture.release(self.grant(fixture, verify).grant)
+                slot = admission_state.VerifyRunSlot("fixture", outer)
+                bridge, inner, command = (fixture.proc.spawn() for _ in range(3))
+                for process, parent in ((bridge, outer), (inner, bridge), (command, inner)):
+                    write_process(fixture.proc.path, process.pid, parent=parent.pid, start=process.start_time)
+
+                # The push check is a run of its own. The merge run above it holds the only place and waits for it.
+                run = wire.RunIdentity(inner.pid, inner.start_time)
+                if verify_child:
+                    step = replace(self.verify_step(fixture, owner=command, episode="verify-inner"), run=run)
+                    fixture.release(self.grant(fixture, step).grant)
+                else:
+                    step = replace(fixture.request(need=GIB, step="build"), owner=command, run=run)
+                    fixture.release(self.start_direct(fixture, step))
+                self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
+
+                # Another run still waits for the outer run.
+                fixture.allow_next_start()
+                self.assertIsInstance(fixture.connect(self.verify_step(fixture)).replies()[0], wire.PlacementWait)
+
     def test_a_command_of_the_user_counts_and_does_not_wait(self) -> None:
         with AdmissionFixture() as fixture:
             self.configure(fixture, 1)

@@ -2290,6 +2290,7 @@ Each other local run counts while it holds a memory reservation: `gate`, `test-a
 `REPOSITORY_RUN_STEPS` lists these steps. The queue knows a Cargo command by its step, so a script, a detached run, and a direct `cargo` call count too.
 `cargo run`, `cargo fmt`, and commands that build nothing do not count. A CI job of GitHub does not count.
 A Cargo command below a Verify run that holds a slot uses that slot. It does not count a second time and does not wait for its parent.
+The queue reads the parents of the command, also above its own run. So the push check of a merge run uses the slot of that merge run.
 Cargo inside a step that the queue started makes no queue row, so the step counts one time.
 `lanes.natedev.claude_commands` applies the same rule to its repository.
 
