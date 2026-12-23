@@ -614,6 +614,24 @@ class PlanApprovalTests(unittest.TestCase):
                 else:
                     self.assertIsInstance(review.result, Started)
 
+    def test_an_edit_of_the_next_step_keeps_the_after_link(self) -> None:
+        for other in (False, True):
+            with self.subTest(other_condition=other), private_plan() as plan:
+                _ = the_list.reserve_numbers(KEEPER, 2)
+                text = line(2, "Review", after="item 3") + line(3, "Draft")
+                with busy_item(3):
+                    self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST).approved)
+                changes: the_list.ItemChanges = {"next_step": "Read the notes"}
+                proof = list_records.ItemDependency(plan.number, "the proof is ready")
+                if other:
+                    changes["blocked_by"] = (proof,)
+                _ = the_list.update(KEEPER, "L2", changes, source="nate")
+                result = plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST)
+                self.assertTrue(result.approved)
+                item = load(2)
+                self.assertEqual((item.next_step, the_list.after_numbers(item)), ("Read the notes", (3,)))
+                self.assertEqual(ItemMark.BLOCKED in item.marks, other)
+
     def test_an_item_after_a_finished_plan_starts(self) -> None:
         with private_plan() as plan:
             before = the_list.add(KEEPER, "Earlier work", owner=OWNER.id, source="nate",
@@ -659,7 +677,9 @@ class PlanApprovalTests(unittest.TestCase):
             target = queued("Draft")
             with queue_order.locked(OWNER.id):
                 _ = queue_order.path(OWNER.id).write_text('{"items": 42}', encoding="utf-8")
-            result = plan_approval.approve(KEEPER, plan.id, line(target.number, target.title), "Work on now", REQUEST)
+            with redirect_stderr(io.StringIO()) as log:
+                result = plan_approval.approve(KEEPER, plan.id, line(target.number, target.title), "Work on now", REQUEST)
+            self.assertIn(f"Plan start of item {target.number}: ", log.getvalue())
             self.assertTrue(result.approved)
             item = load(target.number)
             self.assertIs(item.state, ItemState.WORKING)
@@ -674,6 +694,10 @@ class PlanApprovalTests(unittest.TestCase):
                 with patch.object(the_list, "add", side_effect=OSError(words)):
                     self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST).approved)
                 self.assertEqual(log.getvalue().count(f"Plan item {plan.number}, item 2: "), count)
+            for name in ("a", "b"):
+                with patch.object(the_list, "add", side_effect=OSError(28, "No space", f"/state/{name}.tmp")):
+                    self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST).approved)
+            self.assertEqual(log.getvalue().count("No space"), 1)
             for _ in range(2):
                 with patch.object(the_list, "record_plan_approval", side_effect=OSError("The log is busy.")):
                     self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST).approved)

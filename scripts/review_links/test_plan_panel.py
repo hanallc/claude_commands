@@ -541,7 +541,7 @@ class PlanPanelTests(ListPageFixture):
  Date.now=now;
  reads=0;
  await new Promise(resolve=>setTimeout(resolve,1500));
- check(reads<=2,'A pending approval must read its result about one time each second, not '+reads+' times.');
+ check(reads<=3,'A pending approval must read its result about one time each second, not '+reads+' times.');
 """)
             finally:
                 admission.write(admission.StopRecord("test", admission.StopState.RELEASED, self.root / "backup"))

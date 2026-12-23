@@ -2049,7 +2049,7 @@ async function readHeldResult(hold,request,undo,resumable,
   nextRead=()=>AbortSignal.timeout(requestTimeoutSeconds*1000);
  }
  try{
-  for(let failures=0;;){
+  for(let failures=0,waits=0;;){
    signal?.throwIfAborted();
    try{
     const headers=onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
@@ -2062,8 +2062,8 @@ async function readHeldResult(hold,request,undo,resumable,
       if(typeof undo==='function') await undo(response,true);
      }else{
       if(nextRead) signal=nextRead();
-      // The server answers this read at once, so wait before the next one.
-      if(onPending) await pause(1000,window,signal);
+      // The server answers this read at once, so wait before the next one. A short pass ends before the second read.
+      if(onPending && waits++) await pause(1000,window,signal);
      }
      continue;
     }

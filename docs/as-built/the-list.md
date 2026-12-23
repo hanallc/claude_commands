@@ -912,6 +912,7 @@ The SHA-256 of the document text identifies the revision.
 3. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
    An item with After entries also gets the Blocked mark and the After words in its next step.
 4. Write the After links. The same write removes the Blocked mark and the After words.
+   The mark stays when the item also waits for a different condition.
    A new press also writes a link that an earlier press left open.
 5. Apply the button in document order.
 6. Save each successful result after the item or queue change.
@@ -959,7 +960,7 @@ Each other fault on an item ends its line, and the press can complete.
 The row then says "Did not start: morty must repair this item." or "Not added: morty must repair this item."
 It names the producer of the Plan. The reason goes to that producer and to the server log.
 A fault in the queue after a saved start gives the result **Started**.
-The server log gets an error of a repeat only when its text changes.
+The server log gets an error of a repeat only when the error changes.
 An item with a refused After link stays Blocked with the After words as text.
 If the Plan log write fails, the press stays open.
 After `save.receipt_alert_minutes`, the producer of the Plan gets one alert about a press that is still open.

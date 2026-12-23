@@ -10,7 +10,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.list_stop import admission
@@ -260,6 +260,10 @@ class PlanActionTests(unittest.TestCase):
                 list_page.deliver(third)
                 self.assertIsInstance(plan_press.read(KEEPER, plan.id), plan_press.CompletePress)
                 self.assertEqual([recipient for recipient, _ in attempts], [OWNER.id])
+                invalid = urlencode({**form(plan, line(2, "Draft")), "token": "invalid",
+                                     "request": parse_qs(body)["request"][0]})
+                with self.assertRaisesRegex(question_record.AnswerRefused, "^the List token does not match this page$"):
+                    _ = list_page.save_action(root, invalid)
 
     def test_the_producer_gets_one_notice_for_all_lines_of_a_press(self) -> None:
         with private_plan() as plan, deliveries() as attempts, redirect_stderr(io.StringIO()):

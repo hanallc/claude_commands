@@ -23,17 +23,18 @@ from scripts.production.plan_press import (
 _LINE_FAULTS = (ValueError, OSError, staff.StaffRefused)
 type LineFault = Callable[[int, Exception], ButtonResult]
 
-# The last error text of each item, by request. A repeat prints an error only when its text changes.
-_printed: dict[str, dict[int, str]] = {}
+# The last error of each place, by request.
+_printed: dict[str, dict[str, str]] = {}
 
 
-def _print_error(request: str, plan: ListItem, number: int, error: Exception) -> None:
-    texts = _printed.setdefault(request, {})
-    text = repr(error)
-    if texts.get(number) != text:
-        texts[number] = text
-        place = f"Plan item {plan.number}" + ("" if number == plan.number else f", item {number}")
-        print(f"review-links {place}: {text}", file=sys.stderr)
+def print_error(request: str, place: str, error: Exception) -> None:
+    """Print an error of a press. A repeat prints it again only when it changes."""
+    # A failed write can name a new temporary file each time, so its error number identifies it.
+    fault = f"{type(error).__name__} {error.errno}" if isinstance(error, OSError) and error.errno else repr(error)
+    printed = _printed.setdefault(request, {})
+    if printed.get(place) != fault:
+        printed[place] = fault
+        print(f"review-links {place}: {error!r}", file=sys.stderr)
 
 
 def _can_end_by_itself(error: BaseException) -> bool:
@@ -85,7 +86,9 @@ def _hold(plan: ListItem, item: ListItem) -> str:
         return ""
     added = item.log[0].what
     words = added.fields.get("next_step", "") if isinstance(added, FieldChange) else ""
-    return words if words and f"\n{words}\n" in f"\n{item.next_step}\n" else ""
+    # The owner can change the words before the press writes the links.
+    waits = f"\n{words}\n" in f"\n{item.next_step}\n" or not the_list.after_numbers(item)
+    return words if waits else ""
 
 
 def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequence.PlanLine, source: str,
@@ -193,6 +196,7 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
         # The start is saved before the item leaves the queue. A fault in the queue does not undo the start.
         notice = the_list.action_words_notice(list_records.load(keeper, item.id), nonce)
         if isinstance(notice, list_records.PageFeedback):
+            print_error(request, f"Plan start of item {item.number}", error)
             return Started(notice.request)
         raise
     notice = the_list.action_words_notice(started, nonce)
@@ -348,7 +352,7 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
     results = {line.number: line.result for line in press.lines}
 
     def fault(number: int, error: Exception) -> ButtonResult:
-        _print_error(request, plan, number, error)
+        print_error(request, f"Plan item {plan.number}, item {number}", error)
         if _can_end_by_itself(error):
             return Failed(str(error))
         words = "Did not start." if button == "Work on now" else "Not added to the queue."
@@ -416,7 +420,7 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
             plan_results.finish(keeper, plan.id, replace(press, for_producer=result.for_producer, lines=entries), result, members,
                                 plan.producer)
         except (OSError, ValueError) as error:
-            _print_error(request, plan, plan.number, error)
+            print_error(request, f"Plan item {plan.number}", error)
             return replace(result, approved=False)
         _ = _printed.pop(request, None)
     return result

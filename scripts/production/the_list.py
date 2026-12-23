@@ -8177,13 +8177,16 @@ def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], w
     """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing.
 
     The links replace `hold`: the words in the next step, and the Blocked mark, that held the item before this write.
+    The mark stays when the item also waits for a different condition.
     """
     def edit(item: ListItem) -> ListItem:
         if before_done(item):
             return item
-        before, held, rest = f"\n{item.next_step}\n".partition(f"\n{hold}\n") if hold else ("", "", "")
-        if held:
-            item = replace(item, next_step=f"{before}\n{rest}".strip("\n"), marks=item.marks - {ItemMark.BLOCKED})
+        if hold:
+            before, _, rest = f"\n{item.next_step}\n".partition(f"\n{hold}\n")
+            other = len(item.blocked_by) > len(after_numbers(item))
+            item = replace(item, next_step=f"{before}\n{rest}".strip("\n"),
+                           marks=item.marks if other else item.marks - {ItemMark.BLOCKED})
         for number in befores:
             if number in after_numbers(item):
                 continue

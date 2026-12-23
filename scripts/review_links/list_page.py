@@ -5163,7 +5163,8 @@ def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: p
         # An open press can still find a problem. The producer gets all of them in one notice.
         try:
             producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
-        except (list_records.ListError, OSError):
+        except (list_records.ListError, OSError) as error:
+            plan_approval.print_error(request, f"Plan notice {identity}", error)
             needs_retry = True
     notices: list[ListFeedbackDelivery] = []
 
@@ -5190,17 +5191,17 @@ def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: p
     return PlanApprovalDelivery(tuple(notices))
 
 
-def _saved_plan_press(body: str) -> str:
-    """Name the Plan whose press file has this request."""
+def _saved_plan_press(body: str) -> tuple[str, plan_press.OpenPress | plan_press.CompletePress] | None:
+    """Give the Plan and its press when the press file has this request."""
     fields = parse_qs(body)
     if fields.get("action") != ["approve-plan"]:
-        return ""
+        return None
     try:
         keeper, identity, request, _ = _list_request(fields)
         press = plan_press.read(keeper, identity)
     except (KeyError, OSError, ValueError):
-        return ""
-    return identity if not isinstance(press, plan_press.NoPress) and press.request == request else ""
+        return None
+    return (identity, press) if not isinstance(press, plan_press.NoPress) and press.request == request else None
 
 
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
@@ -5212,10 +5213,12 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         return _save_action(root, body, status, review_records=review_records, include_detail=include_detail,
                             accepted_hold=accepted_hold, top_priority=top_priority)
     except (OSError, ValueError, staff.StaffRefused) as error:
-        plan = _saved_plan_press(body)
-        if not plan:
+        saved = _saved_plan_press(body)
+        # A complete press has no work that a refused request must repeat.
+        if saved is None or isinstance(saved[1], plan_press.CompletePress) and isinstance(error, question_record.AnswerRefused):
             raise
-        print(f"review-links Plan press {plan}: {error!r}", file=sys.stderr)
+        plan, press = saved
+        plan_approval.print_error(press.request, f"Plan press {plan}", error)
         return PlanApprovalDelivery((), pending=True), None
 
 
