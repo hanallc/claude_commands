@@ -7306,6 +7306,7 @@ window.fetch=async(path,options)=>{
   check(!dialog.open && mark()?.textContent==='Moving','The row shows the move at the press.');
   await flush();await flush();
   check(!mark() && submits.at(-1).target.account==='claude1' && !submits.at(-1).when,'The move ends in the row.');
+  check(submits.at(-1).members.join()==='producer-1' && !timed.members,'Save now sends the sessions that the window named.');
   await open('showrunner');await pick('fable');
   field('[name=target][value=claude2]').click();await flush();
   check(field('[data-move-preview]').hidden && !field('[data-move-submit]').disabled &&
@@ -7327,7 +7328,21 @@ window.fetch=async(path,options)=>{
   check(mark()?.textContent==='Pending: bob: The resume waits.','The role row shows the session that a move waits for.');
   mark().click();await flush();
   check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text opens the same choices.');
-  field('[data-move-cancel]').click();runs=[];
+  field('[data-move-cancel]').click();
+  runs=[{...runs[0],state:'ended',reason:'',note:'Not restarted: bob. It changes at its next start.'}];
+  await refreshMoves();
+  check(mark()?.textContent==='Not restarted: bob. It changes at its next start.' && mark().tagName==='P' &&
+   roleRow('producer').querySelector('[data-move-profile-entry=role]'),'The role row names a session that did not restart.');
+  check(getComputedStyle(mark()).whiteSpace==='normal','A long note uses more lines and does not make the table wider.');
+  runs=[];
+  receipts.push({member_id:'bob',name:'bob',scope:{role:'producer'},target:{profile:'claude:sonnet:high',account:'claude2'},
+   request_id:'open-role',preview_id:'open-preview',state:'pending',desired_profile:'claude:sonnet:high'});
+  await refreshMoves();
+  await open('producer');
+  check(field('[data-pilot-model]').value.includes('opus') && !hint().includes('sonnet'),
+   'A new window shows the current default, not the target of an open move.');
+  field('[data-move-cancel]').click();
+  receipts=[];
   previewFields={actual_account:'codex2',next_task:[]};
   await open('impl');
   field('[name=target][value=codex2]').click();await flush();

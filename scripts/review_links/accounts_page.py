@@ -3047,6 +3047,7 @@ button.move-failed[data-workers-move]{width:9rem}
 [data-accounts] button.move-failed,.role-profiles button.move-failed,.role-profiles [data-pilot-profiles] button.move-failed{display:block;margin:4px 0 0;
 border:0;padding:0;background:none;color:var(--error);font:inherit;font-size:.82rem;text-align:left;
 white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+.role-profiles .move-note{margin:4px 0 0;color:var(--ink-2);font-size:.82rem;white-space:normal;overflow-wrap:anywhere}
 .move-preview-status{display:flex;justify-content:space-between;gap:8px;margin:0 0 8px}
 .move-preview-status span+span{color:var(--ink-2)}
 .move-preview-rows{min-height:0;max-height:20rem;overflow:auto;scrollbar-gutter:stable;
@@ -4168,7 +4169,7 @@ function memberMoves(){
 // The running, pending or failed move of a row. A saved failure keeps its row state after the server starts again.
 function memberMove(scope,receipts=[]){
  const key=moveScopeKey(scope), move=memberMoves().find(move=>moveScopeKey(move.scope)===key);
- if(move && move.state!=='ended') return move;
+ if(move && (move.state!=='ended' || move.note)) return move;
  const latest=receipts.at(-1);
  if(latest?.target && receiptState(latest)==='failed') return latest;
 }
@@ -4178,12 +4179,18 @@ function memberMoveState(id,move,again){
   mark.tabIndex=-1;mark.dataset.moveRunning=moveScopeKey(move.scope);mark.moveEntry={...again.dataset};
   return mark;
  }
+ if(move.state==='ended'){
+  const note=document.createElement('p');
+  note.dataset.moveMemberMark=id;note.className='move-note';note.textContent=move.note;
+  return note;
+ }
  again.dataset.moveMemberMark=id;again.className='move-failed '+moveStateTone(move.state);
  again.textContent=moveFailureText(move);
  return again;
 }
 function moveFailureText(move){
- return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
+ return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.')+
+  (move.note ? ' '+move.note : '');
 }
 function moveRowValues({role,member,profile_key}){
  const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
@@ -4814,7 +4821,9 @@ async function refreshMoveReceipts(version){
   moveReceipts.clear();
   for(const receipt of receipts){
    moveReceipts.set(moveReceiptKey(receipt),receipt);
-   if(receipt.state==='pending' && receipt.scope && receipt.target){
+   // A live role reads a new preview each time. The server continues the open move, or starts a move if the default changed.
+   if(receipt.state==='pending' && receipt.scope && receipt.target &&
+      !roles.some(role=>role.live && role.role===receipt.scope.role)){
     const key=JSON.stringify([receipt.scope,receipt.target]);
     const previous=moveRequests.get(key);
     const same=previous?.request_id===receipt.request_id && previous.preview_id===receipt.preview_id;
@@ -5228,13 +5237,15 @@ function showMoveFailure(now,busy,focus,reason){
 // The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
 async function startMove(draft,when){
  const {scope,target,preview_id,request_id}=draft;
+ // Save restarts only the sessions that this window names.
+ const members=pilotEntry.liveRole && !when && draft.members.map(member=>member.member_id).filter(id=>!id.startsWith('role:'));
  const move={scope,target,when,request_id,state:'moving',reason:''};
  pressedMoves.set(moveScopeKey(scope),move);
  moveDataReading=null;moveDataVersion++;
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
  try{
-  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
+  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when}),...(members && {members})});
   if(when && result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
  }catch(error){
   if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}

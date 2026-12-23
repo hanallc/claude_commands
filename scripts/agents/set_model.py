@@ -1119,6 +1119,19 @@ def _other_workers_account(routes: role_map.RoleMap, family: staff.NativeFamily)
         return ""
 
 
+def _role_preview_id(role: Role, target: ProfileMoveTarget, request_id: str) -> str:
+    """Bind only the selection of the user. The sessions of the role can change before Save."""
+    binding = json.dumps((role.kind, target.model, target.effort, target.account, request_id))
+    return sha256(binding.encode()).hexdigest()
+
+
+def _keep_named_members(preview: ModelPreview, named: frozenset[str]) -> None:
+    """Restart only the sessions that the window named. The others use the default at their next start."""
+    members = preview.get("members", [])
+    preview["members"] = [member for member in members if member["owner"] in named]
+    preview["next_start"] = {member["owner"]: member["member"] for member in members if member["owner"] not in named}
+
+
 def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str, *,
                        scheduled: bool = False) -> PreparedRoleMove:
     """Name each live session that restarts when the role default changes."""
@@ -1129,10 +1142,9 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
     owner = owners[0]
     actual = models_registry.resolve_owned_profile(owner, configuration).settings
     record = staff.initial_snapshot()
-    account, current, reason, routes, other = target.account, "", "", "", ""
+    account, current, reason, other = target.account, "", "", ""
     try:
         role_accounts = accounts.read_authoritative_role_map()
-        routes = role_map.encode_role_map(replace(role_accounts, upcoming_moves=()))
         if role.kind == "worker":
             other = _other_workers_account(role_accounts, settings.kind)
         try:
@@ -1152,7 +1164,7 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
         role=next(iter(role.worker_roles), role.kind), key=_preview_key(owner.key), source=_preview_key(owner.key),
         account=account, requested_account=target.account, account_verified=not reason, eligible=not reason, reason=reason,
         actual_profile=_profile_values(actual), profile=_profile_values(settings), revision=configuration.revision,
-        request_id=request_id, preview_id="", actual_account=current)
+        request_id=request_id, preview_id=_role_preview_id(role, target, request_id), actual_account=current)
     rows = _live_role_rows(record, role, configuration)
     inherits = frozenset(row.id for row in rows)
     if role.kind == "worker":
@@ -1161,10 +1173,6 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
                 if account != current or row.id in inherits] if account else []
     preview["members"] = [_role_member_preview(row, preview, record, configuration, inherits=row.id in inherits)
                           for row in rows]
-    sessions = [(row.id, row.current_session, row.ownership.generation
-                 if isinstance(row.ownership, staff.RecordedOwnership) else 0) for row in rows]
-    binding = json.dumps((preview, target.model, target.effort, scheduled, routes, sessions), sort_keys=True)
-    preview["preview_id"] = sha256(binding.encode()).hexdigest()
     if other:
         # A worker in work on the other program keeps it until its next task.
         preview["next_task"] = [row.name for row in accounts.workers_to_restart(record, other, inherits) if row.id in inherits]
@@ -1193,7 +1201,11 @@ def _open_role_move(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> mo
         if saved.result or not saved.progress or preview["actual_profile"] != preview["profile"]:
             return None
         progress = cast(RoleMoveProgress, json.loads(saved.progress))
-        account = cast(ModelPreview, json.loads(saved.preview))["account"]
+        original = cast(ModelPreview, json.loads(saved.preview))
+        if any(member["owner"] in original.get("next_start", {}) for member in preview.get("members", [])):
+            # The open Move does not restart this session, and the window names it now.
+            return None
+        account = original["account"]
         role_account = prepared.role.kind == "worker" or prepared.settings.kind == "claude"
         replaced = role_account and progress["account_selected"] and prepared.current_account != account
         return None if replaced else saved
@@ -1201,9 +1213,11 @@ def _open_role_move(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> mo
 
 
 def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, target: ProfileMoveTarget, *,
-                     digest: bool, family: str, admission: AbstractContextManager[None] | None) -> ProfileMoveResult:
-    """Save the role default one time, then restart each session that the preview names.
+                     digest: bool, family: str, admission: AbstractContextManager[None] | None,
+                     named: frozenset[str] | None) -> ProfileMoveResult:
+    """Save the role default one time, then restart each session that the window named and that still uses it.
 
+    A named session that is gone or has its own setting now does not restart.
     A new request for a Move that is still open continues that Move.
     """
     inputs = profile_submission_inputs(scope, target)
@@ -1222,6 +1236,8 @@ def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, 
             raise moves.StaleProfilePreview()
         if not prepared.preview["eligible"]:
             raise ValueError(prepared.preview["reason"])
+        if named is not None:
+            _keep_named_members(prepared.preview, named)
         started = _open_role_move(prepared, requested)
         if started is not None:
             saved, digest = started, False
@@ -1343,16 +1359,11 @@ def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMembe
             rows[row.id] = row
             restarts[row.id] = restart
     outcomes: dict[staff.StaffId, accounts.SessionMoveOutcome] = {}
-    if prepared.role.kind == "worker" and account == prepared.preview.get("actual_account"):
-        outcomes = accounts.restart_workers(restarts, account, why=why)
-    elif prepared.role.kind == "worker":
+    if prepared.role.kind == "worker":
+        # A worker of another role, or with its own setting, moves to the account and keeps its settings.
         inherits = {row.id for row in _live_role_rows(prepared.record, prepared.role, prepared.configuration)}
-        moved = accounts.move_workers(account, why=why, follow_role=True, user_command=True,
-                                      restart={row: restart for row, restart in restarts.items() if row in inherits})
-        if isinstance(moved, accounts.MoveRefused):
-            raise ValueError(moved.reason)
-        assert not isinstance(moved, accounts.GroupMoveDryRun)
-        outcomes = {staff.StaffId(row): outcome for row, outcome in zip(moved.session_ids, moved.outcomes, strict=True)}
+        restarts = {row: restart if row in inherits else "" for row, restart in restarts.items()}
+        outcomes = accounts.restart_workers(restarts, account, why=why)
     else:
         for selected in sorted({results[row]["account"] for row in rows}):
             members = tuple(row for row in rows.values() if results[row.id]["account"] == selected)
@@ -1378,19 +1389,26 @@ def _select_workers_account(family: staff.NativeFamily, account: str, why: str) 
 
 
 def _select_role_account(prepared: PreparedRoleMove, account: str, why: str) -> None:
-    """Select the group account. A session with its own setting stays on its account."""
+    """Select the group account. A session with its own setting stays on its account.
+
+    A session that the window did not name stays on its account until its next start.
+    """
     group = prepared.group
     own = {row.id: row for row in _live_role_rows(prepared.record, prepared.role, prepared.configuration, own_settings=True)}
     _ = accounts.set_group_account(group, account, why=why, reuse_current=True,
                                    hand_wait=moves.HandMoveWait(group, account, moves.MoveInitiator.HAND))
-    for row in own.values():
+    next_start = [row for owner in prepared.preview.get("next_start", {})
+                  if (row := prepared.record.by_id(staff.StaffId(owner))) is not None]
+    for row in (*own.values(), *next_start):
         current = _profile_member_account(row, "claude") if models_registry.member_family(row) == "claude" else ""
-        if not current or current == account or not moves.pin_member(row.id, group, current, test_member=False):
+        if not current or current == account:
+            continue
+        if row.id in own and not moves.pin_member(row.id, group, current, test_member=False):
             continue
         # The group watcher leaves a session alone when its newest move by hand names another account.
         kept = moves.RequestedMove(kind="requested", at=datetime.now(timezone.utc).isoformat(), move_id=uuid4().hex,
                                    tool="claude", subject=f"{row.current_session}: {row.name}", to=current,
-                                   why=f"{row.name} has its own setting", window="unknown", cause="by hand",
+                                   why=f"{row.name} has its own setting" if row.id in own else f"{row.name} was not in the window", window="unknown", cause="by hand",
                                    scope="session", **{"from": current})
         moves.append_move(kept)
         moves.append_move(moves.confirmed_session_move(kept))
@@ -2320,7 +2338,8 @@ def _apply_profile_members(prepared: PreparedProfileMove, expected: dict[str, Pr
 
 def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, target: ProfileMoveTarget,
                digest: bool = False, family: str = "", pilot: bool = False,
-               admission: AbstractContextManager[None] | None = None) -> ProfileMoveResult:
+               admission: AbstractContextManager[None] | None = None,
+               named: frozenset[str] | None = None) -> ProfileMoveResult:
     """Apply the bound submission or return its saved terminal result."""
     if not preview_id or not request_id:
         raise ValueError("a preview ID and a request ID are required")
@@ -2328,7 +2347,8 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
         return _apply_account_move(preview_id, request_id, scope, target)
     pilot_role = pilot and not scope.member
     if pilot_role and _is_live_role(scope):
-        return _apply_role_move(preview_id, request_id, scope, target, digest=digest, family=family, admission=admission)
+        return _apply_role_move(preview_id, request_id, scope, target, digest=digest, family=family, admission=admission,
+                                named=named)
     inputs = profile_submission_inputs(scope, target)
     saved = moves.read_profile_submission(request_id, inputs, preview_id, digest=digest)
     if saved is not None and saved.result:
