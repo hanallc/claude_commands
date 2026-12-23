@@ -1177,8 +1177,8 @@ class SendTests(SendFixture):
             _ = hold.continuation_notice()
             _ = self.paused_message("impl", "Late report.")
             send.record_once(hold.continuation_key)
-            self.outcome = (send.UncertainRelayDelivery("failed", "fixture lost the reply") if delayed
-                            else send.Result("failed", "fixture could not deliver"))
+            self.outcome: send.Result = (send.UncertainRelayDelivery("failed", "fixture lost the reply") if delayed
+                                         else send.Result("failed", "fixture could not deliver"))
             self.assertEqual(send.send(resume).outcome, "pending")
             previous = self.followup_file().read_text()
             self.assertEqual(previous.count("Late report."), 1)

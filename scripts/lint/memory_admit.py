@@ -2287,7 +2287,7 @@ def reserved_repository_runs(inputs: QueueInputs, limits: records.RepositoryRunL
     runs = {repository: set(owners) for repository, owners in inputs.verify_run_owners.items()}
     for row in inputs.reservations:
         waiter = row.get("queue_waiter")
-        if row.get("uses_verify_slot") or waiter is not None and "verify" in waiter:
+        if row.get("uses_verify_slot"):
             continue
         repository = waiter.get("repository_name", row["repo"]) if waiter is not None else row["repo"]
         ci_job = waiter is not None and bool(waiter.get("ci_runner"))
@@ -2487,18 +2487,19 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
                         else placement.CargoFolderFree())
         # A row that waits for its own repository limit holds back no other repository, also when it is
-        # not ready, does not fit in memory, or waits for a GPU test slot. A row that waits for the GPU
-        # test slot does the same, also when it does not fit in memory (List 5996), and so does each row
-        # behind such a row. When the slot is free, a row that does not fit holds all later rows.
+        # not ready, does not fit in memory, or waits for a GPU test slot or its Cargo folder. A row that
+        # waits for the GPU test slot does the same, also when it does not fit in memory (List 5996), and so
+        # does each row behind such a row. When the slot is free, a row that does not fit holds all later rows.
         # Its place as memory head starts only when neither wait holds it (rule 8).
         own_line: OwnLine = NoOwnLine()
-        if not can_start and local and not folder_busy:
+        if not can_start and local:
             if isinstance(order_hold, HeldBehindHead):
                 line_ahead = own_lines.get(records.waiter_owner(order_hold.waiter))
                 own_line = own_line if line_ahead is None else line_ahead[1]
             elif isinstance(run_wait, records.RunLimitWait):
                 own_line = HeldByRunLimit()
-            elif isinstance(gpu_wait, GpuSlotWait) and fresh and wait is None and not remote_start_pending:
+            elif (isinstance(gpu_wait, GpuSlotWait) and fresh and wait is None and not remote_start_pending
+                  and not folder_busy):
                 own_line = HeldByGpuSlot()
         decisions.append(WaiterAdmission(row, decision, state, cargo_folder, own_line))
         if can_start:
@@ -2522,7 +2523,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             memory_head_seen = True
             remaining -= extra
         elif local or folder_busy:
-            if folder_busy and isinstance(first_folder_wait, NoWaiter):
+            if folder_busy and isinstance(own_line, NoOwnLine) and isinstance(first_folder_wait, NoWaiter):
                 first_folder_wait = records.stored_waiter(row)
             if not isinstance(own_line, NoOwnLine):
                 own_lines[owner] = repository, own_line

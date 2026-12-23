@@ -3759,9 +3759,8 @@ class ServerAddressHealthTests(unittest.TestCase):
         close = serve.ReviewLinksServer.server_close
 
         def hold_repair(index: refusal_answer_index.RefusalAnswerIndexMaintenance, *,
-                        stopping: Callable[[], bool] = lambda: False) -> None:
-            if release.wait(TEST_HANG_GUARD_SECS):
-                maintain(index, stopping=stopping)
+                        stopping: Callable[[], bool] = lambda: False) -> bool:
+            return release.wait(TEST_HANG_GUARD_SECS) and maintain(index, stopping=stopping)
 
         def close_with_pending_repair(server: serve.ReviewLinksServer) -> None:
             worker = server.refusal_index_recovery
