@@ -11559,6 +11559,7 @@ print('200', end='')
                 folder = self.root / case
                 directory = self.root / ('cost-' + case)
                 directory.mkdir()
+                _ = fixture_pack(directory)
                 book = ledger.CostLedger(directory)
                 now = int(time.time())
                 book.record_inventory(ledger.ResourceInventory(now, (), 'fixture', builder_removed=True))
