@@ -572,8 +572,11 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         _ = self.named_account()
         transcript = home / ".claude2" / "projects/fixture" / f"{native}.jsonl"
-        for conversation, resume in ((True, ()), (True, ("--resume", native, "--cwd", str(self.root))), (False, ())):
-            with self.subTest(conversation=conversation, resume=resume):
+        for conversation, complete, resume in ((True, False, ()), (True, False, ("--resume", native, "--cwd", str(self.root))),
+                                               (True, True, ()), (False, False, ())):
+            with self.subTest(conversation=conversation, complete=complete, resume=resume):
+                fields = {key: value for key, value in saved.fields.items() if key != "unfinished" or not complete}
+                completion_receipt.write_receipt(self.root / "showrunner" / owner.id / "add_showrunner.json", owner.id, fields)
                 if conversation:
                     transcript.parent.mkdir(parents=True, exist_ok=True)
                     write_text_atomic(transcript, '{}\n')
@@ -587,7 +590,9 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                 profile = cast(models_registry.ResolvedProfile, launch.call_args.kwargs["profile"])
                 if conversation:
                     self.assertEqual(selected, accounts.NamedAccount("claude2", home / ".claude2"))
-                    self.assertEqual((profile.settings.kind, profile.settings.model), ("claude", saved.fields["model"]))
+                    self.assertEqual(profile.settings.kind, "claude")
+                    if not complete:
+                        self.assertEqual(profile.settings.model, saved.fields["model"])
                     self.assertNotIn("dropped", repeat.stdout)
                 else:
                     self.assertEqual(selected, accounts.CodexWorkersAccount("codex2", codex))
@@ -695,6 +700,9 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertNotIn("TARGET=session:cfc4564d-fed3-5803-9a4c-e3119733bb53", self.timer_conf("kid").read_text())
         if not prompt_submitted:
             self.prepare_retained_showrunner_draft(native)
+        # The process continues when the role changes after its start.
+        registry = write_registry(self.root / "changed-role.conf", {"roles": {"showrunner": "claude:sonnet:low"}})
+        self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
 
         def register(production_name: str) -> bool:
             self.assertEqual(production_name, "kid")

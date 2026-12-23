@@ -710,8 +710,9 @@ def _unit_member(production: Production, unit: str, record: staff.StaffSnapshot,
 
 
 def _has_no_conversation(row: staff.StaffRow) -> bool:
-    """Tell whether an interrupted Claude start enrolled this unit and then made no conversation."""
-    if (models_registry.conversation_family(row) != "claude" or not isinstance(row.worktree, staff.PresentWorktree)
+    """Tell whether an interrupted Claude start enrolled this live unit and then made no conversation."""
+    if (development_roles.is_test_kind(row.kind)
+            or models_registry.conversation_family(row) != "claude" or not isinstance(row.worktree, staff.PresentWorktree)
             or row.worktree.machine != remote.local_machine()
             or not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)):
         return False
@@ -786,6 +787,11 @@ def live_codex_start(production: Production, unit: str, record: staff.StaffSnaps
         return codex_opening and native in (opening.get("session_id"), opening.get("resume"))
     intent = member_launch.read_unit_launch_intent(unit_intent_path(production, unit))
     codex_intent = isinstance(intent, member_launch.UnitLaunchIntent) and intent.account.tool == "codex"
+    claude_opening = bool(opening.get("session_id")) and not codex_opening and "resume" not in opening
+    if codex_intent and claude_opening and isinstance(intent, member_launch.UnitLaunchIntent) and not intent.cast_worktree:
+        # The Claude start is newer than this intent of an earlier Codex start.
+        _clear_unit_intent(production, unit)
+        codex_intent = False
     if codex_opening or codex_intent:
         # Continue a start that has a conversation or a process. Drop each other start.
         if (opening.get("session_id") or opening.get("resume")
@@ -814,7 +820,7 @@ def live_codex_start(production: Production, unit: str, record: staff.StaffSnaps
 
 
 def dropped_start(name: str) -> str:
-    return (f"{name}: dropped the saved start. It has no conversation and no process. "
+    return (f"{name}: dropped the saved start. It has no saved conversation and no process. "
             + "This start uses the current role and account.")
 
 
@@ -3403,12 +3409,12 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
             if kept is not None and kept.settings is not None:
                 director = DirectorAgent(kept.settings.model, Effort(kept.settings.effort))
             if preparation is not None and preparation.profile.settings.kind == "codex":
-                if target_dir or source_fallback:
+                if (target_dir or source_fallback) and not isinstance(continued, member_launch.UnitLaunchIntent):
                     raise Refusal("a Codex unit uses the numbered workers account")
                 if not casting and isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                     raise Refusal("a Codex unit uses --resume")
                 if isinstance(continued, member_launch.UnitLaunchIntent):
-                    if accounts.numbered_account_label(target_account, "codex") != continued.account:
+                    if target_account != continued.account.label or target_dir:
                         print(f"{unit}: the saved start continues on {continued.account.label}")
                     codex_account = accounts.checked_codex_account(continued.account.label)
                 else:
