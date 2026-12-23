@@ -12561,21 +12561,26 @@ class MailboxRetrySchedule:
     retained: bool = False
     started: bool = False
     ordinary: bool = False
+    notice_attempted: bool = False
 
-    def deadline(self, entry: QueuedMessage) -> float:
-        return self.at + (60 if result_transport(entry) else min(30, review_hold.batch_retry_seconds()))
+    def result_delay(self, entry: QueuedMessage) -> float:
+        return 60 if result_transport(entry) else min(30, review_hold.batch_retry_seconds())
+
+    def notice_deadline(self, entry: QueuedMessage) -> float:
+        if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
+            return entry.get("kept_notice_at", math.inf)
+        return math.inf
 
     def observe(self, entry: QueuedMessage) -> bool:
         if not needs_release(entry) or _saved_mailbox_key(entry) != self.owner:
             return False
         if result_message(entry):
-            self.result_at = min(self.result_at, self.deadline(entry))
+            self.result_at = min(self.result_at, self.at + self.result_delay(entry))
         else:
             self.ordinary = True
-        if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
-            notice = entry.get("kept_notice_at", 0)
-            if notice > self.at:
-                self.notice_at = min(self.notice_at, notice)
+        notice = self.notice_deadline(entry)
+        if notice > self.at:
+            self.notice_at = min(self.notice_at, notice)
         return True
 
     def defer(self, entry: QueuedMessage, saved: dict[str, str]) -> bool:
@@ -12583,9 +12588,13 @@ class MailboxRetrySchedule:
             if self.ready and active_kept(entry) and not result_transport(entry):
                 return False
             deadline = float(saved.get("retry:" + required_kept_id(entry), "0"))
-            if not math.isfinite(deadline) or deadline > self.deadline(entry):
+            delay = self.result_delay(entry)
+            if not math.isfinite(deadline) or deadline > self.at + delay:
                 return False
+            # Each result has its own retry time in a mixed mailbox.
+            last_try = deadline - delay
         else:
+            last_try = self.ordinary_at - self.delay
             deadline = 0.0 if self.ready else self.ordinary_at
             row_id = entry.get("kept_id", "")
             missed = saved.get("retry:" + row_id)
@@ -12594,7 +12603,7 @@ class MailboxRetrySchedule:
                     earlier = float(missed)
                     if math.isfinite(earlier):
                         deadline = min(deadline, earlier)
-        if deadline <= self.at:
+        if deadline <= self.at or last_try < self.notice_deadline(entry) <= self.at:
             return False
         self.earliest_deferred = min(self.earliest_deferred, deadline)
         return True
@@ -12776,7 +12785,9 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 identity = required_kept_id(item)
                 claim["turn:" + identity] = ticket
                 if schedule and result_message(item):
-                    claim["retry:" + identity] = str(schedule.deadline(item))
+                    claim["retry:" + identity] = str(schedule.at + schedule.result_delay(item))
+                elif schedule and schedule.ordinary_at - schedule.delay < schedule.notice_deadline(item) <= schedule.at:
+                    schedule.notice_attempted = True
         if claim and claim != saved:
             path = kept_claim_path(owner)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -15699,9 +15710,9 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
         release_kept_mailbox(identity, retries, ready=ready)
 
 
-def mailbox_wake(owner: str, at: float, ordinary_at: float) -> float:
+def mailbox_wake(owner: str, at: float, ordinary_at: float, delay: float) -> float:
     # Discard the unlocked observations if a row needs a claim.
-    probe = MailboxRetrySchedule(owner, at, ready=False, ordinary_at=ordinary_at)
+    probe = MailboxRetrySchedule(owner, at, ready=False, ordinary_at=ordinary_at, delay=delay)
     try:
         return probe.recover(check_turns=True)
     except review_hold.BATCH_READ_ERRORS:
@@ -15747,7 +15758,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             finished = transfer_parked_peer(identity)
         else:
             if not ready:
-                wake = mailbox_wake(owner, at, schedule.ordinary_at)
+                wake = mailbox_wake(owner, at, schedule.ordinary_at, schedule.delay)
                 if at < wake < math.inf:
                     if retries is not None:
                         retries[identity] = wake
@@ -15797,7 +15808,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         # Keep the two numbers on disk for main. Each result stores its own deadline in the claim.
         if not schedule.ordinary and schedule.result_at < math.inf:
             schedule.ordinary_at, schedule.delay = schedule.result_at, 0.0
-        elif ready or schedule.ordinary_at <= at:
+        elif ready or schedule.notice_attempted or schedule.ordinary_at <= at:
             schedule.delay = min(schedule.delay * 2 or first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
             schedule.ordinary_at = at + schedule.delay
         retries[identity] = max(at + 1, min(schedule.ordinary_at, schedule.result_at, schedule.notice_at, expiry))
@@ -16787,9 +16798,12 @@ def check_reply_timers() -> None:
                 try:
                     start = datetime.fromisoformat(entry["time"])
                     retry = review_hold.kept_marker(identity).with_suffix(".retry")
-                    deadline = float(retry.read_text().split()[0]) if retry.exists() else start.timestamp() + 60
+                    if retry.exists():
+                        deadline, delay = map(float, retry.read_text().split())
+                    else:
+                        deadline, delay = start.timestamp() + 60, 60.0
                     if owner:
-                        deadline = mailbox_wake(owner, at.timestamp(), deadline)
+                        deadline = mailbox_wake(owner, at.timestamp(), deadline, delay)
                     if (at < start + timedelta(minutes=15) and deadline > at.timestamp()
                             and review_hold.kept_timer_active(identity, deadline)):
                         continue
