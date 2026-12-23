@@ -6539,7 +6539,6 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     report_costs: aws_costs.AwsCosts | None = None
     cost_read: Future[aws_costs.AwsCosts] | None = None
     costs_due = False
-    costs_at = 0
     feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
@@ -6599,15 +6598,9 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
         timeline_due |= refresh_report
         if costs_due and cost_read is None:
             costs_due = False
-            costs_at = int(time.time())
-            cost_read = background_read.start(partial(aws_costs.read_saved_costs, costs_at), "aws-costs-refresh")
+            cost_read = background_read.start(partial(refresh_aws_costs, int(time.time()), report_costs), "aws-costs-refresh")
         if cost_read is not None and (args.once or cost_read.done()):
-            try:
-                report_costs = cost_read.result()
-            except aws_costs.SPEND_READ_ERRORS as error:
-                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
-                if report_costs is None:
-                    report_costs = aws_costs.empty_costs(costs_at)
+            report_costs = cost_read.result()
             cost_read = None
             refresh_report = True
         if refresh_report and report_costs is not None:
