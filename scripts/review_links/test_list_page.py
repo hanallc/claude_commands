@@ -27,7 +27,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
-    repeat_rule, showrunners, staff, the_list, update_registration, workflow,
+    repeat_rule, showrunners, staff, the_list, unrouted_alert, update_registration, workflow,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -35,6 +35,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
@@ -495,6 +496,52 @@ class ListPageTests(ListPageFixture):
                     with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
                         self.assertNotEqual(the_list.main(args), 0)
                     self.answer_studio_question(saved)
+
+    def test_an_unconfirmed_question_back_goes_again_until_it_arrives(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\ndelivery_timeout=40\ncaller_margin_seconds=15\n")
+        stopped = subprocess.TimeoutExpired("send.py", 55)
+        unconfirmed = subprocess.CompletedProcess([], 5, "PENDING: no receipt", "")
+        sent = subprocess.CompletedProcess([], 0, "SENT: ok", "")
+        for case, first_result in (("stopped", stopped), ("unconfirmed", unconfirmed), ("server start", stopped), ("second press", stopped)):
+            with self.subTest(case=case):
+                status = change_page.DeliveryStatus(root)
+                item = self.add("Check the view")
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=True, request="view")
+                detail = self.render_sequence_detail(list_records.load(MORTY.id, item.id))
+                form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+                fields = {match[1]: html.unescape(match[2]) for match in
+                          re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                body = urlencode(dict(fields, action="question", words="Which views are available?"))
+                first = list_page.submit(root, body, status)
+                assert isinstance(first, list_page.ListQuestionDelivery)
+                assert isinstance(first.delivery, change_page.PageQuestionSend)
+                path = status.path(first.delivery.page, first.delivery.row)
+                wire = Mock(side_effect=[first_result, stopped, sent])
+                with patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+                    list_page.deliver(first)
+                    self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.UNKNOWN)
+                    if case == "server start":
+                        # A new server process has no list of unsent questions.
+                        change_page._unsent_questions.clear()  # pyright: ignore[reportPrivateUsage]
+                        status = change_page.DeliveryStatus(root)
+                        change_page.recover_pending(status)
+                        list_page.recover_pending(root)
+                    else:
+                        if case == "second press":
+                            list_page.deliver(list_page.submit(root, body, status))
+                            self.assertEqual(wire.call_count, 1)
+                        change_page.resend_questions(status)
+                    self.assertEqual(wire.call_count, 2)
+                    for _ in range(2):
+                        change_page.resend_questions(status)
+                self.assertEqual(wire.call_count, 3)
+                self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+                commands = [cast(list[str], call.args[0]) for call in wire.call_args_list]
+                self.assertEqual(commands[1:], commands[:1] * 2)
+                self.assertIn("Which views are available?", " ".join(commands[0]))
+                self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
 
     def test_found_work_answers_use_the_signed_page_action(self) -> None:
         root = self.root / "reviews"

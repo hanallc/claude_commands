@@ -3434,9 +3434,13 @@ def drained_review(state: KeyState, key: str, slot: str, wait: HandoffWait | Non
 
 def record_worker_session(key: str, person: str, session: str) -> None:
     """Count a worker copy for the session that got it, so a new session of this worker gets its own copies."""
-    with key_states() as states:
-        copies = states.setdefault(key, {"last": {}}).setdefault("worker_sessions", {}).setdefault(person, {})
-        copies[session] = copies.get(session, 0) + 1
+    try:
+        with key_states(require_readable=True) as states:
+            copies = states.setdefault(key, {"last": {}}).setdefault("worker_sessions", {}).setdefault(person, {})
+            copies[session] = copies.get(session, 0) + 1
+    except (OSError, ValueError) as error:
+        # The worker can have the copy. A failed count must not lose the result of the send.
+        print(f"{key} for {person}: the copy count is not saved: {error}", file=sys.stderr)
 
 
 def continue_worker_copies(member: KeptMember, entries: list[QueuedMessage]) -> None:

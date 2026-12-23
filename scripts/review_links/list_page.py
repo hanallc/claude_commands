@@ -5728,8 +5728,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     if isinstance(delivery, change_page.NoMessageDelivery):
         return change_page.DeliveryUnconfirmed()
     if isinstance(delivery, ListQuestionDelivery):
-        with unrouted_alert.limited_list_sends():
-            return change_page.deliver_with_outcome(delivery.delivery, delivery.status)
+        return change_page.deliver_with_outcome(delivery.delivery, delivery.status)
     unconfirmed = change_page.DeliveryUnconfirmed()
     outcome: change_page.DeliveryOutcome = unconfirmed
     attempted = False
@@ -6272,8 +6271,7 @@ def _recover_questions(entry: ListRecord, status: change_page.DeliveryStatus, st
             if message.local_question and message.intent is not None:
                 try:
                     pending = list_question_delivery.claim_saved_question(entry.keeper, entry.item, message, status)
-                    with unrouted_alert.limited_list_sends():
-                        change_page.deliver(pending, status)
+                    change_page.deliver(pending, status)
                 except Exception as error:
                     print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
     else:
@@ -6281,8 +6279,7 @@ def _recover_questions(entry: ListRecord, status: change_page.DeliveryStatus, st
             if stopping():
                 return
             try:
-                with unrouted_alert.limited_list_sends():
-                    change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
+                change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
             except Exception as error:
                 print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
 

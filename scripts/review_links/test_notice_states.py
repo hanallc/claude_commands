@@ -213,6 +213,16 @@ class NoticeStates(ReviewLinksServerFixture):
                 _ = send.deliver_kept(worker.id)
             self.assertEqual(copies.call_count, 11)
 
+    def test_an_unreadable_key_file_keeps_its_data_and_the_send_result(self) -> None:
+        _, worker, key, _ = self.worker_go()
+        path = send.STATE / "keys.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("{damaged")
+        with redirect_stderr(io.StringIO()) as errors:
+            send.record_worker_session(key, worker.id, str(worker.current_session))
+        self.assertEqual(path.read_text(), "{damaged")
+        self.assertIn("the copy count is not saved", errors.getvalue())
+
     @staticmethod
     def accept_alert(failures: int = 0) -> Callable[[str, str, send.QueuedMessage, str], send.DirectorHandoff]:
         """Record each accepted alert, as the sender does. The first alerts can fail."""

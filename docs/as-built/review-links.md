@@ -3060,7 +3060,10 @@ Send, answer, Close and replacement use the same question lock.
 The server stores question locks in the shared showrunner state folder.
 The lock name uses a hash of the full source path and question ID.
 The sender releases the Review and store locks before it calls `send.py`.
-The server sends a saved List, Mockups or Review question until the recipient has it. A failed or unconfirmed send goes again each minute.
+The server sends a saved List or Mockups question until the recipient has it. A failed or unconfirmed send goes again each minute.
+This rule includes **Ask question back**. An unconfirmed send of a question back goes again to the same person, also after the item gets a new owner.
+A List or Mockups question has the same limit for each send as a List notice. A stopped send is unconfirmed, so it goes again.
+A Review question has no such limit. It goes again after a failed send only.
 At startup, the server sends each question that has no accepted send.
 Each send uses the same message ID or key, so the recipient gets one copy.
 A question that fails again sends no second alert.
@@ -3509,6 +3512,9 @@ A worker receipt does not hold the session, so the sender saves the copy count o
 A copy from the queue also adds to this count. An unknown session starts no new count.
 If the worker changes its session while the queue has the notice, the queue uses the count of the new session.
 If the worker returns to a session that has three copies, that session gets no more copies.
+If the sender cannot read the message state, it does not save the count and does not change the file. The send keeps its result.
+Two kinds of recipients give no session: a Codex session that is not a worker, and a recipient on the other machine.
+For them, only **Retry words** or **Retry Go delivery** starts a new group after three copies.
 If a worker has no open pane or its pane is blocked, its queue keeps the words and its holder gets one alert with the full words.
 The name clears only when the worker gives a receipt.
 The other machine needs this version before it receives `--retry-words` because an older `send.py` refuses the option.

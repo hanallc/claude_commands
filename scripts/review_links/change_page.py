@@ -973,7 +973,9 @@ def _send_result(delivery: VerifiedQuestionAttempt) -> QuestionAttempt:
     record, saved = delivery.record, delivery.saved
     result = replace(record, owner=NoQuestionSendOwner())
     try:
-        outcome, error = send_question(saved.recipient, record.message, saved.source.message_id(saved.recipient))
+        # A stopped send stays unconfirmed. The question thread sends it again with the same message ID.
+        with unrouted_alert.limited_list_sends():
+            outcome, error = send_question(saved.recipient, record.message, saved.source.message_id(saved.recipient))
     except Exception as failure:
         return replace(result, state=QuestionSendState.FAILED, error=str(failure))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -1353,9 +1355,6 @@ def _unsent_question_source(status: DeliveryStatus, record: QuestionAttempt,
         listing = _list_question_store(record)
         with status.locked(), listing.locked():
             fields, question = _open_list_question(listing, record)
-            # List recovery claims these questions after the server releases the recovery locks.
-            if _question_back_item(listing, fields, question.question_id) is not None:
-                return None
             number = int(fields["number"])
             alert_owner = staff.StaffId(fields["owner"])
             if isinstance(source.keeper, NoSavedListKeeper):
