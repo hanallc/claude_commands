@@ -525,7 +525,7 @@ def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], pr
                 lines.extend((f"These tracked vault files link to {folder}/:", *links))
         if lines:
             _send(_address(row), "\n".join((f"{previous} is now {row.name}. {lines[0]}", *lines[1:],
-                                            "Correct them in your own commit.")),
+                                            "Correct them in your own commit. Do not change a file that records history.")),
                   f"producer-rename-files:{notice}", summary="producer rename")
         saved["listed"] = True
         _write(path, saved)

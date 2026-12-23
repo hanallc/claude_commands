@@ -151,6 +151,7 @@ It sends the renamed session one list of files to correct.
 The list includes tracked `~/.claude` files and the producer's own documents that still contain the old name.
 The document search needs a Git repository. It includes untracked files and skips ignored files and binary files.
 The list also includes other tracked vault files that link to the old folder.
+The session does not change a listed file that records history.
 A producer that renames itself gets the rest from a detached process; the command prints its log path.
 Each live session gets one "OLD is now NEW" message.
 It reports the path of the document folder.

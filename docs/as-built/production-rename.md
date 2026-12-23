@@ -140,6 +140,8 @@ The command refuses the List producer, a remote producer, a pending admission, a
     - Tracked `~/.claude` files that contain the old name as a whole word.
     - Text files in the producer's current document folder that contain the exact old name. The search includes untracked files and skips ignored files. It requires a Git repository. Paths start at the document folder.
     - Other tracked vault files that link to the old folder by its vault path `OLD/`.
+
+    The message asks the session to correct the files, but not a file that records history.
 11. Send each live session one "OLD is now NEW" message with the notice key.
 12. Look for the full old path again. If a file still has it, list the file, keep the journal, and fail. If not, print the number of changed lines.
 

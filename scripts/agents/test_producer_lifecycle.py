@@ -869,7 +869,8 @@ class ProducerLifecycleTests(unittest.TestCase):
                 f"dwight is now new. These files in {moved} still name dwight:",
                 "README.md", "end.md", "file.md", "link.md", "notes/plan.md",
                 f"These tracked vault files link to {documents}/dwight/:",
-                str(documents / "full.md"), str(documents / "index.md"), "Correct them in your own commit."))])
+                str(documents / "full.md"), str(documents / "index.md"),
+                "Correct them in your own commit. Do not change a file that records history."))])
             sent.clear()
             code, output, errors = command("rename", old.name, "new")
         self.assertEqual((code, sent), (0, []), errors)
