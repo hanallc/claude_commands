@@ -18,7 +18,7 @@ import unittest
 from collections import Counter
 from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
@@ -420,6 +420,34 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
                     continue
 
 
+@contextmanager
+def _writes_after_each_read(database: Path) -> Generator[None]:
+    """Let another session write after each read of the Rust writer. A write lock of the writer keeps it out."""
+    writes = 0
+
+    def after[**P, T](read: Callable[P, T]) -> Callable[P, T]:
+        def run(*args: P.args, **options: P.kwargs) -> T:
+            nonlocal writes
+            result = read(*args, **options)
+            with closing(sqlite3.connect(database, timeout=0)) as peer:
+                try:
+                    with peer:
+                        _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                    writes += 1
+                except sqlite3.OperationalError as error:
+                    if str(error) != "database is locked":
+                        raise
+            return result
+        return run
+
+    decide = cast(Callable[..., object], getattr(style_ledger, "_decision"))
+    with (mock.patch.object(style_ledger, "_decision", after(decide)),
+          mock.patch.object(_rule_request, "read", after(_rule_request.read))):
+        yield
+    if not writes:
+        raise AssertionError("The other session did not write")
+
+
 @dataclass(frozen=True)
 class _Refusal:
     message: str
@@ -518,6 +546,7 @@ class WriterComparisonCase(unittest.TestCase):
     root: Path = Path()
     repo: Path = Path()
     ticket_sql: list[str] | None = None
+    other_writer: bool = False
 
     refusal_errors: ClassVar[tuple[type[Exception], ...]] = (style_ledger.LedgerError,)
 
@@ -531,8 +560,10 @@ class WriterComparisonCase(unittest.TestCase):
             self.ticket_sql.append(sql)
 
     def ledger_contents(self, ledger: style_ledger.Ledger) -> tuple[str, ...]:
+        """Each saved row. The revision counts the writes of another session too, so it is absent beside one."""
         with closing(sqlite3.connect(ledger.database)) as connection:
-            return tuple(connection.iterdump())
+            return tuple(line for line in connection.iterdump()
+                         if not (self.other_writer and line.startswith('INSERT INTO "ledger_revision"')))
 
     _comparison: int = 0
 
@@ -547,9 +578,12 @@ class WriterComparisonCase(unittest.TestCase):
 
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
                                exercise: Callable[[style_ledger.Ledger], object], *,
-                               proves: tuple[str, ...] = (), read_only: bool = False,
+                               proves: tuple[str, ...] = (), read_only: bool = False, other_writer: bool = False,
                                resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
-        """Check the Rust write order, proof actions and saved result."""
+        """Check the Rust write order, proof actions and saved result.
+
+        With other_writer, the command runs once more, and another session writes after each read without the write lock.
+        """
         if not has_ticket_extension():
             self.skipTest("requires the ticket extension beside the reader")
         write = style_reader.TicketWriter.write
@@ -562,14 +596,15 @@ class WriterComparisonCase(unittest.TestCase):
             return Counter(line for line in self.ledger_contents(ledger)
                            if line.startswith("INSERT INTO") and '"ledger_revision"' not in line)
 
-        def run(expected: tuple[str, ...],
+        def run(database: Path, expected: tuple[str, ...],
                 operation: Callable[[style_ledger.Ledger], object], names: tuple[str, ...]) -> _TicketResult:
             statements: list[str] = []
             with (mock.patch.object(style_config, "reader_protocol", return_value=1),
                   mock.patch.object(style_ledger, "_now", return_value=recorded_at),
                   mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
                   _ticket_trace(statements, self.observe_ticket_sql),
-                  closing(style_ledger.Ledger(self.repo, database)) as ledger):
+                  closing(style_ledger.Ledger(self.repo, database)) as ledger,
+                  _writes_after_each_read(database) if self.other_writer else nullcontext()):
                 before = ledger.revision()
                 statements.clear()
                 try:
@@ -583,21 +618,30 @@ class WriterComparisonCase(unittest.TestCase):
                 after = ledger.revision()
                 if read_only:
                     self.assertIsNotNone(result, "A read-only comparison needs a result")
-                    self.assertEqual(after, before)
+                    if not self.other_writer:
+                        self.assertEqual(after, before)
                 else:
                     self.assertNotEqual(after, before)
                 writes = tuple(cast(str, call.args[1]) for call in writer.call_args_list)
                 self.assertEqual(writes, expected)
                 return _TicketResult(result, writes, rows(ledger), before, after)
 
+        def outcome(name: str) -> list[_TicketResult]:
+            database = self.root / f"{name}.sqlite"
+            with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+                original.backup(copy)
+            steps = [run(database, actions, exercise, proves)]
+            if resume:
+                steps.append(run(database, *resume, ()))
+            return steps
+
         original_rows = rows(seed)
-        database = self.root / f"comparison-{self._comparison}.sqlite"
-        with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
-            original.backup(copy)
-        outcome = [run(actions, exercise, proves)]
-        if resume:
-            outcome.append(run(*resume, ()))
-        self._check_ticket_result(key, _ticket_changes(self.root, original_rows, outcome))
+        alone = outcome(f"comparison-{self._comparison}")
+        self._check_ticket_result(key, _ticket_changes(self.root, original_rows, alone))
+        if other_writer:
+            with mock.patch.object(self, "other_writer", True):
+                beside = outcome("beside-writer")
+            self.assertEqual([(step.reply, step.rows) for step in alone], [(step.reply, step.rows) for step in beside])
 
 
 class LedgerTestCase(WriterComparisonCase):

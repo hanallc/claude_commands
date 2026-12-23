@@ -23,7 +23,7 @@ import tomllib
 import uuid
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -189,8 +189,11 @@ class ChangedBeforeLock(LedgerError):
     """Rows a writer read before its write lock changed before it took the lock."""
 
 
-def retry_on_change[T](attempt: Callable[[], T]) -> T:
-    """Run attempt again while the rows it read change before its write lock; the last change refuses."""
+def retry_on_change[T](attempt: Callable[[], T], last: Callable[[], AbstractContextManager[None]] = nullcontext) -> T:
+    """Run attempt again while the rows it read change before its write lock; the last change refuses.
+
+    The last attempt runs inside last.
+    """
     try:
         attempts = conf.read("style_ledger").whole("write.lock_attempts")
     except conf.Unusable as error:
@@ -200,7 +203,8 @@ def retry_on_change[T](attempt: Callable[[], T]) -> T:
             return attempt()
         except ChangedBeforeLock:
             continue
-    return attempt()
+    with last():
+        return attempt()
 
 
 @dataclass(frozen=True)
@@ -2319,6 +2323,7 @@ class Ledger:
         self._listed_site_observation: ListedSiteObservation | UnobservedListedSites = UnobservedListedSites()
         self._git_operation_depth: int = 0
         self._publishing_selection: bool = False
+        self._lock_before_reads: bool = False
         self.database: Path = database
         self.git_cache: GitReadCache | NoGitReadCache = git_cache
         self._rule_checkouts: list[Path] = []
@@ -2426,8 +2431,36 @@ class Ledger:
         else:
             yield
 
+    def _retry[T](self, attempt: Callable[[], T]) -> T:
+        """Run attempt again while the ledger changes. The last attempt takes the write lock before it reads.
+
+        The attempts check the revision of the complete ledger, so each write of another session makes one fail.
+        Under the lock no other session writes, and the last attempt cannot fail for this reason.
+        """
+        if not self._maintain_findings or self._connection.in_transaction:
+            return retry_on_change(attempt)
+        return retry_on_change(attempt, self._locked_attempt)
+
+    @contextmanager
+    def _locked_attempt(self) -> Generator[None]:
+        with self._connection:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            self._lock_before_reads = True
+            try:
+                yield
+            finally:
+                self._lock_before_reads = False
+
+    def _in_own_transaction(self) -> bool:
+        """Whether an open transaction can hold rows that a separate process cannot read."""
+        return self._connection.in_transaction and not self._lock_before_reads
+
     @contextmanager
     def _write_transaction(self, *, immediate: bool = False) -> Generator[None]:
+        if self._lock_before_reads:
+            self._lock_before_reads = False
+            yield
+            return
         if not self._publishing_selection:
             with self._connection:
                 if immediate:
@@ -2895,7 +2928,9 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             if self.revision() != expected or self._connection.execute("PRAGMA data_version").fetchone()[0] != version:
-                raise ChangedBeforeLock("the ledger changed before sync")
+                # Another session wrote after the plan. Plan again under the lock.
+                result = self._ticket_decision("sync", str(self.repo), commit, style_branch, False)
+                updates = cast(tuple[str, str | None, int, int, object], result)[4]
             if isinstance(updates, dict):
                 holder, paths = cast(tuple[str, list[str]], cast(dict[str, object], updates)["overlap"])
                 raise TicketPathOverlap(frozenset(paths), holder)
@@ -3307,7 +3342,7 @@ class Ledger:
 
     def _ticket_read(self, operation: str, *, locked: bool = False, **inputs: object) -> dict[str, object]:
         """Only pass locked immediately after BEGIN IMMEDIATE, before any writes."""
-        if self._connection.in_transaction and not locked and operation != "fold_members":
+        if self._in_own_transaction() and not locked and operation != "fold_members":
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = "yield-findings" if operation == "yield_findings" else "checkpoint"
         try:
@@ -3357,13 +3392,12 @@ class Ledger:
 
         def attempt() -> tuple[str, ...]:
             words = self._reader_word_class.value if self._maintaining_findings else "ascii"
-            if self._connection.in_transaction:
+            if self._in_own_transaction():
                 raise LedgerError("yield_path: cannot read a separate snapshot during a transaction")
             plan = self._proof_read("yield_path", id=id, path=path, reservation=words)
             if plan["status"] == "matching":
                 return ()
-            with self._connection:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction(immediate=True):
                 if self.revision() != plan["revision"]:
                     raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
                 ticket = self._ticket(id)
@@ -3380,7 +3414,7 @@ class Ledger:
                 self._save_reservation(id, updated)
             return tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"])))
 
-        return retry_on_change(attempt)
+        return self._retry(attempt)
 
     @_ticket_operation("yield")
     def ticket_yield_findings(self, id: str, identities: Sequence[str]) -> tuple[YieldedFinding, ...]:
@@ -3396,8 +3430,7 @@ class Ledger:
                 yielded = tuple(YieldedFinding(style_reader.json_text(row["finding_id"]),
                                                style_reader.json_text(row["reason"]))
                                 for row in map(style_reader.json_object, style_reader.json_list(plan["freed"])))
-                with self._connection:
-                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                with self._write_transaction(immediate=True):
                     if self.revision() != plan["revision"]:
                         raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
                     ticket = self._ticket(id)
@@ -3409,11 +3442,11 @@ class Ledger:
                     self._save_reservation(id, updated)
                 return yielded
 
-        return retry_on_change(attempt)
+        return self._retry(attempt)
 
     def _private_proof(self) -> bool:
         """Only this connection can read an open transaction or an in-memory preview."""
-        return self._connection.in_transaction or (not self._maintain_findings and self._connection.execute(
+        return self._in_own_transaction() or (not self._maintain_findings and self._connection.execute(
             "SELECT 1 FROM pragma_database_list WHERE name='main' AND file=''").fetchone() is not None)
 
     def _proof_read(self, operation: str, **inputs: object) -> dict[str, object]:
@@ -3437,7 +3470,7 @@ class Ledger:
     @contextmanager
     def _proof_write(self) -> Generator[None]:
         """Keep a caller's transaction open when a proof changes the ledger."""
-        if not self._connection.in_transaction:
+        if self._lock_before_reads or not self._connection.in_transaction:
             with self._write_transaction(immediate=True):
                 yield
             return
@@ -3473,7 +3506,7 @@ class Ledger:
                     raise ChangedBeforeLock("workspace tickets changed before sharing the checkpoint")
                 self._ensure_rust_ticket("share-checkpoint", members)
 
-        retry_on_change(share)
+        self._retry(share)
 
     def _rust_binding_renames(self, ticket: TicketRecord, paths: Sequence[str],
                               commit: str) -> dict[str, tuple[BindingRename, ...]]:
@@ -3518,7 +3551,7 @@ class Ledger:
                 self._rust_ticket_edit(ticket, "refuse", _now(), edit)
             return self.bulk_refusals(id)
 
-        return retry_on_change(release)
+        return self._retry(release)
 
     def ticket_refuse(self, id: str, findings: Sequence[str], by: str, reason: str) -> tuple[BulkRefusal, ...]:
         """Release a person's named findings while keeping every contributing decision buildable."""
@@ -3631,6 +3664,10 @@ class Ledger:
 
     def _read_reservation(self, ticket: TicketRecord, change: object, *, locked: bool = False,
                           **inputs: object) -> TicketReservation | RefusedReservation:
+        return self._retry(lambda: self._reservation_snapshot(ticket, change, locked, inputs))
+
+    def _reservation_snapshot(self, ticket: TicketRecord, change: object, locked: bool,
+                              inputs: Mapping[str, object]) -> TicketReservation | RefusedReservation:
         revision = self.selection_revision()
         writer = self._ticket_writer
         if revision is not None:
@@ -3891,8 +3928,7 @@ class Ledger:
             "style": "synced" if style_tip is None else {"resolved": style_tip}}})
         return frozenset(os.fsdecode(bytes(raw)) for raw in cast(list[list[int]], changed))
 
-    def applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
-        """Whether the finding's change is in the code at commit."""
+    def _read_applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
         revision = self.selection_revision()
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
         reply = self._proof_read("rename_proofs", ids=[finding.finding_id], commit=commit, policy=str(policy),
@@ -3912,6 +3948,11 @@ class Ledger:
             raise
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
+
+    def applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
+        """Whether the finding's change is in the code at commit."""
+        return self._retry(lambda: self._read_applied_check(finding, commit))
+
     def _built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
         """A built boundary requires current-snapshot admission beside the applied/person proof."""
         return self._held_built_check(finding, commit)
@@ -3924,7 +3965,7 @@ class Ledger:
             raise ChangedBeforeLock("a finding changed while Rust read its proof; rerun")
 
     def _ticket_snapshot_available(self) -> bool:
-        return not self._publishing_selection and not self._connection.in_transaction
+        return not self._publishing_selection and not self._in_own_transaction()
 
     def _rust_rename_proofs(self, findings: tuple[HeldFinding, ...], commit: str) -> tuple[dict[str, object], ...]:
         revision = self.selection_revision()
@@ -4252,9 +4293,9 @@ class Ledger:
 
         if target in ("checkpointed", "merged") and not self._connection.in_transaction:
             with _ticket_session(self._ticket_writer):
-                result = retry_on_change(attempt)
+                result = self._retry(attempt)
         else:
-            result = retry_on_change(attempt)
+            result = self._retry(attempt)
         if target in ("assigned", "merged", "dropped"):
             self.style_counts.changed(staff.StaffId(self._ticket(id)["unit"]))
         if target == "dropped":
@@ -4556,7 +4597,7 @@ class Ledger:
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
         """Check the build evidence for filed findings with merged proposal tickets."""
         with self.git_operation("held recheck-merged"):
-            return retry_on_change(self._rust_recheck_merged)
+            return self._retry(self._rust_recheck_merged)
 
     def _history(self, writer: style_reader.TicketWriter, request: dict[str, object]) -> object:
         result = _decision(writer, "history", str(self.repo), request)
@@ -5593,7 +5634,7 @@ class Ledger:
         def attempt() -> dict[str, DeclineOutcome]:
             return self._rust_decline(self._ticket_writer, ids, words, provenance, by)
 
-        return retry_on_change(attempt)
+        return self._retry(attempt)
 
     @staticmethod
     def _held_row(selected: object) -> NewestHeldJudgment | NoHeldJudgment:
@@ -5806,7 +5847,16 @@ class Ledger:
             raise ChangedBeforeLock("the ledger changed during withdrawal")
         return Withdrawal(withdrawn, kept)
 
-    def withdraw_superseded(self, definitions: Mapping[str, Rule], *, expected: Withdrawal | None = None) -> Withdrawal:
+    def superseded_findings(self, definitions: Mapping[str, Rule]) -> Withdrawal:
+        """What withdraw_superseded withdraws and keeps; it writes nothing.
+
+        definitions maps each rule id to its current catalog rule. Only same-body findings need a synced tip;
+        rule-body withdrawals require no source reading.
+        """
+        with _rule_request.session(_requirements(self._ticket_writer)):
+            return self._retry(lambda: self._withdrawal_rows(definitions, self._withdrawal_proof(definitions)))
+
+    def withdraw_superseded(self, definitions: Mapping[str, Rule]) -> Withdrawal:
         """Withdraw unfinished old-body findings and cancel obsolete tickets in one transaction.
 
         Checkpointed tickets and their findings keep their accepted build despite later rule changes.
@@ -5834,8 +5884,6 @@ class Ledger:
             catalog = {rule.rule_id: rule for rule in self._load_rules()}
             reply = self._withdrawal_proof(definitions)
             plan, generations = read(reply)
-            if expected is not None and plan != expected:
-                raise ChangedBeforeLock("the ledger writer disagrees with the withdrawal proof")
             identities = tuple(map(text, json_list(reply["cancelled"])))
             if not plan.withdrawn and not identities and not generations:
                 return plan, identities
@@ -5869,7 +5917,7 @@ class Ledger:
         # Read the catalog again under the lock through the same process.
         writer = self._ticket_writer
         with _rule_request.session(_requirements(writer)):
-            plan, cancelled_ids = retry_on_change(attempt)
+            plan, cancelled_ids = self._retry(attempt)
         for unit in {self._ticket(identity)["unit"] for identity in cancelled_ids}:
             self.style_counts.changed(staff.StaffId(unit))
         if self._has_berth_table("pending_ticket_drops"):
@@ -6759,10 +6807,15 @@ class Ledger:
                         "revision": reply["revision"], "recorded_at": _now(), "effects": effects,
                     })
             if "refusal" in reply:
-                raise LedgerError(text(reply["refusal"]))
+                refusal.append(text(reply["refusal"]))
             return reply
 
-        return retry_on_change(attempt)
+        # Raise the refusal after the last attempt commits, because the evidence of the refusal stays in the ledger.
+        refusal: list[str] = []
+        checked = self._retry(attempt)
+        if refusal:
+            raise LedgerError(refusal[0])
+        return checked
 
     def mark_built(self, finding_id: str) -> None:
         """Mark a filed finding built after a person checked that its change is in the code.
@@ -7039,13 +7092,12 @@ class Ledger:
             if retained == "legacy":
                 self._listed_site_observation = observation
             return
-        revision = self.revision() if self._ticket_snapshot_available() else None
+        snapshot = self._ticket_snapshot_available()
         listed = self._rust_listed_sites(tip, checkout, observation)
         with self._connection:
-            if revision is not None:
+            if snapshot:
+                # The sites come from Git and the rule files, so another session's write does not change them.
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if revision != self.revision():
-                    raise ChangedBeforeLock("the listed rules changed during refresh")
             if listed is None:
                 self._listed_site_observation = observation
                 return
@@ -7062,8 +7114,6 @@ class Ledger:
                 "checkout": str(checkout), "current": asdict(observation),
                 "previous": asdict(previous) if isinstance(previous, ListedSiteObservation) else None,
             }})
-            if reply["revision"] != self.revision():
-                raise ChangedBeforeLock("the listed rules changed during refresh")
             if reply["status"] in ("matching", "legacy", "empty"):
                 return None
             listing = json_object(reply["listing"])
@@ -7183,23 +7233,27 @@ class Ledger:
             "identity": definition.judgment_identity, "history": {},
         }
         reply = json_object(_decision(writer, "pin", request))
-        if "missing" in reply:
-            pins = set(map(text, json_list(reply["missing"])))
+        pins = set[str]()
+        while "missing" in reply:
+            # Another session can pin the ticket between two reads. Add its pin and ask again.
+            missing = set(map(text, json_list(reply["missing"]))) - pins
+            if not missing:
+                raise LedgerError(f"{ticket}: {rule}: no identity for the ticket pin")
+            pins |= missing
             request["history"] = rule_catalog.historical_identities(pins, definition)
             reply = json_object(_decision(writer, "pin", request))
-            if "missing" in reply:
-                raise ChangedBeforeLock("the ticket pin changed during validation")
         return text(reply["blob"])
 
     @contextmanager
-    def _record_write(self, ticket: str, definition: Rule, path: str, rule_blob: str, revision: int | None) -> Generator[int]:
+    def _record_write(self, ticket: str, definition: Rule, path: str, rule_blob: str) -> Generator[int]:
         """Publish any verdict only while its ticket, pin and generation remain valid."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             rule = definition.rule_id
             _ = self._record_pin(self._ticket_writer, ticket, definition, rule_blob)
-            if not _decision(self._ticket_writer, "record-lock", ticket, path, revision):
-                raise ChangedBeforeLock("the ledger changed during record")
+            # Read the revision under the lock: a write of another session is no reason to refuse the verdict.
+            if not _decision(self._ticket_writer, "record-lock", ticket, path, self.revision()):
+                raise LedgerError(f"{ticket}: {path}: the write lock did not hold the ledger revision")
             self._ensure_rust_ticket("generation", (base_rule(rule), rule_blob))
             generation = style_reader.json_integer(_decision(self._ticket_writer, "record-generation", base_rule(rule)))
             yield generation
@@ -7218,7 +7272,7 @@ class Ledger:
         definition = self._record_rule(rule)
         rule_blob = (self._record_pin(self._ticket_writer, ticket, definition, rule_blob))
         path = self._path(path)
-        revision = number(_decision(self._ticket_writer, "record-cell", ticket, rule, path))
+        _ = _decision(self._ticket_writer, "record-cell", ticket, rule, path)
         tip = self._tip(commit)
         names = None if isinstance(reads, NoReadFiles) else tuple(reads)
         declared = "" if isinstance(input_scope, UndeclaredInputScope) else input_scope.value
@@ -7228,7 +7282,7 @@ class Ledger:
         read_files: ReadFiles | NoReadFiles = NO_READ_FILES if selected is None else ReadFiles(tuple(selected))
         fingerprint = (_read_fingerprint(tip, path, read_files) if isinstance(read_files, ReadFiles)
                        else self._fingerprint(tip, scope, path))
-        with self._record_write(ticket, definition, path, rule_blob, revision) as generation:
+        with self._record_write(ticket, definition, path, rule_blob) as generation:
             if check == "conflicts":
                 conflicts = self._holding_inputs(self._ticket_writer, definition, path, tip, rule_blob)
                 _ = _decision(self._ticket_writer, "record-conflicts", rule, path, conflicts)
@@ -7294,14 +7348,13 @@ class Ledger:
         definition = self._record_rule(rule)
         rule_blob = (self._record_pin(self._ticket_writer, ticket_id, definition, rule_blob))
         path = self._path(path)
-        revision = self.selection_revision()
         base = style_reader.json_text(_decision(self._ticket_writer, "record-removed", ticket_id, rule, path))
         commit = _git(self.repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
         deleting = style_reader.json_text(self._history(self._ticket_writer, {"deleted": {
             "ticket": ticket_id, "base": base, "end": commit, "path": path}}))
         scope = CellInputScope(text(_decision(self._ticket_writer, "record-deletion-scope", definition.tier,
                                             definition.input_scope, path, self._tip(deleting).crate_dirs)))
-        with self._record_write(ticket_id, definition, path, rule_blob, revision) as generation:
+        with self._record_write(ticket_id, definition, path, rule_blob) as generation:
             # A removed row has no inputs. No tip matches its empty fingerprint.
             self._save_judgment(rule, rule_blob, scope, "", path, deleting, "removed", detail, ticket_id, worker,
                                 DeclaredInputScope.RULE, json.dumps(None), generation)
@@ -7318,14 +7371,11 @@ class Ledger:
             })
 
     def lint_record(self, tip: str, tool: LintTool, passed: bool, diagnostics: dict[str, int]) -> None:
-        revision = self.selection_revision()
         snapshot = self._tip(tip, facts=TipFacts.ON_DEMAND)
         inputs = self._ticket_coverage(lint={"commit": snapshot.commit, "tool": tool, "diagnostics": diagnostics})
         with self._connection:
             if not self._connection.in_transaction:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-            if self.selection_revision() != revision:
-                raise ChangedBeforeLock("the ledger changed during lint")
             self.write_workspace_lint({"tip": snapshot.commit, "tree": snapshot.tree}, tool, passed, diagnostics, inputs)
 
     def _judgments(self, rule: str, path: str) -> tuple[Judgment, ...]:
@@ -7361,15 +7411,17 @@ class Ledger:
             if "git_failure" in reply:
                 action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
                 raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
+            if "lint" in selection:
+                return reply  # The configuration and the rule pins come from Git and the rule files, not from the ledger.
             expected = "absent" if revision is None else {"revision": revision}
-            if ((selection.keys().isdisjoint(("holdings", "lint", "lint_states", "checkpoint", "decline", "history"))
+            if ((selection.keys().isdisjoint(("holdings", "lint_states", "checkpoint", "decline", "history"))
                  and "ledger_revision" not in reply)
                     or reply.get("ledger_revision", expected) != expected
                     or self.selection_revision() != revision):
                 raise ChangedBeforeLock("the ledger changed during coverage")
             return reply
 
-        reply = retry_on_change(attempt)
+        reply = self._retry(attempt)
         if "lint" in selection:
             self._loaded_catalog = UnloadedRuleCatalog()
         else:

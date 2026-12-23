@@ -67,15 +67,6 @@ def _proposal_request(payload: object, *arguments: str) -> dict[str, object]:
         raise style_ledger.LedgerError(f"cannot read proposal plan: {error}") from error
 
 
-def _ledger_plan(ledger: style_ledger.Ledger, payload: object, *arguments: str) -> dict[str, object]:
-    revision = ledger.selection_revision()
-    reply = _proposal_request(payload, *arguments)
-    expected = "absent" if revision is None else {"revision": revision}
-    if reply.get("ledger_revision") != expected or ledger.selection_revision() != revision:
-        raise style_ledger.ChangedBeforeLock("the ledger changed while Rust planned proposals")
-    return reply
-
-
 def proposal_command(*arguments: str) -> None:
     if len(arguments) == 2 and arguments[0] == "start":
         path = Path(arguments[1]).expanduser()
@@ -726,7 +717,7 @@ def ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.Cell],
                "cells": [asdict(cell) for cell in cells],
                "scopes": {family: ({"kind": "crates", "crates": sorted(scope.members)} if isinstance(scope, PilotCrates)
                                    else {"kind": "all_crates"}) for family, scope in scopes.items()}}
-    reply = _ledger_plan(ledger, request, "ticket-work")
+    reply = _proposal_request(request, "ticket-work")
     try:
         families: dict[str, frozenset[rules.Family]] = {
             path: frozenset(_rank_family(value) for value in json_list(values))
@@ -1057,7 +1048,7 @@ class MovedSites:
         if not findings:
             return {}
         ids = [finding.finding_id for finding in findings]
-        reply = _ledger_plan(self.ledger, {"operation": "destinations", "repo": str(self.ledger.repo),
+        reply = _proposal_request({"operation": "destinations", "repo": str(self.ledger.repo),
                              "ledger": str(self.ledger.database), "tip": self.tip, "ids": ids}, "ticket-work")
         try:
             moves = json_object(reply.get("moved"))
@@ -1130,7 +1121,7 @@ def _completion_issue_stamp(issue: Path) -> str:
 
 
 def _completion_candidates(ledger: style_ledger.Ledger) -> tuple[list[tuple[str]], bool]:
-    reply = _ledger_plan(ledger, {"operation": "completion", "ledger": str(ledger.database)}, "ticket-work")
+    reply = _proposal_request({"operation": "completion", "ledger": str(ledger.database)}, "ticket-work")
     try:
         merged = reply.get("merged")
         if not isinstance(merged, bool):
@@ -1212,7 +1203,7 @@ def unwaive(ledger: style_ledger.Ledger, proposals: Path, names: tuple[str, ...]
 def sites(ledger: style_ledger.Ledger, issue: Path) -> None:
     """Print every finding filed to the issue with its state, the withdrawn ones too."""
     issue = ledger_path(issue)
-    reply = _ledger_plan(ledger, {"operation": "proposal_sites", "ledger": str(ledger.database),
+    reply = _proposal_request({"operation": "proposal_sites", "ledger": str(ledger.database),
                                  "issue": str(issue)}, "ticket-work")
     try:
         for line in map(json_text, json_list(reply.get("sites"))):
@@ -1222,7 +1213,7 @@ def sites(ledger: style_ledger.Ledger, issue: Path) -> None:
 
 
 def _candidate_groups(ledger: style_ledger.Ledger) -> dict[str, list[style_ledger.RuleCandidate]]:
-    reply = _ledger_plan(ledger, {"operation": "candidates", "ledger": str(ledger.database)}, "ticket-work")
+    reply = _proposal_request({"operation": "candidates", "ledger": str(ledger.database)}, "ticket-work")
     try:
         return {idea: [style_ledger.RuleCandidate(json_text(row["ticket"]), json_text(row["unit"]), json_text(row["path"]),
                                                   json_integer(row["line"]), idea, json_text(row["created_at"]))
@@ -1902,20 +1893,7 @@ def superseded_line(finding: style_ledger.HeldFinding, verdict: style_ledger.Sup
             + f"judgment {verdict.judgment_id} {verdict.verdict} under {verdict.rule_blob[:8]}")
 
 
-def _withdrawal_reason(row: Mapping[str, object]) -> style_ledger.RuleBodyChanged | style_ledger.SupersedingJudgment:
-    reason = json_object(row["reason"])
-    blob = json_text(reason["rule_blob"])
-    if reason["kind"] == "rule_body_changed":
-        return style_ledger.RuleBodyChanged(blob)
-    if reason["kind"] == "superseding_judgment":
-        verdict = json_text(reason["verdict"])
-        if verdict in ("clean", "fixed", "exception", "held", "waived"):
-            return style_ledger.SupersedingJudgment(json_integer(reason["judgment_id"]),
-                                                    cast(style_ledger.Verdict, verdict), blob)
-    raise style_ledger.LedgerError("unknown withdrawal reason")
-
-
-def _withdrawal_plan(ledger: style_ledger.Ledger, pending: Mapping[str, object], expected: object) -> WithdrawalPlan:
+def _withdrawal_plan(ledger: style_ledger.Ledger, pending: Mapping[str, object]) -> WithdrawalPlan:
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".json") as supplied:
             arguments = ["--ledger", str(ledger.database)]
@@ -1923,50 +1901,15 @@ def _withdrawal_plan(ledger: style_ledger.Ledger, pending: Mapping[str, object],
                 json.dump(proposals, supplied)
                 supplied.flush()
                 arguments += ["--proposals", supplied.name]
-            plan = _ledger_plan(ledger, pending, "proposal-withdrawal", *arguments)
-        if plan["schema"] != 1 or plan["ledger_revision"] != expected:
-            raise style_ledger.ChangedBeforeLock("the ledger changed before withdrawal planning")
+            plan = _proposal_request(pending, "proposal-withdrawal", *arguments)
+        if plan["schema"] != 1:
+            raise style_reader.ReaderError("unknown withdrawal plan schema")
         return WithdrawalPlan(
             tuple(EmptiedDecisionClose(Path(json_text(row["issue"])), json_text(row["reason"]))
                   for row in map(json_object, json_list(plan["closes"]))),
             tuple(Path(json_text(path)) for path in json_list(plan["refreshes"])))
     except (KeyError, style_reader.ReaderError) as error:
         raise style_ledger.LedgerError(f"invalid withdrawal plan: {error}") from error
-
-
-def _rust_withdrawal(writer: DecisionWriter, dry_run: bool) -> tuple[style_ledger.Withdrawal, WithdrawalPlan]:
-    ledger = writer.ledger
-    revision = ledger.selection_revision()
-    expected = "absent" if revision is None else {"revision": revision}
-    reply = _proposal_request({}, "finding", "--withdraw", "--repo", str(ledger.repo), "--ledger", str(ledger.database))
-    try:
-        if reply["schema"] != 1 or json_object(reply["observed"])["ledger_revision"] != expected:
-            raise style_ledger.ChangedBeforeLock("withdrawal evidence does not match this ledger")
-        withdrawn = tuple(map(json_object, json_list(reply["withdrawn"])))
-        kept = tuple(map(json_object, json_list(reply["kept"])))
-        ids = [json_text(row["finding_id"]) for row in (*withdrawn, *kept)]
-        findings = {item.finding_id: item for item in ledger.named_held(ids)} if ids else {}
-        if len(findings) != len(ids):
-            raise style_ledger.LedgerError("duplicate withdrawal evidence")
-        withdrawal = style_ledger.Withdrawal(
-            tuple(style_ledger.WithdrawnFinding(findings[json_text(row["finding_id"])], _withdrawal_reason(row))
-                  for row in withdrawn),
-            tuple(style_ledger.KeptForBuild(findings[json_text(row["finding_id"])], _withdrawal_reason(row),
-                                            json_text(row["ticket"])) for row in kept))
-        pending: dict[str, object] = {item.finding.finding_id: {
-            "issue": str(item.finding.state.proposal),
-            "reason": ({"kind": "rule_body_changed", "value": item.verdict.rule_blob}
-                       if isinstance(item.verdict, style_ledger.RuleBodyChanged)
-                       else {"kind": "exception_verdict", "value": item.verdict.judgment_id})}
-            for item in withdrawal.withdrawn if isinstance(item.finding.state, style_ledger.Filed)}
-        actions = _withdrawal_plan(ledger, pending, expected)
-    except (KeyError, style_reader.ReaderError) as error:
-        raise style_ledger.LedgerError(f"invalid withdrawal evidence: {error}") from error
-    if not dry_run:
-        # The ledger writer owns cancellation and checks the plan again under its write lock.
-        if ledger.withdraw_superseded(writer.definitions, expected=withdrawal) != withdrawal:
-            raise style_ledger.ChangedBeforeLock("the ledger changed during withdrawal. Rerun before updating decisions")
-    return withdrawal, actions
 
 
 def run_withdrawal(writer: DecisionWriter, *, dry_run: bool) -> tuple[Path, ...]:
@@ -1976,7 +1919,15 @@ def run_withdrawal(writer: DecisionWriter, *, dry_run: bool) -> tuple[Path, ...]
     same lines and writes nothing. A refresh keeps the parent that the decision names. A decision that cannot
     close or refresh prints a skip line and the others go on; returns those decisions.
     """
-    withdrawal, plan = _rust_withdrawal(writer, dry_run)
+    ledger = writer.ledger
+    withdrawal = (ledger.superseded_findings(writer.definitions) if dry_run
+                  else ledger.withdraw_superseded(writer.definitions))
+    plan = _withdrawal_plan(ledger, {item.finding.finding_id: {
+        "issue": str(item.finding.state.proposal),
+        "reason": ({"kind": "rule_body_changed", "value": item.verdict.rule_blob}
+                   if isinstance(item.verdict, style_ledger.RuleBodyChanged)
+                   else {"kind": "exception_verdict", "value": item.verdict.judgment_id})}
+        for item in withdrawal.withdrawn if isinstance(item.finding.state, style_ledger.Filed)})
     for item in withdrawal.withdrawn:
         print(f"withdraw {superseded_line(item.finding, item.verdict)}")
     for kept in withdrawal.kept:
@@ -2231,10 +2182,9 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
                                     style_ledger.RenameAwaitingApproval)):
             print(follow_line(outcome, reading.tip))
     removed = (_follow_plan(reading) if reading is not planned and not dry_run else actions).removed
-    revision = ledger.selection_revision()
     pending = {key: {"issue": str(path), "reason": {"kind": "declaration_gone", "value": reading.tip}}
                for key, path in removed.items() if key not in refused}
-    plan = _withdrawal_plan(ledger, pending, "absent" if revision is None else {"revision": revision})
+    plan = _withdrawal_plan(ledger, pending)
     closes: list[Path] = []
     for close in plan.closes:
         print(f"close {close.issue}: {close.reason}")

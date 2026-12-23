@@ -337,10 +337,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def _check_writer_rollback(self, ledger: style_ledger.Ledger, event: str, operation: Callable[[], object]) -> None:
         with closing(sqlite3.connect(ledger.database)) as db:
             _ = db.execute(f"CREATE TRIGGER fail_write BEFORE {event} BEGIN SELECT RAISE(ABORT,'fixture failure'); END")
-            before = tuple(db.iterdump())
+            before = self.ledger_contents(ledger)
             with self.assertRaisesRegex((sqlite3.Error, style_ledger.LedgerError), "fixture failure"):
                 _ = operation()
-            self.assertEqual(tuple(db.iterdump()), before)
+            self.assertEqual(self.ledger_contents(ledger), before)
             _ = db.execute("DROP TRIGGER fail_write")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -1372,7 +1372,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                     proves=("lint",))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    def test_ticket_writer_coverage_retries_revision_changes(self) -> None:
+    def test_ticket_writer_coverage_beside_another_writer(self) -> None:
         self._use_reader_protocol()
         rule = self.rule("revision")
         self.set_tip(self.initial_tip)
@@ -1395,16 +1395,23 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual((counts.current, counts.open), (0, len(self.sources)))
                 self.assertEqual(attempts, 2)
 
+            connection = cast(sqlite3.Connection, getattr(ledger, "_connection"))
+            locks: list[bool] = []
+
             def conflict(operation: str, **inputs: object) -> dict[str, object]:
                 reply = read(operation, **inputs)
                 if operation == "ticket_coverage":
-                    with peer:
-                        _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                    locks.append(connection.in_transaction)
+                    if not connection.in_transaction:
+                        with peer:
+                            _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
                 return reply
 
+            expected = tuple(ledger.cells())
             with mock.patch.object(_rule_request, "read", side_effect=conflict):
-                with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "ledger changed during coverage"):
-                    _ = tuple(ledger.cells())
+                self.assertEqual(tuple(ledger.cells()), expected)
+            # The other session writes after each read, so the last attempt reads under the write lock.
+            self.assertEqual(locks, [False, False, True])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_crate_status(self) -> None:
@@ -1496,7 +1503,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return replies[-1]
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
-                                    proves=("decide-coverage/counts", "decide-coverage/history"))
+                                    proves=("decide-coverage/counts", "decide-coverage/history"),
+                                    other_writer=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_judgment_history(self) -> None:
@@ -2831,7 +2839,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return copy.named_held(ids)
 
         self.compare_ticket_writers(ledger, ("build-change",) * 7, exercise,
-                                    proves=("build-change/block", "build-change/gate", "build-change/recheck", "decide-finding-recheck"))
+                                    proves=("build-change/block", "build-change/gate", "build-change/recheck", "decide-finding-recheck"),
+                                    other_writer=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_unbuilt(self) -> None:
@@ -2885,7 +2894,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_writer_site(self) -> None:
         ledger, finding, _, tip = self.site_with_comment_checkpoint()
 
-        def exercise(copy: style_ledger.Ledger) -> object:
+        def read_open_transaction(copy: style_ledger.Ledger) -> None:
             with copy.selection_write(), copy.selection_effect():
                 db = cast(sqlite3.Connection, getattr(copy, "_connection"))
                 _ = db.execute("SAVEPOINT inactive_site")
@@ -2902,6 +2911,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertEqual((site.path, site.line), (finding.path, 2))
                 stale = replace(finding, text="a different finding")
                 self.assertIsInstance(copy.finding_site(stale, tip), style_ledger.NeedsJudgment)
+
+        def exercise(copy: style_ledger.Ledger) -> object:
+            read_open_transaction(copy)
             self.assertIsInstance(copy.finding_site(finding, tip), style_ledger.UnchangedSite)
             outcome, = self.follow_approved(copy, [finding.finding_id])
             self.assertIsInstance(outcome, style_ledger.FindingSite)
@@ -2981,7 +2993,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return pages[-2:], replies[-2:]
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise,
-                                    proves=("decide-build-inputs/named",))
+                                    proves=("decide-build-inputs/named",),
+                                    other_writer=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_rename_batch(self) -> None:
@@ -3409,7 +3422,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return result
 
         self.compare_ticket_writers(ledger, ("waive-held", "waive-held", "unwaive-held"), exercise,
-                                    proves=("waive-held", "unwaive-held", "decide-finding-restore-cells"))
+                                    proves=("waive-held", "unwaive-held", "decide-finding-restore-cells"),
+                                    other_writer=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_waiver_ownership_and_rollback(self) -> None:
@@ -3904,8 +3918,6 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
             before = self.ledger_contents(copy)
             preview = observed.withdrawal(copy, {rule: definitions[rule]})
             self.assertEqual(tuple(item.finding.finding_id for item in preview.withdrawn), (finding.finding_id,))
-            with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "disagrees"):
-                _ = copy.withdraw_superseded(definitions, expected=style_ledger.Withdrawal((), ()))
             self.assertEqual(self.ledger_contents(copy), before)
             self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.withdraw_superseded(definitions))
             plan = copy.withdraw_superseded(definitions)
@@ -4537,7 +4549,8 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         actions = ("berth-worktrees-table", "berth-save-worktree", "assign")
         self.compare_ticket_writers(seed, actions[:2] * 6 + actions * 2, exercise,
                                     proves=("assign", "decide-reservation-plan/plan", "decide-reservation-finish/plan",
-                                            "decide-reservation-plan/assign", "decide-reservation-finish/assign"))
+                                            "decide-reservation-plan/assign", "decide-reservation-finish/assign"),
+                                    other_writer=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_reservation_retry(self) -> None:
