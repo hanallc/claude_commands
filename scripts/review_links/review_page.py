@@ -1914,12 +1914,20 @@ class ReviewActionResult(NamedTuple):
     answer: str
 
 
+def _file_nothing() -> ReviewRecordNotPublished:
+    """The action has no answer to file on the List."""
+    return ReviewRecordNotPublished()
+
+
 @dataclass(frozen=True)
 class ReviewActionSave:
     """The action result before Review publishes the record."""
     delivery: ReviewActionDelivery
     answer: str
     words_saved: bool
+    # The caller files the answer on the List after it releases its locks. A repeated answer files it again.
+    # The result is the item that the caller publishes again.
+    file_answer: Callable[[], ReviewItem | ReviewRecordNotPublished] = field(default=_file_nothing, kw_only=True)
 
 
 class ResponseDeliveryReservation(Enum):
@@ -2086,6 +2094,33 @@ class ReviewSnapshotCache:
         """Serialize Review writes and publish the saved record before returning."""
         _ = self.get()
         fields = review_fields(body)
+        saved, file_answer, selected = self._save_record(fields, status, request, reserve_response_delivery)
+        if file_answer is _file_nothing:
+            return saved
+        try:
+            # The other saves do not wait for the List filing.
+            filed = file_answer()
+            if isinstance(filed, ReviewRecordNotPublished):
+                return saved
+            with self._save_lock:
+                try:
+                    members = staff.snapshot()
+                    sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+                    item = review_items.read_current(self.root, filed, members, sources=sources)
+                    version = self.publish_item(self.get(), fields['row'][0], item, members, stamps=sources.before_read,
+                                                selected=selected).version
+                    return replace(saved, version=version, item=item)
+                except Exception as error:
+                    logging.getLogger(__name__).warning('Review filed %s. Publication will retry: %s', filed.key, error)
+                    return saved
+        finally:
+            # A filing that fails can also change the page.
+            self.invalidate()
+
+    def _save_record(self, fields: dict[str, list[str]], status: change_page.DeliveryStatus, request: str,
+                     reserve_response_delivery: ReserveResponseDelivery
+                     ) -> tuple[ReviewSave, Callable[[], ReviewItem | ReviewRecordNotPublished], ReviewItem | None]:
+        """Save and publish the record, and ask for a page build. Return the List filing for the caller."""
         key = fields['row'][0]
         with self._save_lock:
             current = self.get()
@@ -2108,16 +2143,19 @@ class ReviewSnapshotCache:
             version = current.version
             if 'studio_item' in fields:
                 self.invalidate()
-                return ReviewSave(action.delivery, answer, version, ReviewRecordNotPublished(), ReviewType.CHANGE,
-                                  words_saved=action.words_saved, detail=ClosedReviewDetail())
+                return (ReviewSave(action.delivery, answer, version, ReviewRecordNotPublished(), ReviewType.CHANGE,
+                                   words_saved=action.words_saved, detail=ClosedReviewDetail()),
+                        action.file_answer, selected)
             detail: ReviewActionDetail = ReviewDetailUnavailable()
             item: ReviewItem | ReviewRecordNotPublished = ReviewRecordNotPublished()
             retained = selected or current.records.get(key)
             if retained is None:
                 # A delivery retry can succeed after the action removes the row.
+                self.invalidate()
                 kind = UnknownSubmittedReviewType()
-                return ReviewSave(action.delivery, answer, version, item, kind,
-                                  words_saved=action.words_saved, detail=ClosedReviewDetail())
+                return (ReviewSave(action.delivery, answer, version, item, kind,
+                                   words_saved=action.words_saved, detail=ClosedReviewDetail()),
+                        action.file_answer, selected)
             try:
                 if selected is None:
                     updated, item = self.publish_record(current, key)
@@ -2161,8 +2199,9 @@ class ReviewSnapshotCache:
                 logging.getLogger(__name__).warning('Review saved %s. Publication will retry: %s', key, error)
             finally:
                 self.invalidate()
-            return ReviewSave(action.delivery, answer, version, item, retained.type,
-                              words_saved=action.words_saved, detail=detail)
+            return (ReviewSave(action.delivery, answer, version, item, retained.type,
+                               words_saved=action.words_saved, detail=detail),
+                    action.file_answer, selected)
 
     def publish_delivery_result(self, key: str) -> None:
         """Publish the delivery result before reporting that delivery ended."""
@@ -3656,6 +3695,8 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         return ReviewActionSave(delivery, answer, words_saved=True)
     if 'feedback_retry' in fields:
         raise question_record.AnswerRefused('No saved Review words were found.')
+    if (later := review_actions.save_later_question_words(root, key, outcome, words, request, status)) is not None:
+        return ReviewActionSave(*later, words_saved=True)
     selected = selected or studio_action_review(root, snapshot, fields)
     retained = selected or snapshot.records.get(key)
     if retained is None:
@@ -3776,14 +3817,18 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                     with review_items.after_store_write(item.key):
                         delivery = review_actions.track_question(delivery, key, words, status)
                 return ReviewActionSave(delivery, 'question sent', words_saved=True)
-        if outcome == 'answer':
+
+        def file_answer() -> ReviewItem:
             with review_items.after_store_write(key):
                 members = staff.snapshot()
                 file_exchange = cast(Callable[[ReviewItem, staff.StaffSnapshot, Path], None],
                                      import_module("scripts.review_links.answer_sources").file_saved_review)
                 file_exchange(review_items.read_current(root, item, members), members, root)
+            return item
+
         return ReviewActionSave(delivery, 'feedback sent' if outcome == 'feedback' else answer,
-                            words_saved=bool(words.strip()))
+                                words_saved=bool(words.strip()),
+                                file_answer=file_answer if outcome == 'answer' else _file_nothing)
 
     members = staff.snapshot()
     item = review_items.read_current(root, retained, members)
@@ -3848,6 +3893,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
 
     if snapshot is not None or {'receiver', 'studio_item', 'list_copy'} & fields.keys():
         saved = submit_snapshot(root, snapshot if snapshot is not None else build_snapshot(root), fields, status)
+        _ = saved.file_answer()
         return ReviewActionResult(saved.delivery, saved.answer)
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
     if not secrets.compare_digest(fields['token'][0],change_browser.row_token(browser,key)):
@@ -3864,6 +3910,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
                               if item.key == key), None)
         if question_item is not None and studio_question_open(question_item) and outcome in ('answer', 'question', 'later'):
             saved = submit_snapshot(root, build_snapshot(root), fields, status)
+            _ = saved.file_answer()
             return ReviewActionResult(saved.delivery, saved.answer)
         if question_item is not None and repeats_response_followup(question_item, outcome, words, status):
             raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)

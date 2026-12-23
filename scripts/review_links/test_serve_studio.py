@@ -62,7 +62,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.review_links.review_links_test_support import (
     console_probe, retired_delivered_page, setUpModule as setUpModule, capture_sender, CONSOLE_EXIT_POLL_SECS,
-    ReviewLinksServerFixture,
+    ReviewLinksServerFixture, ReviewPageFixture,
 )
 
 
@@ -4564,6 +4564,151 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         assert row.conversation is not None
         self.assertIs(row.conversation.membership(), list_exchange.ConversationMembership.CLOSED)
         self.assertEqual(row.conversation.messages[-1].words, "Use the wide layout.")
+
+    def studio_answer(self, case: ReviewPageFixture, key: str, row: list_page.ListRecord, words: str) -> str:
+        """Give the form that answers the question in its Studio card."""
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        return case.body(key, "answer", words) + "&" + urlencode({"revision": shown[1].decode()})
+
+    def test_later_words_after_a_saved_answer_reach_the_asker(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        first = self.studio_answer(case, key, row, "Use the wide layout.")
+        with (capture_sender("send_to_staff") as send, patch.object(review_save_bug, "save_failed") as failed):
+            status, reply = self.post(review_page.PAGE_PATH, first)
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            for outcome, words in (("answer", "Use the wide layout."), ("feedback", " Use the wide layout. ")):
+                with self.subTest(outcome=outcome):
+                    status, reply = self.post(review_page.PAGE_PATH, case.body(key, outcome, words) + "&revision=old")
+                    self.assertEqual(status, 200, reply)
+                    send.assert_called_once()
+            later = case.body(key, "answer", "Use the compact layout.") + "&revision=old"
+            for _ in range(2):
+                status, reply = self.post(review_page.PAGE_PATH, later)
+                self.assertEqual(status, 200, reply)
+            failed.assert_not_called()
+        self.assertEqual(send.call_count, 2)
+        recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+        self.assertEqual(recipient, row.item.owner)
+        self.assertIn("Use the compact layout.", message)
+        self.assertIn("These words came after the saved answer: Use the wide layout.", message)
+        saved = list_records.load(row.keeper, row.item.id)
+        self.assertIs(saved.state, list_records.ItemState.CLOSED)
+        notices = [entry.what for entry in saved.log if isinstance(entry.what, list_records.PageFeedback)]
+        self.assertEqual([notice.words for notice in notices].count(message), 1)
+        self.assertEqual(len(notices), 2)
+
+    def test_later_words_keep_their_action_in_the_message(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        with capture_sender("send_to_staff") as send:
+            status, reply = self.post(review_page.PAGE_PATH, self.studio_answer(case, key, row, "Use the wide layout."))
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        leads = {"question": change_page.REVIEW_ASK_LEAD, "feedback": "From the user (via Review), feedback sent: "}
+        for action, lead in leads.items():
+            with self.subTest(action=action), capture_sender("send_to_staff") as send:
+                status, reply = self.post(review_page.PAGE_PATH, case.body(key, action, f"Later {action}.") + "&revision=old")
+                self.assertEqual(status, 200, reply)
+                send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+                self.assertEqual(recipient, row.item.owner)
+                self.assertTrue(message.startswith(lead), message)
+                self.assertIn(f"Later {action}.", message)
+                self.assertIn("These words came after the saved answer: Use the wide layout.", message)
+
+    def test_a_list_fault_keeps_later_words_unsaved_for_the_next_try(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        later = case.card_body(cache.get(), key, "answer", "Use the compact layout.")
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+              patch.object(review_save_bug, "save_failed"), capture_sender("send_to_staff") as send):
+            with patch.object(answer_sources, "file_saved_review", side_effect=OSError("The List is offline.")):
+                with self.assertLogs(level="WARNING"):
+                    self.assertEqual(cache.save(body, case.status).answer, "Use the wide layout.")
+                status, reply = self.post(review_page.PAGE_PATH, later)
+            # The page keeps the draft under Not saved for each reply that is not 200.
+            self.assertGreaterEqual(status, 400, reply)
+            self.assertNotIn(b"words_saved", reply)
+            self.assertNotIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+            status, reply = self.post(review_page.PAGE_PATH, later)
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        saved = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertTrue(any("Use the compact layout." in entry.what.words for entry in saved.log
+                            if isinstance(entry.what, list_records.PageFeedback)))
+
+    def test_an_answer_goes_to_the_list_after_the_save_lock_ends(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        lock = cast(threading.Lock, vars(cache)["_save_lock"])
+        file_review = answer_sources.file_saved_review
+        locked: list[bool] = []
+
+        def file_after_save(item: review_items.ReviewItem, members: staff.StaffSnapshot, root: Path) -> None:
+            locked.append(lock.locked())
+            file_review(item, members, root)
+
+        with patch.object(answer_sources, "file_saved_review", file_after_save):
+            _ = cache.save(body, case.status)
+        self.assertEqual(locked, [False])
+        self.assertIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+
+    def test_each_save_asks_for_a_new_page_build(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        removed = body.replace(urlencode({"row": key}), urlencode({"row": key.replace(".md", "-removed.md")}))
+        self.assertNotEqual(removed, body)
+        steps: list[str] = []
+
+        def fail_to_file() -> review_items.ReviewItem | review_page.ReviewRecordNotPublished:
+            steps.append("file")
+            raise OSError("The List is offline.")
+
+        saved = review_page.ReviewActionSave(change_page.NoMessageDelivery(), "answer sent", words_saved=True)
+        # A delivery retry can succeed after its row went away.
+        for name, request, action, expected in (
+                ("nothing to file", body, saved, ["build"]), ("removed row", removed, saved, ["build"]),
+                ("failed filing", body, replace(saved, file_answer=fail_to_file), ["build", "file", "build"])):
+            steps.clear()
+            with (self.subTest(name), patch.object(review_page, "submit_snapshot", return_value=action),
+                  patch.object(cache, "invalidate", side_effect=lambda: steps.append("build"))):
+                with suppress(OSError):
+                    _ = cache.save(request, case.status)
+                self.assertEqual(steps, expected)
+
+    def test_the_next_try_files_an_answer_that_the_list_missed(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        with (patch.object(answer_sources, "file_saved_review", side_effect=OSError("The List is offline.")),
+              self.assertLogs(level="WARNING") as logs):
+            self.assertEqual(cache.save(body, case.status).answer, "Use the wide layout.")
+        self.assertIn("The List is offline.", logs.output[0])
+        self.assertNotIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+        saved = cache.save(body, case.status)
+        self.assertIsInstance(saved.delivery, change_page.NoMessageDelivery)
+        self.assertEqual(saved.answer, "Use the wide layout.")
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        row = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        exchange, = the_list.displayed_exchanges(row)
+        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(exchange.answer.text, "Use the wide layout.")
 
     def test_review_ask_files_the_message_before_the_send(self) -> None:
         case = self.review_fixture()
