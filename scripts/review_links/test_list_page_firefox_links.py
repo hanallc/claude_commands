@@ -152,7 +152,7 @@ class ListPageFirefoxTests(ListPageFixture):
   const hold='a'.repeat(24);
   view.fetch=async(url)=>{
    if(url.endsWith('/undo')) return view.Response.json({outcome:'undone'});
-   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:503});
+   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:400});
    return view.Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   };
   const words='Keep these words.';
@@ -753,7 +753,7 @@ async function inspect(){
    }
    if(url===hold){
     sendReads++;
-    return cardWin.Response.json({reason:'The test save failed.'},{status:503});
+    return cardWin.Response.json({reason:'The test save failed.'},{status:400});
    }
    if(url===cardWin.location.pathname && options?.method==='POST' && ++reviewPosts<=2){
     return cardWin.Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -933,6 +933,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
                       patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
                       patch.object(change_page, "deliver"), patch.object(change_review, "_commit"),
+                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
                       patch.object(change_page, "feature_review_id", return_value=""),
                       patch.object(change_review, "lists_directory", return_value=self.root),
                       patch.object(staff, "snapshot", return_value=members),

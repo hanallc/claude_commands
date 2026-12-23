@@ -93,7 +93,8 @@ class ListPageTests(ListPageFixture):
         target = self.add('Check the original title')
         source = self.add('Check the linked item')
         _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
-        with self.studio_linked_changes_fixture(target):
+        with (patch.object(change_page, 'send_to_staff', return_value=change_page.DeliveryConfirmed()),
+              self.studio_linked_changes_fixture(target)):
             self.check_studio_linked_changes(r"""
  await openRow(row(2));
  await openLinked(2);
@@ -103,27 +104,35 @@ class ListPageTests(ListPageFixture):
 """)
             _ = the_list.update(MORTY.id, target.id, {'title': 'Read the new title'}, source='morty')
             self.check_studio_linked_changes(r"""
- const item=dialog.querySelector('[data-list-item]');
- const title=()=>item.querySelector('[data-label="Item"] strong').textContent;
- const form=item.querySelector('[data-title-editor]');
+ const item=()=>dialog.querySelector('[data-list-item]');
+ const title=()=>item().querySelector('[data-label="Item"] strong').textContent;
+ const form=()=>item().querySelector('[data-title-editor]');
+ const kept=()=>item().querySelector('.unapplied-save')?.textContent ?? '';
  let reads=0;
  const fetchItem=window.fetch.bind(window);
  window.fetch=(url,options)=>{
   if(new URL(url,location.href).searchParams.has('item-state')) reads++;
   return fetchItem(url,options);
  };
- const save=()=>form.querySelector('button[type="submit"]').click();
- const notice=item.querySelector('[data-title-error]');
+ const save=()=>form().querySelector('button[type="submit"]').click();
  save();
- await ready(()=>!notice.hidden && !form.elements.title.disabled,'the refused title save');
- check(notice.textContent.includes('The title changed.'),'The editor shows the refusal.');
- check(dialog.open && !form.hidden,'The dialog and editor stay open.');
+ await ready(()=>kept(),'the kept title edit');
+ check(kept().includes('Your Edit title at') && kept().includes('The title changed.'),
+       'The item says that the title edit was not applied, and why.');
+ check(kept().includes('Keep my title draft'),'The item keeps the words of the title edit.');
+ check(dialog.open && form().hidden,'The dialog stays open and the editor closes.');
  check(reads===1 && title()==='Read the new title' && dialog.querySelector('h2').textContent.endsWith(title()),
        'One refresh applies the current title to the row and dialog.');
- check(form.elements.title.value==='Keep my title draft','The title editor keeps the draft.');
- check(document.activeElement===form.elements.title,'Focus returns to the title editor.');
- save();
- await ready(()=>form.hidden && title()==='Keep my title draft','the saved title');
+""")
+            self.assertEqual(list_records.load(MORTY.id, target.id).title, 'Read the new title')
+            self.check_studio_linked_changes(r"""
+ const item=()=>dialog.querySelector('[data-list-item]');
+ const form=()=>item().querySelector('[data-title-editor]');
+ item().querySelector('[data-edit-title]').click();
+ form().elements.title.value='Keep my title draft';
+ form().querySelector('button[type="submit"]').click();
+ await ready(()=>form().hidden && item().querySelector('[data-label="Item"] strong').textContent==='Keep my title draft',
+             'the saved title');
 """)
         self.assertEqual(list_records.load(MORTY.id, target.id).title, 'Keep my title draft')
 
@@ -175,7 +184,8 @@ class ListPageTests(ListPageFixture):
         target = self.add("Check the change form")
         source = self.add("Check the linked item")
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
-        with self.studio_linked_changes_fixture(target) as (_, _page, _status, _deliveries):
+        with (patch.object(change_page, 'send_to_staff', return_value=change_page.DeliveryConfirmed()),
+              self.studio_linked_changes_fixture(target) as (_, _page, _status, _deliveries)):
             self.ask_first_linked_change_question()
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
@@ -193,15 +203,14 @@ class ListPageTests(ListPageFixture):
  form().elements.feedback.value='The desktop layout fits.';
  form().elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  works().focus();works().click();
- await ready(()=>card().querySelector('[data-change-notice]').textContent.includes('This change changed'),
-             'the refusal');
+ const kept=()=>dialog.querySelector('[data-list-item] .unapplied-save')?.textContent ?? '';
+ await ready(()=>kept().includes('This change changed'),'the kept verdict');
  await ready(()=>card().querySelector('[data-change-exchange]')?.textContent.includes('The window stays open.'),
              'the refreshed answer');
  check(dialog.open && card().querySelector('details').open,'The dialog and change stay open.');
- check(form().elements.feedback.value==='The desktop layout fits.','The draft stays in Your words.');
- check(card().querySelector('[data-change-notice]').textContent.includes('This change changed'),
-       'The refreshed change keeps the refusal message.');
- check(document.activeElement===works(),'Focus returns to Works.');
+ check(kept().includes('Your Works at') && kept().includes('The desktop layout fits.'),
+       'The item names the verdict that was not applied and keeps its words.');
+ check(works().getAttribute('aria-pressed')!=='true','The verdict of the old form is not applied.');
  works().click();
  await ready(()=>works().getAttribute('aria-pressed')==='true','the saved verdict');
 """)
