@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from scripts.build_queue import kill_action
 from scripts.lib import conf
@@ -22,6 +23,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send
 from scripts.message.send_result import HandoffWait
 from scripts.production import change_review, list_records, staff, the_list
+from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_page, console_tune, images, new_item_dialog, page_frame, receipt_alert,
     review_actions, review_items, review_page, review_submissions, send_hold, serve,
@@ -30,8 +32,10 @@ from scripts.review_links.review_links_test_support import ReviewLinksServerFixt
 from scripts.review_links.test_send_hold import Replays
 
 START = 1800000000.0
+STAMP = "2027-01-15T08:00:00+00:00"
 WORDS = "Keep these private words."
 HELD = change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
+KEPT = replace(HELD, kept=True)
 
 
 def message(title: str, source: Path, row: str, recipients: str, where: str) -> str:
@@ -508,7 +512,8 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 receipt_alert.check_messages(status)
                 alert.assert_called_once()
 
-    def check_sender_record(self, record: Callable[[str, staff.StaffId], None], alerts: int) -> None:
+    def check_sender_record(self, record: Callable[[str, staff.StaffId], None], alerts: int,
+                            outcome: change_page.DeliveryUnconfirmed = KEPT) -> None:
         """Check a saved Review and a change message after the sender writes its record."""
         set_alert_hour()
         keeper = self.configure_list_keeper()
@@ -516,7 +521,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
         _ = source.write_text("Change")
         change = change_page.ReviewPage(source, self.root, ("C1",), "")
         attempt = self.server.delivery_status.begin(change, "C1", "verdict", recipients=(keeper.id,))
-        review, _ = review_actions.save_unapplied_words(record.__name__, keeper.id, "Title", "Feedback", WORDS,
+        review, _ = review_actions.save_unapplied_words(uuid4().hex, keeper.id, "Title", "Feedback", WORDS,
                                                         lambda notice: "saved", self.server.delivery_status, revision="")
         assert isinstance(review, change_page.MessageDelivery)
         for kind, delivery in (("change", change_page.MessageDelivery(change, "C1", (keeper.id,), WORDS, attempt)),
@@ -524,7 +529,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
             with (self.subTest(kind=kind), patch.object(send, "STATE", self.root / f"sender-{kind}"),
                   patch.object(time, "time", return_value=START) as clock,
                   patch.object(staff, "delivery_recorded", return_value=False),
-                  patch.object(change_page, "send_to_staff", return_value=replace(HELD, kept=True)),
+                  patch.object(change_page, "send_to_staff", return_value=outcome),
                   patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
                 status = change_page.DeliveryStatus(self.root)
                 change_page.deliver(delivery, status)
@@ -542,15 +547,30 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
         def ended(key: str, person: staff.StaffId) -> None:
             with send.key_states() as states:
                 states[key] = {"last": {}, "review_notices": {person: "notice"}}
-                states["kept-handoff:notice"] = {"last": {}, "once_accepted": True}
+                states["kept-handoff:notice"] = {"last": {"session:reader": STAMP}, "once_accepted": True}
 
         self.check_sender_record(ended, 0)
+
+    def test_an_alert_of_the_sender_that_no_session_has_gives_the_alert(self) -> None:
+        cases: dict[str, send.KeyState] = {
+            "queued": {"last": {"staff:reader": STAMP}, "once_accepted": True,
+                       "handoffs": {"staff:reader": {"accepted_at": STAMP, "wait": HandoffWait.QUEUED}}},
+            "no send time": {"last": {}, "once_accepted": True},
+            "not accepted": {"last": {"staff:reader": STAMP}}}
+        for case, alert in cases.items():
+            def waiting(key: str, person: staff.StaffId, alert: send.KeyState = alert) -> None:
+                with send.key_states() as states:
+                    states[key] = {"last": {}, "review_notices": {person: "notice"}}
+                    states["kept-handoff:notice"] = alert
+
+            with self.subTest(alert=case):
+                self.check_sender_record(waiting, 1)
 
     def test_a_wait_without_a_sender_alert_gives_the_alert(self) -> None:
         def paused(key: str, person: staff.StaffId) -> None:
             with send.key_states() as states:
-                states[key] = {"last": {person: "2027-01-15T08:00:00+00:00"}, "review_notices": {person: "notice"},
-                               "handoffs": {person: {"accepted_at": "2027-01-15T08:00:00+00:00", "wait": HandoffWait.RESUME}}}
+                states[key] = {"last": {person: STAMP}, "review_notices": {person: "notice"},
+                               "handoffs": {person: {"accepted_at": STAMP, "wait": HandoffWait.RESUME}}}
 
         def damaged(key: str, person: staff.StaffId) -> None:
             _ = (send.STATE / "keys.json").write_text(f"broken {key} {person}")
@@ -558,6 +578,53 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
         for record in (paused, damaged):
             with self.subTest(record=record.__name__):
                 self.check_sender_record(record, 1)
+        with self.subTest(record="paused at the send"):
+            self.check_sender_record(paused, 1, replace(KEPT, not_arrived="The recipient is paused."))
+
+    def test_a_tracked_review_waits_for_a_paused_recipient(self) -> None:
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        other = fixture_member("producer", name="dwight")
+        status = change_page.DeliveryStatus(self.root)
+        review, _ = review_actions.save_unapplied_words("both", keeper.id, "Title", "Feedback", WORDS,
+                                                        lambda notice: "saved", status, revision="")
+        assert isinstance(review, change_page.MessageDelivery)
+
+        def has_receipt(person: staff.StaffId, _key: str) -> bool:
+            return person == keeper.id
+
+        with (patch.object(time, "time", return_value=START) as clock,
+              patch.object(staff, "delivery_recorded", side_effect=has_receipt),
+              patch.object(change_page, "send_to_staff",
+                           side_effect=[HELD, replace(HELD, not_arrived="The recipient is paused.")]),
+              patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+            change_page.deliver(replace(review, recipients=(keeper.id, other.id)), status)
+            clock.return_value = START + 3600
+            receipt_alert.check_messages(status)
+            self.assertIn(f"Recipient: {other.id}\n", cast(str, alert.call_args.args[2]))
+            alert.assert_called_once()
+
+    def test_a_pass_reads_the_sender_record_once_and_only_for_an_alert(self) -> None:
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        source = self.root / "changes"
+        _ = source.write_text("Change")
+        status = change_page.DeliveryStatus(self.root)
+        change = change_page.ReviewPage(source, self.root, ("C1", "C2"), "")
+        with (patch.object(time, "time", return_value=START) as clock,
+              patch.object(staff, "delivery_recorded", return_value=False),
+              patch.object(send, "read_key_states", return_value={}) as record,
+              patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+            for row in ("C1", "C2"):
+                receipt_alert.watch_message(status, change_page.MessageDelivery(change, row, (keeper.id,), WORDS, row), (keeper.id,))
+            receipt_alert.check_messages(status)
+            clock.return_value = START + 3600
+            with patch.object(receipt_alert, "_route", return_value=None):
+                receipt_alert.check_messages(status)
+            record.assert_not_called()
+            receipt_alert.check_messages(status)
+            record.assert_called_once()
+            self.assertEqual(alert.call_count, 2)
 
     def test_a_failed_watch_write_keeps_the_immediate_alert(self) -> None:
         case = self.review_fixture(changes=1)
@@ -611,9 +678,11 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 with patch.object(receipt_alert, "_route", return_value=receipt_alert.AlertRoute(key="save", recipient=keeper.id)):
                     receipt_alert.check_saves(holds, stopped=False)
                     alert.assert_called_once()
-                    # Without the marker, no other alert names the open save.
+                    # Before the first message fails, no other alert names the open save.
                     marker_text = marker.read_text()
-                    marker.unlink()
+                    fields = cast(dict[str, object], json.loads(marker_text))
+                    del fields["held_at"]
+                    _ = marker.write_text(json.dumps(fields))
                     receipt_alert.check_saves(holds, stopped=False)
                     self.assertEqual(alert.call_count, 2)
                     _ = marker.write_text(marker_text)

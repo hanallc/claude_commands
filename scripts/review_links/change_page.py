@@ -3518,8 +3518,7 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
         try:
             result = outbound.send(target, sender, key)
             if isinstance(result, DeliveryUnconfirmed):
-                if (result.held and result.needs_staff_receipt and held_recipients is not None
-                        and not (result.not_arrived or result.stopped)):
+                if result.held and result.needs_staff_receipt and held_recipients is not None:
                     held_recipients.add(target)
                 if result.not_arrived or result.stopped:
                     failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
@@ -3973,8 +3972,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
-        if (isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt
-                and not outcome.not_arrived):
+        if isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt:
             _ = _watch_message(status, delivery, (recipient,))
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
 
@@ -4233,17 +4231,20 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         # A PENDING result lacks the handoff that KEPT and QUEUED prove.
         failures += [DeliveryFailure(recipient, "The sender has not confirmed delivery.") for recipient in sorted(pending)]
         failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
+    waiting = tuple(failure.recipient for failure in failures if isinstance(failure, UnconfirmedDelivery)
+                    and failure.held and isinstance(failure.recipient, str))
     # The sender already alerts for an ended group. Keep the reply open for a receipt.
     remaining = [failure for failure in failures
                  if not isinstance(failure, UnconfirmedDelivery) or not failure.not_arrived]
     if failures and not remaining:
+        if held:
+            _ = _watch_message(status, delivery, tuple(sorted(held)))
         status.release_owned_claims((delivery.attempt,))
         if studio:
             status.defer_studio_notice(status.path(page, delivery.row), delivery)
         return DeliveryUnconfirmed(held=True)
     failures = remaining
     if failures and tracked_review and all(isinstance(failure, UnconfirmedDelivery) and failure.held for failure in failures):
-        waiting = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))
         status.mark_review_held(replace(delivery, recipients=waiting))
     elif held and not _watch_message(status, delivery, tuple(sorted(held))):
         held.clear()

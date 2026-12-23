@@ -5561,7 +5561,13 @@ A request with no ID ends with its reply. The server does not repeat it, because
 In a List stop (`docs/as-built/list-stop.md`), the server also saves a List POST that has no Undo hold, with no Undo time.
 It answers 202 with the hold ID and the reason "The server saved your action. It applies when the List is released."
 Each held request stays pending until the release, also after a server restart, and then applies one time.
-A page read that stops at the 300 s limit does not cancel the request. The New item command reads until the result is final.
+A page read that stops at the 300 s limit does not cancel the request.
+In a List stop, the New item command reads until the result is final.
+With no List stop, the command does not wait for a held save. It ends after `page_request_timeout_seconds` and says that the server has the item and repeats the save.
+The command gives that text only when the server gave a hold for this request.
+If the server gives no answer, the command says that the result is not known and that a second run is safe.
+The command keeps its draft in both cases. A second run sends the same request ID, so it files the item only one time.
+When the server finds the filed item at a repeat, its result also gives the List number, the owner and the producer.
 New item shows the receipt after the save even when Undo is off.
 The receipt preserves line breaks and fades for three seconds per line.
 A successful Scheduled send keeps the dialog closed and refreshes the List.
@@ -6076,6 +6082,7 @@ All senders share the receipt watch for a server root.
 Each pass also reads the watch files that another process wrote.
 A tracked Review stores its held recipients and time in `review_dispatch`.
 Each other held Review or change message has a separate file for its attempt.
+A recipient that is paused at the send, or whose group ended, has a watch too.
 The watch checks staff receipts without sending the message again.
 A hold leaves the page result and the immediate alerts for failed recipients unchanged.
 If the write of a watch file fails for a Studio message, its held recipient gets no immediate alert.
@@ -6083,8 +6090,9 @@ The server reports the failed write and keeps the message for a retry.
 A notice that a List item holds, a Go included, has no receipt watch. The sender and the List timer give its alert.
 
 After `save.receipt_alert_minutes` (60 minutes), the server alerts the item producer once.
-For a held Review or change message, it first reads the sender record of the same key.
-If the sender already gave the alert for a recipient, the server leaves that recipient out.
+For a held Review or change message, it first reads the sender record of the same key, one time for each pass.
+If a session already got the alert of the sender for a recipient, the server leaves that recipient out.
+An alert of the sender that waits in a queue, a group or a pause does not count.
 If no recipient remains, the watch gets the mark of a completed alert and sends nothing.
 A pause or an unreadable record proves no alert, so the server sends its own.
 Linked change feedback uses the producer of the linked List item.
@@ -6092,7 +6100,6 @@ If the producer has no route, the server uses the holder of `unrouted_alert_reci
 The server never sends this alert to nate.
 Before the first try, the server saves the alert key and recipient.
 It uses both for each retry until the sender confirms the alert or the staff receipt arrives.
-If the recipient has no staff row, the server removes the route. The next pass finds the route again.
 If the send fails finally, the next route is the holder of `unrouted_alert_recipient`.
 If that holder is the failed recipient or is absent, the time limit starts again.
 
@@ -6103,7 +6110,8 @@ The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Queue moves, Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
-If the first message of a New item fails, that message gives the alert and its save gives none.
+After the first message of a New item fails, that message gives the alert and its save gives none.
+Before that failure, the save gives its own alert.
 An open save gets no added write before its alert. The end of a List stop starts a new hour for it.
 The hold keeps the alert key across a restart. The server continues to retry the save.
 

@@ -576,7 +576,9 @@ def _filing(root: Path, request: str) -> Receipt:
         page = status.metadata_page(change_page.ReviewPage(source, source.parent, (row,), ""))
         if isinstance(page, change_page.ReviewMessagePage) and not page.delivery_confirmed():
             return Partly("owner-message") if row == saved.request_id else Partly("assignee-message")
-    return Done({"id": saved.id, "key": review_items.submission_review_key(located.saved())})
+    filed = located.saved()
+    return Done({"id": saved.id, "key": review_items.submission_review_key(filed), "reply_owner": filed.owner,
+                 **review_actions.submission_list_receipt(filed, staff.snapshot())})
 
 
 def _deleted(root: Path, identity: str) -> Receipt:
