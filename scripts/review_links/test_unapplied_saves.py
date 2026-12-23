@@ -16,7 +16,7 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (
-    go_ledger, list_page, review_actions, review_items, review_link, review_page, save_receipts, send_hold, serve,
+    change_page, go_ledger, list_page, review_actions, review_items, review_link, review_page, save_receipts, send_hold, serve,
     studio_page, unapplied_saves,
 )
 from scripts.review_links.review_links_test_support import (
@@ -172,6 +172,32 @@ class UnappliedTests(ReviewLinksServerFixture):
         assert isinstance(note, unapplied_saves.Note)
         self.assertEqual(save_receipts.check(studio_page.PAGE_PATH, {}, form.encode(), hold),
                          send_hold.Done(note.reply(), kept=True))
+
+    def test_unconfirmed_producer_message_does_not_delay_the_item(self) -> None:
+        self.prepare_server()
+        keeper, item = self.list_keeper_item("First title")
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))))
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+        fields = dict(keeper=keeper.id, id=item.id, request=request, token=token, action="edit-title", until="")
+        old = urlencode({**fields, "words": json.dumps(["Older title", "Kept title"])})
+        hold = send_hold.new_hold_id()
+        with patch.object(change_page, "send_once",
+                          return_value=[change_page.UnconfirmedDelivery(keeper.id, "The sender has not confirmed delivery.")]):
+            status, result = self.submit(studio_page.PAGE_PATH, old, hold)
+            self.assertEqual((status, result.get("applied")), (200, False), result)
+            feedback, = the_list.feedback_requests(list_records.load(keeper.id, item.id)).values()
+            self.assertEqual((feedback.state, feedback.form_words), ("pending", "Kept title"))
+            request, token = list_page.signed_item_request(
+                list_page.ListRecord(keeper.id, list_records.load(keeper.id, item.id)), list_page.form_secret(self.root))
+            new = urlencode({**fields, "request": request, "token": token,
+                             "words": json.dumps([item.title, "Second title"])})
+            status, result = self.submit(studio_page.PAGE_PATH, new, send_hold.new_hold_id())
+            self.assertEqual((status, result.get("title")), (200, "Second title"), result)
+        with capture_sender("send_message") as send:
+            self.server.retry_studio_notices()
+            self.server.retry_studio_notices()
+            send.assert_called_once()
+            self.assertIn("Kept title", str(send.call_args))
 
     def test_kept_repair_completes_the_browser_request(self) -> None:
         self.prepare_server()
