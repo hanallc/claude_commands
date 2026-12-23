@@ -12,6 +12,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import code_mode
+from scripts.lib import models_registry, registry_rows
 from scripts.production import staff
 
 
@@ -92,6 +93,18 @@ class CodeModeTests(unittest.TestCase):
         self.assertIsInstance(mode, staff.NoCodeMode)
         self.assertEqual(errors.getvalue().splitlines(),
                          [f"anomaly: {self.session}: Code Mode transcript {self.transcript}: fixture denied read"])
+
+    def test_start_mode_reads_the_role_row_and_refuses_a_wrong_row(self) -> None:
+        def configuration(text: str) -> models_registry.LaunchModelConfiguration:
+            return models_registry.LaunchModelConfiguration(self.home / "models.conf", text, registry_rows.configuration_rows(text))
+
+        rows = configuration("[code_mode]\nunit=true\nshowrunner=false\n")
+        self.assertIsInstance(code_mode.start_mode("unit", rows), staff.CodeMode)
+        self.assertIsInstance(code_mode.start_mode("showrunner", rows), staff.NoCodeMode)
+        self.assertIsInstance(code_mode.start_mode("unit", configuration("")), staff.NoCodeMode)
+        for row in ("unit=yes", "units=true"):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, r"\[code_mode\] units?: use"):
+                _ = code_mode.start_mode("unit", configuration(f"[code_mode]\n{row}\n"))
 
     def test_launch_environment_sets_and_removes_the_code_mode_key(self) -> None:
         environment = {"FIXTURE": "kept"}

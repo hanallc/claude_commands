@@ -27,7 +27,7 @@ from scripts.production import development_roles, production_log, staff, unit_lo
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import pane_reader, herdr
-from scripts.agents import member_launch, pane_record, producer_creation, remote
+from scripts.agents import code_mode, member_launch, pane_record, producer_creation, remote
 from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, land_main, main_publish, models_registry, registry_rows
 from scripts.worktree import worktree_records, worktrees
 
@@ -1910,7 +1910,8 @@ def launch_session(
     session_name = LaunchNames.read().name(session_id, saved_name)
     if isinstance(request.code_mode, staff.CodeMode):
         # Code Mode has no remote control, so the session keeps only its name.
-        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
+        environment = code_mode.launch_environment(request.code_mode, environment)
+        code_mode.ensure_launch(environment)
     elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
           or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)):
         arguments.extend(["--remote-control", session_name])
@@ -3310,6 +3311,13 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 _clear_unit_intent(request.production, request.unit_id)
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
+            if isinstance(request.session, NewSession) and isinstance(request.code_mode, staff.NoCodeMode):
+                configuration = ready.director.configuration
+                if isinstance(configuration, models_registry.FreshLaunchConfiguration):
+                    configuration = models_registry.optional_launch_snapshot()
+                    ready = ready._replace(director=ready.director._replace(configuration=configuration))
+                request = replace(request, code_mode=code_mode.start_mode("unit", configuration))
+                ready = ready._replace(launch=request)
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):
                 fields = read_opening(pending.record) if isinstance(source_cast, UnitCast) else {}

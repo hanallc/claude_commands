@@ -1326,6 +1326,17 @@ class AddUnitLaunchTests(AddUnitTestCase):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         self.assertEqual(row.code_mode, staff.CodeMode())
 
+    def test_the_unit_setting_starts_a_new_session_in_code_mode(self) -> None:
+        _ = write_registry(self.agent_config, {"code_mode": {"unit": "true"}}, update=True)
+        with patch.object(add_unit, "wait_for_remote_control") as waited:
+            _ = self.successful("alpha", "docs/plans/given.md")
+        waited.assert_not_called()
+        self.assertNotIn("--remote-control", self.agent_arguments())
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.CodeMode())
+
     def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
         for name, named in (("alpha", False), ("i1716-00e4a339-5-ordinary", True)):
             with self.subTest(named_sibling=named):
