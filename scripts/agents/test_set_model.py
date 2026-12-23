@@ -132,6 +132,8 @@ class FakeHerdr(herdr.Herdr):
     def result(self, *arguments: str, deadline: float = math.inf) -> dict[str, object]:
         del deadline
         match arguments:
+            case ["pane", "list"]:
+                return {"panes": [self.pane_row(pane) for pane in self.fixtures]}
             case ["agent", "get", pane]:
                 return {"agent": {"agent_status": self.fixtures[pane].agent_status, "interactive_ready": True}}
             case _:
