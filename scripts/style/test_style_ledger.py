@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.style.test_ledger_revision import MIGRATIONS
 from scripts.berth import work_name
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import ticket_owner_id
@@ -410,7 +411,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         ledger.ticket_checkpoint("9", self.initial_tip)
         schema = {"bulk_workspace_tickets", "bulk_workspace_batch", "ticket_predecessors", "ticket_counter"}
         with closing(sqlite3.connect(ledger.database)) as fresh:
-            self.assertEqual(fresh.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(fresh.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             names = cast(list[tuple[str]], fresh.execute("SELECT name FROM sqlite_master").fetchall())
             self.assertTrue(schema.issubset({row[0] for row in names}))
             self.assertNotIn("tickets_one_assigned", {row[0] for row in names})
@@ -438,7 +439,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                     with style_ledger.Ledger(self.repo, database):
                         pass
                 with closing(sqlite3.connect(database)) as copy:
-                    self.assertEqual(copy.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+                    self.assertEqual(copy.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
                     names = cast(list[tuple[str]], copy.execute("SELECT name FROM sqlite_master").fetchall())
                     self.assertTrue(schema.issubset({row[0] for row in names}))
                     self.assertNotIn("tickets_one_assigned", {row[0] for row in names})
@@ -447,7 +448,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                     self.assertEqual(copy.execute("SELECT * FROM bulk_workspace_tickets").fetchall(),
                                      [("9", "existing-batch")] if version == 26 else [])
                     for _ in range(2):
-                        _ = copy.executescript(style_ledger.MIGRATIONS[27])
+                        _ = copy.executescript(MIGRATIONS[27])
                     self.assertEqual(copy.execute("SELECT name FROM sqlite_master WHERE name='tickets_one_open'").fetchall(), [])
                 with style_ledger.Ledger(self.repo, database) as upgraded:
                     upgraded.ticket_add("10", ticket_owner_id("names"), "read", "names", "crates/beta", [self.sources[2]], [rule])
@@ -461,7 +462,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             with self.subTest(candidate_migration=route, source_version=source_version):
                 database = self.root / f"phase-one-{source_version}-{route}.sqlite"
                 with closing(sqlite3.connect(database)) as connection:
-                    for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+                    for number, migration in sorted(MIGRATIONS.items()):
                         if number <= source_version:
                             _ = connection.executescript(migration)
                     _ = connection.execute(
@@ -477,14 +478,14 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                     _ = connection.execute("INSERT INTO schema_version VALUES (?)", (source_version,))
                     connection.commit()
                     if route == "sql":
-                        for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+                        for number, migration in sorted(MIGRATIONS.items()):
                             if number > source_version:
                                 _ = connection.executescript(migration)
                 if route == "ledger":
                     with style_ledger.Ledger(self.repo, database):
                         pass
                 with closing(sqlite3.connect(database)) as connection, closing(sqlite3.connect(":memory:")) as fresh:
-                    for _, migration in sorted(style_ledger.MIGRATIONS.items()):
+                    for _, migration in sorted(MIGRATIONS.items()):
                         _ = fresh.executescript(migration)
                     query = "SELECT name,sql FROM sqlite_master WHERE name LIKE 'refill_%' ORDER BY name"
                     schema_rows = cast(list[tuple[str, str]], connection.execute(query).fetchall())
@@ -569,7 +570,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         database = self.root / "version-24.sqlite"
         rule = self.rule("backfill")
         with closing(sqlite3.connect(database)) as connection, connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 24:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -837,7 +838,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         rule = self.rule("read")
         database = self.root / "version-ten.sqlite"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 10:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -1283,7 +1284,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         rule = self.rule("read", "tier: C\nfamily: types\ninput_scope: crate\n")
         database = self.root / "version-seventeen.sqlite"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 17:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -1296,7 +1297,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             connection.commit()
         with style_ledger.Ledger(self.repo, database) as ledger:
             with closing(sqlite3.connect(database)) as connection:
-                self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+                self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             ledger.set_tip(self.initial_tip)
             self.assertEqual({cell.path: cell.state for cell in ledger.cells(rule=rule)}[self.sources[0]], "current")
             self.write(self.sources[1], "pub fn changed() {}\n")
@@ -1307,7 +1308,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         rule = self.rule("read", "tier: C\nfamily: types\ninput_scope: crate\n")
         database = self.root / "version-nine.sqlite3"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 9:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -1324,7 +1325,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
                 rows = cast(list[tuple[str, str, str]], connection.execute(
                     "SELECT path,declared_scope,verdict_detail FROM judgments ORDER BY id").fetchall())
                 version = cast(tuple[int], connection.execute("SELECT version FROM schema_version").fetchone())
-            self.assertEqual(version, (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(version, (max(MIGRATIONS),))
             self.assertEqual(rows, [(path, "rule", "original detail") for path in self.sources[:2]])
             self.write(self.sources[1], "pub fn sibling_changed() {}\n")
             ledger.set_tip(self.commit("Change sibling after migration"))
@@ -2188,7 +2189,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         state_file.parent.mkdir(parents=True)
         with closing(sqlite3.connect(state_file)) as connection:
             for version in (1, 2, 3):
-                _ = connection.executescript(style_ledger.MIGRATIONS[version])
+                _ = connection.executescript(MIGRATIONS[version])
             _ = connection.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
             _ = connection.execute("INSERT INTO schema_version VALUES (3)")
             _ = connection.execute("INSERT INTO sync VALUES (1,?,?)", (self.initial_tip, "refs/heads/style/main"))
@@ -2217,7 +2218,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         with closing(sqlite3.connect(state_file)) as connection:
             versions = cast(list[tuple[int]], connection.execute("SELECT version FROM schema_version").fetchall())
             sync = cast(list[tuple[str, str]], connection.execute("SELECT tip,style_branch FROM sync").fetchall())
-        self.assertEqual(versions, [(max(style_ledger.MIGRATIONS),)])
+        self.assertEqual(versions, [(max(MIGRATIONS),)])
         self.assertEqual(sync, [(self.initial_tip, "refs/heads/style/main")])
 
         self.write("README.md", "Advance the migrated listed view\n")
@@ -2254,7 +2255,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         now = "2026-10-16T10:00:00+00:00"
         with closing(sqlite3.connect(database)) as connection:
             for version in (1, 2, 3, 4):
-                _ = connection.executescript(style_ledger.MIGRATIONS[version])
+                _ = connection.executescript(MIGRATIONS[version])
             _ = connection.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
             _ = connection.execute("INSERT INTO schema_version VALUES (4)")
             _ = connection.execute("INSERT INTO sync VALUES (1,?,?,?)", (self.initial_tip, "refs/heads/main", now))
@@ -2285,7 +2286,7 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.assertEqual(ledger.pinned_rule_texts("1001"), ledger.pinned_rule_texts("1002"))
         with closing(sqlite3.connect(database)) as connection:
             versions = cast(list[tuple[int]], connection.execute("SELECT version FROM schema_version").fetchall())
-        self.assertEqual(versions, [(max(style_ledger.MIGRATIONS),)])
+        self.assertEqual(versions, [(max(MIGRATIONS),)])
 
 
     def test_workspace_checkpoint_shares_only_recorded_matching_ticket_proofs_across_reopen(self) -> None:

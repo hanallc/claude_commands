@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.style.test_ledger_revision import MIGRATIONS
 from scripts.style.ledger_test_support import assert_finding_proof_source, merged_not_built, ticket_owner_id
 
 import hashlib
@@ -111,7 +112,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertIsInstance(released.build_ticket, style_ledger.NoBuildTicket)
         with closing(sqlite3.connect(ledger.database)) as connection:
             self.assertEqual(connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0],
-                             max(style_ledger.MIGRATIONS))
+                             max(MIGRATIONS))
 
     def test_release_requires_assigned_proposal_and_nonempty_reason(self) -> None:
         ledger, kept, _ = self.release_ticket()
@@ -1256,7 +1257,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database.parent.mkdir(parents=True)
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 10:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2618,7 +2619,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-twelve.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 12:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2632,7 +2633,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual(finding.state, style_ledger.Filed(issue))
             self.assertEqual(ledger.held_findings(style_ledger.HeldFindingsInState("withdrawn")), ())
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT withdrawn_by FROM held_findings").fetchone(), (0,))
 
     def test_person_read_migration_fourteen_keeps_version_thirteen_findings_not_read_by_a_person(self) -> None:
@@ -2640,7 +2641,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-thirteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 13:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2653,7 +2654,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             finding, = ledger.proposal_findings(issue)
             self.assertEqual((finding.state, finding.reading), (style_ledger.Built(issue), style_ledger.NotReadByPerson()))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT person_read_by FROM held_findings").fetchone(), ("",))
 
     def test_an_unfiled_finding_withdrawn_by_a_newer_judgment_reads_and_lists_as_judged_again(self) -> None:
@@ -2675,7 +2676,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-fourteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 14:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2688,7 +2689,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             finding, = ledger.proposal_findings(issue)
             self.assertEqual(finding.state, style_ledger.Withdrawn(issue, style_ledger.ExceptionVerdict(7)))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT withdrawn_by,duplicate_of FROM held_findings").fetchone(), (7, ""))
 
     def test_unwaive_migration_sixteen_keeps_version_fifteen_waived_findings_not_unwaived(self) -> None:
@@ -2696,7 +2697,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-fifteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 15:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2709,7 +2710,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             finding, = ledger.proposal_findings(issue)
             self.assertEqual((finding.state, finding.waive_undo), (style_ledger.Waived(), style_ledger.NoWaiveUndo()))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT unwaived_by FROM held_findings").fetchone(), ("",))
 
     def test_follow_migration_seventeen_keeps_version_sixteen_findings_not_followed(self) -> None:
@@ -2717,7 +2718,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-sixteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 16:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2731,7 +2732,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual((finding.state, finding.follow),
                              (style_ledger.Withdrawn(issue, style_ledger.ExceptionVerdict(7)), style_ledger.NotFollowed()))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT followed_from,followed_from_line,followed_at,declaration_gone_at "
                                                 + "FROM held_findings").fetchone(), ("", 0, "", ""))
 

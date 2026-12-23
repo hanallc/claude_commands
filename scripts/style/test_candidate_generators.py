@@ -12,7 +12,8 @@ import unittest
 from pathlib import Path
 from typing import cast, final, override
 
-from scripts.style import candidate_generators, style_ledger
+from scripts.style.test_ledger_revision import MIGRATIONS
+from scripts.style import candidate_generators
 from scripts.style.refill_facts import RefillFacts
 from scripts.style.refill_inputs import RefillInputs, UnstoredFact, regex_tool_identity
 
@@ -103,8 +104,8 @@ class CandidateGeneratorTests(unittest.TestCase):
         database = self.root.parent / (self.root.name + "-facts.sqlite3")
         self.addCleanup(database.unlink, missing_ok=True)
         connection = self.enterContext(closing(sqlite3.connect(database)))
-        _ = connection.executescript(style_ledger.MIGRATIONS[40])
-        _ = connection.executescript(style_ledger.MIGRATIONS[41])
+        _ = connection.executescript(MIGRATIONS[40])
+        _ = connection.executescript(MIGRATIONS[41])
         changes = ("initial", "blob", "new", "removed", "manifest", "ignore", "trait",
                    "ignore_edit", "ignore_remove", "manifest_add", "member_duplicate", "library_remove", "library_add")
         for change in changes:
