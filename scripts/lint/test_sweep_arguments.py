@@ -19,7 +19,7 @@ from unittest import mock
 from scripts.lib import build_folders, finished_output, removal_approval, removal_guard, target_leftovers
 from scripts.lint import session_sweep, sweep
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import retired_units
+from scripts.production import gate, retired_units
 
 
 class SweepArgumentTests(unittest.TestCase):
@@ -47,6 +47,22 @@ class SweepArgumentTests(unittest.TestCase):
             prove.assert_not_called()
             approve.assert_not_called()
         self.assertFalse((self.home / removal_guard.LIST_DIRECTORY).exists())
+
+    def test_a_cleanup_run_pins_its_code_before_it_starts_and_no_other_command_does(self) -> None:
+        for argv, order in ((["--unused-folders"], ["pin", "main"]),
+                            (["--unused-folders", "--all-machines"], ["pin", "main"]),
+                            (["hand-check", "/build/unit"], ["main"])):
+            calls: list[str] = []
+
+            def main(_argv: list[str]) -> int:
+                calls.append("main")
+                return 7
+
+            with (self.subTest(argv=argv),
+                  mock.patch.object(gate, "pin_checkout_code", side_effect=lambda: calls.append("pin")),
+                  mock.patch.object(sweep, "main", main)):
+                self.assertEqual(sweep.run_command(argv), 7)
+            self.assertEqual(calls, order)
 
     def test_invalid_arguments_stop_before_a_pass_or_list(self) -> None:
         for argv, diagnostic in (

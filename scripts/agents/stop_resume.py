@@ -55,6 +55,7 @@ from scripts.message import session_records, session_send
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_failures, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.profile_switch_journal import (
+    NoSourcePane,
     NoProfileRollbackFence as NoProfileRollbackFence,
     ProfileSwitchJournal as ProfileSwitchJournal,
     ProfileSwitchStep as ProfileSwitchStep,
@@ -1913,9 +1914,9 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                     if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
                         if not moves.finish_member_move(row.id, admitted):
                             return ProfileSwitchPending("the profile move claim changed before completion")
+                _finish_profile_panes(journal)
                 if journal.step is ProfileSwitchStep.ROLLED_BACK:
                     return ProfileSwitchRolledBack(current, journal.reason)
-                _close_switched_panes(current.id, journal.pane, herdr.Herdr(herdr.shared_session()))
                 return ProfileSwitchConfirmed(current)
             return ProfileSwitchPending("the confirmed destination changed")
         work_path = path.with_suffix(".work.json")
@@ -1963,8 +1964,9 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             handoff = work.get("berth")
             if isinstance(handoff, dict):
                 phase_reservation.verify_phase_handoff(source, handoff)
+            source_pane = _profile_source_pane(source, record)
             fenced = staff.fence_switch_owner(source)
-            journal = replace(journal, source=fenced, step=ProfileSwitchStep.FENCED)
+            journal = replace(journal, source=fenced, step=ProfileSwitchStep.FENCED, source_pane=source_pane)
             journal.save(path)
         work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
         fenced = journal.source
@@ -2025,17 +2027,72 @@ def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herd
     return journal
 
 
-def _close_switched_panes(member: StaffId, destination: str, client: herdr.Herdr) -> None:
-    """Close the empty panes that held the member before the switch."""
+def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwitchPane | NoSourcePane:
+    from scripts.agents.restart import ProfileSwitchPane
+
+    try:
+        client = herdr.Herdr(herdr.shared_session())
+        panes = client.listed("pane")
+        matches = client.scan_row_panes(record, panes).found.get(source.id, [])
+        if len(matches) != 1:
+            entries = pane_launch.read_valid_entries(pane_launch.record_directory() / f"{client.session}.json")
+            recorded = {key for key, entry in entries.items() if pane_launch.reference_id(entry) == source.id}
+            matches = [pane for pane in panes if pane.get("pane_id") in recorded]
+        if len(matches) != 1:
+            raise ValueError("no unique source pane")
+        pane = matches[0]
+        return ProfileSwitchPane(client.session, pane_reader.json_text(pane.get("pane_id"), "source pane"),
+                                 pane_reader.json_text(pane.get("terminal_id"), "source terminal"))
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"anomaly: {source.name}: cannot save the source pane: {error}", file=sys.stderr)
+        return NoSourcePane.UNSAVED
+
+
+def _finish_profile_panes(journal: ProfileSwitchJournal) -> None:
+    """Name the current pane and close only the previous terminals."""
+    from scripts.agents.restart import ProfileSwitchPane
+
+    member = journal.source.id
+    try:
+        client = herdr.Herdr(herdr.shared_session())
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"anomaly: {member}: cannot open Herdr: {error}", file=sys.stderr)
+        return
+
+    current = journal.rollback_pane or journal.pane
+    session = journal.rollback_herdr_session if journal.rollback_pane else journal.herdr_session
+    terminal = journal.rollback_terminal if journal.rollback_pane else journal.terminal_id
+    try:
+        if session and session != client.session:
+            raise ValueError("the Herdr session changed")
+        _ = client.retitle_row(member, known=herdr.ExistingPane(current, terminal))
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"anomaly: {member}: cannot set the tab title: {error}", file=sys.stderr)
+
     path = pane_launch.record_directory() / f"{client.session}.json"
     try:
-        for pane, entry in pane_launch.read_valid_entries(path).items():
-            if pane == destination or not entry.get("ended", False) or pane_launch.reference_id(entry) != member:
-                continue
-            if client.close_tab_confirmed(pane):
-                pane_launch.retire_launch(path, pane, entry)
+        entries = pane_launch.read_valid_entries(path)
     except (OSError, ValueError, herdr_types.HerdrFailure) as error:
-        print(f"anomaly: {member}: an old pane stays open: {error}", file=sys.stderr)
+        print(f"anomaly: {member}: cannot read the pane records: {error}", file=sys.stderr)
+        entries = {}
+
+    targets: list[ProfileSwitchPane] = []
+    if isinstance(journal.source_pane, ProfileSwitchPane):
+        targets.append(journal.source_pane)
+    if journal.rollback_pane and journal.pane:
+        targets.append(ProfileSwitchPane(journal.herdr_session, journal.pane, journal.terminal_id))
+
+    for target in targets:
+        if target.pane == current:
+            continue
+        try:
+            if target.session != client.session:
+                raise ValueError("the Herdr session changed")
+            saved = entries.get(target.pane)
+            if client.close_empty_shell_pane(target.pane, terminal=target.terminal) and saved is not None:
+                pane_launch.retire_launch(path, target.pane, saved)
+        except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            print(f"anomaly: {member}: cannot finish cleanup of {target.pane}: {error}", file=sys.stderr)
 
 
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
@@ -2145,7 +2202,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                                               journal.started, client)
         if isinstance(outcome, herdr.PromptNotSubmitted):
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
-        _close_switched_panes(published.id, journal.pane, client)
+        _finish_profile_panes(journal)
         shutdown_record.forget_moved(published.id)
         replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED).save(path)
         if not retain_claim and not moves.finish_member_move(row.id, claim):
@@ -2230,9 +2287,12 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     if current.current_session != source.current_session:
         launch = restart.resume_proved_profile_destination(launch, source.current_session)
     if not journal.rollback_pane:
-        pane = restart.profile_switch_pane(launch, client)
-        journal = replace(journal, rollback_pane=pane, rollback_owner=expected,
-                          rollback_herdr_session=client.session, rollback_terminal=client.command_terminal(pane))
+        reserved = restart.find_open_profile_switch_pane(client, launch.title)
+        if reserved is None:
+            pane = restart.profile_switch_pane(launch, client)
+            reserved = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+        journal = replace(journal, rollback_pane=reserved.pane, rollback_owner=expected,
+                          rollback_herdr_session=reserved.session, rollback_terminal=reserved.terminal)
         journal.save(path)
     rollback_pane = restart.ProfileSwitchPane(journal.rollback_herdr_session, journal.rollback_pane, journal.rollback_terminal)
     if not journal.rollback_terminal:
@@ -2263,10 +2323,9 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
                                           journal.started, client)
     if isinstance(outcome, herdr.PromptNotSubmitted):
         return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
+    _finish_profile_panes(journal)
     shutdown_record.forget_moved(published.id)
-    replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1, pane=journal.rollback_pane,
-            herdr_session=rollback_pane.session, terminal_id=rollback_pane.terminal,
-            destination=recovered.identity).save(path)
+    replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1, destination=recovered.identity).save(path)
     if not retain_claim and not moves.finish_member_move(source.id, claim):
         return ProfileSwitchPending("the profile move claim changed before completion")
     return ProfileSwitchRolledBack(published, journal.reason)
@@ -3475,8 +3534,25 @@ class StoppedOnPurpose:
     name: str
 
 
-def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | None:
-    """Check for a restart or an exit hold under the row lock."""
+@dataclass(frozen=True)
+class WaitingForQuota:
+    name: str
+    reason: str
+
+
+def _stopped_without_quota(row: StaffRow) -> accounts.ExhaustedAccount | accounts.AccountHasQuota:
+    """Read the start account of a producer that has no live session."""
+    exhausted = accounts.exhausted_start_account(row.id, datetime.now(timezone.utc))
+    if isinstance(exhausted, accounts.AccountHasQuota):
+        return exhausted
+    kind = _producer_current_kind(row, None)
+    if isinstance(kind, str) and isinstance(herdr.read_conversation(row.current_session, kind), herdr.StoppedConversation):
+        return exhausted
+    return accounts.AccountHasQuota()
+
+
+def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | WaitingForQuota | None:
+    """Check for a restart, an exit hold or an account with no quota under the row lock."""
     with staff.row_operation(identity):
         if shutdown_record.active():
             return None
@@ -3485,7 +3561,12 @@ def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | No
             return SessionNotFound(identity)
         if isinstance(row.exited, staff.Exited) or isinstance(row.paused, staff.Paused):
             return StoppedOnPurpose(row.name)
-        return resume(identity)
+        exhausted = _stopped_without_quota(row)
+        if isinstance(exhausted, accounts.AccountHasQuota):
+            return resume(identity)
+    _ = send_restart_failure(row.current_session, shutdown_failures.RestartFailureNotice(
+        account=exhausted.label, generation="", session=row.name, reference=row.name))
+    return WaitingForQuota(row.name, exhausted.reason)
 
 
 def resend_producer_opening(name: str, *, to: str = "") -> ResumeResult:
@@ -4213,7 +4294,7 @@ def _watch_resume(identity: str, pane: str, account: str,
                       and isinstance(started.started, str) else sessions.process_start(pid))
         if generation:
             kind = "codex" if isinstance(started, herdr.AgentLaunched) else "claude"
-            stay = _failure_stay_deadline(identity, account, pid, generation, kind, observed_at=monotonic())
+            stay = _failure_stay_deadline(identity, pid, generation, kind, observed_at=monotonic())
             _ = _detach(["stay", "--session", identity, "--pane", pane,
                      "--account", account, "--pid", str(pid), "--generation", generation, "--why", why,
                      *_failure_stay_arguments(stay),
@@ -4460,11 +4541,11 @@ class FailureStaySource(Enum):
     CAPTURE = "capture"
 
 
-def _failure_stay_deadline(identity: str, account: str, pid: int, generation: str,
+def _failure_stay_deadline(identity: str, pid: int, generation: str,
                            kind: Literal["claude", "codex"], *, observed_at: float
                            ) -> FailureStayDeadline | shutdown_failures.NoActiveRestartFailure:
     try:
-        failure = shutdown_failures.active(identity, account)
+        failure = shutdown_failures.active(identity)
         if isinstance(failure, shutdown_failures.ActiveRestartFailure):
             stay = conf.read("shutdown").number("stay_seconds")
             began = accounts.session_started_at(pid, generation)
@@ -4493,7 +4574,12 @@ def _confirm_failure_stay(identity: str, account: str, pid: int, generation: str
             native = pane_reader.native_process(pid, stay.kind)
             if native.current_identity != identity or native.started != generation:
                 return False
-        shutdown_failures.close(identity, account, stay.failure_id)
+        exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
+        if isinstance(exhausted, accounts.ExhaustedAccount):
+            # The quota check stops this session again, so the outage continues until the reset.
+            shutdown_failures.end_at(identity, stay.failure_id, exhausted.reset)
+            return False
+        shutdown_failures.close(identity, stay.failure_id)
         return True
     except Exception as error:
         print(f"{identity}: could not close the restart failure: {' '.join(str(error).splitlines())}", file=sys.stderr)
@@ -4520,7 +4606,10 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
         deadline = worker_lifecycle.effective_deadline(turn.submitted_at + settings.number("opening_prompt_seconds"))
     if failure_stay is FailureStaySource.CAPTURE:
         kind = "codex" if account.startswith("codex") else "claude"
-        failure_stay = _failure_stay_deadline(identity, account, pid, generation, kind, observed_at=began)
+        failure_stay = _failure_stay_deadline(identity, pid, generation, kind, observed_at=began)
+    if turn is None and isinstance(failure_stay, FailureStayDeadline):
+        # An exit in this window is an early exit of the same outage, so the failure stays open until the window ends.
+        failure_stay = replace(failure_stay, at=max(failure_stay.at, deadline))
     checked_failure_stay = False
     while _same_process(pid, generation):
         now = monotonic()
@@ -4576,9 +4665,9 @@ def _send_move_push(push: RenderedPush, key: str, *, require_sent: bool = False)
 RESTART_FAILED_ALERT = 40
 
 
-def restart_failure_recorded(identity: str, account: str) -> bool:
+def restart_failure_recorded(identity: str) -> bool:
     try:
-        return isinstance(shutdown_failures.active(identity, account), shutdown_failures.ActiveRestartFailure)
+        return isinstance(shutdown_failures.active(identity), shutdown_failures.ActiveRestartFailure)
     except (OSError, ValueError) as error:
         print(f"{identity}: could not read the restart failure: {error}", file=sys.stderr)
         return False
@@ -4599,7 +4688,7 @@ def observe_restart_stay(identity: str, pane: str, kind: Literal["claude", "code
         if not isinstance(live, LiveMoveSource) or live.session.account in ("", "unknown account"):
             return
         account = live.session.account
-        stay = _failure_stay_deadline(identity, account, live.pid, live.started, kind, observed_at=monotonic())
+        stay = _failure_stay_deadline(identity, live.pid, live.started, kind, observed_at=monotonic())
         if not isinstance(stay, FailureStayDeadline):
             return
         if monotonic() >= stay.at:
@@ -4619,10 +4708,18 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
 
     if not switch.allowed(RESTART_FAILED_ALERT):
         return True
+
+    def send(key: str) -> bool:
+        account, session = notice["account"], notice["session"]
+        exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
+        if isinstance(exhausted, accounts.ExhaustedAccount):
+            return _send_move_push(render("accounts.restart_waits_for_quota", account=account, session=session,
+                                          identity=identity, reset=exhausted.until), key)
+        return _send_move_push(render("accounts.restart_failed", account=account, session=session,
+                                      identity=identity, reference=notice["reference"]), key)
+
     try:
-        return shutdown_failures.deliver(identity, notice, lambda key: _send_move_push(
-            render("shutdown.restart_failed", account=notice["account"], session=notice["session"],
-                   identity=identity, reference=notice["reference"]), key))
+        return shutdown_failures.deliver(identity, notice, send)
     except (OSError, ValueError) as error:
         print(f"{identity}: could not record the restart notice: {' '.join(str(error).splitlines())}", file=sys.stderr)
         return False
@@ -7653,7 +7750,8 @@ def main(argv: list[str] | None = None) -> int:
             if lock is file_lock.LockResult.BUSY:
                 _ = output.write(f"{identity}: a stay check already holds this session\n")
                 if isinstance(failure_stay, FailureStayDeadline):
-                    _await_failure_stay(identity, account, pid, generation, failure_stay)
+                    _await_failure_stay(identity, account, pid, generation, replace(
+                        failure_stay, at=max(failure_stay.at, monotonic() + conf.read("shutdown").number("stay_seconds"))))
                 return 0
             cause = _check_stay(identity, cast(str, args.pane), account, pid, generation,
                                 cast(str, args.requester), cast(str, args.why), failure_stay=failure_stay)

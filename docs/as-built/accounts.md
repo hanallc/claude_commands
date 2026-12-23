@@ -1109,9 +1109,11 @@ CLI status reads can still inspect the live sessions and footers.
 The Accounts page reads the saved observations at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
-A paused or exited session has no live screen and gives `unknown`.
+A session with a saved exit in its staff row and no process gives `exited`.
+A session with no process and no saved exit gives `unknown`. A paused session with no process also gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
-The Models table puts the remainder of each role count in the `unknown` row.
+The Models table counts these exits in the `exited` row. The row shows only when it has a count.
+It puts the remainder of each role count in the `unknown` row. These two rows stay after the models in a sort by model or effort.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
 If neither name is available, the tooltip uses the first eight characters of the session ID.
