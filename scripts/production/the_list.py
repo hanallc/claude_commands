@@ -5581,7 +5581,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             else:
                 ended = followers.removal_ends_wait(item, changed, befores)
             if ended:
-                changed = followers.finish(item, changed, moment, follow_start)
+                changed = followers.finish(item, changed, moment, _start_task)
             elif direct:
                 return UnchangedEdit(item)
         if changed.owner != item.owner:
@@ -7481,21 +7481,24 @@ def _done_before(keeper: staff.StaffId, number: int) -> bool:
         return False
 
 
-def follow_start(item: ListItem, moment: datetime, *, new: bool = True) -> ListItem:
-    """Use the saved start time when a Task leaves Blocked after its links finish."""
+def follow_start(item: ListItem, moment: datetime, model: list_settings.Model) -> ListItem:
+    """Start the item when its links finish. The new model uses the later of the start time and the delay."""
     item = with_marks(item, followers.wait_marks(item.marks, waits=False))
-    if new and isinstance(item.not_before, datetime):
-        start = item.not_before
-        item = replace(item, not_before=NoTimestamp.UNSET)
-    elif (item.start_delay_hours and item.parked_until is NoTimestamp.UNSET
-          and item.schedule is NoSchedule.UNSET):
+    start = moment
+    if (item.start_delay_hours and item.parked_until is NoTimestamp.UNSET
+            and item.schedule is NoSchedule.UNSET):
         start = moment + timedelta(hours=item.start_delay_hours)
-    else:
-        start = moment
+    if model is list_settings.Model.NEW and isinstance(item.not_before, datetime):
+        start = max(start, item.not_before)
+        item = replace(item, not_before=NoTimestamp.UNSET, start_delay_hours=0)
     if start <= moment:
         return _with_working_eta(replace(item, state=ItemState.WORKING))
     run = ScheduledRun(start, item.next_step.strip() or item.title)
     return replace(item, state=ItemState.SCHEDULED, schedule=run)
+
+
+def _start_task(item: ListItem, moment: datetime) -> ListItem:
+    return follow_start(item, moment, list_settings.Model.NEW)
 
 
 def follow_scheduled(item: ListItem) -> ScheduledRun | None:
@@ -7648,7 +7651,7 @@ def _start_follower(keeper: staff.StaffId, number: int, trigger: int | datetime,
                 and all(_done_before(keeper, link.number) for link in item.blocked_by))
 
     def start(item: ListItem, moment: datetime) -> ListItem:
-        return follow_start(item, moment, new=False) if not new and ready(item) else item
+        return follow_start(item, moment, list_settings.Model.OLD) if not new and ready(item) else item
 
     identity = f"L{number}"
     try:
@@ -8108,7 +8111,7 @@ def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
         # The locked write handles all removed links together.
         return replace(item, blocked_by=_remaining_links(item, number))
     changed, released = _without_after(keeper, item, number)
-    return follow_start(changed, now(), new=False) if released else changed
+    return follow_start(changed, now(), list_settings.Model.OLD) if released else changed
 
 
 def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem, datetime], ListItem],
@@ -9674,7 +9677,7 @@ def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], requ
                 item, released = _without_after(keeper, item, plan.number)
                 moment = now()
                 if released:
-                    item = followers.finish(before, item, moment, follow_start)
+                    item = followers.finish(before, item, moment, _start_task)
                 note = f'Removed "After item {plan.number}" because this item is now part of that Plan.'
                 fields = followers.changed_fields(before, item)
                 fields.update(_mark_log_fields(before, item))

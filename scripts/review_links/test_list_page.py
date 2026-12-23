@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    followers, delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     repeat_rule, showrunners, staff, the_list, update_registration, workflow,
 )
 from scripts.agents.remote import local_machine
@@ -351,6 +351,7 @@ class ListPageTests(ListPageFixture):
         timed = self.add("Check both items later", state.QUEUED)
         member = self.add("Deliver the release", state.DELIVERED)
         finished = self.add("Check the completed Plan", state.QUEUED)
+        waited = self.add("Read the archive later", state.QUEUED)
         pair = (*link, list_records.ItemDependency(ready.number, the_list.AFTER_CONDITION))
         store = list_records.item_store(MORTY.id)
         due = NOW + timedelta(hours=1)
@@ -370,6 +371,8 @@ class ListPageTests(ListPageFixture):
                 replace(imported, unread_since=list_records.NoTimestamp.UNSET,
                         log=(replace(imported.log[0], source=the_list.CLOSED_IMPORT_SOURCE), *imported.log[1:])),
                 replace(follower, blocked_by=(list_records.ItemDependency(imported.number, the_list.AFTER_CONDITION),)),
+                replace(waited, blocked_by=(list_records.ItemDependency(imported.number, the_list.AFTER_CONDITION),),
+                        start_delay_hours=2),
                 replace(plan, item_type=list_records.ItemType.PLAN),
             ):
                 the_list.save_item(store, item)
@@ -399,7 +402,7 @@ class ListPageTests(ListPageFixture):
             (question, "", "Ready"), (follower, "8", "Ready"), (plan, "", ""), (before, "", ""), (closed, "", ""),
             (both, "9", f"After items {before.number} and {ready.number}"),
             (timed, "10", f"After items {before.number} and {ready.number}, Not before 14:00 EST"),
-            (finished, "11", "Ready"),
+            (finished, "11", "Ready"), (waited, "12", "Ready"),
         )
         closed_rows = list_page.render_closed_rows(root).decode()
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
@@ -429,6 +432,8 @@ class ListPageTests(ListPageFixture):
                         self.assertNotIn(f"After item {before.number}", status)
                     if item is delayed:
                         self.assertNotIn("After item", status)
+                    if item is waited:
+                        self.assertNotIn("Starts 2 hours", status)
 
         def version(body: str) -> str:
             return body.split('data-list-card-version="', 1)[1].split('"', 1)[0]
@@ -2529,11 +2534,40 @@ addEventListener('load',async()=>{
         links = list_page.ListLinks.of_records([list_page.ListRecord(MORTY.id, item) for item in (base, linked)])[path]
         with (patch.object(links.sequence, "steps", wraps=links.sequence.steps) as steps,
               patch.object(hashlib, "sha256", wraps=hashlib.sha256) as version):
-            first = links.group(base, NOW)
-            self.assertEqual(first.version, links.group(linked, NOW).version)
-            self.assertIs(first, links.group(linked, NOW))
+            model = list_settings.Model.OLD
+            first = links.group(base, NOW, model=model)
+            self.assertEqual(first.version, links.group(linked, NOW, model=model).version)
+            self.assertIs(first, links.group(linked, NOW, model=model))
         steps.assert_called_once_with(base.number)
         version.assert_called_once()
+
+    def test_only_the_new_model_counts_the_plans(self) -> None:
+        root = self.root / "reviews"
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED, item_type=list_records.ItemType.PLAN)
+        waiting = self.add("Publish the notes", list_records.ItemState.QUEUED)
+        self.add_after(waiting, plan.number)
+        for model, count in ((list_settings.Model.OLD, 0), (list_settings.Model.NEW, 1)):
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            for source in (list_page.StudioRows.RECORDS, list_page.StudioRows.PUBLISHED):
+                with (self.subTest(model=model, source=source),
+                      patch.object(followers, "done_plans", wraps=followers.done_plans) as done):
+                    _ = list_page.render(root, include_counts=False, rows_from=source)
+                    self.assertEqual(done.call_count, count)
+
+    def test_card_fixture_uses_the_model_for_a_completed_plan(self) -> None:
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED)
+        member = self.add("Deliver the release", list_records.ItemState.DELIVERED)
+        waiting = self.add("Publish the notes", list_records.ItemState.QUEUED)
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            for item in (replace(plan, item_type=list_records.ItemType.PLAN), replace(member, part_of=plan.number),
+                         replace(waiting, blocked_by=(list_records.ItemDependency(plan.number, the_list.AFTER_CONDITION),))):
+                the_list.save_item(store, item)
+        list_settings.write_model(store.folder(), list_settings.Model.NEW)
+        page = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
+        card = page.split(f'data-number="{waiting.number}"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn("data-sequence-number", card)
+        self.assertNotIn(f"After item {plan.number}", card)
 
     def test_sequence_version_changes_when_a_check_becomes_overdue(self) -> None:
         before = self.add("Check the first item")
@@ -4068,6 +4102,53 @@ function refreshAfterNewItem""", 1)
   recordDetails(item).querySelector('[data-feedback-form] textarea')===words,'The same editor keeps focus and the draft.');
 """
         steps = steps.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_editor_that_opens_during_the_detail_load_stops_the_overlay_refresh(self) -> None:
+        root = self.root / "reviews"
+        source = self.add("Read the result", number=1)
+        target = self.add("Publish the result", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        # The page keeps this function private, so the fixture counts its calls.
+        start = "async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){\n"
+        self.assertEqual(initial.count(start), 1)
+        initial = initial.replace(start, start + " window.overlayRefreshes=(window.overlayRefreshes ?? 0)+1;\n")
+        _ = the_list.update(MORTY.id, target.id, {"next_step": "Check the result."}, source="morty")
+        # The served table has no card details, so the refresh loads them.
+        fresh = list_page.render(root, include_counts=False).decode()
+        steps = r"""
+ recordDetails(row).querySelector('[data-list-linked-card]').click();
+ await flush();
+ const item=document.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const served=window.fetch,detail=recordDetails(item).innerHTML;
+ let sendDetail;
+ window.overlayRefreshes=0;
+ window.fetch=async(path,options={})=>{
+  if(new URL(path,location.href).searchParams.get('detail')!=='1') return served(path,options);
+  await new Promise(resolve=>{sendDetail=resolve;});
+  return {ok:true,text:async()=>'<div data-list-card-detail>'+detail+DETAIL_END};
+ };
+ const refresh=async edit=>{
+  sendDetail=null;
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  for(let i=0;i<50 && !sendDetail;i++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(sendDetail,'The refresh loads the card details.');
+  if(edit) item.querySelector('[data-edit-description]').click();
+  sendDetail();
+  for(let i=0;i<5;i++) await flush();
+ };
+ refreshMarkup=FRESH_PAGE;
+ await refresh(true);
+ check(item.querySelector('[data-description-editor]').getClientRects().length,'The editor stays open.');
+ check(window.overlayRefreshes===0,'The open editor stops the refresh of the card.');
+ item.querySelector('[data-description-editor]').elements.description.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+ await refresh(false);
+ check(window.overlayRefreshes===1,'The card refreshes when no editor is open.');
+"""
+        steps = (steps.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+                 .replace("DETAIL_END", json.dumps(complete_studio_detail("</div>")).replace("</", "<\\/")))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

@@ -7371,15 +7371,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual((change.time, change.what), (moment, list_records.FieldChange("Updated", fields)))
                 self.assertIsInstance(removal.what, str)
                 self.assertIn(f"After item {source.number}", str(removal.what))
-        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS), (held, delivered, blocked),
-                                      (waiting, working, blocked)):
+        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS),
+                                      (held, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
             with self.subTest(before=before.state):
                 saved = list_records.load(MORTY.id, member.id)
                 self.assertEqual(saved.part_of, plan.number)
                 self.assertIs(saved.state, ItemState.QUEUED)
                 self.assertEqual(saved.marks, marks)
                 self.assertEqual(saved.blocked_by, (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),))
-                self.assertEqual(saved.log[:-1], member.log)
+                changes = (list_records.ItemChange(moment, list_records.FieldChange("Updated", {"marks": marks}),
+                                                   saved.log[-1].source),) if marks != member.marks else ()
+                self.assertEqual(saved.log[:-1], (*member.log, *changes))
                 note = saved.log[-1].what
                 assert isinstance(note, str)
                 self.assertIn("removed", note.lower())
@@ -7390,10 +7392,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     result = readiness.readiness(saved, {before.number: before.state},
                                                  {saved.number: the_list.after_numbers(saved)},
                                                  saved.not_before, START, user_zone())
-                    if member is held:
-                        self.assertEqual(result, readiness.NotReady((readiness.HoldingMark(list_records.ItemMark.BLOCKED),)))
-                    else:
-                        self.assertIsInstance(result, readiness.Ready)
+                    self.assertIsInstance(result, readiness.Ready)
 
     def test_make_plan_resumes_after_each_write(self) -> None:
         class Stopped(BaseException):

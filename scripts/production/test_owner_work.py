@@ -13,7 +13,7 @@ from typing import cast, override
 from unittest.mock import call, patch
 
 from scripts.production import list_records as r
-from scripts.production import list_settings, owner_work, queue_order, record_store, staff, test_the_list, the_list
+from scripts.production import list_settings, owner_work, queue_order, readiness, record_store, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_the_list import MORTY, START
 from scripts.production.work_read import WorkAction, WorkRow
@@ -143,6 +143,18 @@ class OwnerWorkTests(unittest.TestCase):
         for row, expected in ((question, "Ready"), (unowned, "No owner")):
             self.assertNotIsInstance(rows[row.key].place, int)
             self.assertEqual(rows[row.key].text(), expected)
+
+    def test_queued_result_has_no_reason_for_a_ready_item_or_a_style_item(self) -> None:
+        item = the_list.list_summary(KEEPER, self.queued("Review the change"))
+        paused = replace(item, number=20, marks=frozenset({r.ItemMark.PAUSED}))
+        style = replace(item, number=21)
+        with patch.object(owner_work, "style_item_numbers", return_value={item.owner: frozenset({style.number})}):
+            rows = owner_work.queued_work([item, paused, style], START, UTC)
+        for row, result in ((item, readiness.Ready()),
+                            (paused, readiness.NotReady((readiness.HoldingMark(r.ItemMark.PAUSED),))),
+                            (style, owner_work.NoResult.STYLE_ITEM)):
+            self.assertEqual(rows[row.key].result, result)
+        self.assertEqual([rows[row.key].text() for row in (item, paused, style)], ["Ready", "", ""])
 
     def test_take_rechecks_the_full_item_before_start(self) -> None:
         item = self.queued("First title")

@@ -71,21 +71,33 @@ def _from_items(owners: Collection[staff.StaffId], items: Sequence[ListSummary],
     return OwnerWork(results, work.open_owners)
 
 
+class NoResult(Enum):
+    STYLE_ITEM = auto()
+
+
 @dataclass(frozen=True)
 class QueuedWork:
     place: int | NoPlace
-    ready: bool
-    reasons: tuple[readiness.Reason, ...]
+    result: readiness.Ready | readiness.NotReady | NoResult
 
     def text(self, *, delay_items: Collection[int] = ()) -> str:
-        if self.ready:
+        if isinstance(self.result, readiness.Ready):
             return "Ready"
-        after = [reason.number for reason in self.reasons
+        if isinstance(self.result, NoResult):
+            return ""
+        after = [reason.number for reason in self.result.reasons
                  if isinstance(reason, readiness.OpenAfterItem) and reason.number not in delay_items]
         parts = ["After " + readiness.item_names(after)] if after else []
-        parts.extend(reason.text for reason in self.reasons
+        parts.extend(reason.text for reason in self.result.reasons
                      if not isinstance(reason, (readiness.HoldingMark, readiness.OpenAfterItem)))
         return ", ".join(parts)
+
+
+def _result(row: WorkRow[ListSummary]) -> readiness.Ready | readiness.NotReady | NoResult:
+    if row.case is WorkCase.READY:
+        return readiness.Ready()
+    # Only a style item in the queue has no reason.
+    return readiness.NotReady((row.reasons[0], *row.reasons[1:])) if row.reasons else NoResult.STYLE_ITEM
 
 
 def queued_work(items: Sequence[ListSummary], now: datetime, zone: tzinfo, *,
@@ -103,13 +115,12 @@ def queued_work(items: Sequence[ListSummary], now: datetime, zone: tzinfo, *,
         for row in rows:
             if isinstance(row.place, int):
                 place = NoPlace.NOT_IN_QUEUE if isinstance(group, UnreadableOrder) else row.place
-                queued[row.item.key] = QueuedWork(place, row.case is WorkCase.READY, row.reasons)
+                queued[row.item.key] = QueuedWork(place, _result(row))
     # Questions and items without an owner have no queue place.
     for item in items:
         if item.state is list_records.ItemState.QUEUED and item.kind is not list_records.ItemType.PLAN and item.key not in queued:
             result = readiness.readiness(item, work.states, work.after, item.not_before, now, zone)
-            queued[item.key] = QueuedWork(NoPlace.NOT_IN_QUEUE, isinstance(result, readiness.Ready),
-                                          result.reasons if isinstance(result, readiness.NotReady) else ())
+            queued[item.key] = QueuedWork(NoPlace.NOT_IN_QUEUE, result)
     return queued
 
 

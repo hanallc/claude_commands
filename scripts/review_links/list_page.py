@@ -16,13 +16,14 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
+from itertools import chain
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, override
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
-from scripts.production.readiness import item_names
+from scripts.production.readiness import Ready, item_names
 from scripts.production import followers, investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, owner_work, workflow
 from scripts.review_links import unapplied_saves
@@ -2644,7 +2645,8 @@ class ListLinks:
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
-    done_plans: frozenset[int] = frozenset()
+    done_plans: Callable[[], frozenset[int]] = frozenset
+    closed_imports: Collection[int] = ()
     _sequences: dict[tuple[list_settings.Model, int | tuple[the_list.SequenceLink, ...]], SequenceGroup] = field(
         default_factory=dict, init=False)
 
@@ -2662,7 +2664,7 @@ class ListLinks:
         return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
 
     def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime, *,
-              model: list_settings.Model = list_settings.Model.OLD) -> SequenceGroup:
+              model: list_settings.Model) -> SequenceGroup:
         index = self._sequence_with_holds
         edges = index.group(item.number)
         key = (model, edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number)
@@ -2694,8 +2696,15 @@ class ListLinks:
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
                     () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
-                    frozenset(tag.text for item in items.values() for tag in item.tags), followers.done_plans(items))
+                    frozenset(tag.text for item in items.values() for tag in item.tags), cache(partial(followers.done_plans, items)))
                 for folder, items in folders.items()}
+
+    @staticmethod
+    def projected(index: the_list.ListProjectionLinks, held_unlinks: tuple[HeldSequenceUnlink, ...],
+                  closed_imports: Collection[int] = ()) -> ListLinks:
+        # Only the new model counts the Plans.
+        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags,
+                         lambda: index.done_plans, closed_imports)
 
     @staticmethod
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
@@ -2711,7 +2720,7 @@ class ListLinks:
             if version := dict(scan.link_versions).get(folder):
                 with _link_lock:
                     _published_links[folder] = version, index
-        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags, index.done_plans)
+        return ListLinks.projected(index, held_unlinks)
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
@@ -2732,11 +2741,13 @@ def waiting_befores(item: list_records.ListItem | list_records.ListSummary, link
         return ()
 
     def done(number: int) -> bool:
+        if number in links.closed_imports:
+            return True
         before = links.read(number)
         if before is None:
             return False
         if model is list_settings.Model.NEW and list_records.item_type(before) is list_records.ItemType.PLAN:
-            return number in links.done_plans
+            return number in links.done_plans()
         return the_list.before_done(before)
 
     return tuple(number for number in the_list.after_numbers(item) if not done(number))
@@ -2765,7 +2776,7 @@ def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settin
     if isinstance(queued, owner_work.QueuedWork):
         delayed = waiting_befores(item, links, model) if item.start_delay_hours else ()
         text = queued.text(delay_items=delayed)
-        ready = ' data-ready' if queued.ready else ''
+        ready = ' data-ready' if isinstance(queued.result, Ready) else ''
         note = f'<small data-list-readiness{ready}>{html.escape(text)}</small>' if text else ''
         return note + waits_line_html(delayed, item.start_delay_hours, model=model)
     show = shows_after(item) if model is list_settings.Model.NEW else list_records.ItemMark.BLOCKED in item.marks
@@ -6490,7 +6501,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     secret = form_secret(root)
     owner_display = owner_displays(names, {})
     folder_identity = cache(list_records.list_folder_identity)
-    folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
+    folder_links = projected_folder_links(scan, held_unlinks, folder_identity, {})
     pictures = PictureLinkStore(root)
     changes, verdicts = closed_reviews(root, closed, members, zone)
     selected = ((row, row.closed) for row in closed if row.closed is not the_list.NoClosedRow.OPEN
@@ -6508,7 +6519,8 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
 
 def projected_folder_links(scan: the_list.ListProjectionScan,
                            held_unlinks: HeldSequenceUnlinks | None,
-                           folder_identity: Callable[[staff.StaffId], Path]) -> dict[Path, ListLinks]:
+                           folder_identity: Callable[[staff.StaffId], Path],
+                           closed_imports: Mapping[Path, Collection[int]]) -> dict[Path, ListLinks]:
     by_folder: dict[Path, list[the_list.ListProjection]] = {}
     versions = dict(scan.link_versions)
     published: dict[Path, tuple[the_list.ListLinkVersion, the_list.ListProjectionLinks]] = {}
@@ -6520,7 +6532,7 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         if folder in versions:
             published[folder] = versions[folder], index
         held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
-        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags, index.done_plans)
+        links[folder] = ListLinks.projected(index, held, closed_imports.get(folder, ()))
     with _link_lock:
         _published_links.clear()
         _published_links.update(published)
@@ -6562,6 +6574,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     model = studio_model(members)
     work = model is list_settings.Model.NEW
     summaries: list[list_records.ListSummary] = []
+    closed_imports: dict[Path, set[int]] = {}
     if rows_from is StudioRows.PUBLISHED:
         fields = parse_qs(query)
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
@@ -6570,6 +6583,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         if work:
             summaries = [row.summary for row in scan.rows]
+            for keeper, identities in imports.items():
+                closed_imports.setdefault(folder_identity(keeper), set()).update(int(identity[1:]) for identity in identities)
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
         requested = set(fields.get("item", []) + fields.get("key", []))
         for keeper, identities in imports.items():
@@ -6582,7 +6597,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 entry = ListRecord(keeper, item)
                 snapshot.append(entry)
                 facts[entry.key] = project_studio_row(keeper, item, hashlib.sha256(repr(item).encode()).hexdigest())[0]
-        folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
+        folder_links = projected_folder_links(scan, held_unlinks, folder_identity, closed_imports)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
         search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
         unindexed = scan.unindexed
@@ -6643,8 +6658,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
     untyped = any(isinstance(list_records.item_type(entry.item), list_records.NoItemType) for entry in (*items, *closed))
-    closed_imports = (int(identity[1:]) for identities in imports.values() for identity in identities)
-    queued = owner_work.queued_work(summaries, today, zone, closed_imports=closed_imports) if work else {}
+    queued = (owner_work.queued_work(summaries, today, zone, closed_imports=chain.from_iterable(closed_imports.values()))
+              if work else {})
     selection = ListQuery.read(query, items, producers, aliases, untyped=untyped, model=model)
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
@@ -12017,7 +12032,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
    try{recordDetails(snapshot).innerHTML=await readListDetail(snapshot.dataset.key,snapshot.dataset.listCardVersion);}
    catch(_){return;}
-   if(!overlayCurrent()) return;
+   if(!overlayCurrent() || listEditorOpen(item)) return;
   }
   await refreshListOverlay(item,view,{snapshot,current:()=>overlayCurrent() && !listEditorOpen(item)});
   return;

@@ -396,6 +396,7 @@ class SavedFollowerTests(unittest.TestCase):
         working, queued, new = ItemState.WORKING, ItemState.QUEUED, ItemState.NEW
         empty = r.NO_ITEM_MARKS
         for initial, words, expected, marks, count in (
+            (queued, False, queued, empty, 1),
             (queued, True, queued, BLOCKED, 0),
             (working, False, queued, empty, 1),
             (working, True, queued, BLOCKED, 0),
@@ -447,6 +448,27 @@ class SavedFollowerTests(unittest.TestCase):
                     assert isinstance(saved.schedule, r.ScheduledRun)
                     self.assertEqual(saved.schedule.start, START + timedelta(hours=3))
 
+    def test_a_task_starts_at_the_later_of_its_time_and_its_delay(self) -> None:
+        for words in (False, True):
+            for due, start in ((START - timedelta(hours=1), START + timedelta(hours=3)),
+                               (START + timedelta(hours=5), START + timedelta(hours=5))):
+                with self.subTest(words=words, due=due):
+                    before = self.fixture.add("Prepare the chart", changes={"item_type": ItemType.TASK})
+                    task = self.fixture.add("Send the chart", changes={
+                        "item_type": ItemType.TASK, "blocked_by": (link(before.number),), "start_delay_hours": 3,
+                        "not_before": due})
+                    if words:
+                        _ = the_list.wait_after(KEEPER, task.id, (), "Wait for approval.", source="runner")
+                    _ = the_list.close(KEEPER, before.id, "Done.", source="nate")
+                    saved = r.load(KEEPER, task.id)
+                    self.assertEqual(saved.start_delay_hours, 0)
+                    if words:
+                        self.assertEqual((saved.state, saved.not_before), (ItemState.QUEUED, start))
+                    else:
+                        self.assertEqual((saved.state, saved.not_before), (ItemState.SCHEDULED, r.NoTimestamp.UNSET))
+                        assert isinstance(saved.schedule, r.ScheduledRun)
+                        self.assertEqual(saved.schedule.start, start)
+
     def test_delivery_and_repeat(self) -> None:
         queued = self.follower("Review the chart", ItemState.QUEUED, marks=r.NO_ITEM_MARKS, delay=2)
         active = self.follower("Fix the labels", ItemState.WORKING)
@@ -490,7 +512,7 @@ class SavedFollowerTests(unittest.TestCase):
         self.assertEqual((paused.state, paused.marks, paused.updated), (ItemState.QUEUED, {ItemMark.PAUSED}, LATER))
         self.assertEqual(notices(paused), [])
         saved = r.load(KEEPER, held.id)
-        self.assertEqual(saved.marks, held.marks)
+        self.assertEqual(saved.marks, {ItemMark.PAUSED})
         self.assertEqual(notices(saved), [])
         self.assertFalse(any("can start" in notice[1] for notice in self.fixture.notices))
         self.assertEqual(followers.wait_end(saved, (done,)), START)

@@ -149,8 +149,10 @@ The new model omits unchanged `blocked_by` values from the update log.
 A move to Queued at the end of the wait keeps that end until the List saves the notice.
 Removing the last open dependency also ends the wait in the same write.
 
-- A Queued item keeps Blocked and gets no notice until its owner removes the mark.
+- An item loses Blocked when After links alone explain the mark. Its owner gets the notice.
+- When the next step names other work, a Queued item keeps Blocked and gets no notice until its owner removes the mark.
 - A Queued Task without Blocked starts at once. A start delay sends it to Scheduled.
+  With a `not_before` time and a start delay, it starts at the later time. The start clears both.
 - If the links remain, the scheduled job checks the Task after the owner removes Blocked.
   The job moves the Task to Scheduled for a future `not_before` time. Otherwise it starts the Task at once.
   The job clears `not_before` in both cases.
@@ -160,8 +162,7 @@ Removing the last open dependency also ends the wait in the same write.
 - A Working item with Blocked moves to the end of its owner's queue.
 - A New item stays New and gets no message.
 
-New and Working items lose Blocked only when After links alone explain the mark.
-When an item does not start, the List adds the delay to the time of the change and saves the result in `not_before`.
+When an item does not start, the List adds the delay to the time of the change. It saves the later of that time and `not_before` in `not_before`.
 It clears `start_delay_hours`.
 **Work on now** clears Paused and Blocked. A later end leaves the item Working.
 
@@ -840,8 +841,7 @@ An empty sequence leaves the Plan **New**.
 For each item, including Delivered and Closed items, `make_plan` sets `part_of`.
 In the same save, it removes any After link to the Plan and records the reason in the item log.
 It keeps all other links. It clears the start delay if it removes the last After link.
-When the Plan ends the last wait, a Queued item keeps Blocked.
-A New or Working item loses Blocked only when After links alone explain the mark.
+When the Plan ends the last wait, an item loses Blocked only when After links alone explain the mark.
 A Working item that waited for the Plan moves to the end of the owner's queue when the wait ends.
 A Question keeps its state. The log records state and mark changes in an Updated entry before the removal note.
 The conversion starts no work and sends no message to the item owner.

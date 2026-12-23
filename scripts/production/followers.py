@@ -172,12 +172,15 @@ def removal_ends_wait(item: ListItem, changed: ListItem, befores: Mapping[int, L
 def finish(before: ListItem, item: ListItem, moment: datetime,
            start_task: Callable[[ListItem, datetime], ListItem]) -> ListItem:
     """Only a Queued Task starts automatically."""
-    if before.state in (ItemState.NEW, ItemState.WORKING) and blocked_by_links_only(before):
+    if blocked_by_links_only(before):
         item = with_marks(item, wait_marks(item.marks, waits=False))
     if item_type(item) is ItemType.TASK and item.state is ItemState.QUEUED and not has_wait_mark(item):
         return start_task(item, moment)
     if item.start_delay_hours:
-        item = replace(item, start_delay_hours=0, not_before=moment + timedelta(hours=item.start_delay_hours))
+        start = moment + timedelta(hours=item.start_delay_hours)
+        if isinstance(item.not_before, datetime):
+            start = max(start, item.not_before)
+        item = replace(item, start_delay_hours=0, not_before=start)
     if item.state is ItemState.WORKING and not is_question_type(item):
         return replace(item, state=ItemState.QUEUED, work_group="")
     return item
