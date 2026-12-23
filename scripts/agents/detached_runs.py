@@ -1356,6 +1356,25 @@ def _directory_identity(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def _restore_owner_access(directory: int) -> None:
+    from scripts.lib import removal_guard
+
+    device = os.fstat(directory).st_dev
+    try:
+        mount = removal_guard.mount_id(directory)
+        with cancellation.deferred_stops():
+            for path, _, _, folder in os.fwalk(".", dir_fd=directory, follow_symlinks=False):
+                cancellation.check()
+                info = os.fstat(folder)
+                if info.st_dev != device or removal_guard.mount_id(folder) != mount:
+                    raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), path)
+                mode = stat.S_IMODE(info.st_mode)
+                if info.st_uid == os.geteuid() and mode & 0o700 != 0o700:
+                    os.fchmod(folder, mode | 0o700)
+    except removal_guard.Refused as error:
+        raise OSError(str(error)) from error
+
+
 def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: bool) -> None:
     import shutil
 
@@ -1363,6 +1382,7 @@ def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: 
         if _directory_identity(os.fstat(directory)) != identity:
             raise OSError(f"temporary directory identity changed: {name}")
         if contents:
+            _restore_owner_access(directory)
             for entry in os.listdir(directory):
                 if stat.S_ISDIR(os.stat(entry, dir_fd=directory, follow_symlinks=False).st_mode):
                     shutil.rmtree(entry, dir_fd=directory)
