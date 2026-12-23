@@ -827,7 +827,9 @@ def admitted_run(command: Sequence[str], source: Path, *,
             grant: wire.Admitted | wire.LocalPlacementGranted | wire.Assignment | GatePlacement
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
-                request = replace(request, identity=replace(request.identity, replaces=replaces))
+                if replaces:
+                    ids = (*request.identity.replaces, *replaces)
+                    request = replace(request, identity=replace(request.identity, replaces=ids))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
                 _select_early(command, source, assignment_file)

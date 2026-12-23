@@ -24,7 +24,7 @@ from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import browser_test_support
+from scripts.review_links import browser_test_support, page_chrome
 
 DEV_SHM = "/dev/shm/"
 
@@ -45,9 +45,9 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
                 with self.assertRaises(StartRefused):
                     _ = browser_test_support.MarionetteFirefox(Path(temporary))
                 with self.assertRaises(StartRefused):
-                    _ = browser_test_support.PageChrome("chrome", ())
+                    _ = page_chrome.PageChrome("chrome", ())
         environments = [cast(dict[str, str], call.kwargs["env"]) for call in start.call_args_list]
-        process_cache = browser_test_support.PROCESS_BROWSER_FOLDERS["XDG_CACHE_HOME"]
+        process_cache = page_chrome.PROCESS_BROWSER_FOLDERS["XDG_CACHE_HOME"]
         self.assertNotEqual(process_cache, cache)
         self.assertEqual([(environment.get("XDG_CACHE_HOME"), environment["TEST_BROWSER_VALUE"]) for environment in environments],
                          [(process_cache, "kept")] * 2)
@@ -170,7 +170,7 @@ class ChromeStartTests(unittest.TestCase):
         self.addCleanup(os.close, write_end)
         process = Mock(stdin=Mock(fileno=Mock(return_value=write_end)))
         with (tempfile.TemporaryDirectory() as temporary,
-              patch.object(browser_test_support, "start_pipe_chrome", return_value=(process, None)),
+              patch.object(browser_test_support, "start_pipe_chrome", return_value=(process, page_chrome.NoSocketFolder())),
               patch.object(browser_test_support.Chrome, "command", side_effect=StartRefused) as command):
             with self.assertRaises(StartRefused):
                 _ = browser_test_support.Chrome(Path(temporary))
@@ -330,7 +330,7 @@ class BrowserCleanupTests(unittest.TestCase):
             folder = Path(sockets.name)
             with launch([sys.executable, "-c", "import sys; sys.stdin.read()"],
                         stdin=subprocess.PIPE) as process:
-                browser = browser_test_support.Browser(process, sockets)
+                browser = page_chrome.Browser(process, sockets)
                 cleanup = sockets.cleanup
                 wait = process.wait
 
@@ -390,7 +390,7 @@ class ChromeSharedMemoryTests(unittest.TestCase):
                 fixture = dev_shm_files(chrome.process.pid)
             finally:
                 chrome.close()
-            page = browser_test_support.PageChrome("google-chrome", ())
+            page = page_chrome.PageChrome("google-chrome", ())
             try:
                 shared = dev_shm_files(page.process.pid)
             finally:
@@ -424,7 +424,7 @@ class SharedChromeLifetimeTests(unittest.TestCase):
                 first_config = source / "config"
                 _ = write_config_fixture(first_config / "build_folders.conf", f"roots.system={source}\n")
                 with (patch.dict(os.environ, {"CONF_DIR": str(first_config), "XDG_CONFIG_HOME": str(first_config)}),
-                      patch.object(browser_test_support, "launch", wraps=launch) as start):
+                      patch.object(page_chrome, "launch", wraps=launch) as start):
                     chrome = browser_test_support.Chrome(root)
                     _ = cleanup.callback(chrome.close)
                 environment = cast(dict[str, str], start.call_args.kwargs["env"])

@@ -41,6 +41,7 @@ The hook records the content of a released path, so a `touch` or a `chmod` that 
 The first check of a Codex session has no recorded content, so there the change time decides.
 For each overlap, the hook records no claim and no order, and it does not stop the worker. It names the paths and the holders, and the next command checks these paths again.
 The hook ends its steps after 25 seconds, before Codex ends it. It clears its record of the checked paths, so the next command checks each path again.
+After a fault in its check, it does the same and names the fault. The worker gets the answer of cargo-berth in each case, and a stop stays a stop.
 When the board is not readable, each new changed path goes to `cargo-berth check`.
 When the response has no `berth.stop` (an older cargo-berth, a failed call or output that is not readable), the hook runs the earlier check.
 That check gives the changed paths from `git status` to `berth_edit_check.check_edit`, and a refusal stops the turn.

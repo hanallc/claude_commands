@@ -2324,7 +2324,9 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 state["socket_failures"] = 1
             if attempted and not result_transport(entry):
                 counts = state.setdefault("delivery_copies", {})
-                if "review_notice" in entry:
+                if reason == WORKER_UNCONFIRMED:
+                    counts[_saved_mailbox_key(entry)] = counts.get(_saved_mailbox_key(entry), 0) + 1
+                elif "review_notice" in entry:
                     _ = counts.setdefault(_saved_mailbox_key(entry), 1)
                 else:
                     counts[_saved_mailbox_key(entry)] = 1
@@ -3358,6 +3360,21 @@ def review_copies(key: str, person: str, *, states: KeyStates | None = None) -> 
     return max(state.get("delivery_copies", {}).get(person, 0), max(counts.values(), default=0))
 
 
+def set_list_alert(key: str, person: staff.StaffId, *, accepted: bool) -> None:
+    """One alert covers the List and the sender. A new List group permits a new alert of the sender."""
+    with key_states(require_readable=True) as states:
+        notices = states.get(key, {"last": {}}).get("review_notices", {})
+        notice = notices.get(person) or notices.get(staff_queue_key(person))
+        if not accepted:
+            _ = states.pop(f"kept-handoff:{notice}", None)
+            return
+        if not notice:
+            notice = uuid.uuid4().hex
+            states.setdefault(key, {"last": {}}).setdefault("review_notices", {})[person] = notice
+        _ = states.setdefault("kept-handoff:" + notice, {"last": {}})
+        accept_once_locked(states, "kept-handoff:" + notice)
+
+
 def review_delay(states: KeyStates, notice: str) -> str:
     if notice and delay_notice_attempted(states.get("group-delay:" + notice, {"last": {}})):
         return "The retry deadline passed."
@@ -3470,7 +3487,14 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
                     return UnreadableReviewQueue(notice_id, count)
                 return delay
             _ = states.setdefault(attempt_key, {"last": {}}).setdefault("kept_notice_at", deadline)
-            print(f"Missing queue row for {key} and {address}. Retry notice {notice_id}.", file=sys.stderr)
+            detail = f"The queue row is missing. Notice {notice_id} has {count} copies."
+            print(f"{key} for {address}: {detail}", file=sys.stderr)
+            lost: LogEntry = {"time": now().isoformat(), "machine": machine(), "from": "send.py", "to": address, "key": key,
+                              "summary": "", "text": "", "outcome": "kept", "detail": detail, "kept_event": "lost"}
+            try:
+                repeat_guard.append_jsonl(STATE / "log.jsonl", lost)
+            except Exception as error:
+                repeat_guard.warn(f"message accounting: {error}")
             if count >= delivery_copy_limit():
                 return StoppedReview(mailbox)
         elif copies and notice_id:
@@ -3500,9 +3524,11 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
         elif missed:
             mailbox = missed["mailbox"]
             stamp = missed["queued_at"]
+            new_group = retry_words or bool(session and receipts and all(item["session"] != session for item in receipts))
+            if arrived or new_group and not missed.get("copies_exhausted"):
+                _ = states.pop(attempt_key, None)
             if missed.get("copies_exhausted") and not arrived:
-                new_session = session and receipts and all(item["session"] != session for item in receipts)
-                if not retry_words and not new_session:
+                if not new_group:
                     return RepeatPending(missed["reason"])
                 if state["last"].get(address, stamp) != stamp:
                     return RepeatPending(missed["reason"])
@@ -4726,11 +4752,11 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         later = state["last"].get(recipient.value)
         newer = later is not None and datetime.fromisoformat(later) > at
         wait = result_wait(result)
-        state["last"][message.to] = marker["started"]
-        save_key_handoff(state, message.to, marker["started"], wait, text_hash(message.text) if wait else "")
-        if not newer:
-            state["last"][recipient.value] = marker["started"]
-            save_key_handoff(state, recipient.value, marker["started"], wait, text_hash(message.text) if wait else "")
+        drained = drained_review(state, message.key, recipient.value, wait)
+        for slot in (message.to,) if newer else (message.to, recipient.value):
+            state["last"][slot] = marker["started"]
+            if not drained:
+                save_key_handoff(state, slot, marker["started"], wait, text_hash(message.text) if wait else "")
         if message.once_per_key:
             accept_once_locked(states, message.key)
         if message.review_delivery and result.outcome == "sent":
@@ -11609,10 +11635,12 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
         recipients, _ = director_notice_recipients((message,), membership)
         recipients = [identity for identity in recipients if membership.by_id(identity) is not None]
         if (not recipients and row and message.message_id and message.native_id == "unavailable"
-                and message.key.startswith(("review:", "list-follower:"))):
+                and message.key.startswith(("review:", "list-follower:", "builds-kill:"))):
+            notices = read_key_states().get(message.key, {"last": {}}).get("review_notices", {})
+            notice_id = notices.get(row.id) or notices.get(staff_queue_key(row.id)) or message.message_id
             entry: KeyedMessage = {"time": now().isoformat(), "turn_order": 0, "to": staff_queue_key(row.id),
                 "from": message.sender, "key": message.key, "summary": "", "text": message.text,
-                "reason": "The retry deadline passed.", "review_notice": message.message_id}
+                "reason": "The retry deadline passed.", "review_notice": notice_id}
             with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
                 _ = review_alert(row, entry, 0)
             continue
@@ -13345,6 +13373,15 @@ def review_alert(member: KeptMember, entry: QueuedMessage, copies: int) -> Direc
     return DirectorHandoff.ACCEPTED
 
 
+def alert_worker_holder(worker: staff.StaffRow, key: str | None) -> None:
+    """The queue keeps the words for the worker. The deadline sends the alert if this send fails."""
+    with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+        for row in queue_rows_without_claims(queue_path(staff_queue_key(worker.id))):
+            if isinstance(row, ReadableQueueRow) and row.message["key"] == key and "review_notice" in row.message:
+                _ = review_alert(worker, row.message, 0)
+                return
+
+
 def result_handoff_turn(entry: QueuedMessage) -> AbstractContextManager[bool]:
     """Serialize resume failures, staff errors and releases for the same source row."""
     return delivery_turn(Message(entry["to"], "", "", "", kept_attempt_key(entry), sent_header=""))
@@ -14250,6 +14287,11 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             kept_claim_path(owner).unlink(missing_ok=True)
         if not (worker_result and park):
             _forget_kept_receipts_locked([receipt, *(key for key in keys if key.startswith("kept-attempt:"))])
+            if worker_expired and not_arrived and "review_notice" in entry and copies < limit:
+                # The next copy of the same notice continues this count.
+                states = read_key_states()
+                states[kept_attempt_key(entry)] = {"last": {}, "delivery_copies": {owner: copies}}
+                write_key_states(states)
     if accepted and result.outcome in ("sent", "skipped") and (warning := result.arrival_warning):
         print(warning, file=sys.stderr)
         _ = warn_sources(arrival_sources(entries), owner, warning)
@@ -15869,6 +15911,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         elif isinstance(route, PaneWorkerRecipient):
             batch_prompt = (LegacyWorkerBatchPrompt(key) if legacy_delivery and key is not None
                             else OrdinaryWorkerPrompt.SEND)
+            # Only a receipt of the worker proves arrival. The holder gets the words as an alert.
+            keep_review = (options.review_delivery and not options.once_per_key
+                           and _can_keep_transport(options, message, pause_delivery))
             result = deliver_worker_text(route.row, membership, agent_text(message),
                                          sender=message.sender, timeout=options.timeout, selection=options.selection,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt,
@@ -15876,20 +15921,26 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                          handoff_key=(options.kept_entry["kept_receipt"]
                                                       if options.kept_entry and "kept_receipt" in options.kept_entry
                                                       else key if key and options.once_per_key else ""),
-                                         retry_worker=(options.kept_entry is not None
+                                         retry_worker=(keep_review or options.kept_entry is not None
                                                        and options.kept_entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)))
-            if (isinstance(result, WorkerMessageUnconfirmed)
-                    and _can_keep_transport(options, message, pause_delivery)):
+            submitted = isinstance(result, WorkerMessageUnconfirmed)
+            if (submitted and _can_keep_transport(options, message, pause_delivery)
+                    or keep_review and result.outcome == "retry"):
                 if (no_notice := reply_without_notice(message, started, membership)) is not None:
                     return no_notice
-                submitted_copy = True
+                submitted_copy = submitted
                 worker_owner = staff_queue_key(route.row.id)
+                if not submitted:
+                    message.acceptance.start()
                 enqueue(replace(message, to=worker_owner, review_queue_recipient=stable.value), WORKER_UNCONFIRMED, started,
                         recipient=StableRecipient(worker_owner), order=order, membership=membership,
-                        kept_after_busy=True, attempted=True)
-                _save_transport_proof(message.acceptance, "accepted")
+                        kept_after_busy=True, attempted=submitted)
+                _save_transport_proof(message.acceptance, "accepted" if submitted else "rejected")
                 review_hold.request_kept_delivery(route.row.id)
-                result = QueuedHandoff("kept", f"The queue for {route.row.name} has the unconfirmed message.")
+                if not submitted:
+                    alert_worker_holder(route.row, message.key)
+                result = QueuedHandoff("kept", f"The queue for {route.row.name} has the unconfirmed message." if submitted
+                                       else f"The queue for {route.row.name} has the message. {result.detail}")
         else:
             claude_started = time.monotonic()
             def relay_and_queue(relay_message: Message, timeout: float, sent_at: str, entry_id: str) -> tuple[Message, Result]:
