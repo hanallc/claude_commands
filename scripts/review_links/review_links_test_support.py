@@ -683,6 +683,13 @@ class ReviewLinksServerFixture(unittest.TestCase):
             connection.close()
             self.finish_new_item_posts()
 
+    def held_result(self, path: str) -> tuple[int, str, dict[str, object]]:
+        """Read the result of a held send again until the server has finished the send."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (reply := self.held_http("GET", path))[0] == 202:
+            self.assertLess(time.monotonic(), deadline, "The server did not finish the held send.")
+        return reply
+
     @contextmanager
     def list_stop(self) -> Generator[None]:
         """Keep the List stopped until the block ends."""
