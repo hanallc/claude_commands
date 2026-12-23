@@ -27,7 +27,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -6974,6 +6974,77 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(send.loads(request.read_text()),
                              ["deliver-kept", identity, "--unread", previous, "--after-exit"])
 
+    def test_unread_scan_reports_no_damage_for_a_record_that_the_writer_completes(self) -> None:
+        previous, current = str(uuid4()), str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        text = '<cross-session-message from-name="relay/Writer">\nQuestion\n</cross-session-message>'
+        record = json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}) + "\n"
+        split = record.index("cross-session")
+        checkpoint = self.root / "position.scan"
+        read = transcripts.transcript_lines
+
+        def expired(path: Path) -> Generator[bytes]:
+            yield from read(path)
+            raise TimeoutError("The scan expired.")
+
+        def completed(_path: Path) -> Generator[bytes]:
+            yield from (b"{}\n", record[:split].encode(), record[split:].encode())
+            raise TimeoutError("The scan expired.")
+
+        for case, lines in (("timeout after the partial record", expired), ("write during the scan", completed)):
+            with self.subTest(case=case), redirect_stderr(io.StringIO()):
+                checkpoint.unlink(missing_ok=True)
+                _ = source.write_text("{}\n" + record[:split])
+                with mock.patch.object(transcripts, "transcript_lines", lines), suppress(TimeoutError):
+                    _ = send.unread_peers(previous, current, "staff:reader", [], checkpoint)
+                _ = source.write_text("{}\n" + record)
+                damage: list[str] = []
+                messages = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
+                self.assertEqual([message.summary for message in messages], ["Question"])
+                self.assertEqual(damage, [])
+
+    def test_unread_scan_waits_for_the_session_end_before_it_reports_a_partial_record(self) -> None:
+        self.session("recipient", "Reader")
+        identity = self.staff_rows["recipient"].id
+        previous = staff.native_id(str(uuid4()))
+        self.session(previous, "Writer")
+        folder = review_hold.release_inbox()
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text('{"type":"queue-operation","operation":"enqueue",')
+        pending = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        with (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            _ = send.drain_release_requests(folder)
+            self.assertEqual(send.read_queue(pending), [])
+            with mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()):
+                _ = send.drain_release_requests(folder)
+            notice, = send.read_queue(pending)
+            self.assertIn(f"{source}:1", notice["text"])
+
+    def test_unread_scan_keeps_the_line_number_after_a_late_newline(self) -> None:
+        previous, current = str(uuid4()), str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text("{}\n{}")
+        checkpoint = self.root / "position.scan"
+        read = transcripts.transcript_lines
+
+        def expired(path: Path) -> Generator[bytes]:
+            yield from read(path)
+            raise TimeoutError("The scan expired.")
+
+        with redirect_stderr(io.StringIO()):
+            with mock.patch.object(transcripts, "transcript_lines", expired), self.assertRaises(TimeoutError):
+                _ = send.unread_peers(previous, current, "staff:reader", [], checkpoint)
+            with source.open("a") as stream:
+                _ = stream.write('\n{"type":"queue-operation","operation":"enqueue",\n')
+            damage: list[str] = []
+            _ = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
+        self.assertEqual(damage, [f"{source}:3: skipped a damaged transcript record."])
+
     def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
         self.session("recipient", "Reader")
@@ -7106,6 +7177,22 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(send.deliver_kept(send.PENDING_READER), 0)
             delivered, = send.read_queue(send.queue_path(send.staff_queue_key(holder.id)))
             self.assertIn(notice["text"], delivered["text"])
+
+    def test_session_change_saves_the_notice_when_the_inbox_refuses_all_writes(self) -> None:
+        folder = review_hold.release_inbox()
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            row = fixture_member("producer", name="planner", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
+            current = staff.native_id(str(uuid4()))
+            folder.chmod(0o500)
+            try:
+                with redirect_stderr(io.StringIO()):
+                    changed = staff.update_current_session(row.current_session, current)
+            finally:
+                folder.chmod(0o700)
+            self.assertEqual(changed.current_session, current)
+            notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertIn(row.current_session, notice["text"])
 
     def test_release_reads_late_messages_after_the_previous_process_exits(self) -> None:
         previous = str(uuid4())

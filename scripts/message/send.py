@@ -16799,10 +16799,18 @@ def report_unread_failure(owner: str, previous: str, detail: str, *, expires: fl
     receipt = text_hash(body)
     identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
     path, payload = review_hold.release_request([*review_hold.kept_command(identity), "--unread-notice", body, receipt])
-    write_atomic(path, payload, new_file_mode=0o600)
+    saved = True
+    try:
+        write_atomic(path, payload, new_file_mode=0o600)
+    except OSError as error:
+        # The mailbox of the pending reader can still accept the notice.
+        saved = False
+        report_release_error(path.name, str(error))
     try:
         transfer_unread_notice(path, owner, body, receipt, expires)
     except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as error:
+        if not saved:
+            raise
         report_release_error(path.name, str(error))
         if expires == math.inf:
             # Staff can request a notice without a running release worker.
@@ -16861,16 +16869,23 @@ class UnreadScan:
     def lines(self, source: Path) -> Generator[bytes]:
         stream = (transcripts.transcript_lines(source, offset=self.offset) if self.offset
                   else transcripts.transcript_lines(source))
+        complete = True
         for line in stream:
+            if not complete:
+                # The writer added text after the read. The next scan reads the full record.
+                return
             yield line
+            complete = line.endswith(b"\n")
             # The writer can still append to an incomplete final record.
-            if line.endswith(b"\n") or transcripts.transcript_fields(line) is not None:
-                self.number += 1
+            if complete or transcripts.transcript_fields(line) is not None:
+                # A late newline ends the same line.
+                self.number += complete
                 self.offset += len(line)
             operation_deadline.check()
 
 
-def unread_peers(previous: str, current: str, owner: str, damage: list[str], checkpoint: Path) -> list[Message]:
+def unread_peers(previous: str, current: str, owner: str, damage: list[str], checkpoint: Path, *,
+                 live: bool = False) -> list[Message]:
     """Only evidence for the same message can confirm receipt."""
     scans: dict[str, UnreadScan] = {}
     try:
@@ -16893,14 +16908,14 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
     except (ValueError, TypeError):
         scans.clear()
     try:
-        return scan_unread_peers(previous, current, owner, damage, scans)
+        return scan_unread_peers(previous, current, owner, damage, scans, live=live)
     except TimeoutError:
         write_atomic(checkpoint, json.dumps({key: asdict(scan) for key, scan in scans.items()}), new_file_mode=0o600)
         raise
 
 
 def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str],
-                      scans: dict[str, UnreadScan]) -> list[Message]:
+                      scans: dict[str, UnreadScan], *, live: bool = False) -> list[Message]:
     pending: dict[str, Message] = {}
     received: set[str] = set()
     for session in (previous, current):
@@ -16923,7 +16938,11 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                     detail = f"{source}:{scan.number + 1}: skipped a damaged transcript record."
                     print(detail, file=sys.stderr)
                     if session == previous and possible_peer_enqueue(line):
-                        scan.damage.append(detail)
+                        if line.endswith(b"\n"):
+                            scan.damage.append(detail)
+                        elif not live:
+                            # The next scan reads an incomplete final record again.
+                            damage.append(detail)
                     continue
                 match row:
                     case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
@@ -16957,7 +16976,8 @@ class InvalidUnreadRequest(ValueError):
     """The request cannot identify a previous session or a remaining mailbox."""
 
 
-def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path) -> None:
+def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path, *,
+                live: bool = False) -> None:
     membership = staff.authority_snapshot()
     if membership.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise staff.StaffUnreadable("The staff authority snapshot is incomplete.")
@@ -16965,7 +16985,7 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[s
     if member is None:
         raise InvalidUnreadRequest(f"Cannot find the current session for {identity}")
     owner = staff_queue_key(identity)
-    messages = unread_peers(previous, member.current_session, owner, damage, checkpoint)
+    messages = unread_peers(previous, member.current_session, owner, damage, checkpoint, live=live)
     if not messages:
         return
     path = queue_path(owner)
@@ -17017,7 +17037,7 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
             raise InvalidUnreadRequest("Invalid unread message request.")
     if ended or len(args) == 4:
         try:
-            keep_unread(identity, previous, damage, checkpoint)
+            keep_unread(identity, previous, damage, checkpoint, live=not ended)
         except MissingPreviousTranscript as error:
             if ended:
                 if any(next(transcripts.codex_rollouts(home / folder, previous,
