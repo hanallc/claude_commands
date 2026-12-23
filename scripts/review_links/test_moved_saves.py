@@ -259,6 +259,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         for key in keys:
             change_review.save_item_link(case.fixture.review_list, key.partition("/")[2], row.item.id, case.fixture.production)
             _ = the_list.link(row.keeper, row.item.id, (key,), source="test")
+        self.build_snapshot(case)
         return list_page.ListRecord(row.keeper, list_records.load(row.keeper, row.item.id))
 
     def test_verdict_from_an_old_page_needs_no_second_press(self) -> None:
@@ -305,14 +306,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
             for index, (key, way, outcome, words, request) in enumerate(presses):
                 with self.subTest(form=cases[index][0], way=way, outcome=outcome):
                     if way == "direct":
-                        status, body = press(index, hold=False)
-                        self.assertEqual(status, 200, body)
+                        status, result = press(index, hold=False)
+                        self.assertEqual(status, 200, result)
                     else:
                         self.assertTrue(self.server.send_holds.send_now(request))
                         status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{request}")
                         self.assertEqual(status, 200, result)
                     verdict = outcome + (": " + words if words else "")
-                    self.assertEqual(saved(key), (verdict, [verdict], []))
+                    self.assertEqual(saved(key), (verdict, [verdict], []), result)
                     status, body = press(index, hold=False)
                     self.assertEqual(status, 200, body)
                     self.assertEqual(saved(key), (verdict, [verdict], []))
@@ -320,21 +321,24 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(path.read_bytes(), original)
 
     def test_old_verdict_on_a_changed_row_is_not_applied(self) -> None:
-        case, row, keys = self.filed_changes(4)
+        case, row, (*keys, other) = self.filed_changes(5)
         path = case.fixture.review_list
-        row = self.link_changes(case, row, keys[2:])
-        words = "The page is empty."
-        forms = {key: self.old_form(case, row, kind, key, "not works", words)
-                 for key, kind in zip(keys, ("review", "review", "studio", "studio"), strict=True)}
 
         def agent_event(key: str) -> None:
             with patch.object(change_review, "_commit"):
                 change_review.record_review_log(path, key.partition("/")[2], "The page has a new title.",
                                                 case.fixture.production, who=case.fixture.unit.id)
 
+        # The first event adds the log column to each row.
+        agent_event(other)
+        row = self.link_changes(case, row, tuple(keys[2:]))
+        words = "The page is empty."
+        forms = {key: self.old_form(case, row, kind, key, "not works", words)
+                 for key, kind in zip(keys, ("review", "review", "studio", "studio"), strict=True)}
+
         for key in (keys[0], keys[2]):
             agent_event(key)
-        self.move_change(case, row, keys)
+        self.move_change(case, row, tuple(keys))
         for key in (keys[1], keys[3]):
             agent_event(key)
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
