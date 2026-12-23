@@ -170,7 +170,14 @@ def _destination(root: Path, fields: Mapping[str, list[str]]) -> tuple[staff.Sta
     if "row" not in fields:
         return staff.StaffId(fields["keeper"][0]), fields["id"][0]
     key = fields["row"][0]
-    destination = the_list.review_fallback_destination(key)
+    try:
+        destination = the_list.review_fallback_destination(key)
+    except list_records.ListError:
+        # Two items link this record. The words go to the item where nate pressed.
+        if "list_item" in fields:
+            keeper, identity = fields["list_item"][0].split("/")
+            return staff.StaffId(keeper), identity
+        return review_items.read_reply_target(root, key, staff.snapshot())
     if not isinstance(destination, list_destination.ListDestination):
         members = staff.snapshot()
         row = review_items.read_reply_target(root, key, members)

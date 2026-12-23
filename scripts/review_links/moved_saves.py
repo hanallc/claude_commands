@@ -8,6 +8,7 @@ from enum import Enum, auto
 from pathlib import Path
 from urllib.parse import urlencode
 
+from scripts.lib import conf
 from scripts.production import investigation, list_exchange, list_records, staff, the_list, update_registration
 from scripts.review_links import change_page, family_routes, item_links, list_page, new_item_dialog, page_frame
 from scripts.review_links import list_question_delivery, review_actions, review_items, review_page, review_submissions, send_hold
@@ -67,6 +68,15 @@ def stored_efficiency(key: str) -> bool:
     if not key.startswith("efficiency/") or not is_moved(key) or not family_move.plan_path(family).is_file():
         return False
     return any(row["key"] == key and row["item"] == family_move.STORED for row in family_move.read_plan(family).records)
+
+
+def item_names(key: str) -> frozenset[str]:
+    """Return the names that a Studio form of the moved record uses. An unread item is an error of the save, not of its name."""
+    try:
+        row = destination(key)
+    except (OSError, ValueError, conf.Unusable):
+        return frozenset()
+    return frozenset((row.item.id, f"{row.keeper}/{row.item.id}")) if isinstance(row, list_records.ScannedListRow) else frozenset()
 
 
 def link(key: str, snapshot: review_page.ReviewSnapshot) -> str:

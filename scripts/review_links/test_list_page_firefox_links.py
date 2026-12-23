@@ -919,6 +919,14 @@ document.addEventListener('DOMContentLoaded',async()=>{
                 browser_root = root / size.replace(",", "x")
                 results: list[list[str]] = []
                 complete = threading.Event()
+                build_allowed = threading.Event()
+                build_allowed.set()
+                build = review_page.ReviewSnapshotCache._build_from_stores  # pyright: ignore[reportPrivateUsage]
+
+                def delayed_build(cache: review_page.ReviewSnapshotCache) -> review_page.ReviewSnapshot:
+                    _ = build_allowed.wait(30)
+                    return build(cache)
+
                 send = Mock(return_value=change_page.DeliveryConfirmed())
                 source_texts = iter(("The source changed while the card was open.", "The source changed again."))
 
@@ -959,11 +967,16 @@ document.addEventListener('DOMContentLoaded',async()=>{
                         if self.path == "/results":
                             results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
                             self.json_response(200, {})
+                            build_allowed.set()
                             complete.set()
                             return
+                        if size == "standalone":
+                            # The card must show its own save before the next Review build ends.
+                            build_allowed.clear()
                         super().do_POST()
 
                 with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(browser_root)}),
+                      patch.object(review_page.ReviewSnapshotCache, "_build_from_stores", delayed_build),
                       patch.object(time, "time", return_value=now.timestamp()),
                       patch.object(serve, "ReviewLinksHandler", Probe),
                       patch.object(serve, "loaded_module_stamps", return_value={}),
@@ -1013,6 +1026,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
                                 if not complete.wait(35):
                                     self.fail(firefox.probe_failure("The browser must report the overlay results."))
                     finally:
+                        build_allowed.set()
                         complete.set()
                         server.shutdown()
                         thread.join(5)

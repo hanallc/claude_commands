@@ -54,6 +54,61 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_item_log_shows_unit_values_as_owners(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        other_unit = replace(OTHER, kind="unit")
+        members = staff.StaffSnapshot((MORTY, DWIGHT, OWNER, other_unit))
+        with staff.supplied_snapshot(members):
+            list_settings.write_model(folder, list_settings.Model.OLD)
+            item = the_list.add(MORTY.id, "Check the release", owner=other_unit.id, source="nate",
+                                changes={"item_type": list_records.ItemType.BUG, "unit": other_unit.name})
+            keys = MORTY.id, item.id
+            _ = the_list.update(*keys, {"owner": OWNER.id, "unit": "unknown-team",
+                                        "next_step": "Read the release notes."}, source="nate")
+            _ = the_list.update(*keys, {"unit": other_unit.name}, source="nate")
+            _ = the_list.update(*keys, {"unit": ""}, source="nate")
+            saved = the_list.update(*keys, {"unit": "last-team"}, source="nate")
+            old = self.render_sequence_detail(saved)
+            list_settings.write_model(folder, list_settings.Model.NEW)
+            new = self.render_sequence_detail(saved)
+
+        def rows(detail: str) -> dict[str, str]:
+            log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+            return dict(re.findall(r'data-log-index="([0-9]+)">(.*?)</li>', log, re.DOTALL))
+
+        previous = rows(old)
+        self.assertEqual(list(previous), ["4", "3", "2", "1", "0"])
+        self.assertIn("Log <b>5</b>", old)
+        for row in previous.values():
+            self.assertIn(">Unit<", row)
+        self.assertIn("Not recorded", previous["3"])
+        self.assertIn("unknown-team", previous["1"])
+        self.assertIn(other_unit.name, previous["2"])
+        self.assertEqual(previous["0"].count(">Owner<"), 1)
+
+        current = rows(new)
+        self.assertEqual(list(current), ["4", "2", "1", "0"])
+        self.assertIn("Log <b>4</b>", new)
+        self.assertNotIn(">Unit<", new)
+        self.assertEqual(current["0"].count(">Owner<"), 1)
+        owner_row = re.search(r"<dt>[^<]*Owner</dt><dd>.*?</dd>", previous["0"])
+        assert owner_row is not None
+        self.assertIn(owner_row.group(), current["0"])
+        self.assertIn(owner_row.group(), current["2"])
+        self.assertEqual(current["1"].count(">Owner<"), 2)
+        self.assertLess(current["1"].index(OWNER.name), current["1"].index("unknown-team"))
+        self.assertIn("Read the release notes.", current["1"])
+        self.assertIn(">Owner</dt><dd>last-team</dd>", current["4"])
+        added = saved.log[0]
+        assert isinstance(added.what, list_records.FieldChange)
+        named = replace(added, what=replace(added.what, fields={**added.what.fields, "owner": other_unit.name}))
+        with staff.supplied_snapshot(members):
+            legacy = rows(self.render_sequence_detail(replace(saved, log=(named, *saved.log[1:]))))
+        self.assertEqual(legacy["0"].count(">Owner<"), 1)
+        record = list_records.load(*keys)
+        self.assertEqual(record.unit, "last-team")
+        self.assertEqual(record.log, saved.log)
+
     def test_workflow_words_and_fixed_values(self) -> None:
         root = self.root / "reviews"
         bug = self.add("Check the page", item_type=list_records.ItemType.BUG)
@@ -1833,7 +1888,7 @@ localStorage.setItem('studio-view','org-chart');
 localStorage.setItem('studio-org-person',OWNER_ID);
 const studioTestFetch=window.fetch.bind(window);
 window.orgTest={chartFails:false,save:null,pause:null};
-const refused=reason=>({ok:false,status:409,json:async()=>({reason})});
+const refused=reason=>Response.json({reason},{status:409});
 window.fetch=(path,options)=>{
  const url=new URL(path,location.href);
  if(url.searchParams.has('org-chart')) return Promise.resolve(orgTest.chartFails
@@ -5743,7 +5798,7 @@ window.fetch=()=>new Promise(resolve=>{
 let holdChartRead=false;
 window.fetch=async(path,options)=>{
  if(options?.body?.get('action')==='edit-title')
-  return {ok:true,json:async()=>({title:'Camera view',title_sort:'camera view'})};
+  return Response.json({title:'Camera view',title_sort:'camera view'},{status:200});
  if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
  return {ok:true,text:async()=>ORG_MARKUP};
 };

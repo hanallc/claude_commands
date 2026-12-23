@@ -1087,7 +1087,9 @@ class HeldSendScriptTests(unittest.TestCase):
   if(options.method==='POST'){
    const id=new Headers(options.headers).get('X-Undo-Request');
    posts.push([url,id]);
-   if(url==='/no-answer') throw new TypeError('The response was lost.');
+   if(url==='/repeatable' && new Headers(options.headers).has('X-Undo-Hold'))
+    failures.push('A repeatable save must omit Undo.');
+   if(url==='/no-answer' || url==='/repeatable') throw new TypeError('The response was lost.');
    return Response.json({hold:id,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
   }
   now+=600_000;
@@ -1109,6 +1111,14 @@ class HeldSendScriptTests(unittest.TestCase):
  await error('/lost-result');
  if(posts.filter(([url])=>url==='/lost-result').length!==1)
   failures.push('An expired result must not allow a new POST for the same action.');
+ const repeat=()=>heldFetch('/repeatable',{method:'POST',body:'words',repeatable:true}).catch(()=>{});
+ await repeat();
+ const first=posts.length;
+ now+=121_000;
+ await repeat();
+ const ids=posts.filter(([url])=>url==='/repeatable').map(([,id])=>id);
+ if(posts.length===first || !ids[0] || new Set(ids).size!==1)
+  failures.push('A repeat after 120 seconds must post with the same request ID.');
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })().catch(error=>fetch('/results',{method:'POST',body:JSON.stringify([String(error)])}));
 </script>"""
