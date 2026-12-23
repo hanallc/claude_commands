@@ -3006,7 +3006,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
     _ = parser.add_argument("--code-mode", action="store_true",
-                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
+                            help="start in Code Mode with Remote Control; each restart keeps both")
     args = parser.parse_args(argv)
     casting = isinstance(source_cast, UnitCast)
     explicit_plan = cast(Path | None, args.plan)
