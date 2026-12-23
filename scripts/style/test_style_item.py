@@ -191,3 +191,11 @@ printf '%s\\n' "$4" >> "$CALLS"
         self.assertIsInstance(style_plan.next_phase("names", plan, self.repo), style_plan.RepairFirst)
         item, = the_list.records(keeper)
         self.assertEqual((item.owner, item.latest_status), (owner, "1 open, 0 merged, 1 dropped"))
+
+        # The Mac has no map. natedev gets the count and decides.
+        unit_queue_map.map_path(owner).unlink()
+        with (patch.object(staff, "snapshot", return_value=staff.snapshot()),
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "record_command", return_value=0) as send):
+            self.assertIsInstance(style_plan.next_phase("names", plan, self.repo), style_plan.RepairFirst)
+        send.assert_called_once_with(style_item.__file__, [owner, "1 open, 0 merged, 1 dropped", "start"], style_item.main)

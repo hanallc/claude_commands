@@ -59,6 +59,7 @@ from scripts.production.development_roles import (
 if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
+    import subprocess
 
 PAUSE_MESSAGE_KINDS: tuple[BaseKind, ...] = ("unit", "showrunner", "producer")
 
@@ -1871,6 +1872,13 @@ def record_command(script: str, argv: list[str], local: Callable[[list[str]], in
     path = Path(script)
     return main_publish.forward(f"{path.parent.name}/{path.name}", argv, record=True,
                                 label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+
+
+def natedev_read(script: str, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """Ask natedev for a fact that the Mac cannot see. Raise ssh_command.NatedevSilent without an answer."""
+    from scripts.lib import main_publish
+    path = Path(script)
+    return main_publish.read(f"{path.parent.name}/{path.name}", argv, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:

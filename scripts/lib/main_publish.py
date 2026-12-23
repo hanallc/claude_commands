@@ -423,8 +423,7 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
     return ssh_command.run(remote, ssh_program=ssh_program, host=host, timeout=time_limit.seconds)
 
 
-def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
-    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
+def _on_natedev(script: str, arguments: list[str], *, ssh_program: str, record: bool) -> subprocess.CompletedProcess[str] | str:
     command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" '
     if record:
         # Each value stays in its own variable, because the name tells the session family.
@@ -434,13 +433,28 @@ def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, 
         command = "cd / && " + command
     command += shlex.join(arguments)
     limit = CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
-    done = ssh(command, ssh_program=ssh_program, host="natedev", time_limit=limit)
+    return ssh(command, ssh_program=ssh_program, host="natedev", time_limit=limit)
+
+
+def read(script: str, arguments: list[str], *, ssh_program: str) -> subprocess.CompletedProcess[str]:
+    """Return the answer of natedev to a read that carries its caller. Raise NatedevSilent without an answer."""
+    done = _on_natedev(script, arguments, ssh_program=ssh_program, record=True)
+    if isinstance(done, str):
+        raise ssh_command.NatedevSilent(f"natedev does not answer ({done})")
+    # ssh uses this exit code for its own connection errors.
+    if done.returncode == 255:
+        raise ssh_command.NatedevSilent(f"natedev does not answer ({' '.join(done.stderr.split())})")
+    return done
+
+
+def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
+    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
+    done = _on_natedev(script, arguments, ssh_program=ssh_program, record=record)
     if isinstance(done, str):
         unknown = " The result is not known. Read the record before you repeat the command." if record else ""
         print(f"{label}: natedev: {done}{unknown}", file=sys.stderr)
         return 1
-    print(done.stdout, end="")
-    print(done.stderr, end="", file=sys.stderr)
+    _ = ssh_command.show(done)
     if record and done.returncode and any(os.path.isfile(part) for arg in arguments for part in (arg, arg.partition("=")[2])):
         print("natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.", file=sys.stderr)
     return done.returncode

@@ -1,8 +1,20 @@
 """Run a bounded SSH command and read its text output."""
 
 import subprocess
+import sys
 
 DEFAULT_TIMEOUT_SECONDS = 120
+
+
+class NatedevSilent(OSError):
+    """natedev gave no answer to a read of the Mac."""
+
+
+def show(done: subprocess.CompletedProcess[str]) -> int:
+    """Print the output of a remote command and return its exit code."""
+    print(done.stdout, end="")
+    print(done.stderr, end="", file=sys.stderr)
+    return done.returncode
 
 
 def timeout_detail(error: subprocess.TimeoutExpired) -> str:
