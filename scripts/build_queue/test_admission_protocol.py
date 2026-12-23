@@ -212,6 +212,17 @@ class ProtocolTests(unittest.TestCase):
             self.assertNotIn("memory_kill_retry", sent["data"])
             self.assertEqual(wire.parse_request(wire.encode_request(first)), first)
 
+    def test_a_merge_first_order_survives_the_request_wire_and_a_plain_merge_test_keeps_its_shape(self) -> None:
+        with AdmissionFixture() as fixture:
+            first = fixture.request()
+            merge = replace(first, identity=replace(first.identity, run_kind=placement.MERGE_TEST_RUN))
+            ordered = replace(first, identity=replace(first.identity, run_kind=placement.MergeTestRun(
+                placement.MergeFirst("merge this first", "work"))))
+            self.assertEqual(wire.parse_request(wire.encode_request(ordered)), ordered)
+            sent = cast(dict[str, dict[str, dict[str, object]]], json.loads(wire.encode_request(merge)))
+            self.assertEqual(sent["data"]["identity"]["run_kind"], {"kind": "MergeTestRun"})
+            self.assertEqual(wire.parse_request(wire.encode_request(merge)), merge)
+
     def test_placement_exchanges_preserve_identity_without_replaying_authority(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request, coordinator_holder
 

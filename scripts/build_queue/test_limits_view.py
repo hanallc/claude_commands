@@ -225,17 +225,19 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(limits_view.wait_words(records.RunLimitWait(1, 1, "bevy_brp", "natedev")).one,
                          "1 run waits because the run limit for bevy_brp on natedev is full.")
 
-    def test_a_check_outside_the_repository_lane_counts_in_the_machine_heading(self) -> None:
+    def test_a_cargo_run_outside_the_repository_lane_counts_in_the_machine_heading(self) -> None:
         base = head_reading()
-        reservation: records.Reservation = {**fixture_reservation(101, 0, step="check"), "repo": "project"}
         policy = records.RepositoryRunLimits({"natedev.project": 2}, configured=True)
-        reading = replace(base, explanation=replace(base.explanation,
-            policy=replace(base.explanation.policy, repository_runs=policy),
-            local_occupancy=records.LocalAdmissionOccupancy((reservation,), {})))
         saved = limits_view.Background(frozenset({"project"}), limits_view.Metric("money", None, None))
-        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
-        row, = shown.repositories
-        self.assertEqual((row.natedev.used, row.natedev.other_used, shown.natedev.unattributed), (0, 0, 1))
+        for step, counts in (("check", (1, 0, 0)), ("run", (0, 0, 1))):
+            with self.subTest(step=step):
+                reservation: records.Reservation = {**fixture_reservation(101, 0, step=step), "repo": "project"}
+                reading = replace(base, explanation=replace(base.explanation,
+                    policy=replace(base.explanation.policy, repository_runs=policy),
+                    local_occupancy=records.LocalAdmissionOccupancy((reservation,), {})))
+                shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+                row, = shown.repositories
+                self.assertEqual((row.natedev.used, row.natedev.other_used, shown.natedev.unattributed), counts)
 
     def test_an_unlisted_capped_lane_counts_in_the_machine_heading(self) -> None:
         base = head_reading()
@@ -283,12 +285,12 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(wait_names(shown.aws_hana_gpu.waits), {words: ["AWS test"]})
         self.assertEqual((shown.natedev.waits, shown.aws.waits, shown.unplaced), ({}, {}, {}))
 
-    def test_an_unrelated_check_keeps_the_hana_gpu_count(self) -> None:
+    def test_an_unrelated_cargo_run_keeps_the_hana_gpu_count(self) -> None:
         base = head_reading()
         gpu = records.GpuTestSlots(2, frozenset({"hana"}))
         gate: records.Reservation = {**fixture_reservation(103, 0, step="gate"),
                                      "repo": "hana", "repo_identity": self.hana_origin}
-        fork: records.Reservation = {**fixture_reservation(104, 0, step="check"),
+        fork: records.Reservation = {**fixture_reservation(104, 0, step="run"),
                                      "repo": "hana", "repo_identity": "https://fork.invalid/team/hana"}
         reading = replace(base, explanation=replace(base.explanation,
             policy=replace(base.explanation.policy, gpu_tests=gpu),
@@ -767,6 +769,22 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(row.mac.waits, {})
         self.assertEqual(shown.mac.waits, {})
 
+    def test_each_wait_of_a_cargo_build_command_shows_in_the_lane_of_its_repository(self) -> None:
+        base = head_reading()
+        policy = base.explanation.policy
+        base = replace(base, explanation=replace(base.explanation, policy=replace(policy,
+            repository_runs=replace(policy.repository_runs, by_machine_and_repository={"natedev.hana": 1}))))
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None),
+            origins=limits_view.Origins(mac_scopes={}))
+        for name, ci_runner, counted in (("nextest", "", True), ("mend", "", True), ("run", "", False),
+                                         ("nextest", "runner-a", False)):
+            with self.subTest(step=name, ci_runner=ci_runner):
+                step = replace(base.view.waiting[0], project="hana", step=name, ci_runner=ci_runner,
+                               verify=records.NotVerifyCall())
+                wait = limits_view.VisibleWait(queue_view.WaitingBuild(1, step), "Cargo")
+                row, = limits_view.build_limits(base, (), (wait,), {}, {}, saved, UTC).repositories
+                self.assertEqual(list(wait_names(row.natedev.waits).values()), [["Cargo"]] if counted else [])
+
     def test_mac_claim_and_wait_use_the_source_repository_scope(self) -> None:
         base = head_reading()
         with tempfile.TemporaryDirectory() as directory:
@@ -1122,12 +1140,12 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(copy_cell.waits, cell.waits)
         self.assertEqual(copy_limits.natedev.waits, shown.natedev.waits)
         matching = replace(full, limit=2)
-        check: records.Reservation = {**fixture_reservation(105, 0, step="check"), "repo": "project",
-                                      "repo_identity": primary, "unit": "check-owner"}
+        app: records.Reservation = {**fixture_reservation(105, 0, step="run"), "repo": "project",
+                                    "repo_identity": primary, "unit": "app-owner"}
         within_limit = replace(queue,
             view=replace(queue.view, waiting=(replace(waiting[0], reason=matching), *waiting[1:])),
             explanation=replace(explanation,
-                local_occupancy=records.LocalAdmissionOccupancy((*reservations, check), {}),
+                local_occupancy=records.LocalAdmissionOccupancy((*reservations, app), {}),
                 policy=replace(explanation.policy,
                     repository_runs=records.RepositoryRunLimits({"natedev.project": 2}, "merge-owner"))))
         within = show(within_limit)
@@ -1138,7 +1156,7 @@ class BuildLimitsTests(unittest.TestCase):
         gpu = records.GpuTestSlots(2, frozenset({"hana"}))
         verify_wait = records.RunLimitWait(2, 2, "hana", "natedev")
         gpu_runs: tuple[records.Reservation, ...] = tuple(
-            {**fixture_reservation(pid, 0, step="test"), "repo": "hana", "repo_identity": hana}
+            {**fixture_reservation(pid, 0, step="test"), "repo": "hana", "repo_identity": hana, "uses_verify_slot": True}
             for pid in (107, 108))
         with_verify = replace(within_limit,
             view=replace(queue.view, waiting=(
@@ -1287,7 +1305,7 @@ class BuildLimitsTests(unittest.TestCase):
             return next(row.natedev for row in shown.repositories if row.name == "project")
 
         matching: records.Reservation = {**admitted, "repo_identity": primary}
-        origin_only: records.Reservation = {**fixture_reservation(501, 0, step="check"), "repo_identity": primary}
+        origin_only: records.Reservation = {**fixture_reservation(501, 0, step="run"), "repo_identity": primary}
         shown = show(matching, origin_only)
         self.assertEqual((project(shown).used, project(shown).limit, project(shown).other_used), (1, 2, 0))
         self.assertEqual(shown.natedev.unattributed, 1)

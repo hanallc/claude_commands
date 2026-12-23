@@ -2335,7 +2335,12 @@ def unit_profile(profile: Path) -> dict[str, Path]:
         (part / "out").mkdir(parents=True)
         _ = (part / "out" / "output").write_text(CANARY)
         at = NEW if key.startswith("newest") else OLD
-        for path in (part / "out" / "output", part / "out", part):
+        if key == "old_unit":
+            # No unit holds this dependency now, so Cargo must build the old unit again in any case (List 6129).
+            (part / "fingerprint").mkdir()
+            _ = (part / "fingerprint" / "lib-proof").write_text("01" * 8)
+            _ = (part / "fingerprint" / "lib-proof.json").write_text('{"deps": [[7, "gone", false, 404]]}')
+        for path in (*part.rglob("*"), part):
             os.utime(path, (at, at))
     # A kind 2 session in the newest crate folder waits for the lease of its output.
     parts["session"] = parts["newest_crate"] / "s-a-1-svh"

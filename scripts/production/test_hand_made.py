@@ -1347,7 +1347,7 @@ class BuildsPageTests(unittest.TestCase):
 
     def test_a_hand_made_run_counts_in_the_run_limit_of_its_repository(self) -> None:
         limits = admission_records.RepositoryRunLimits({"natedev.hana": 2})
-        self.assertEqual(limits.for_step("natedev", "hana", "hand-made"), admission_records.RepositoryRunLimit(2))
+        self.assertEqual(limits.for_step("natedev", "hana", "hand-made", ci_job=False), admission_records.RepositoryRunLimit(2))
         settings = conf.read(REPOSITORY / "config/build_admission.conf")
         self.assertEqual(settings.number("program_first_peak_gib.hand-made"), 12)
 
