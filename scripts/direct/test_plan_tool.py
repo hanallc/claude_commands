@@ -13,7 +13,7 @@ from unittest.mock import patch
 from scripts.direct import plan_sequence, plan_tool
 from scripts.lib import atomic_file
 from scripts.list_stop import admission
-from scripts.production import list_records, staff, the_list, unit_queue_map
+from scripts.production import list_records, list_settings, plan_document, staff, the_list, unit_queue_map
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 
 FIRST = '''# Plan
@@ -65,6 +65,45 @@ class PlanToolTests(unittest.TestCase):
                 _ = plan_tool.save(self.plan)
                 self.assertEqual(self.plan.read_text(), text)
                 self.assertEqual(self.plan.stat().st_ino, before)
+
+    def test_save_links_the_numbered_document_to_the_plan(self) -> None:
+        owner = fixture_member("showrunner", name="owner").id
+        store = list_records.item_store(self.keeper)
+        with admission.operation():
+            list_settings.write_model(store.folder(), list_settings.Model.NEW)
+            for run, retry in (("current", False), ("", False), ("current", True)):
+                with self.subTest(run=run, retry=retry):
+                    plan = the_list.add(self.keeper, "Move the queue", owner=owner, source="nate",
+                                        changes={"item_type": list_records.ItemType.PLAN})
+                    started = the_list.take_design(self.keeper, plan.id, owner, "current")
+                    _ = self.plan.write_text(FIRST)
+                    args = ["save", "--plan", str(self.plan), "--item", plan.id]
+                    if run:
+                        args.extend(["--run", run])
+                    numbers = (plan.number + 1, plan.number + 2)
+                    if retry:
+                        record = store.path(plan.id)
+                        missing = record.rename(self.plan.parent / "missing.md")
+                        errors = io.StringIO()
+                        try:
+                            with contextlib.redirect_stderr(errors):
+                                self.assertEqual(plan_tool.main(args), 1)
+                        finally:
+                            _ = missing.rename(record)
+                        self.assertIn(plan.id, errors.getvalue())
+                        self.assertEqual(plan_sequence.read(self.plan.read_text()).numbers, numbers)
+
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(plan_tool.main(args), 0)
+                    self.assertEqual(plan_sequence.read(self.plan.read_text()).numbers, numbers)
+                    saved = list_records.load(self.keeper, plan.id)
+                    self.assertEqual(plan_document.document(saved), self.plan)
+                    self.assertEqual(saved.design, list_records.DesignReady() if run else started.design)
+                    ready = " — design ready" if run else ""
+                    self.assertEqual(output.getvalue().splitlines()[-1], f"{plan.id} — {self.plan}{ready}")
+                    if retry:
+                        self.assertEqual(the_list.reserve_numbers(self.keeper, 1)[0].number, numbers[-1] + 1)
 
     def test_an_edit_keeps_each_number(self) -> None:
         # Cases 2, 3 and 8 cover edits, insertions and removals.

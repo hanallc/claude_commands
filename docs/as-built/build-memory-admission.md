@@ -919,6 +919,7 @@ The status line under the free amount names one cause, in this order:
 Use `/build:page` for the queue view and admission evidence.
 Use `/build:bump <position|session|folder>` to set a waiting unit's priority.
 Use `/build:bump clear [unit]` to remove priority.
+Use `/build:move <position|session|folder> [--place <n>]` to move one waiting run to a named place with nate's approval.
 `queue_evidence.py` formats the recorded memory amounts for the Builds page and memory reports.
 Admission and release calculations remain in `memory_admit.py`.
 The codec supplies an inactive legacy `QueueInputs.override` field for pinned clients.
@@ -937,7 +938,7 @@ An expired estimate requires a client refresh through the service.
 `/build:bump` selects a waiting step by position, session, or folder.
 A numeric selector uses the published queue view and includes kept positions.
 A session or folder selector also requires the complete published view. Without it, the command refuses the bump.
-A selector that matches a GPU floor wait refuses, because that step has no place to bump.
+A selector that matches a GPU floor wait refuses, because that step has no place in line.
 Set and clear append to `admission/person_actions.jsonl` under a file lock.
 Each record contains an id, actor, time, and reason.
 A set also contains the selected step's queue key and position.
@@ -979,7 +980,46 @@ An applied record leaves the list of pending records.
 The priority tooltip shows the units in order and one `Bump` line for each entry.
 Each entry shows the unit, the actor's name, and the user's words.
 The service saves an applied move with the admission episode and the journal offset.
-The Builds page tables have no Moved column, and the feed rows carry no move (nate, 11-30, List 919).
+The Builds page tables have no Moved column, and the feed rows carry no bump or drag (nate, 11-30, List 919).
+
+### Approved moves (List 408)
+
+`/build:move` selects one waiting run or one kept place by position, session, or folder.
+Each selector needs the complete published queue view.
+The command appends one record to `admission/queue_moves.jsonl` under a file lock, syncs it, and prints its id.
+The command uses no service socket.
+
+A record is one of three actions in `approved_moves.py`:
+
+1. `MoveRun`: the run's queue key, its place when recorded, the approval, and `to_place` (`--place`, default 1).
+2. `GrantMoves`: a staff id, its units, a start, an end or a count, and nate's words.
+3. `RevokeGrant`: the grant id and nate's words.
+
+A move's approval is nate's words (`--words`) or a grant in force (`--grant`).
+A plain shell without words stores `typed by nate in a plain shell`.
+
+Each pass reads new records in file order after the bump records and before it orders the waiters.
+It saves the byte offset, the applied moves, the refusals, and the grants in `state.json` (`moves`).
+A restart resumes at that offset, so no record applies twice.
+An applied move pins the run with the same drop and pin as a page drag to that place.
+`to_place` counts the numbered rows of the Builds page. A place past the end puts the run last.
+A move stays in the group of its run: merge test runs come first, and all other runs come after them (List 1670).
+Before the first published line after a restart, the count uses each run that has not started.
+A new move of the same run replaces its earlier move.
+The move ends when its run starts, is cancelled, or exits.
+Other runs of the same unit keep their places.
+The service refuses a record with a reason and keeps the refusal:
+
+- the run left the queue;
+- the run lost its start and keeps its place at the head;
+- the move has no words of nate;
+- the grant is unknown, revoked, ended, not started, out of moves, or names another agent or unit.
+
+A grant with a count debits one move in the same state write that applies the move.
+The Builds page shows the saved time of each pending record and the reason for each refusal.
+A refusal leaves the page when a later record of the same actor applies.
+An applied move shows on its row as `moved to place <to> from place <from>`.
+The hover adds the time, the agent, and nate's words. The note leaves when the move ends.
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.

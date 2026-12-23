@@ -1566,7 +1566,8 @@ assert sys.stdin.readline() == "finish\\n"
             with self.subTest(mode=mode), self.open_file_process(self.mirror / "target/output", mode):
                 self.assertEqual(copies.mirror_has_process(self.mirror,
                     copies.scan_mirror_processes((self.mirror,))), mode != "r")
-        for how in (tmp_sweep.WORKS_IN, tmp_sweep.MAPS_FILE, tmp_sweep.WRITES_FILE, tmp_sweep.HOLDS_FILE):
+        for how in (tmp_sweep.WORKS_IN, tmp_sweep.SEALED_MOUNT, tmp_sweep.MAPS_FILE, tmp_sweep.WRITES_FILE,
+                    tmp_sweep.HOLDS_FILE):
             uses = tmp_sweep.ProcessUsesKnown([(str(self.mirror / "file"), os.getpid() + 1, how)])
             self.assertEqual(copies.mirror_has_process(self.mirror,
                 copies.MirrorProcessScan(uses, frozenset())), how != tmp_sweep.HOLDS_FILE)

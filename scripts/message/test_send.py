@@ -3731,7 +3731,7 @@ class SendTests(SendFixture):
                 key = f"install-{old_sends}"
                 records = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
                 review_hold.write_message_keys(send.STATE, records)
-                review_hold.prepare_message_keys(send.STATE)
+                review_hold.prepare_message_keys(send.STATE, send.now())
                 if old_sends:
                     with send.key_states(require_readable=True) as states:
                         del states[key]["once_accepted"]
