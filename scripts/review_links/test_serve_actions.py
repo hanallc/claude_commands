@@ -1600,7 +1600,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                                         'reply':'The compact layout works.'}])
         self.assertEqual(current.item.get('review_id'), 'Q1')
 
-    def test_review_stale_waiting_question_refuses_after_owner_reply(self) -> None:
+    def test_review_stale_waiting_question_keeps_the_words_after_owner_reply(self) -> None:
         case = self.review_fixture()
         key = case.question()
         path = case.question_path(key)
@@ -1613,8 +1613,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         before = path.read_bytes()
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'):
-            status, reply = self.post(review_page.PAGE_PATH, stale)
-            self.assertEqual(status, 409, reply)
+            _ = self.post_kept(review_page.PAGE_PATH, stale, 'Answer', 'Use that case.')
         self.assertEqual(path.read_bytes(), before)
 
     def test_review_rejects_an_unavailable_assignee_before_saving(self) -> None:
@@ -1724,11 +1723,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'), patch.object(
                 review_actions, 'decision_action', return_value=(change_page.NoMessageDelivery(), 'approved')) as action:
-            status, reply = self.post(review_page.PAGE_PATH, request)
-            self.assertEqual(status, 409, reply)
+            note = self.post_kept(review_page.PAGE_PATH, request, 'Approve', '')
             action.assert_not_called()
-            reason = cast(dict[str, str], json.loads(reply))['reason']
-            self.assertIn('changed', reason)
+            self.assertIn('changed', note.reason)
 
     def test_review_rejects_a_form_for_changed_text_in_the_same_state(self) -> None:
         case = self.review_fixture()
@@ -1744,8 +1741,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             first = self.request(studio)
             self.assertEqual(first.status, 200)
             _ = path.write_text(path.read_text().replace('Run fewer checks.', 'Run a different check.'))
-            status, reply = self.post(review_page.PAGE_PATH, request)
-            self.assertEqual(status, 409, reply)
+            _ = self.post_kept(review_page.PAGE_PATH, request, 'Approve', '')
             action.assert_not_called()
             fresh = cache.get()
             self.assertEqual(fresh.records[proposal].state, previous.records[proposal].state)
@@ -4253,8 +4249,7 @@ const until=async(test,message)=>{
             self.assertEqual(fields['list_item'], address)
             fields.update(outcome='read', feedback='')
             before = archive.read_bytes()
-            refused, _ = self.post(review_page.PAGE_PATH, urlencode(fields | {'list_item': f'{keeper}/{item.id}'}))
-            self.assertEqual(refused, 409)
+            _ = self.post_kept(review_page.PAGE_PATH, urlencode(fields | {'list_item': f'{keeper}/{item.id}'}), 'Mark read', '')
             self.assertEqual(investigation.read_review_record(saved.path).state, investigation.InvestigationState.OPEN)
             status, body = self.post(review_page.PAGE_PATH, urlencode(fields))
             self.assertEqual(status, 200, body)
@@ -5104,6 +5099,7 @@ const until=async(test,message)=>{
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
                     self.assertEqual(code, 200)
                     self.assertTrue(completed.wait(TEST_HANG_GUARD_SECS))
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     self.assertEqual(json.loads(body)["state"], "read" if action == "read" else "sent")
                     response = cast(dict[str, str], json.loads(body))
                     self.assertNotIn("request", response)
