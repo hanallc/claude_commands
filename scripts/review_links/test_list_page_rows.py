@@ -1724,6 +1724,9 @@ class ListPageTests(ListPageFixture):
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
  const notice=section.querySelector('[data-for-you-notice]');
+ document.querySelector('#filter-show-needs-me').click();
+ // The fixture has no action list. Keep the read failure out, so only the notice can show the section.
+ Object.defineProperty(section.querySelector('[data-for-you-unavailable]'),'hidden',{get:()=>true,set(){}});
  for(const [answer,unconfirmed] of [['go',true],['no',false]]){
   const next=card.cloneNode(true);
   next.dataset.action+='/'+answer;
@@ -1735,11 +1738,12 @@ class ListPageTests(ListPageFixture):
   check(requests.at(-1).get('delivery')==='check' && notice.hidden,answer+' asks for the result without a notice');
   finishPost({words_delivery:'pending'});
   await flush();
+  check(section.hidden,answer+' hides the section without a request or a notice');
   check(notice.hidden,answer+' shows no failure during the send');
   finishPost({words_delivery:unconfirmed ? 'unconfirmed' : 'failed',delivery_unconfirmed:unconfirmed,
               send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.'});
   await flush();
-  check(!notice.hidden && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
+  check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
   check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
    answer+' explains retries only for a failed send');
  }

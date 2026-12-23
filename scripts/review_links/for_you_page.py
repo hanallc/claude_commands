@@ -805,7 +805,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
-  },(message,failed)=>report(notice,failed ? message+' The server sends it again until it arrives.' : message));
+  },(message,failed)=>{
+   report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   drawCards();
+  });
   pending.delete(key);
   if(result && result.applied!==false){
    cleared.add(key);
