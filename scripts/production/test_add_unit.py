@@ -296,6 +296,40 @@ class NativeClaudeUnitTests(StaffTestCase):
         configured = cast(member_launch.ConfiguredLaunch, launch.call_args.kwargs["configured"])
         self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
 
+    def test_a_codex_start_does_not_give_its_model_configuration_file_to_the_session(self) -> None:
+        document = self.production("demo")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
+        runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        home, account = self.root / ".codex2", accounts.numbered_account_label("codex2", "codex")
+        settings = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("codex", "gpt-test", "high"),
+                                                  "unit", "gpt-test", "revision", settings)
+        intent = member_launch.UnitLaunchIntent("intent", runner.id, "fresh", "", self.root, "", account, home, profile, "login")
+        request = add_unit.UnitLaunch(
+            production=read_production(runner.name), branch="fresh", worktree=self.root,
+            plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
+            session=add_unit.NewSession(), timeout=5, identity=add_unit.UnitIdentity("fresh", "fresh"))
+        refused = herdr.AgentNotStarted("The fixture stops here.")
+
+        def unit() -> herdr.PromptSubmitOutcome:
+            return add_unit.launch_codex_unit(request, intent, "prompt", {}, self.root / "opening.json", LAUNCHED_AT)
+
+        def showrunner() -> herdr.PromptSubmitOutcome:
+            return add_unit.launch_codex_director("demo", "demo", "demo", self.root, "prompt", home, settings, {},
+                                                  intent.launch(), 5000, lambda _transcript: None)
+
+        for start in (unit, showrunner):
+            with (self.subTest(role=start.__name__),
+                  patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.root / "private.conf")}),
+                  patch.object(herdr, "start_server"), patch.object(herdr.Herdr, "open_tab", return_value="w1:p1"),
+                  patch.object(herdr.Herdr, "command_terminal", return_value="terminal"),
+                  patch.object(herdr, "launch_prepared_agent",
+                               return_value=herdr.AgentLaunched("w1:p1", refused)) as launch):
+                self.assertEqual(start(), refused)
+                prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
+                self.assertNotIn("MODELS_CONFIG_FILE", prepared.env)
+                self.assertIn("MODELS_CONFIG_FILE", prepared.unset_environment)
+
     def test_fresh_unit_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")

@@ -313,9 +313,9 @@ done
                 self.assertIn("worker.implement", result.stderr.splitlines())
                 self.assertEqual(self.approved_defaults(), before)
 
-    def test_default_models_keeps_units_and_showrunners_on_claude(self) -> None:
+    def test_default_models_keeps_the_ordinary_unit_profile_on_claude(self) -> None:
         candidate = self.approved_defaults()
-        for arguments in (("unit", "gpt-b"), ("unit", "gpt-b:high"), ("showrunner", "gpt-b"), ("showrunner", "gpt-b:high")):
+        for arguments in (("unit", "gpt-b"), ("unit", "gpt-b:high")):
             with self.subTest(arguments=arguments):
                 result = self.default_models(*arguments)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
