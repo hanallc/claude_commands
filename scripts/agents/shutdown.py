@@ -167,6 +167,7 @@ from scripts.agents import (
     producer_transfer,
     restart,
     restart_support,
+    shutdown_failures,
     shutdown_record,
     stop_resume,
     status_entry,
@@ -487,6 +488,7 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
             sync_folder(transcript.parent)
         except FileNotFoundError:
             pass
+    _ = shutdown_failures.forget((cleanup.session,))
     cleanup = replace(cleanup, step=ProducerCleanupStep.COMPLETE)
     save_producer_cleanup(path, cleanup)
     path.unlink()
@@ -586,7 +588,8 @@ def remove_stray_producer(name: str, session: str) -> int:
             terminals.append(ProvedStrayTerminal(pane.pane, pane_reader.json_text(current.get("tab_id"), "stray tab"), pane.terminal))
         transcripts = tuple(sessions.transcript_locations(identity))
         if not processes and not panes and not transcripts and not admission_matches:
-            print(f"{identity}: unchanged")
+            forgotten = shutdown_failures.forget((identity,))
+            print(f"{identity}: {'removed the record of its failed start' if forgotten else 'unchanged'}")
             return 0
         cleanup = PendingProducerCleanup(name, identity, client.session, tuple(processes), tuple(terminals),
                                          admission_matches, saved, transcripts)
@@ -4626,6 +4629,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if not groups_delivered:
         return False
     cleanup_retired_test_state((row, *members.workers))
+    _ = shutdown_failures.forget([member.current_session for member in (row, *members.workers)])
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])

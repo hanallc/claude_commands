@@ -24,7 +24,8 @@ from unittest.mock import call, patch
 
 from scripts.production import list_records
 from scripts.agents import (
-    pane_record, remote, restart, restart_support, shutdown, shutdown_record, stop_resume, test_stop_resume,
+    pane_record, remote, restart, restart_support, shutdown, shutdown_failures, shutdown_record, stop_resume,
+    test_stop_resume,
 )
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
@@ -1519,6 +1520,7 @@ class ProducerCommandsTests(unittest.TestCase):
                     case.client.rows.clear()
                     pane_record.save("agents", {})
                     receipt.unlink()
+                _ = shutdown_failures.reserve_notice_key(identity)
                 output = io.StringIO()
                 with patch.object(pane_reader, "native_process", NATIVE_PROCESS), redirect_stdout(output):
                     if failure_step:
@@ -1595,4 +1597,18 @@ class ProducerCommandsTests(unittest.TestCase):
                     elif target == "unrelated-unproved":
                         self.assertEqual([pane["pane_id"] for pane in case.client.panes()], ["w1:p9"])
                 self.assertEqual(staff.initial_snapshot().rows, expected)
+                # A refused removal keeps the record of the failed start.
+                self.assertEqual(shutdown_failures.any_active(), target == "current")
                 case.doCleanups()
+
+    def test_remove_stray_deletes_only_a_leftover_failed_start_record(self) -> None:
+        _ = self.world()
+        identity, other = fixture_runtime_id("stray"), fixture_runtime_id("other")
+        for session in (identity, other):
+            _ = shutdown_failures.reserve_notice_key(session)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(shutdown.remove_stray_producer("alpha", identity), 0)
+            self.assertEqual(shutdown.remove_stray_producer("alpha", identity), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         [f"{identity}: removed the record of its failed start", f"{identity}: unchanged"])
+        self.assertIsInstance(shutdown_failures.active(other), shutdown_failures.ActiveRestartFailure)
