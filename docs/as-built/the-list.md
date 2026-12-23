@@ -164,7 +164,26 @@ The page hides the sent notice and its links.
 A repeat of close can handle a missed end without a second message.
 A failed follower edit does not stop the List from checking the other followers.
 
-The Studio Sequence uses the connected group of After and Related links (List 2257).
+When you open an item, Studio shows its Sequence. The heading gives the step number, the number of steps and the plan number, if any.
+The frame scrolls in both directions. It opens at the current item and grows to a maximum height of 640 pixels.
+A refresh keeps the scroll position and the stack setting. A new opening starts at the current item.
+
+The stack on the left counts the items in consecutive completed steps from step 1.
+A step is complete when each visible item is Delivered or Closed. A missing item keeps the step open.
+The first incomplete step shows “now”. Later completed steps stay in place.
+Press the stack to show or hide its steps. It opens automatically if it contains the current item.
+
+Each card shows the item number, owner, title, state badges and type icon when available.
+An active card shows its ETA or “No ETA yet”. Each time includes the zone.
+The current item keeps its start delay control when it has an After link and remains open.
+Other cards show their delays, waits and checks when applicable.
+
+Focus a step or point to it to show its two + buttons.
+Use + in the label to add an item in parallel. Use + on the arrow to add an item after the step.
+Focus a card or point to it to show Unlink. Touch screens show these controls without a hover.
+Unlink hides the item during the Undo period. The stack excludes hidden items.
+
+The Sequence uses the connected group of After and Related links.
 An After link is a `blocked_by` entry with the condition Delivered.
 A Related link is a `related_to` entry.
 Each After link places the waiting item in a later step.

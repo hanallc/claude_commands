@@ -1221,7 +1221,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 endpoint = f"{send_hold.HOLD_PATH}/{reply['hold']}"
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
-                self.assertIn(f'data-sequence-number="{target.number}" hidden="hidden"'.encode(), detail(source))
+                held_card = f'data-sequence-number="{target.number}" data-state="{target.state.value}" hidden="hidden"'
+                self.assertIn(held_card.encode(), detail(source))
                 self.assertNotIn(str(unrelated["hold"]).encode(), detail(source))
             finally:
                 finish.set()

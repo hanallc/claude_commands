@@ -1,7 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
 from scripts.build_queue import kill_action, memory_files
-from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, unapplied_saves
+from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, sequence_view, unapplied_saves
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_settings, plan_approval, plan_press, list_exchange, change_review, change_routing, investigation, record_store,
@@ -264,10 +264,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         folder = self.root / "list"
         target = sequence_unlinks.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
         held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time() + 30)
-        sequence = list_page.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc))
+        sequence = sequence_view.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc), {})
 
         def render(_root: Path, *, held_unlinks: sequence_unlinks.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
-            shown = replace(sequence, held_unlinks=held_unlinks.get(folder, ()))
+            holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until)
+                          for unlink in held_unlinks.get(folder, ()))
+            shown = replace(sequence, held_unlinks=holds)
             return shown.version.encode()
 
         def build(query: str) -> bytes:
