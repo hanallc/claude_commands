@@ -6285,9 +6285,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             mode = fields.get("delivery-mode", [""])[0]
-            if mode == "lost":
+            if mode in ("lost", "unsent"):
+                held = server.send_holds.active_bodies(go_ledger.GO_PATH)
                 with server.list_store_access():
-                    note = list_page.keep_lost_go_words(server.root, server.store_folder, body)
+                    note = (list_page.keep_lost_go_words(server.root, server.store_folder, body) if mode == "lost"
+                            else list_page.keep_unsent_go_words(server.root, server.store_folder, body, held))
                     server.send_unapplied(note)
                 self.json_response(200, note.reply())
                 return

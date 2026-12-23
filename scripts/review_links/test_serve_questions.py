@@ -313,9 +313,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry:
                 self.assertEqual(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.DeliveryConfirmed())
             self.assertEqual(set(self.sent_messages(retry)), {morty.id})
-            text, = self.sent_messages(retry)[morty.id]
-            self.assertNotIn("could use this Go", text, "morty gets the words as a recipient of this Go.")
-            self.assertIn("Nate's words:\nKeep the notes.", text)
+            copy, left = self.sent_messages(retry)[morty.id]
+            self.assertNotIn("could use this Go", copy)
+            self.assertIn(f"Only {unit.name} could use this Go. Open a new ask", left)
+            self.assertTrue(all("Nate's words:\nKeep the notes." in text for text in (copy, left)))
             self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
             self.assertEqual(self.restart_and_recover_all(), [])
             self.assertEqual([call.args[3] for call in log.call_args_list].count(unit.id), 1)

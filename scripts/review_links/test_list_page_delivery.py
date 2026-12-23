@@ -2344,6 +2344,66 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                           for failure in cast(list[change_page.DeliveryFailure], call.args[0])}, {DWIGHT.id, OWNER.id})
         self.assertEqual({call.kwargs["recipients"] for call in alert.call_args_list}, {(MORTY.id,)})
 
+    def test_the_producer_learns_one_time_that_the_reader_of_a_go_or_an_answer_left(self) -> None:
+        root = self.root / "reviews"
+        gone = staff.StaffSnapshot((MORTY,))
+        for kind in (list_records.AskKind.GO, list_records.AskKind.CHOICE):
+            for words in ("", "Keep the notes."):
+                with self.subTest(kind=kind, words=words):
+                    item = self.add("Check the reader")
+                    details = (list_records.ChoiceDetails(("Wide", "Narrow"), "Set the width.")
+                               if kind is list_records.AskKind.CHOICE else list_records.NoGoDetails.LEGACY)
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Set the width.",
+                                         why="Choose the layout.", config=False, requester=MORTY.id, source="morty", details=details)
+                    ask, = list_records.load(MORTY.id, item.id).asks
+                    token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+                    fields = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page="/console/list.html", words=words)
+                    if kind is list_records.AskKind.CHOICE:
+                        fields["answer"] = "Wide"
+                    go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
+
+                    def send(person: staff.StaffId, *_args: object, **_options: object) -> change_page.DeliveryOutcome:
+                        return (change_page.DeliveryConfirmed() if person == MORTY.id
+                                else change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt."))
+
+                    def shown() -> str:
+                        entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
+                        return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone))
+
+                    with (patch.object(change_page, "send_to_staff", side_effect=send),
+                          patch.object(change_page, "alert_delivery_failures", return_value=True)):
+                        _ = list_page.deliver_go(root, go_id, retry_words=True)
+                    self.assertEqual(go_ledger.read(root, go_id)["sent"], {OWNER.id: False, MORTY.id: True})
+                    with (patch.object(staff, "snapshot", return_value=gone),
+                          patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
+                          patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+                        self.assertIsInstance(list_page.deliver_go(root, go_id, retry_words=True), change_page.FailedDelivery)
+                        alert.assert_called()
+                    with (patch.object(staff, "snapshot", return_value=gone),
+                          patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as wire,
+                          patch.object(change_page, "alert_delivery_failures") as alert):
+                        for _ in range(2):
+                            self.assertEqual(list_page.deliver_go(root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+                        alert.assert_not_called()
+                    self.assertEqual([call.args[0] for call in wire.call_args_list], [MORTY.id])
+                    text = cast(str, wire.call_args_list[0].args[2])
+                    self.assertIn(f"Left the staff: {OWNER.name}.", text)
+                    self.assertEqual("Open a new ask" in text, kind is list_records.AskKind.GO)
+                    self.assertIn(words or "Set the width.", text)
+                    if kind is list_records.AskKind.GO:
+                        self.assertNotIn("Go sent to", shown())
+        with self.subTest("The reader left after the Go arrived."):
+            item = self.add("Keep the line")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run it.",
+                                   why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+            token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+            go_id, _ = list_page.save_go(root, root, urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token,
+                                                                    page="/console/list.html")), "192.0.2.2")
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                self.assertEqual(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed())
+            entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
+            self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone)))
+
     def test_go_reports_an_ended_group_once_until_the_receipt(self) -> None:
         root = self.root / "reviews"
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\n")
@@ -2385,10 +2445,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                             copies.return_value = int(case == "saved copy" and turn == 2)
                             with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY,)) if left else active):
                                 _ = list_page.deliver_go(root, go_id, retry_words=True)
-                            self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.FailedDelivery)
-                            self.assertFalse(go_ledger.read(root, go_id)["sent"][OWNER.id])
+                            self.assertIsInstance(list_page.go_words_status(root, go_id),
+                                                  change_page.DeliveryConfirmed if left else change_page.FailedDelivery)
+                            self.assertIs(go_ledger.read(root, go_id)["sent"][OWNER.id], left, "The producer knows that the owner left.")
                             if case in ("refused after stop", "owner left"):
-                                self.assertEqual(alert.call_count, turn - 1 if case == "refused after stop" else int(turn >= 2))
+                                self.assertEqual(alert.call_count, turn - 1 if case == "refused after stop" else 0)
                             elif case == "saved copy":
                                 self.assertEqual(alert.call_count, int(turn >= 3))
                                 self.assertEqual(notice_alerts.read(path).stops, turn)
@@ -3329,18 +3390,17 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryUnconfirmed)
             self.assertEqual(list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id],
                              list_page.NO_DELIVERY_UNCONFIRMED)
-            if words:
-                with (patch.object(staff, "snapshot", return_value=retired),
-                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
-                      patch.object(change_page, "alert_delivery_failures") as alert):
-                    for _ in range(2):
-                        self.assertEqual(list_page.deliver_go(root, go_id, retry_words=True), change_page.DeliveryConfirmed())
-                    alert.assert_not_called()
-                self.assertEqual(list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id], "")
-                self.assertTrue(go_ledger.read(root, go_id)["reported"][OWNER.id])
-                log = list_records.load(MORTY.id, item.id).log
-                self.assertEqual([line.what.recipient for line in log if isinstance(line.what, list_records.GoNotDelivered)],
-                                 [OWNER.id])
+            with (patch.object(staff, "snapshot", return_value=retired),
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  patch.object(change_page, "alert_delivery_failures") as alert):
+                for _ in range(2):
+                    self.assertEqual(list_page.deliver_go(root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+                alert.assert_not_called()
+            self.assertEqual(list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id], "")
+            self.assertTrue(go_ledger.read(root, go_id)["reported"][OWNER.id])
+            log = list_records.load(MORTY.id, item.id).log
+            self.assertEqual([line.what.recipient for line in log if isinstance(line.what, list_records.GoNotDelivered)],
+                             [OWNER.id])
 
         with self.subTest("The Go target leaves staff after the save"):
             item = self.add("The last Go")
@@ -3354,7 +3414,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                   patch.object(change_page, "send_to_staff", side_effect=OSError("offline")) as send,
                   patch.object(change_page, "alert_delivery_failures")):
                 self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.FailedDelivery)
-                self.assertEqual([call.args[0] for call in send.call_args_list], [MORTY.id])
+                self.assertEqual([call.args[0] for call in send.call_args_list], [MORTY.id, MORTY.id])
             self.assertEqual(go_ledger.read(root, go_id)["sent"], {OWNER.id: False, MORTY.id: False})
             with patch.object(change_page, "send_to_staff") as retry:
                 self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed)

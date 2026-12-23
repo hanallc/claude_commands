@@ -2243,7 +2243,10 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
 def given_go_html(item: list_records.ListItem, ask: list_records.Ask, names: staff_names.StaffNames) -> str:
     """Show where a Go went, or that its record is lost. A later Go takes the place of a lost one."""
     if not go_lost(review_link.review_root(), ask) or not isinstance(ask.closed, datetime):
-        gone = names.members.completeness is staff.StaffCompleteness.COMPLETE and names.members.by_id(ask.target) is None
+        # A target who got the Go can leave the staff later, so the log must also name the failure.
+        gone = (names.members.completeness is staff.StaffCompleteness.COMPLETE and names.members.by_id(ask.target) is None
+                and any(isinstance(line.what, list_records.GoNotDelivered) and line.what.ask.go_id == ask.go_id
+                        and line.what.recipient == ask.target for line in item.log))
         return "" if gone else go_sent_html(ask, names)
     closed = ask.closed
     replaced = any(later.kind is ask.kind and later.go_id and later.opened >= closed for later in item.asks)
@@ -5041,12 +5044,12 @@ class SentGo:
     words: str
 
 
-def stored_goes(held: Iterable[bytes]) -> list[SentGo]:
+def stored_goes(held: Iterable[bytes], modes: tuple[str, ...] = ("", "lost", "unsent")) -> list[SentGo]:
     """Read the Go forms that the server stored and applies later. A status or retry form saves no words."""
     found: list[SentGo] = []
     for body in held:
         fields = dict(parse_qsl(body.decode(errors="replace"), keep_blank_values=True))
-        if fields.get("delivery-mode", "") in ("", "lost"):
+        if fields.get("delivery-mode", "") in modes:
             found.append(SentGo(f'{fields.get("keeper", "")}/{fields.get("id", "")}', fields.get("ask", ""),
                                 fields.get("answer", ""), fields.get("words", "").strip()))
     return found
@@ -5850,7 +5853,7 @@ def forward_to_producer(producer: staff.StaffId, text: str, key: str, members: s
     elif producer in confirmed:
         missed = None
     else:
-        note = f"Left the staff: {missing_names(left, members, names)}. You are the producer of this item, so the words come to you."
+        note = f"Left the staff: {missing_names(left, members, names)}. You are the producer of this item, so this message comes to you."
         with unrouted_alert.saved_list_status((producer,), ()):
             missed = next(iter(send_to_recipients((producer,), text + "\n\n" + note, key, members)), None)
     if missed is None:
@@ -6071,7 +6074,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
             copy_fallback = copy.staff_id if copy is not None and copy.missing_duty else None
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
-                                     target_name=target.name if words else "",
+                                     target_name=target.name,
                                      copy_fallback=copy_fallback, go_id=go_id)
             try:
                 item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer).item
@@ -6181,6 +6184,41 @@ def keep_lost_go_words(root: Path, ledger: Path, body: str) -> unapplied_saves.N
     return unapplied_saves.keep(ledger, fields, hold, unapplied_saves.button_name(go_ledger.GO_PATH, fields), reason, closed)
 
 
+def unsent_go_note(root: Path, ledger: Path, body: str) -> unapplied_saves.Note | unapplied_saves.NoNote:
+    """Find the note for words that no saved Go has. The same words of one ask and one answer always have the same note."""
+    return unapplied_saves.find(ledger, _unsent_go(root, body))
+
+
+def _unsent_go(root: Path, body: str) -> str:
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, body)
+    if not words:
+        raise question_record.AnswerRefused("This form has no words.")
+    return hashlib.sha256("\n".join(("unsent-go", keeper, identity, ask_id, answer, words)).encode()).hexdigest()[:24]
+
+
+def keep_unsent_go_words(root: Path, ledger: Path, body: str, held: Iterable[bytes]) -> unapplied_saves.Note:
+    """Keep the words that no saved Go has for the item's producer, because the card has no field for them. They never count as a Go."""
+    hold = _unsent_go(root, body)
+    previous = unapplied_saves.find(ledger, hold)
+    if isinstance(previous, unapplied_saves.Note):
+        return previous
+    fields = parse_qs(body, keep_blank_values=True)
+    action = unapplied_saves.button_name(go_ledger.GO_PATH, fields)
+    kind = "answer" if "answer" in fields else "approval" if action == "Approved" else "Go"
+    stored = stored_goes(held, ("", "lost"))
+    # A Go that arrives now waits for the note, so its words never go to the producer as unsent.
+    with go_ledger.locked(ledger):
+        state = _go_words_state(root, ledger, body, stored)
+        if state not in ("other", "unsaved"):
+            raise question_record.AnswerRefused("The server has a record of this Go.")
+        reason = unapplied_saves.OTHER_WORDS_REASONS[kind] if state == "other" else unapplied_saves.UNSAVED_REASON
+        asks = list_records.load(staff.StaffId(fields["keeper"][0]), fields["id"][0]).asks
+        ask = next((ask for ask in asks if ask.ask_id == fields["ask"][0]), None)
+        # The time of the press is unknown. With the time of its ask, a later answer removes the note.
+        time = the_list.now() if ask is None else ask.opened if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
+        return unapplied_saves.keep(ledger, fields, hold, action, reason, time)
+
+
 def pending_go_recipients(entry: go_ledger.GoRecord) -> tuple[staff.StaffId, ...]:
     return tuple(staff.StaffId(person) for person, sent in entry["sent"].items()
                  if not sent or person in entry.get("words_unconfirmed", ()))
@@ -6214,7 +6252,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     When the Go moved the item to Working, the producer gets one message with the next step.
     A producer that is a Go recipient gets the Go and the next step together; another producer gets the next step alone.
     A failed send alerts the item's showrunners and adds a "Go not delivered" log line for nate, once per recipient.
-    When a recipient left the staff, the item's producer gets the Go with nate's words. The producer cannot use that Go.
+    When the target left the staff, the item's producer gets one more message that says so. The producer cannot use that Go.
+    When only a copy reader left, the producer gets nate's words.
     """
     entry = go_ledger.read(ledger, go_id)
     found = go_ledger.closed_ask(entry, for_delivery=True)
@@ -6245,22 +6284,35 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
 
     def forward(targets: tuple[staff.StaffId, ...], text: str, missed: list[change_page.DeliveryFailure]
                 ) -> list[change_page.DeliveryFailure]:
-        """Send nate's words to the producer for each target who left the staff."""
-        if not entry.get("feedback"):
-            return missed
-        known: list[change_page.DeliveryFailure] = []
-        if item.producer in entry["sent"] and item.producer not in targets:
-            # The producer gets the same words as a recipient of this Go.
-            known = [failure for failure in failures if failure.recipient == item.producer]
-            waits = {*unconfirmed, *pending_words, *(person for person in words_unconfirmed if person not in sent)}
-            if not known and (item.producer in waits or item.producer not in sent and not entry["sent"][item.producer]):
-                known.append(change_page.UnconfirmedDelivery(item.producer, "", held=True))
-            targets += (item.producer,)
+        """Tell the producer that the target left the staff. When only a copy reader left, send nate's words."""
         target_name = entry.get("target_name", staff.NAME_UNAVAILABLE)
-        if ask.kind is not list_records.AskKind.CHOICE and ask.target not in members.rows_by_id:
-            text += f"\n\nOnly {target_name} could use this Go. Open a new ask if the work still needs a Go."
-        missed, gone = forward_to_producer(item.producer, text, key, members, targets, missed + known,
-                                           names=((ask.target, target_name),))
+        names = ((ask.target, target_name),)
+        own = [failure for failure in missed if failure.recipient == ask.target]
+        if own and ask.target not in members.rows_by_id:
+            if ask.kind is not list_records.AskKind.CHOICE:
+                text += f"\n\nOnly {target_name} could use this Go. Open a new ask if the work still needs a Go."
+            # The producer can have a copy of this Go, and that copy does not say that the target left.
+            left_key = change_page.review_delivery_key(source, item.id, go_id, purpose="target-left")
+            rest = [failure for failure in missed if failure.recipient != ask.target]
+            own, gone = forward_to_producer(item.producer, text, left_key, members, (), own, names=names)
+            if gone:
+                # This message has nate's words, so it also covers each copy reader who left.
+                gone += tuple(failure.recipient for failure in rest
+                              if isinstance(failure.recipient, str) and failure.recipient not in members.rows_by_id)
+                rest = [failure for failure in rest if failure.recipient not in gone]
+            missed = own + rest
+        elif entry.get("feedback"):
+            known: list[change_page.DeliveryFailure] = []
+            if item.producer in entry["sent"] and item.producer not in targets:
+                # The producer gets the same words as a recipient of this Go.
+                known = [failure for failure in failures if failure.recipient == item.producer]
+                waits = {*unconfirmed, *pending_words, *(person for person in words_unconfirmed if person not in sent)}
+                if not known and (item.producer in waits or item.producer not in sent and not entry["sent"][item.producer]):
+                    known.append(change_page.UnconfirmedDelivery(item.producer, "", held=True))
+                targets += (item.producer,)
+            missed, gone = forward_to_producer(item.producer, text, key, members, targets, missed + known, names=names)
+        else:
+            return missed
         left.extend(gone)
         return missed
 
@@ -9649,7 +9701,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
  for(const row of rows){
   for(const [ask,message] of Object.entries(JSON.parse(row.dataset.answerFailures ?? '{}'))){
    // The notice of words that the server does not have stays, because only checkGoWords can end it.
-   if(!message && [...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].some(record=>record.unsaved && record.data.get('ask')===ask)) continue;
+   if(!message && [...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].some(record=>(record.unsaved || record.lost==='unsent') && record.data.get('ask')===ask)) continue;
    if(message || answerNotices.get(row.dataset.key)?.get(ask)?.saved) answerNotice(row,message,true,ask,true);
   }
  }
@@ -12126,12 +12178,24 @@ function unsentGoWords(item,data,refused){
  unresolvedActionWords.set(key,records);
  bindOpenActionWordsRetries(key);
 }
-// A closed item has no words field, so its notice shows the words.
-function unsentGoNotice(item,{data,refused},state){
- const kind=data.has('answer') ? 'answer' : 'Go';
- const reason=refused || (state==='other' ? 'Your words are not in the saved '+kind+'.' : 'The '+kind+' could not be saved. Try again.');
- const field=item.dataset.state && item.dataset.state!=='Closed';
- answerNotice(item,'Not sent: '+reason+(field ? '' : ' You wrote: “'+data.get('words').trim()+'”'),true,data.get('ask'),true);
+function openWordsDetail(key){
+ return [rowIn(content,key),tableView.openItem,activeListCard()?.item].filter(item=>item?.dataset.key===key).map(recordDetails)
+  .find(detail=>detail?.childNodes.length && !detail.querySelector('[data-list-loading]'));
+}
+// A closed item has no words field. An item that waits for an answer can also have none.
+function noWordsField(item){
+ if(!item.dataset.state || item.dataset.state==='Closed') return true;
+ const detail=openWordsDetail(item.dataset.key);
+ return Boolean(detail) && !detail.querySelector('[data-feedback-form] textarea[name="words"]');
+}
+// Without a words field, the notice shows all unsent words of the ask.
+function unsentGoNotice(item,record,reason){
+ const {key,questionItem}=item.dataset,ask=record.data.get('ask');
+ const waits=questionItem!==undefined && questionItem!==questionFromNate && !openWordsDetail(key);
+ const words=!noWordsField(item) && !waits ? [] : [...(unresolvedActionWords.get(key)?.values() ?? [])]
+  .filter(other=>other===record || other.go && other.data.get('ask')===ask && (other.unsaved || other.lost==='unsent'))
+  .map(other=>'“'+other.data.get('words').trim()+'”');
+ answerNotice(item,'Not sent: '+reason+(words.length ? ' You wrote: '+words.join(' and ') : ''),true,ask,true);
 }
 // An empty words field gets the unsent words back.
 function returnGoWords(records,field){
@@ -12216,7 +12280,7 @@ function bindActionWordsRetries(item,view){
    status.setAttribute('role','status');
    status.textContent='Saved. Delivery is pending.';
    row.append(status);
-  }else if(!retry.go || retry.saved || retry.preview || retry.lost) row.append(button);
+  }else if(retry.lost!=='unsent' && (!retry.go || retry.saved || retry.preview || retry.lost)) row.append(button);
   controls.append(row);
  }
  if(!controls.childElementCount) return;
@@ -12321,15 +12385,18 @@ async function restoreSavedWordsRetries(item,source,retry){
   readingSavedWords.delete(key);
  }
 }
-// The server has no record of this Go, so its words go to the item's producer. They never count as a Go.
+// The words of a lost Go, and unsent words that no field can take, go to the item's producer. They never count as a Go.
 async function sendLostGoWords(item,pressed=false){
- const key=item.dataset.key;
+ const key=item.dataset.key,failed=[];
  for(const [id,record] of [...(unresolvedActionWords.get(key) ?? [])]){
   if(!record.lost || record.sending || !record.data.get('words')?.trim()) continue;
-  record.sending=true;
+  // The server can have stored the last send of unsent words, so a read of the state comes first.
+  if(record.lost==='unsent' && !record.read) continue;
+  Object.assign(record,{sending:true,read:false});
   bindOpenActionWordsRetries(key);
   const body=new URLSearchParams(record.data);
-  body.set('delivery-mode','lost');
+  const unsent=record.lost==='unsent';
+  body.set('delivery-mode',unsent ? 'unsent' : 'lost');
   let refused=false;
   try{
    const response=await heldFetch(record.path,{method:'POST',body,signal:listRequestSignal(),keepalive:false,
@@ -12337,17 +12404,21 @@ async function sendLostGoWords(item,pressed=false){
    refused=response.status>=400 && response.status<500;
    const reason=response.ok ? '' : (await response.json().catch(()=>null))?.reason || 'HTTP '+response.status;
    // A refusal can mean that the record is back, so checkGoWords reads the state once more. It never sends the words again.
-   if(refused) Object.assign(record,{lost:false,refused:reason});
+   if(refused) Object.assign(record,unsent ? {lost:false,keepRefused:true} : {lost:false,refused:reason});
    if(reason) throw new Error(reason);
    dropGoWords(item,id,record);
    record.confirmed?.();
    refreshAfterListSave(true);
   }catch(error){
    record.sending=false;
-   if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
+   if(unsent && !refused) failed.push([record,error.message]);
+   else if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
   }
   bindOpenActionWordsRetries(key);
  }
+ // Each delivered text removes the notice of its ask, so the failures come last.
+ for(const [record,reason] of failed)
+  if(unresolvedActionWords.get(key)?.get(goWordsId(record.data))===record) unsentGoNotice(item,record,reason);
 }
 // One request reads the state of all Go words that the page keeps.
 let readingGoWords=false;
@@ -12378,6 +12449,7 @@ async function checkGoWords(){
     unresolvedActionWords.get(key)?.get(id)===record && !record.sending);
    // Remove the delivered words first. A failure of other words of the same ask then stays on the page.
    for(const {key,item,id,record,state} of read){
+    record.read=['other','unsaved'].includes(state);
     if(state==='delivered'){
      dropGoWords(item,id,record,key);
      record.confirmed?.();
@@ -12394,7 +12466,10 @@ async function checkGoWords(){
     // The first read can come before the save of a Go that another tab sent.
     if(!record.absent && !record.unsaved && !record.refused){record.absent=true;continue;}
     Object.assign(record,{unsaved:true,stored:false,saved:false,unknown:false});
-    unsentGoNotice(item,record,state);
+    if(!record.keepRefused && noWordsField(item)){Object.assign(record,{unsaved:false,lost:'unsent'});continue;}
+    const kind=record.data.has('answer') ? 'answer' : 'Go';
+    unsentGoNotice(item,record,record.refused ||
+     (state==='other' ? 'Your words are not in the saved '+kind+'.' : 'The '+kind+' could not be saved. Try again.'));
     bindOpenActionWordsRetries(key);
    }
   }catch(_){}finally{readingGoWords=false;}

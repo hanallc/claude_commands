@@ -32,6 +32,14 @@ LOST_GO_MESSAGE = ("The action was not applied. The server lost the record of th
                    "Open a new ask if the work still needs a Go.")
 
 
+UNSAVED_REASON = "The server did not save it."
+# The words of the browser for a Go that the server saved without them.
+OTHER_WORDS_REASONS = {kind: f"Your words are not in the saved {kind}." for kind in ("Go", "answer", "approval")}
+OTHER_WORDS_MESSAGES = {reason: f"The saved {kind} does not have these words. The words do not change it."
+                        for kind, reason in OTHER_WORDS_REASONS.items()}
+UNSENT_REASONS = (UNSAVED_REASON, *OTHER_WORDS_REASONS.values())
+
+
 class NoNote(Enum):
     ABSENT = "no unapplied action"
 
@@ -72,6 +80,10 @@ class Note:
             result = self.reason
         elif self.reason == LOST_GO_REASON:
             result = LOST_GO_MESSAGE
+        elif self.reason == UNSAVED_REASON:
+            result = f"The action was not applied. {self.reason} These words do not count as a Go or an answer."
+        elif self.reason in OTHER_WORDS_MESSAGES:
+            result = OTHER_WORDS_MESSAGES[self.reason]
         lines = (f"{_pressed(self.action, self.identity)} {result}",
                  f"Reason: {reason}" if reason else "", self.words)
         return "\n".join(line for line in lines if line)
@@ -152,20 +164,33 @@ def has_words(root: Path, keeper: str, item: list_records.ListItem, ask: str, ac
     """Tell if the producer gets these words of this answer. A later answer removes the note, but the message stays on the item.
 
     The message does not name its ask, so it never counts for an ask that is open.
+    A text that a page could not send does not count while its ask waits, because nate can press again.
     """
+    is_open = any(entry.ask_id == ask and entry.state is list_records.GoState.OPEN for entry in item.asks)
+    waits = is_open and item.state is not list_records.ItemState.CLOSED
     paths = (root / FOLDER).glob(f"{_key(keeper, item.id)}.*.json")
     return (any(isinstance(note := _read(path), Note) and (note.ask, note.action, note.words.strip()) == (ask, action, words)
+                and not (waits and note.reason in UNSENT_REASONS)
                 for path in paths)
-            or all(entry.ask_id != ask or entry.state is not list_records.GoState.OPEN for entry in item.asks)
+            or not is_open
             and any(notice.action == "not-applied" and notice.form_words.strip() == words
                     and notice.words.startswith(_pressed(action, item.id))
                     for notice in the_list.feedback_requests(item).values()))
 
 
 def note_html(keeper: str, identity: str) -> str:
-    note = max((entry for entry in _item_notes(keeper, identity) if entry.shown), key=lambda entry: datetime.fromisoformat(entry.time), default=NoNote.ABSENT)
-    if not isinstance(note, Note):
-        return ""
+    """Show the newest note of an action, and each text that a page could not send."""
+    notes = sorted((entry for entry in _item_notes(keeper, identity) if entry.shown),
+                   key=lambda entry: datetime.fromisoformat(entry.time), reverse=True)
+    newest = next((note for note in notes if note.reason not in UNSENT_REASONS), None)
+    return "".join(_note_box(note) for note in notes if note is newest or note.reason in UNSENT_REASONS)
+
+
+def _note_box(note: Note) -> str:
+    if note.reason in UNSENT_REASONS:
+        # The time of the press is unknown.
+        title = f"Your {html.escape(note.action)} was not applied." if note.reason == UNSAVED_REASON else ""
+        return _box(title or note.reason, note.reason if title else "", note.words)
     changed = datetime.fromisoformat(note.changed).astimezone(user_zone()).strftime("%H:%M %Z")
     reason = html.escape(note.reason)
     if note.replacement:
@@ -173,20 +198,23 @@ def note_html(keeper: str, identity: str) -> str:
     elif note.ask and note.reason != LOST_GO_REASON:
         # The time of a lost record is unknown.
         reason = f"{reason} ({changed})"
-    return _box(note.action, datetime.fromisoformat(note.time), reason, note.words)
+    return _box(_not_applied(note.action, datetime.fromisoformat(note.time)), reason, note.words)
 
 
 def lost_go_html(time: datetime) -> str:
     """Show a lost Go that has no saved words."""
-    return _box("Go", time, LOST_GO_REASON)
+    return _box(_not_applied("Go", time), LOST_GO_REASON)
 
 
-def _box(action: str, time: datetime, reason: str, words: str = "") -> str:
-    stamp = time.astimezone(user_zone()).strftime("%H:%M %Z")
+def _not_applied(action: str, time: datetime) -> str:
+    return f'Your {html.escape(action)} at {time.astimezone(user_zone()).strftime("%H:%M %Z")} was not applied.'
+
+
+def _box(title: str, reason: str, words: str = "") -> str:
     text = f'\nYou wrote: “{html.escape(words)}”' if words else ""
     return ('<div class="unapplied-save" style="border-left:3px solid var(--warning);padding:4px 10px;'
             'margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere">'
-            f'<strong style="color:var(--warning)">Your {html.escape(action)} at {stamp} was not applied.</strong> {reason}{text}</div>')
+            f'<strong style="color:var(--warning)">{title}</strong> {reason}{text}</div>')
 
 
 def _remove(path: Path) -> None:
@@ -302,7 +330,7 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
         keeper, identity = target
         item = list_records.load(keeper, identity)
         producer = item.producer
-        reason, changed, replacement = _change(item, ask, reason, time)
+        reason, changed, replacement = (reason, time, "") if reason in UNSENT_REASONS else _change(item, ask, reason, time)
     note = Note(keeper, identity, hold, request, action, time.isoformat(), reason, changed.isoformat(),
                 words, producer, ask, row, replacement)
     path = root / FOLDER / f"{_key(keeper, identity)}.{hold}.json"

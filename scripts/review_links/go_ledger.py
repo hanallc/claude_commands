@@ -143,8 +143,8 @@ def record(root: Path, *, ask: list_records.Ask, item: str, recipients: Iterable
         entry["tracks_request"] = True
     if feedback:
         entry["feedback"] = feedback
-        if target_name:
-            entry["target_name"] = target_name
+    if target_name:
+        entry["target_name"] = target_name
     path = _path(root, entry["go_id"])
     with locked(root):
         if not atomic_file.create_text_atomic(path, json.dumps(entry, ensure_ascii=False)):

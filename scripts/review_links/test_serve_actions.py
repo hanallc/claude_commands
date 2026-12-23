@@ -91,11 +91,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         def form(words: str, base: str = body) -> str:
             return base + "&" + urlencode({"words": words})
 
-        def states(*forms: str) -> list[str]:
+        def current(*forms: str) -> list[str]:
             code, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode([("go-words", entry) for entry in forms]))
             self.assertEqual(code, 200, reply)
-            # The sender confirms a delivery after the answer, so "waiting" can come before "delivered".
-            return [state.replace("waiting", "delivered") for state in cast(dict[str, list[str]], json.loads(reply))["go_words"]]
+            return cast(dict[str, list[str]], json.loads(reply))["go_words"]
+
+        def states(*forms: str) -> list[str]:
+            # The sender confirms a delivery after the answer.
+            end = time.monotonic() + TEST_HANG_GUARD_SECS
+            while "waiting" in (found := current(*forms)) and time.monotonic() < end:
+                time.sleep(0.05)
+            return found
 
         def signed(identity: str) -> str:
             token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id, go_ledger.token_prefix(identity))
@@ -130,6 +136,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.post(go_ledger.GO_PATH, form("Use it.", choice + "&answer=Undo"))[0], 200)
             self.assertEqual(states(form("Use it.", choice + "&answer=Undo"), form("Use it.", choice + "&answer=Keep")),
                              ["delivered", "other"])
+            late = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Start late.",
+                why="The team waits.", config=False, requester=keeper.id, source=keeper.name).ask_id)
+            code, reply, _ = self.post_go(form("Keep it open.", late),
+                send_error=lambda *_args, **_options: change_page.DeliveryUnconfirmed(held=True, kept=True))
+            self.assertEqual(code, 200, reply)
+            self.assertEqual(current(form("Keep it open.", late)), ["waiting"], "An open delivery is not delivered.")
+            list_page.recover_goes(self.root)
+            self.assertEqual(current(form("Keep it open.", late)), ["delivered"])
 
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:

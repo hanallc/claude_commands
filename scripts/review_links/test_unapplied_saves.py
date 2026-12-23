@@ -142,6 +142,63 @@ class UnappliedTests(ReviewLinksServerFixture):
         assert isinstance(receipt, save_receipts.Done)
         self.assertTrue(receipt.kept)
 
+    def test_unsent_go_words_of_a_closed_item_reach_the_producer_once(self) -> None:
+        self.prepare_server()
+        keeper, unit, item, _, body = self.go_fixture()
+        choice = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id, what="Which view?",
+                                  why="The page has two views.", config=False, requester=keeper.id, source=keeper.name,
+                                  details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page.")).ask
+        token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id, go_ledger.token_prefix(choice.ask_id))
+        answer = urlencode({**{name: value for name, (value,) in parse_qs(body).items()}, "ask": choice.ask_id, "token": token,
+                            "answer": "Undo"})
+
+        def form(words: str, base: str = body) -> str:
+            return base + "&" + urlencode({"words": words})
+
+        unsent = "&delivery-mode=unsent"
+        self.assertEqual(self.post_go(form("These words are saved."))[0], 200)
+        for refused in (form("These words are saved."), body):
+            self.assertEqual(self.post(go_ledger.GO_PATH, refused + unsent)[0], 400)
+        self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
+        waiting = form("Show both views.", answer)
+        with capture_sender("send_message") as send:
+            for _ in range(2):
+                self.assertEqual(self.post(go_ledger.GO_PATH, waiting + unsent)[0], 200)
+                self.assertEqual(list_page.go_words_states(self.root, self.root, [waiting]), ["unsaved"], "nate can press again.")
+            send.assert_called_once()
+        _ = the_list.close(keeper.id, item.id, "The work is done.", source=keeper.name)
+        self.assertEqual(list_page.go_words_states(self.root, self.root, [waiting]), ["delivered"])
+        saved = list_records.load(keeper.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.CLOSED)
+        other = "The saved Go does not have these words. The words do not change it."
+        cases = ((form("Keep the <old> notes."), "other", other), (form("Keep the logs."), "other", other),
+                 (form("Use the old view.", answer), "unsaved",
+                  "The action was not applied. The server did not save it. These words do not count as a Go or an answer."))
+        for signed, state, text in cases:
+            words = parse_qs(signed)["words"][0]
+            with (self.subTest(words=words), capture_sender("send_message") as send,
+                  patch.object(the_list, "give_go", side_effect=AssertionError("The words are not a Go."))):
+                self.assertEqual(list_page.go_words_states(self.root, self.root, [signed]), [state])
+                self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, (signed + unsent).encode(), ""), save_receipts.NotDone())
+                for _ in range(2):
+                    code, reply = self.post(go_ledger.GO_PATH, signed + unsent)
+                    self.assertEqual(code, 200, reply)
+                    self.assertIs(cast(dict[str, object], json.loads(reply))["applied"], False)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], f"session:{keeper.current_session}")
+                self.assertIn(f"{text}\n{words}", str(cast(object, send.call_args.args[2])))
+                self.assertEqual(list_page.go_words_states(self.root, self.root, [signed]), ["delivered"])
+                self.assertIsInstance(save_receipts.check(go_ledger.GO_PATH, {}, (signed + unsent).encode(), ""), save_receipts.Done)
+        current = list_records.load(keeper.id, item.id)
+        self.assertEqual((current.asks, current.state), (saved.asks, saved.state))
+        entry, = (entry for entry in list_page.records(include_closed=True) if entry.item.id == item.id)
+        shown = list_page.render_item_detail(self.root, entry, status=change_page.DeliveryStatus(self.root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        for text in ("Your words are not in the saved Go.</strong> \nYou wrote: “Keep the &lt;old&gt; notes.”",
+                     "Your words are not in the saved Go.</strong> \nYou wrote: “Keep the logs.”",
+                     "Your Undo was not applied.</strong> The server did not save it.\nYou wrote: “Use the old view.”"):
+            self.assertIn(text, shown)
+
     def test_a_lost_go_shows_without_words_and_ends_each_status_request(self) -> None:
         self.prepare_server()
         keeper, unit, item, ask, body = self.go_fixture()

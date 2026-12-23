@@ -359,6 +359,7 @@ class NeedsMeItemsTests(ListPageFixture):
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
         self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OWNER.id])
+        self.assertTrue(all(words in cast(str, call.args[2]) for call in sent.call_args_list))
 
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         for number, typed in enumerate(("", words), 11):
@@ -382,6 +383,7 @@ class NeedsMeItemsTests(ListPageFixture):
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
                 list_page.deliver(delivery)
             self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OTHER.id, OWNER.id])
+            self.assertTrue(all(words in cast(str, call.args[2]) for call in sent.call_args_list))
         later = self.add("Late choice", number=15)
         delivery = list_page.submit(root, urlencode(self.fields(later, "tell", words=words)))
         _ = self.choice(15)
@@ -746,6 +748,7 @@ window.refreshChoice=snapshot=>{
 window.refreshList=refresh;
 window.checkGo=(item,data,options={})=>checkActionWords(item,null,data,{path:goPath,go:true,...options});
 window.loadPage=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
+window.restoreFailures=restoreAnswerFailures;
 })();"""
         with patch.object(list_page, "SCRIPT", script):
             self.browser_action_sequence("""
@@ -820,6 +823,10 @@ window.loadPage=()=>{unresolvedActionWords.clear();answerNotices.clear();restore
  check(field(2).value==='Keep the total of L2.',
   'Return the words when the card opens.');
  check(!saved().length && !document.querySelector('[data-words-retry]'),'The words field has the words.');
+ check(document.body.innerText.includes('Not sent: '),'The reason stays while the words wait in the field.');
+ for(const number of [1,2]) shown(number).dataset.answerFailures=JSON.stringify({A1:''});
+ restoreFailures([shown(1),shown(2)]);
+ check(!document.body.innerText.includes('Not sent: ') && field(2).value==='Keep the total of L2.','The text ends after the next saved Go.');
  const count=reads.length;
  await refreshList();await flush();
  check(reads.length===count,'A page with no Go words sends no status request.');
@@ -832,7 +839,10 @@ window.loadPage=()=>{unresolvedActionWords.clear();answerNotices.clear();restore
         script = list_page.SCRIPT.removesuffix("})();") + """
 window.refreshList=refresh;
 window.checkGo=(item,data,options={})=>checkActionWords(item,null,data,{path:goPath,go:true,...options});
-window.loadPage=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
+window.loadPage=()=>{
+ document.querySelectorAll('.go-failure').forEach(line=>line.remove());
+ unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();
+};
 window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
 })();"""
         with patch.object(list_page, "SCRIPT", script):
@@ -926,12 +936,47 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
  second().dataset.state='Closed';recordDetails(second()).querySelector('[data-feedback-form]').remove();
  refreshMarkup=listSnapshot();
  states={'Undo words.':'other'};
+ const unsent=()=>requests.filter(request=>request.get('delivery-mode')==='unsent').map(request=>request.get('words')).sort().join('|');
  await load();
- check(kept()==='Undo words.' &&
-  page().includes('Not sent: Your words are not in the saved answer. You wrote: “Undo words.”'),'A closed item shows the words.');
+ check(unsent()==='Undo words.' && kept()==='Undo words.','A closed item sends its words to the producer: '+unsent());
+ finishPost({status:503,reason:'Try again.'});await flush();await flush();
+ check(kept()==='Undo words.' && page().includes('Not sent: Try again. You wrote: “Undo words.”'),'A failed send shows the words.');
  second().dataset.answerFailures=JSON.stringify({A1:''});restoreFailures([second()]);
  check(page().includes('You wrote: “Undo words.”'),'A row update keeps the notice.');
  check(!document.querySelector('[data-action-words-retries] button'),'No retry without a saved answer.');
+ states={'Undo words.':'stored'};
+ await read();
+ check(kept()==='Undo words.' && page().includes('Saved. Delivery is pending.') && !page().includes('You wrote: '),
+  'The server stored the send that answered 503.');
+ states={'Undo words.':'delivered'};
+ await read();
+ check(!kept() && unsent()==='Undo words.' && !page().includes('Delivery is pending.'),'The text ends when the server has the words.');
+
+ keepWords(goWords(second(),'Old words.'));keepWords(goWords(second(),'New words.'));
+ states={'Old words.':'unsaved','New words.':'unsaved'};
+ await load();
+ finishPost({reason:'Refused.'});await flush();await flush();
+ finishPost({reason:'Refused.'});await flush();await flush();
+ await read(2);
+ check(unsent()==='New words.|Old words.|Undo words.' && kept()==='New words.|Old words.','A refused send does not repeat: '+unsent());
+ check(page().includes('Not sent: The Go could not be saved. Try again. You wrote: “Old words.” and “New words.”') ||
+  page().includes('Not sent: The Go could not be saved. Try again. You wrote: “New words.” and “Old words.”'),'Show both texts of one ask.');
+ await load();
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(!kept() && !page().includes('Not sent: '),'Both texts end when the server has them: '+kept());
+
+ // An item that waits for an answer can have no words field.
+ const waiting=document.querySelector('tbody[data-number="1"]');
+ const composer=recordDetails(waiting).querySelector('[data-feedback-form] textarea[name="words"]');
+ composer.replaceWith(Object.assign(document.createElement('input'),{type:'hidden',name:'words'}));
+ refreshMarkup=listSnapshot();
+ keepWords(goWords(waiting,'Question words.'));
+ states={'Question words.':'unsaved'};
+ await load();
+ check(unsent().includes('Question words.'),'A card without a words field sends the words.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(!kept(),'The server has the words of the card without a field.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")

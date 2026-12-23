@@ -3424,7 +3424,7 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | --- | --- |
 | Alert accepted | A stop alert permits one later failure alert. A receipt, Retry words or a new session ends the mark. |
 | Parent has the copy | The name stays. The log says `kept` until the recipient confirms delivery. |
-| Recipient left the staff | A receipt clears the name. The words of nate go to the producer of the item, and the name stays until the producer has them. Only a complete staff read proves that a recipient left. A start notice, or a Go without words, holds no words of nate. For these, or when the producer left too, the page shows the saved name and the timer alerts the showrunner once. |
+| Recipient left the staff | A receipt clears the name. The words of nate go to the producer of the item, and the name stays until the producer has them. Only a complete staff read proves that a recipient left. A start notice holds no words of nate. For a start notice, for a Go without words when only a copy reader left, or when the producer left too, the page shows the saved name and the timer alerts the showrunner once. |
 | New session | The sender checks receipts first. The next group starts with zero stops and can send a new alert. |
 
 The user or a showrunner sets a pause. The sender saves a RESUME mark when it accepts the words for delivery after the pause.
@@ -3605,6 +3605,8 @@ For older feedback without a saved recipient, the sender uses the record keeper.
 If a recipient of nate's words left the staff, the sender sends the words to the producer of the item with the same key.
 This rule includes the words of a Go, of an old form and of a scheduled assignee, and the note that lists the choices.
 The message to the producer names the person who left. A producer who already has the words gets no second copy.
+If the target of a Go or the person who asked for an answer left, the producer gets one message with its own key.
+That message says who left. The producer gets it also with a copy of the Go, and also when nate typed no words.
 If the producer left the staff too, the failure stays visible. An alert goes past a producer who gets no message.
 The sender records missing recipients in each saved request.
 The row and the open card show “Not sent to <names>.” for missing recipients.
@@ -3840,8 +3842,10 @@ An accepted click does these steps in this order:
    The Go ledger saves `reported` for this log entry. The alert file holds the stop count.
    A hard failure triggers one immediate alert attempt, even after a stop below the limit.
    If the recipient leaves the staff during a group of stops, the next retry reports a hard failure.
-   If the Go has typed words, the producer of the item gets them. If the target of the Go left, the message says that only the target could use this Go.
-   The log says “Go not delivered to <agent>” once. When the producer has the words, the server sends no more alerts.
+   If the target left, the producer of the item gets one message. It says that only the target could use this Go, and to open a new ask.
+   If only a reader of the copy left, the producer gets the typed words.
+   The log says “Go not delivered to <agent>” once. When the producer has the message, the server sends no more alerts.
+   If the producer does not get the message, the alert stays.
    The alert title is “List Go needs attention” or “List answer needs attention” for a choice.
    Each recipient has one log entry. A hard failure can trigger one more alert after a stop alert.
 
@@ -5815,7 +5819,7 @@ The sweep removes unconfirmed results, confirmation marks and Undo marks after `
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
 When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
 The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
-The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note.
+The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note and each text of an unsent Go.
 The page gets its reply when the item has the words. The List timer sends an unconfirmed message again. The message does not delay a later save of the item.
 A failed `not-applied` message causes one alert and shows the missing name until that message arrives.
 The server start puts each pending message of a Review row into the retry worker, so the message needs no second restart.
@@ -5827,7 +5831,7 @@ The server keeps them in the same note and sends the same `not-applied` message.
 The note says `The server lost its record.` and replaces the green Go line of that ask. The server refuses the request when the record exists or the Go has no words. After a refusal, the page reads the state once more. If the Go is still lost, the page returns the words with the reason of the server and sends them no more.
 The note leaves the page after a later Go gets an answer.
 When the team started the Go before the loss, the producer gets the words and the item shows no note.
-The same words of one Go make one message. The page sends them again at each refresh until the server has them, also when the card of that item is closed.
+The same words of one Go make one message. After a failed send, the page sends them again at each refresh, also when the card of that item is closed. It stops when the server has the words or refuses them.
 The browser keeps the words of a Go in `localStorage` under `studio-go-words/` from the press. A page reload or a closed tab does not lose them.
 Each ask, answer and text has its own record, so other words for the same ask do not replace the first words.
 The words leave the browser only when the server has these same words with the same answer, or when the empty words field of the open card shows them.
@@ -5841,10 +5845,16 @@ At a refresh, one `POST /console/list-go-words` sends each kept Go with its word
 | `lost` | The server has no record of this Go. | Sends the words with `delivery-mode=lost`. |
 | `other` | The saved Go has no words, other words or another answer. | Shows “Not sent: Your words are not in the saved Go.” |
 | `unsaved` | The server has no save of this Go. | Shows “Not sent: The Go could not be saved. Try again.” |
-| `unknown` | The server cannot read a record. | Keeps the words and reads again at the next refresh. |
+| `unknown` | The server cannot read a record, or its form secret changed and the token of the words is no longer valid. | Keeps the words and reads again at the next refresh. |
 
 The page shows `other` and `unsaved` after two reads, because another tab can still send the Go. The notice goes away when a later read finds the Go.
-A closed item has no words field, so its notice also shows the words. The browser keeps them.
+During a List stop, the tab that sent the Go waits for the reply. It shows no state of these words until the stop ends.
+A closed item has no words field. The card of an item that waits for an answer can also have none.
+For these items, the page sends the words of `other` and `unsaved` with `delivery-mode=unsent`. The server reads the state again and refuses words that it has.
+The server keeps the words in a note and sends one `not-applied` message to the producer. The words never count as a Go or an answer.
+The note says that the words are not in the saved Go, or that the server did not save the Go. Each unsent text has its own note. The note has no time, because the server does not know the time of the press.
+The browser then forgets the words. If the send fails, the notice shows all unsent words of the ask, and the page sends them again after the next read. After a refusal, it sends them again only after a page load.
+A removed item cannot take a note, so its notice shows the words at each page load.
 When the page has no words of a lost Go, the card shows the same note without words at its next load. A missing folder is no loss.
 The message to the producer says that the server lost the record, that the ask stays closed and that a new ask is necessary.
 A lost answer or approval stays in the item. The producer gets the words, and the item shows no note.
