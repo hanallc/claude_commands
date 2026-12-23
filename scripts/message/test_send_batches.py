@@ -7956,6 +7956,9 @@ class SendTests(SendFixture):
             queue.assert_called_once()
             self.assertEqual(notice.call_count, limit)
             self.assertIn("disk full", errors.getvalue())
+            # The sender's warning goes to the notice reader. No holder exists here, so the archive has it.
+            texts = [path.read_text() for path in (send.STATE / "undelivered-messages").glob("*.jsonl")]
+            self.assertEqual(["Arrival is not sure" in text and "Report." in text for text in texts], [True])
             self.assertIsInstance(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch)
 
     def test_codex_producer_warns_each_sender(self) -> None:

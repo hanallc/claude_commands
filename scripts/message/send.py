@@ -11261,6 +11261,8 @@ def _resolve_owner_route(owner: staff.StaffOwner, scope: RecipientResolutionScop
                and isinstance(entry.reach, roster.Messageable)]
     if len(matches) == 1:
         return _messageable_recipient(matches[0])
+    if any(entry.reach == roster.WaitingForCodexClient(owner.native_address) for entry in observed.entries):
+        return CodexClientAbsent(f"{owner.native_address} waits for a Codex client", temporary=True)
     return RecipientLookupFailed(f"{owner.native_address}: current Codex route is unproved", temporary=True)
 
 
@@ -13293,6 +13295,16 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                     continue
                 old = entry.get("kept_receipt", "")
                 status = kept_receipt_status(states.get(old)) if old else KeptReceipt.UNUSED
+                key = entry["key"]
+                accepted = status is KeptReceipt.ACCEPTED or bool(key) and isinstance(
+                    kept_key_status(entry, states.get(key, {"last": {}}), addresses), RepeatAccepted)
+                if accepted and "arrival" in states.get(old, {"last": {}}):
+                    # The sender still needs the arrival warning. The accepted receipt prevents a second copy.
+                    pending_receipts.add(old)
+                    if path not in paths:
+                        paths.append(path)
+                    entries.append(entry)
+                    continue
                 if status is KeptReceipt.ACCEPTED:
                     if not director_pending(entry) and not entry.get("duty_due"):
                         sent.append(entry)
@@ -13307,10 +13319,8 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                     del entry["kept_receipt"]
                 elif status is KeptReceipt.PENDING:
                     pending_receipts.add(old)
-                key = entry["key"]
                 if key:
-                    key_status = kept_key_status(entry, states.get(key, {"last": {}}), addresses)
-                    if isinstance(key_status, RepeatAccepted) and not director_pending(entry) and not entry.get("duty_due"):
+                    if accepted and not director_pending(entry) and not entry.get("duty_due"):
                         sent.append(entry)
                         continue
                 if path not in paths:
@@ -13673,8 +13683,9 @@ def arrival_notice(address: str, receipt: str, warning: str, subject: str) -> Me
                    message_kind=review_hold.SessionMessageKind.ARRIVAL_WARNING)
 
 
-def warn_sources(sources: list[ArrivalSource], target: str, warning: str) -> bool:
-    saved = True
+def warn_sources(sources: list[ArrivalSource], target: str, warning: str) -> list[ArrivalSource]:
+    """Save one warning for each sender. Return the senders without a saved warning."""
+    failed: list[ArrivalSource] = []
     membership: staff.StaffSnapshot | None = None
     for source in sources:
         try:
@@ -13683,9 +13694,27 @@ def warn_sources(sources: list[ArrivalSource], target: str, warning: str) -> boo
             if address := arrival_reader(source, membership):
                 queue_arrival_notice(address, source, target, warning, membership)
         except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed, RuntimeError) as error:
-            saved = False
+            failed.append(source)
             print(f"Cannot save the arrival notice for {source['sender']}. {error}", file=sys.stderr)
-    return saved
+    return failed
+
+
+def save_arrival_warnings(sources: list[ArrivalSource], target: str, warning: str, receipt: str, *, expired: bool) -> bool:
+    """Give each warning to its sender, or to the notice reader at the retry limit. False asks for another try."""
+    failed = warn_sources(sources, target, warning)
+    if not failed:
+        return True
+    try:
+        if record_notice_failure(receipt) < delivery_copy_limit() and not expired:
+            return False
+        membership = staff.snapshot()
+        for source in failed:
+            _ = keep_for_reader(target, source["sender"], warning + "\n" + source["subject"], "The sender did not get this warning.",
+                                "arrival:" + source["receipt"], membership, context=OrdinaryMessage.ORDINARY)
+    except (OSError, ValueError, staff.StaffRefused, RuntimeError) as error:
+        print(f"Cannot give the arrival notice to the notice reader. {error}", file=sys.stderr)
+        return False
+    return True
 
 
 def queue_arrival_notice(address: str, source: ArrivalSource, target: str, warning: str,
@@ -13990,6 +14019,12 @@ def record_notice_failure(key: str) -> int:
         state = states.setdefault(key, {"last": {}})
         state["notice_failures"] = state.get("notice_failures", 0) + 1
         return state["notice_failures"]
+
+
+def save_kept_arrival(entry: QueuedMessage, arrival: codex_daemon.Arrival) -> None:
+    if receipt := entry.get("kept_receipt"):
+        with key_states(require_readable=True) as states:
+            states.setdefault(receipt, {"last": {}})["arrival"] = codex_daemon.encode_arrival(arrival)
 
 
 def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str) -> int:
@@ -14339,6 +14374,19 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             accepted = park or len(entries) == 1 or copies < limit
             event = "parked" if park else "kept"
     retry_notice = worker_consumed and director_pending(entry) and not director_requested
+    if accepted and result.outcome in ("sent", "skipped"):
+        if result.outcome == "skipped" and not result.arrival_warning:
+            # An earlier try sent the message and stopped before it saved the warning.
+            saved = read_key_states(require_readable=True).get(receipt, {"last": {}})
+            result = result._replace(arrival=codex_daemon.decode_arrival(saved.get("arrival")))
+        if warning := result.arrival_warning:
+            print(warning, file=sys.stderr)
+            # The row stays until each sender has the warning.
+            expired = now().timestamp() >= min(item.get("kept_notice_at", math.inf) for item in entries)
+            if not save_arrival_warnings(arrival_sources(entries), owner, warning, receipt, expired=expired):
+                return EXIT["failed"]
+            with key_states(require_readable=True) as states:
+                _ = states.get(receipt, {"last": {}}).pop("arrival", None)
     with locked():
         # The timer can replace the row while the parent accepts the alert.
         ids = {item["kept_id"] for item in entries if "kept_id" in item}
@@ -14418,9 +14466,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 states = read_key_states()
                 states[kept_attempt_key(entry)] = {"last": {}, "delivery_copies": {owner: copies}}
                 write_key_states(states)
-    if accepted and result.outcome in ("sent", "skipped") and (warning := result.arrival_warning):
-        print(warning, file=sys.stderr)
-        _ = warn_sources(arrival_sources(entries), owner, warning)
     if retry_notice:
         return EXIT["failed"]
     if park and worker_result and event != "handoff" and not entry.get("result_director_accepted"):
@@ -14839,15 +14884,11 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
         with review_hold.read_and_format_review(key.state_path):
             waits_for_resume = confirmed and review_hold.producer_batch_waits_for_resume(key, batch)
         if confirmed and (warning := result.arrival_warning):
-            if not warn_sources(batch_sources(batch.messages), key.value, warning):
-                failures = record_notice_failure(batch.receipt)
-                limit = conf.read("send").number("session_batch_minutes") * 60
-                if failures < delivery_copy_limit() and (batch.scan_started is None or at < batch.scan_started + limit):
-                    settlement = review_hold.BatchSettlement.INCOMPLETE
-                    return Result("pending", "Codex accepted the group. Its sender notices still need storage.", arrival=result.arrival)
-                detail = f"Codex accepted group {batch.id}. Send could not save all sender notices within the retry limits."
-                print(detail, file=sys.stderr)
-                log(Message(key.value, "send.py", summary, body, batch.receipt), Result("sent", detail), now())
+            limit = conf.read("send").number("session_batch_minutes") * 60
+            expired = batch.scan_started is not None and at >= batch.scan_started + limit
+            if not save_arrival_warnings(batch_sources(batch.messages), key.value, warning, batch.receipt, expired=expired):
+                settlement = review_hold.BatchSettlement.INCOMPLETE
+                return Result("pending", "Codex accepted the group. Its sender notices still need storage.", arrival=result.arrival)
         if confirmed and result.arrival is not codex_daemon.ClientPresence.UNCHECKED:
             with key_states(require_readable=True) as states:
                 if batch.receipt in states:
@@ -16273,6 +16314,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
 
     urgent_wait.before_delivery = False
     result = new_message_result if new_message_result is not None else deliver()
+    if options.kept_entry is not None and result.outcome == "sent" and result.arrival_warning:
+        # Save this before the acceptance. Then a stop cannot lose the sender's warning.
+        save_kept_arrival(options.kept_entry, result.arrival)
     if (guard_attempt is not None and guarded.copies and not guarded.held and not submitted_copy
             and result.outcome not in ("sent", "pending")
             and not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed))):

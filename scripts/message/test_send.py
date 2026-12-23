@@ -6263,16 +6263,21 @@ with open(sys.argv[1], "a") as log:
         with (mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(roster, "roster", return_value=roster.Roster([waiting], [])) as read,
               mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
-            with mock.patch.object(review_hold, "pause_lock", side_effect=TimeoutError("busy")):
-                result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Busy report."]))
-            entry, = self.kept_entries(member)
-            self.assertEqual(entry["text"], "Busy report.", result.detail)
-            queue.assert_not_called()
-            read.return_value = roster.Roster([row], [])
-            self.assertEqual(send.deliver_kept(member.id), 0)
-            queue.assert_called_once()
-            self.assertIn("Busy report.", queue.call_args.args[2])
-            self.assertEqual(self.kept_entries(member), [])
+            for busy, outcome in ((TimeoutError("busy"), "queued"), (BlockingIOError(errno.EAGAIN, "busy"), "kept")):
+                with self.subTest(busy=busy):
+                    read.return_value = roster.Roster([waiting], [])
+                    queue.reset_mock()
+                    with mock.patch.object(review_hold, "pause_lock", side_effect=busy):
+                        result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Busy report."]))
+                    self.assertEqual(result.outcome, outcome, result.detail)
+                    entry, = self.kept_entries(member)
+                    self.assertEqual(entry["text"], "Busy report.", result.detail)
+                    queue.assert_not_called()
+                    read.return_value = roster.Roster([row], [])
+                    self.assertEqual(send.deliver_kept(member.id), 0)
+                    queue.assert_called_once()
+                    self.assertIn("Busy report.", queue.call_args.args[2])
+                    self.assertEqual(self.kept_entries(member), [])
 
     def test_accepted_daemon_message_tells_the_sender_to_avoid_a_duplicate(self) -> None:
         address = "codex:" + self.warning_target()
@@ -6523,7 +6528,7 @@ with open(sys.argv[1], "a") as log:
                 for path, sources in (("queue", send.arrival_sources([row])), ("batch", send.batch_sources(batch))):
                     with (self.subTest(key=key, native=native, path=path),
                           mock.patch.object(send, "queue_arrival_notice") as save):
-                        self.assertTrue(send.warn_sources(sources, "session:recipient", "uncertain"))
+                        self.assertEqual(send.warn_sources(sources, "session:recipient", "uncertain"), [])
                         self.assertEqual(save.call_count, int(native != "unavailable"))
 
     def test_delay_notice_uses_the_runtime_sender_and_repeat_guard(self) -> None:
@@ -6656,11 +6661,68 @@ with open(sys.argv[1], "a") as log:
         address = "staff:" + thread
         send.enqueue(send.Message(address, "builder", "Update", "Report", None), "offline", send.now(),
                      recipient=send.StableRecipient(address), kept_after_busy=True)
-        with (mock.patch.object(send, "queue_arrival_notice", side_effect=OSError("disk full")),
-              redirect_stderr(io.StringIO()) as log):
-            self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
-        self.assertIn("disk full", log.getvalue())
+        author = send.queue_path("staff:" + fixture_runtime_id("builder"))
+        with mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue:
+            with (mock.patch.object(send, "queue_arrival_notice", side_effect=OSError("disk full")),
+                  redirect_stderr(io.StringIO()) as log):
+                self.assertEqual(send.deliver_kept(staff.StaffId(thread)), send.EXIT["failed"])
+            self.assertIn("disk full", log.getvalue())
+            self.assertEqual(len(send.read_queue(send.queue_path(address))), 1)
+            for _ in range(2):
+                self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+            queue.assert_called_once()
         self.assertFalse(send.read_queue(send.queue_path(address)))
+        self.assertEqual(["Arrival is not sure" in row["text"] for row in send.read_queue(author)], [True])
+
+    def test_a_stop_after_acceptance_keeps_the_sender_warning(self) -> None:
+        thread = self.warning_target()
+        self.staff_member(fixture_runtime_id("builder"), "builder")
+        address = "staff:" + thread
+        author = send.queue_path("staff:" + fixture_runtime_id("builder"))
+        for keys in ((None,), ("build-status",), (None, "test-status")):
+            author.unlink(missing_ok=True)
+            for key in keys:
+                send.enqueue(send.Message(address, "builder", "Update", f"Report {key}", key), "offline", send.now(),
+                             recipient=send.StableRecipient(address), kept_after_busy=True)
+            with self.subTest(keys=keys), mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue:
+                with (mock.patch.object(send, "save_arrival_warnings", side_effect=InterruptedError("stopped")),
+                      redirect_stderr(io.StringIO()), self.assertRaises(InterruptedError)):
+                    _ = send.deliver_kept(staff.StaffId(thread))
+                self.assertFalse(send.read_queue(author))
+                self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+                queue.assert_called_once()
+                self.assertFalse(send.read_queue(send.queue_path(address)))
+                self.assertEqual(["Arrival is not sure" in row["text"] for row in send.read_queue(author)], [True] * len(keys))
+
+    def test_the_notice_reader_gets_a_warning_that_its_sender_cannot_get(self) -> None:
+        thread = self.warning_target()
+        self.staff_member(fixture_runtime_id("builder"), "builder")
+        address = "staff:" + thread
+        send.enqueue(send.Message(address, "builder", "Update", "Report", None), "offline", send.now(),
+                     recipient=send.StableRecipient(address), kept_after_busy=True)
+        with (mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue,
+              mock.patch.object(send, "queue_arrival_notice", side_effect=staff.StaffRefused("no route")),
+              mock.patch.object(send, "keep_for_reader", side_effect=[OSError("disk full"), send.Result("kept", "Saved")]) as reader,
+              redirect_stderr(io.StringIO())):
+            for attempt in range(send.delivery_copy_limit() + 1):
+                self.assertEqual(reader.call_count, max(0, attempt - send.delivery_copy_limit() + 1))
+                self.assertEqual(len(send.read_queue(send.queue_path(address))), 1)
+                code = 0 if attempt == send.delivery_copy_limit() else send.EXIT["failed"]
+                self.assertEqual(send.deliver_kept(staff.StaffId(thread)), code)
+            queue.assert_called_once()
+        self.assertFalse(send.read_queue(send.queue_path(address)))
+        self.assertEqual(reader.call_args.args[:2], (address, "builder"))
+        self.assertIn("Arrival is not sure", reader.call_args.args[2])
+
+    def test_an_owner_without_a_client_keeps_its_message(self) -> None:
+        thread = fixture_runtime_id("owner-client")
+        row = self.daemon_row(thread)
+        waiting = replace(row, reach=roster.WaitingForCodexClient("codex:" + thread))
+        owner = staff.StaffOwner(self.staff_rows[thread], "codex", send.machine(), 1)
+        route = send._resolve_owner_route(owner, send.LocalOnly(), roster.Roster([waiting], []))  # pyright: ignore[reportPrivateUsage]
+        self.assertIsInstance(route, send.CodexClientAbsent)
+        route = send._resolve_owner_route(owner, send.LocalOnly(), roster.Roster([], []))  # pyright: ignore[reportPrivateUsage]
+        self.assertNotIsInstance(route, send.CodexClientAbsent)
 
     def test_shell_changes_do_not_block_absence(self) -> None:
         thread = fixture_runtime_id("busy-host")
