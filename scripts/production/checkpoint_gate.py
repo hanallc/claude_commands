@@ -57,6 +57,21 @@ def merge_test_run() -> Generator[None]:
         _TEST_RUN_KIND.reset(token)
 
 
+@contextmanager
+def merge_first_run(order: placement.MergeFirst | placement.NotMergeFirst) -> Generator[None]:
+    """Give nate's Merge first order to each step that the merge starts (List 408)."""
+    if isinstance(order, placement.NotMergeFirst):
+        yield
+        return
+    values = order.environment()
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for name in values:
+            _ = os.environ.pop(name, None)
+
+
 _FAIL_FAST = ContextVar[bool]("checkpoint_fail_fast", default=False)
 
 

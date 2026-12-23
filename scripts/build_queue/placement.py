@@ -1,11 +1,13 @@
 """Placement decisions keep submitting owners separate from remote executions."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import json
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Literal, cast
 
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, Pinned, Unpinned
 from scripts.build_queue import execution_identity
@@ -35,14 +37,40 @@ class StandardRun:
 
 
 @dataclass(frozen=True)
+class NotMergeFirst:
+    """No order of nate puts the tests of this merge first."""
+
+
+@dataclass(frozen=True)
+class MergeFirst:
+    """nate's order puts the tests of this merge at place 1 of the build line (List 408)."""
+    words: str
+    session: str
+
+    def environment(self) -> dict[str, str]:
+        """Give the order to each step that the merge starts."""
+        return {MERGE_FIRST_ENV: json.dumps([self.words, self.session])}
+
+
+@dataclass(frozen=True)
 class MergeTestRun:
     """The run tests an integration merge."""
+    first: MergeFirst | NotMergeFirst = NotMergeFirst()
 
 
 RunKind = StandardRun | MergeTestRun
 STANDARD_RUN = StandardRun()
 MERGE_TEST_RUN = MergeTestRun()
 MERGE_TEST_RUN_ENV = "BUILDLOG_MERGE_TEST_RUN"
+MERGE_FIRST_ENV = "BUILDLOG_MERGE_FIRST"
+
+
+def merge_test_run(environment: Mapping[str, str]) -> MergeTestRun:
+    """Read the run kind of a merge test, with the order of a Merge first run."""
+    if not (saved := environment.get(MERGE_FIRST_ENV)):
+        return MERGE_TEST_RUN
+    words, session = cast(list[str], json.loads(saved))
+    return MergeTestRun(MergeFirst(words, session))
 
 
 @dataclass(frozen=True)

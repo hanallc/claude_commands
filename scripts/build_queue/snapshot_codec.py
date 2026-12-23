@@ -132,6 +132,9 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and "asked" in record):
         # No caller names a machine; an older record's asked field has no reader (L2602 part a).
         record = {key: value for key, value in record.items() if key != "asked"}
+    if writing and schema.__name__ == "MergeTestRun" and record.get("first") == {"kind": "NotMergeFirst"}:
+        # A merge test with no Merge first order keeps the wire shape of the readers from before List 408.
+        del record["first"]
     # A request with no fact, no parent reservation or no AWS pin keeps the wire shape from before List 2760 phase B.
     if writing and record.get("facts") == []:
         del record["facts"]

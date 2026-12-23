@@ -1391,6 +1391,8 @@ Use `land_queue.py bypass <label> --words "<words>" --tab "<tab>" --at "<time>"`
 Each order replaces the previous order on that row.
 The row records nate's exact words, the tab, the time and the session.
 Merge first respects the holds and tests before the push.
+Each queued test step of a Merge first change goes to place 1 of the build line.
+The queue saves nate's words from the order with that move.
 Bypass ignores the holds and starts the full tests after the push.
 The merge unit runs the command in the order notice, even during a group run.
 `take-bypass` takes a fix for main before a bypass.

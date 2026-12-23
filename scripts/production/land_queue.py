@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from scripts.production.list_destination import ListDestination
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
+from scripts.build_queue import placement
 from scripts.lib import cancellation, conf, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
@@ -1324,6 +1325,13 @@ class UrgentExecution:
     @property
     def kind(self) -> MergeKind:
         return _merge_kind(self.row)
+
+    @property
+    def first_place(self) -> placement.MergeFirst | placement.NotMergeFirst:
+        """The order that puts the tests of this claim at place 1 of the build line."""
+        if self.kind != MergeKind.FIRST or not (proof := self.row.get("order")):
+            return placement.NotMergeFirst()
+        return placement.MergeFirst(proof["words"], proof["session"])
 
     def check_target(self, destination: str, branch: str) -> None:
         if _target(self.row)[:2] != (destination, branch):

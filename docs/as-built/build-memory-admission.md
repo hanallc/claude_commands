@@ -967,6 +967,7 @@ A restart resumes at that offset, so no record applies twice.
 An applied move pins the run with the same drop and pin as a page drag to that place.
 `to_place` counts the numbered rows of the Builds page. A place past the end puts the run last.
 A move stays in the group of its run: merge test runs come first, and all other runs come after them (List 1670).
+Each new step of a Merge first change gets one approved move to place 1 from the service, with the words of that order.
 Before the first published line after a restart, the count uses each run that has not started.
 A new move of the same run replaces its earlier move.
 The move ends when its row starts or leaves the line.

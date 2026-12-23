@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 from unittest import mock
 
+from scripts.build_queue import placement
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.production import checkpoint_gate, land_queue, merge_bisect, merge_checkpoint, merge_group_record
 from scripts.production.cli_fixture import process_boundary
@@ -492,6 +493,25 @@ class CheckpointUrgentTests(MergeCheckpointFixture):
             land_queue.add("alpha 2", invocation=invocation, destination="example", branch="production", policy="full")
             land_queue.order("alpha 2", kind, "merge this now", "work", STARTED)
         return shlex.split(land_queue.take_urgent(kind))
+
+    def test_only_a_merge_first_order_puts_its_tests_at_place_1_of_the_build_line(self) -> None:
+        self.prepare_after_merge_gate()
+        commit = self.checkpoint()
+        for kind, expected in ((land_queue.OrderKind.FIRST, placement.MergeFirst("merge this now", "work")),
+                               (land_queue.OrderKind.BYPASS, placement.NotMergeFirst())):
+            with self.subTest(kind=kind):
+                words = self.ordered_checkpoint(commit, kind)
+                seen: list[placement.MergeTestRun] = []
+
+                def read_order(*_args: object, **_kwargs: object) -> int:
+                    seen.append(placement.merge_test_run(os.environ))
+                    return 1
+
+                with mock.patch.object(merge_checkpoint, "run_single", side_effect=read_order):
+                    _ = self.invoke(words)
+                self.assertEqual(seen, [placement.MergeTestRun(expected)])
+                self.assertNotIn(placement.MERGE_FIRST_ENV, os.environ)
+                land_queue.withdraw("alpha 2")
 
     def test_failed_first_order_returns_the_change_and_continues_the_group(self) -> None:
         self.prepare_after_merge_gate(red=True, blocked=False)

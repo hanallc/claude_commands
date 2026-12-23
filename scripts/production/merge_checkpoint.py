@@ -7158,7 +7158,8 @@ def main() -> int:
                       land_runs.landing([request.commit], owners, destination=request.production.name)):
                     if urgent is None:
                         return run_single(request)
-                    status = run_single(request, urgent=urgent)
+                    with checkpoint_gate.merge_first_run(urgent.first_place):
+                        status = run_single(request, urgent=urgent)
                     if status == 0 or merge_on_branch(request):
                         # A refused promotion leaves the merge on its branch, and the next promotion carries it
                         # to main. The claim closes, so take-bypass runs the next row (List 2467).
