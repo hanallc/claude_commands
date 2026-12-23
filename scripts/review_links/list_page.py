@@ -3554,10 +3554,10 @@ class LinkedReviewCache:
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews, completed)
 
-            found = {item.key for item in reviews
-                     if item.state is not review_items.ReviewState.DONE or not item.key.startswith('question/')}
+            # The key of a Proposal holds its path. An open copy of a Question can be in a folder that only the history names.
+            found = {item.key for item in reviews if item.state is not review_items.ReviewState.DONE}
             history_keys = frozenset(key for key in keys or () if key not in found and key not in completed
-                                     and key.startswith(('question/', 'proposal/')))
+                                     and key.startswith('question/'))
             if not history_keys:
                 return reviews
             history = self._history

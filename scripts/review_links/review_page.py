@@ -1492,7 +1492,7 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
     if proposals:
         selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in proposals.items()})
         items.extend(review_items.proposal_items(members, documents, sources=sources, include_registered=True,
-                                                 zone=zone, selection=selection, history_scope=history_scope))
+                                                 zone=zone, selection=selection))
     if efficiencies:
         selection = review_items.ReviewRecordPaths({path: frozenset(wanted) for path, wanted in efficiencies.items()})
         items.extend(review_items.efficiency_items(members, documents, zone=zone, sources=sources, selection=selection))

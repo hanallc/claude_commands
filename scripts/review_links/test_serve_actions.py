@@ -5035,26 +5035,28 @@ const until=async(test,message)=>{
         self.assertEqual(self.studio_history_git(root, 'rev-parse', 'HEAD'), first)
         self.assertNotIn(key, {item.key for item in cache.read(case.root, members)})
 
-    def test_studio_reuses_a_missing_link_until_a_full_read_source_changes(self) -> None:
+    def test_studio_reads_a_linked_proposal_at_its_path_without_history(self) -> None:
         case, key, first = self.studio_former_proposal()
-        git = partial(self.studio_history_git, case.fixture.production.parent)
-        former = git('rev-parse', 'HEAD')
-        _ = git('update-ref', 'refs/heads/main', first)
+        _ = self.studio_history_git(case.fixture.production.parent, 'update-ref', 'refs/heads/main', first)
         keeper = fixture_member('producer', name='morty').id
-        item = the_list.add(keeper, 'Read the missing Proposal', owner=list_records.UnassignedOwner.NATE,
+        item = the_list.add(keeper, 'Read the linked Proposal', owner=list_records.UnassignedOwner.NATE,
                             source='nate', changes={})
         item = the_list.link(keeper, item.id, (key,), source='nate')
         cache = list_page.LinkedReviewCache()
         members = staff.snapshot()
+        self.assertNotIn(key, {record.key for record in cache.read(case.root, members)}, 'No document names its folder.')
         read = partial(list_page.linked_reviews, case.root, members, list_page.LinkedReviewRead.FROM_DISK,
                        item, disk_cache=cache)
-        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as scans:
-            self.assertNotIn(key, read())
-            self.assertNotIn(key, read())
-            self.assertEqual(scans.call_count, 2)
-            _ = git('update-ref', 'refs/heads/former', former)
+        with (patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as scans,
+              patch.object(record_store, 'known_folders', side_effect=AssertionError('The read searched the folders.'))):
             self.assertIn(key, read())
-            self.assertEqual(scans.call_count, 3)
+            self.assertIn(key, read())
+            self.assertEqual(scans.call_count, 1)
+            Path(key.removeprefix('proposal/')).unlink()
+            for _ in range(2):
+                self.assertNotIn(key, read())
+            self.assertEqual(scans.call_count, 2)
+            self.assertTrue(list_page.removed_proposal(key))
 
     def test_studio_git_history_ignores_unrelated_refs_and_checks_head(self) -> None:
         case = self.review_fixture()

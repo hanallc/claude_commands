@@ -1188,7 +1188,7 @@ When the lookup has the linked records, opening the item makes no full Review re
 A full disk read selects from the current files.
 New links to Questions and Investigations use the full queue order before publication.
 The deferred cache checks only the links that the snapshot does not cover.
-For a Question, this check includes all Git history even when the checkout has a copy.
+For a Question without an open copy, this check includes all Git history. A Proposal needs no history search.
 The List dialog opens the source shown in the detail.
 The dialog preserves a source selector from a generated or pasted link.
 For a pasted Review key, the dialog uses the same publication as List detail.
@@ -2816,6 +2816,9 @@ A count of 1 takes the singular, for example “1 change for you”.
 When every linked review is Done, it shows “Reviews done — decide: close, keep or park”. A closed item shows only “Reviews done”.
 A Proposal whose file was removed counts as Done. Any other missing review shows “Linked review status unavailable”.
 A linked Proposal keeps its status after its author leaves the staff and after it closes (List 6137).
+The read opens a linked Proposal at the path in its key and searches no folder and no Git history.
+The file must be a Markdown file with the tag `proposal` or `issue`. Any other file shows “Linked review status unavailable”.
+Without a `production_id`, the production of the author owns the Proposal, also when its folder does not hold the file.
 An item without links shows no review line.
 The expanded List row repeats the line above its actions and shows each review's shown ID.
 Only types in `review_page.TYPES` link to Review cards.
@@ -4120,7 +4123,7 @@ The source check tracks store discovery paths, folder aliases, and the exact rep
 Studio caches history from each production checkout's HEAD.
 The source check tracks Git directory links and the attributes that affect the history patches.
 Only the full read can assign an owner to a legacy Question with no recorded owner.
-If a Question or Proposal link is missing, Studio also searches the other refs for that link.
+If a Question link is missing, Studio also searches the other refs for that link.
 It remembers which links were missing while the sources of the full read still match.
 An incomplete projection uses the existing disk read and bypasses the cache.
 If a source changes during the read, the server returns the result and checks the sources again on the next request.
