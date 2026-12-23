@@ -319,6 +319,11 @@ class CargoBoxTests(unittest.TestCase):
             with self.subTest(case=case), mock.patch.dict(os.environ, PATH=str(root), SECRET='private',
                                                           LINK='https://example.invalid/?signature=private'):
                 box = root / case
+                address = f'unix:path={box}/bus'
+                if case == 'on':
+                    os.environ['DBUS_SESSION_BUS_ADDRESS'] = address
+                else:
+                    _ = os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)
                 source = box / 'repo'
                 source.mkdir(parents=True)
                 _ = (source / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.90.0"\ncomponents=["rustfmt"]')
@@ -456,6 +461,10 @@ class CargoBoxTests(unittest.TestCase):
                     self.assertEqual(report['crates'], {'alpha': dict(passed=1, failed=0, skipped=0),
                                                         'beta': dict(passed=1, failed=0, skipped=1)})
                     env = ledger.mapping(cast(object, json.loads((source / 'environment').read_text())))
+                    if case == 'on':
+                        self.assertEqual(env['DBUS_SESSION_BUS_ADDRESS'], address)
+                    else:
+                        self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', env)
                     self.assertEqual(env.get('CARGO_PROFILE_DEV_DEBUG'), '0' if case == 'off' else None)
                     for key in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR'):
                         self.assertEqual(env[key], str(box / key))
