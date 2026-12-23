@@ -5085,11 +5085,13 @@ def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: p
             return PlanApprovalDelivery((), pending=True)
         return change_page.NoMessageDelivery()
     needs_retry = not result.approved
-    try:
-        producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
-    except (list_records.ListError, OSError):
-        producer = the_list.NoPageRequest.ABSENT
-        needs_retry = True
+    producer: list_records.PageFeedback | the_list.NoPageRequest = the_list.NoPageRequest.ABSENT
+    if result.approved:
+        # An open press can still find a problem. The producer gets all of them in one notice.
+        try:
+            producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
+        except (list_records.ListError, OSError):
+            needs_retry = True
     notices: list[ListFeedbackDelivery] = []
 
     def pending(item_id: str, key: str) -> None:
@@ -5103,7 +5105,7 @@ def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: p
         if isinstance(notice, ListFeedbackDelivery):
             notices.append(notice)
 
-    for line in result.lines:
+    for line in (*result.earlier, *result.lines):
         if isinstance(line.result, plan_approval.Started):
             pending(f"L{line.number}", line.result.notice)
     if isinstance(producer, list_records.PageFeedback):

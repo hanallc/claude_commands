@@ -891,9 +891,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(pending.request, request)
             self.assertEqual([row.number for row in pending.lines], [2])
             self.assertTrue(self.list_posts.wait_until_none_run())
+            # The reply waits for the request handler, so the next pass sends this notice.
             first, = the_list.feedback_requests(list_records.load(keeper.id, "L2")).values()
-            self.assertEqual(first.state, "sent")
-            sent.assert_called_once_with(keeper.id, change_page.SENDER, first.words)
+            self.assertEqual(first.state, "pending")
+            sent.assert_not_called()
             if restart:
                 restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
                                                   send_hold.replay_to(self.server.bound_address, self.port))
@@ -943,14 +944,15 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             return key
 
         with capture_sender("send_to_staff") as sent, patch.object(send_hold, "result_wait", return_value=0):
-            first = post("approve-plan", "Work on now", 202)
+            _ = the_list.reserve_numbers(keeper.id, 1)
+            with patch.object(the_list, "add", side_effect=OSError("The item is busy.")):
+                first = post("approve-plan", "Work on now", 202)
             pending = plan_press.read(keeper.id, plan.id)
             assert isinstance(pending, plan_press.OpenPress)
             _ = post("tell", "Check the draft.", 200)
             note, = the_list.feedback_requests(list_records.load(keeper.id, plan.id)).values()
             self.assertEqual((note.words, note.state), ("Check the draft.", "sent"))
             self.assertEqual(plan_press.read(keeper.id, plan.id), pending)
-            _ = the_list.reserve_numbers(keeper.id, 1)
             _ = post("approve-plan", "Add to queue", 200)
             done = plan_press.read(keeper.id, plan.id)
             assert isinstance(done, plan_press.CompletePress)

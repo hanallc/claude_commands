@@ -6,6 +6,10 @@ from scripts.production import list_records, plan_press, staff, the_list, workfl
 from scripts.production.list_records import ItemState, ListSummary
 
 
+def _prefix(button: plan_press.ApprovalButton) -> str:
+    return "Did not start" if button == "Work on now" else "Not added"
+
+
 def _has_work_buttons(item: ListSummary) -> bool:
     return (not isinstance(item.owner, list_records.UnassignedOwner)
             and the_list.allows_work_buttons(item.keeper, item))
@@ -15,7 +19,7 @@ def _unchanged(reason: str, item: ListSummary | None, button: plan_press.Approva
                definition: workflow.Definition) -> str:
     if reason in (ItemState.WORKING, ItemState.QUEUED):
         return "No change"
-    prefix = "Did not start" if button == "Work on now" else "Not added"
+    prefix = _prefix(button)
     if reason == "No owner":
         return f"{prefix}: it has no owner."
     state = ItemState(reason)
@@ -30,7 +34,7 @@ def _unchanged(reason: str, item: ListSummary | None, button: plan_press.Approva
 def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSummary],
             members: staff.StaffSnapshot, after: Callable[[ListSummary], str], *,
             complete: bool, definition: workflow.Definition,
-            button: plan_press.ApprovalButton) -> dict[int, str]:
+            button: plan_press.ApprovalButton, producer: str) -> dict[int, str]:
     moved = {line.number for line in approval.lines if isinstance(line.result, plan_press.Moved)}
     owners = {item.owner for item in items.values() if complete and item.number in moved
               and not isinstance(item.owner, list_records.UnassignedOwner)}
@@ -46,6 +50,8 @@ def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSum
                 word = f"Rank {rank}" + after(items[line.number]) if rank is not None else definition.word(ItemState.QUEUED)
             case plan_press.Unchanged(reason):
                 word = _unchanged(reason, items.get(line.number), button, definition)
+            case plan_press.Refused():
+                word = f"{_prefix(button)}: {producer} must repair this item."
             case plan_press.Failed():
                 continue
         words[line.number] = word
@@ -59,7 +65,7 @@ def item_names(numbers: Sequence[int]) -> str:
 
 
 def finish(keeper: staff.StaffId, identity: str, press: plan_press.OpenPress,
-           approval: plan_press.PlanApprovalResult, members: staff.StaffSnapshot) -> None:
+           approval: plan_press.PlanApprovalResult, members: staff.StaffSnapshot, producer: staff.StaffId) -> None:
     scan = the_list.list_folder_projections(keeper)
     items = {row.number: row.summary for row in scan.rows}
 
@@ -69,6 +75,8 @@ def finish(keeper: staff.StaffId, identity: str, press: plan_press.OpenPress,
         return ". After " + item_names(numbers) if numbers else ""
 
     texts = results(approval, items, members, after, complete=not (scan.unindexed or scan.unreadable),
-                    definition=workflow.read(), button=press.button)
+                    definition=workflow.read(), button=press.button,
+                    producer=members.page_name(producer, "the producer"))
     plan_press.write(keeper, identity, plan_press.CompletePress(
-        press.request, press.button, press.revision, press.lines, press.replaced, press.for_producer, texts, the_list.now()))
+        press.request, press.button, press.revision, press.lines, press.replaced, press.for_producer, texts, the_list.now(),
+        earlier=press.earlier))

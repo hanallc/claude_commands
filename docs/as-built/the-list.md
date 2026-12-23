@@ -904,16 +904,23 @@ The item stays Blocked until the producer corrects the dependency.
 
 The server writes the latest press atomically to `<state root>/<keeper>/approved-plans/<identity>.json`.
 The file holds the request ID, button, revision, results by item number and IDs of requests that later presses replaced.
-If an item or the Plan log write fails, the press stays open.
+A file error, a lock or a time limit can end by itself. Such a fault on an item keeps the press open.
+Each other fault on an item ends its line, and the press can complete.
+The row then says "Did not start: morty must repair this item." or "Not added: morty must repair this item."
+It names the producer of the Plan. The reason goes to that producer and to the server log.
+An item with a refused After link stays Blocked with the After words as text.
+If the Plan log write fails, the press stays open.
 The server retries the same request after `save.retry_seconds`, even after a restart.
 It skips items with saved results, so a later queue move stays in effect.
 If an attempt fails while its press file has this request, the server keeps the request and repeats it.
 A failure before the press file exists is a normal refusal.
 A repeat of a complete press returns its saved results.
-A new request replaces the previous press. A repeat of a replaced request ends without changes.
+A new request replaces the previous press.
+It keeps the Started results of the replaced open press, so that their start notices still go out. A repeat of a replaced request ends without changes.
 
 The action sends each pending start notice to its item owner.
-It saves one message on the Plan for all lines that need a correction and sends it to the producer.
+When the press completes, it saves one message on the Plan for all lines that need a correction.
+It sends this message to the producer.
 If the server cannot save the producer notice, it retries the request even after the press completes.
 The retry uses the saved results and the same notice ID. It skips notices that the sender confirmed.
 Delivery continues after a failure and reports the first result without confirmation.

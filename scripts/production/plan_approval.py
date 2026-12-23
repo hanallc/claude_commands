@@ -1,6 +1,8 @@
 """Apply one Plan revision to the List in document order."""
 
 import hashlib
+import sys
+from collections.abc import Callable
 from dataclasses import replace
 
 from scripts.direct import plan_sequence
@@ -11,9 +13,23 @@ from scripts.production.list_records import PAGE_SOURCE, ItemState, ItemType, Li
 from scripts.production import plan_press, plan_results
 from scripts.production.plan_press import (
     ApprovalButton as ApprovalButton, ButtonResult as ButtonResult, Failed as Failed, LineResult as LineResult,
-    Moved as Moved, PlanApprovalResult as PlanApprovalResult, ProducerLine as ProducerLine, Started as Started,
+    Moved as Moved, PlanApprovalResult as PlanApprovalResult, ProducerLine as ProducerLine, Refused as Refused, Started as Started,
     Unchanged as Unchanged, approved_text as approved_text,
 )
+
+
+_LINE_FAULTS = (ValueError, OSError, staff.StaffRefused)
+type LineFault = Callable[[int, Exception], ButtonResult]
+
+
+def _can_end_by_itself(error: BaseException) -> bool:
+    """Find a file, lock or time limit error. A refusal can name one as its cause."""
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, OSError):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 def save_producer_notice(keeper: staff.StaffId, identity: str, lines: tuple[ProducerLine, ...],
@@ -33,7 +49,7 @@ def save_producer_notice(keeper: staff.StaffId, identity: str, lines: tuple[Prod
     for line in lines:
         title = line.title.splitlines()[0] if line.title else ""
         words.append(f"- {title}: {line.reason}")
-    words.append("Correct the plan, then save it with plan_tool.py save.")
+    words.append("Correct the plan or the item. If you change the plan, save it with plan_tool.py save.")
     message = "\n".join(words)
     notice = list_records.PageFeedback(key, message, action="action-words", form_words=message,
                                        recipient=plan.producer, origin=list_records.PageNoticeOrigin.STUDIO)
@@ -153,7 +169,7 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
 
 def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], button: ApprovalButton,
            results: dict[int, ButtonResult], order_in_plan: tuple[int, ...],
-           queues: dict[staff.StaffId, list[int]]) -> list[int]:
+           queues: dict[staff.StaffId, list[int]], fault: LineFault) -> list[int]:
     identities: list[str] = []
     redirected: set[int] = set()
     try:
@@ -161,8 +177,8 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
             for number in numbers:
                 try:
                     item = list_records.load(keeper, f"L{number}")
-                except (ValueError, OSError) as error:
-                    results[number] = Failed(str(error))
+                except _LINE_FAULTS as error:
+                    results[number] = fault(number, error)
                     continue
                 if item.state is not ItemState.QUEUED:
                     results[number] = Unchanged(item.state.value)
@@ -218,10 +234,10 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
                 changed = (*changed, *missing)
             if changed != order:
                 queue_order.write(owner, changed)
-    except (ValueError, OSError) as error:
+    except _LINE_FAULTS as error:
         for number in numbers:
             if number not in redirected and isinstance(results[number], Moved):
-                results[number] = Failed(str(error))
+                results[number] = fault(number, error)
     return [number for number in numbers if number not in redirected]
 
 
@@ -258,16 +274,21 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
     with file_lock.exclusive(target.with_suffix(".lock")):
         previous = plan_press.read(keeper, identity)
         replaced: tuple[str, ...] = ()
+        earlier: tuple[LineResult, ...] = ()
         if not isinstance(previous, plan_press.NoPress):
             if request in previous.replaced:
                 return PlanApprovalResult(revision, (), (), True)
             if previous.request == request:
                 if isinstance(previous, plan_press.CompletePress):
-                    return PlanApprovalResult(previous.revision, previous.lines, previous.for_producer, True)
+                    return PlanApprovalResult(previous.revision, previous.lines, previous.for_producer, True,
+                                              previous.earlier)
                 return _apply(keeper, plan, previous, lines, titles, problems)
             replaced = (*previous.replaced, previous.request)
+            if isinstance(previous, plan_press.OpenPress):
+                started = (row for row in previous.lines if isinstance(row.result, Started))
+                earlier = (*previous.earlier, *started)
         atomic_file.write_text_atomic(approved_text(keeper, revision), text)
-        press = plan_press.OpenPress(request, button, revision, (), replaced, tuple(problems))
+        press = plan_press.OpenPress(request, button, revision, (), replaced, tuple(problems), earlier=earlier)
         plan_press.write(keeper, identity, press)
         return _apply(keeper, plan, press, lines, titles, problems)
 
@@ -281,14 +302,22 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
     members = staff.snapshot()
     made = {line.number for line in press.lines if line.made}
     results = {line.number: line.result for line in press.lines}
+    def fault(number: int, error: Exception) -> ButtonResult:
+        if _can_end_by_itself(error):
+            return Failed(str(error))
+        print(f"review-links Plan item {plan.number}, item {number}: {error!r}", file=sys.stderr)
+        words = "Did not start." if button == "Work on now" else "Not added to the queue."
+        problems.append(ProducerLine(lines[number].title, f"{words} {' '.join(str(error).split())}"))
+        return Refused()
+
     for number, line in lines.items():
         if number in saved:
             continue
         try:
             if _make(keeper, plan, number, line, source, members, problems):
                 made.add(number)
-        except (ValueError, OSError) as error:
-            results[number] = Failed(str(error))
+        except _LINE_FAULTS as error:
+            results[number] = fault(number, error)
 
     linked = any(isinstance(entry.what, PlanApproved) and entry.what.revision == revision for entry in plan.log)
     for number, line in lines.items():
@@ -296,44 +325,58 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
         if not linked and number not in saved and number in made and line.after:
             try:
                 _ = the_list.wait_after(keeper, f"L{number}", befores, words, source=PAGE_SOURCE)
-            except (ValueError, OSError) as error:
-                results[number] = Failed(str(error))
+            except _LINE_FAULTS as error:
+                if any(isinstance(results.get(before), Failed) for before in befores):
+                    # The next repeat can still make the item that the link needs.
+                    results[number] = Failed(str(error))
+                    continue
+                results[number] = fault(number, error)
+                if isinstance(results[number], Refused):
+                    # Keep the item Blocked until the producer repairs the link.
+                    words = "\n".join(f"After item {before}" for before in befores)
+                    try:
+                        _ = the_list.wait_after(keeper, f"L{number}", (), words, source=PAGE_SOURCE)
+                    except _LINE_FAULTS as failure:
+                        results[number] = fault(number, failure)
 
-    for issue in press.for_producer:
-        if issue not in problems:
-            problems.append(issue)
-    press = replace(press, for_producer=tuple(problems))
+    def for_producer() -> tuple[ProducerLine, ...]:
+        # A repeat finds some of the saved problems again.
+        return (*problems, *(issue for issue in press.for_producer if issue not in problems))
 
     def checkpoint(numbers: list[int]) -> None:
         for number in numbers:
             if not isinstance(results[number], Failed):
                 saved[number] = LineResult(number, lines[number].title, number in made, results[number])
-        plan_press.write(keeper, plan.id, replace(press, lines=tuple(saved[n] for n in lines if n in saved)))
+        plan_press.write(keeper, plan.id, replace(press, for_producer=for_producer(),
+                                                  lines=tuple(saved[n] for n in lines if n in saved)))
 
     queues: dict[staff.StaffId, list[int]] = {}
     for number in lines:
         if number in results:
+            if number not in saved and isinstance(results[number], Refused):
+                checkpoint([number])
             continue
         try:
             item = list_records.load(keeper, f"L{number}")
             results[number] = _button(keeper, item, number in made, button, request, queues)
-        except (ValueError, OSError) as error:
-            results[number] = Failed(str(error))
-        if isinstance(results[number], (Started, Unchanged)):
+        except _LINE_FAULTS as error:
+            results[number] = fault(number, error)
+        if isinstance(results[number], (Started, Unchanged, Refused)):
             checkpoint([number])
     while queues:
         owner = next(iter(queues))
         numbers = queues.pop(owner)
-        settled = _place(keeper, owner, numbers, button, results, tuple(lines), queues)
+        settled = _place(keeper, owner, numbers, button, results, tuple(lines), queues, fault)
         if settled:
             checkpoint(settled)
 
     entries = tuple(LineResult(n, line.title, n in made, results[n]) for n, line in lines.items())
-    result = PlanApprovalResult(revision, entries, tuple(problems), len(saved) == len(lines))
+    result = PlanApprovalResult(revision, entries, for_producer(), len(saved) == len(lines), press.earlier)
     if result.approved:
         try:
             _ = the_list.record_plan_approval(keeper, plan.id, PlanApproved(revision, button))
-            plan_results.finish(keeper, plan.id, replace(press, lines=entries), result, members)
+            plan_results.finish(keeper, plan.id, replace(press, for_producer=result.for_producer, lines=entries), result, members,
+                                plan.producer)
         except (OSError, ValueError):
             return replace(result, approved=False)
     return result

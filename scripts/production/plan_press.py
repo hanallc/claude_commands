@@ -1,7 +1,7 @@
 """Keep the last Plan press and the results that its retries must preserve."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -32,11 +32,18 @@ class Unchanged:
 
 
 @dataclass(frozen=True)
+class Refused:
+    """The plan's producer must repair the item. A repeat cannot help."""
+
+
+@dataclass(frozen=True)
 class Failed:
+    """The next repeat tries this line again."""
+
     error: str
 
 
-type ButtonResult = Started | Moved | Unchanged | Failed
+type ButtonResult = Started | Moved | Unchanged | Refused | Failed
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,7 @@ class PlanApprovalResult:
     lines: tuple[LineResult, ...]
     for_producer: tuple[ProducerLine, ...]
     approved: bool
+    earlier: tuple[LineResult, ...] = ()
 
 
 def approved_text(keeper: staff.StaffId, revision: str) -> Path:
@@ -77,6 +85,8 @@ class PlanPress:
     lines: tuple[LineResult, ...]
     replaced: tuple[str, ...]
     for_producer: tuple[ProducerLine, ...]
+    # Items that the replaced open presses started. Their start notices may still wait.
+    earlier: tuple[LineResult, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -100,7 +110,7 @@ def path(keeper: staff.StaffId, identity: str) -> Path:
 class SavedItem(TypedDict):
     title: str
     made: bool
-    kind: Literal["started", "moved", "unchanged"]
+    kind: Literal["started", "moved", "unchanged", "refused"]
     reason: str
     notice: str
 
@@ -110,6 +120,7 @@ class SavedPress(TypedDict):
     revision: str
     button: ApprovalButton
     items: dict[str, SavedItem]
+    earlier: list[tuple[int, SavedItem]]
     replaced: list[str]
     for_producer: list[tuple[str, str]]
     complete: bool
@@ -120,7 +131,8 @@ class SavedPress(TypedDict):
 def _item(line: LineResult) -> SavedItem:
     result = line.result
     return SavedItem(title=line.title, made=line.made,
-                     kind="started" if isinstance(result, Started) else "moved" if isinstance(result, Moved) else "unchanged",
+                     kind="started" if isinstance(result, Started) else "moved" if isinstance(result, Moved)
+                     else "refused" if isinstance(result, Refused) else "unchanged",
                      reason=result.reason if isinstance(result, Unchanged) else "",
                      notice=result.notice if isinstance(result, Started) else "")
 
@@ -128,6 +140,7 @@ def _item(line: LineResult) -> SavedItem:
 def write(keeper: staff.StaffId, identity: str, press: OpenPress | CompletePress) -> None:
     saved = SavedPress(request=press.request, revision=press.revision, button=press.button,
                        items={str(line.number): _item(line) for line in press.lines if not isinstance(line.result, Failed)},
+                       earlier=[(line.number, _item(line)) for line in press.earlier],
                        replaced=list(press.replaced), for_producer=[(issue.title, issue.reason) for issue in press.for_producer],
                        complete=isinstance(press, CompletePress), texts={}, completed_at="")
     if isinstance(press, CompletePress):
@@ -144,6 +157,12 @@ def _result(item: SavedItem) -> ButtonResult:
             return Moved()
         case "unchanged":
             return Unchanged(item["reason"])
+        case "refused":
+            return Refused()
+
+
+def _line(number: int, item: SavedItem) -> LineResult:
+    return LineResult(number, item["title"], item["made"], _result(item))
 
 
 def read(keeper: staff.StaffId, identity: str) -> Press:
@@ -151,11 +170,12 @@ def read(keeper: staff.StaffId, identity: str) -> Press:
         saved = cast(SavedPress, json.loads(path(keeper, identity).read_text(encoding="utf-8")))
     except FileNotFoundError:
         return NoPress.ABSENT
-    lines = tuple(LineResult(int(number), item["title"], item["made"], _result(item))
-                  for number, item in saved["items"].items())
+    lines = tuple(_line(int(number), item) for number, item in saved["items"].items())
+    earlier = tuple(_line(number, item) for number, item in saved["earlier"])
     problems = tuple(ProducerLine(title, reason) for title, reason in saved["for_producer"])
     if saved["complete"]:
         return CompletePress(saved["request"], saved["button"], saved["revision"], lines, tuple(saved["replaced"]),
                              problems, {int(number): text for number, text in saved["texts"].items()},
-                             datetime.fromisoformat(saved["completed_at"]))
-    return OpenPress(saved["request"], saved["button"], saved["revision"], lines, tuple(saved["replaced"]), problems)
+                             datetime.fromisoformat(saved["completed_at"]), earlier=earlier)
+    return OpenPress(saved["request"], saved["button"], saved["revision"], lines, tuple(saved["replaced"]), problems,
+                     earlier=earlier)

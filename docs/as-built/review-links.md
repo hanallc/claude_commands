@@ -2778,7 +2778,7 @@ The labels come from `workflow.conf`. A label change keeps the action value.
 During approval, the page disables both Plan buttons. **Close item** and the text box stay available.
 The status shows the button label followed by “runs.” The Plan stays open and the text box keeps the draft.
 An open press returns HTTP 202 with `{"outcome": "pending"}` to the hold service.
-The server sends pending notices after this reply. The hold service retries until the press and the producer notice save both complete.
+A direct save sends no notice in the pass that gives this reply. The next pass sends the pending notices. The hold service retries until the press and the producer notice save both complete.
 The preview reports `plan_pending` after the approval returns a pending reply.
 The browser then releases the save count once so that the List can refresh.
 The status, disabled Plan buttons and draft survive a refresh. Tell and Undo preserve the status and disabled Plan buttons.

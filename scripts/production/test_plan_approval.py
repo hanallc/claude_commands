@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
+import os
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts.lib import atomic_file
@@ -14,7 +18,7 @@ from scripts.production import list_records, list_settings, plan_approval, plan_
 from scripts.production.list_records import (
     ItemChange, ItemMark, ItemState, ItemType, ListItem, PageFeedback, PlanApproved, StepStarted, UnassignedOwner,
 )
-from scripts.production.plan_approval import ApprovalButton, Failed, Moved, Started, Unchanged
+from scripts.production.plan_approval import ApprovalButton, Failed, Moved, Refused, Started, Unchanged
 from scripts.production.staff_rows_test_support import OWNER, RUNNER
 from scripts.production.test_the_list import BOB, MORTY, START
 from scripts.review_links import list_page
@@ -48,6 +52,20 @@ def load(number: int) -> ListItem:
 def queued(title: str) -> ListItem:
     item = the_list.add(KEEPER, title, owner=OWNER.id, source="nate", changes={"item_type": ItemType.BUG})
     return the_list.queue_item(KEEPER, item.id, top=False, source="nate")
+
+
+@contextmanager
+def busy_item(number: int) -> Generator[None]:
+    """Refuse the file of one item for a time."""
+    def wait_for[**P, R](add: Callable[P, R]) -> Callable[P, R]:
+        def held(*args: P.args, **kwargs: P.kwargs) -> R:
+            if kwargs.get("number") == the_list.ReservedNumber(number):
+                raise OSError("The item file is busy.")
+            return add(*args, **kwargs)
+        return held
+
+    with patch.object(the_list, "add", wait_for(the_list.add)):
+        yield
 
 
 class Stopped(BaseException):
@@ -254,13 +272,13 @@ class PlanApprovalTests(unittest.TestCase):
     def test_repeat_preserves_a_queue_move_after_a_partial_approval(self) -> None:
         with private_plan() as plan:
             other = queued("Other work")
-            _ = the_list.reserve_numbers(KEEPER, 2)
+            _ = the_list.reserve_numbers(KEEPER, 3)
             text = line(3, "First", after="item 2") + line(4, "Second", after="item 2") + line(5, "Last")
-            first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            with busy_item(5):
+                first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
             self.assertFalse(first.approved)
             self.assertEqual(queue_order.read(OWNER.id), ("L3", "L4", other.id))
             the_list.move_before(KEEPER, "L4", "L3")
-            _ = the_list.reserve_numbers(KEEPER, 1)
             done = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
             self.assertTrue(done.approved)
             self.assertEqual(done.lines[:2], first.lines[:2])
@@ -278,28 +296,31 @@ class PlanApprovalTests(unittest.TestCase):
         for moved, expected in ((False, ("L3", "L4", "L2")), (True, ("L2", "L3", "L4"))):
             with self.subTest(moved=moved), private_plan() as plan:
                 other = queued("Other work")
-                _ = the_list.reserve_numbers(KEEPER, 1)
+                _ = the_list.reserve_numbers(KEEPER, 2)
                 text = line(3, "First", after="item 2") + line(4, "Second", after="item 2")
-                first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+                with busy_item(4):
+                    first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
                 self.assertFalse(first.approved)
                 self.assertIsInstance(first.lines[1].result, Failed)
                 self.assertEqual(queue_order.read(OWNER.id), ("L3", other.id))
                 if moved:
                     the_list.move_before(KEEPER, other.id, "L3")
-                _ = the_list.reserve_numbers(KEEPER, 1)
                 done = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
                 self.assertTrue(done.approved)
                 self.assertEqual(queue_order.read(OWNER.id), expected)
 
     def test_replaced_press_cannot_start_an_item_or_replace_the_new_result(self) -> None:
         with private_plan() as plan:
-            _ = the_list.reserve_numbers(KEEPER, 1)
+            _ = the_list.reserve_numbers(KEEPER, 2)
             text = line(2, "Draft") + line(3, "Publish")
-            first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            with busy_item(3):
+                first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
             self.assertFalse(first.approved)
-            _ = the_list.reserve_numbers(KEEPER, 1)
             later = "b" * 32
-            self.assertTrue(plan_approval.approve(KEEPER, plan.id, text, "Add to queue", later).approved)
+            done = plan_approval.approve(KEEPER, plan.id, text, "Add to queue", later)
+            self.assertTrue(done.approved)
+            self.assertEqual(done.earlier, first.lines[:1])
+            self.assertEqual(plan_approval.approve(KEEPER, plan.id, text, "Add to queue", later), done)
             self.assertIs(load(3).state, ItemState.QUEUED)
             saved = plan_press.read(KEEPER, plan.id)
             assert isinstance(saved, plan_press.CompletePress)
@@ -371,7 +392,7 @@ class PlanApprovalTests(unittest.TestCase):
                 self.assertEqual((message.request, message.action, message.origin, message.recipient),
                                  (REQUEST + "-words", "action-words", list_records.PageNoticeOrigin.STUDIO, BOB.id))
                 self.assertEqual(message.words, f"Plan item {plan.number}: {expected}\n"
-                                 + "Correct the plan, then save it with plan_tool.py save.")
+                                 + "Correct the plan or the item. If you change the plan, save it with plan_tool.py save.")
                 self.assertEqual(message.form_words, message.words)
                 self.assertEqual(the_list.action_words_notice(saved, REQUEST), message)
                 self.assertEqual(list(list_page.unconfirmed_list_words(saved)), [(REQUEST, message)])
@@ -453,9 +474,10 @@ class PlanApprovalTests(unittest.TestCase):
 
     def test_failure_keeps_other_lines(self) -> None:
         with private_plan() as plan:
-            _ = the_list.reserve_numbers(KEEPER, 2)
-            text = line(2, "First") + line(99, "Unreserved") + line(3, "Last")
-            result = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            _ = the_list.reserve_numbers(KEEPER, 3)
+            text = line(2, "First") + line(4, "Busy") + line(3, "Last")
+            with busy_item(4):
+                result = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
             self.assertFalse(result.approved)
             first, failed, last = result.lines
             self.assertIsInstance(failed.result, Failed)
@@ -464,19 +486,37 @@ class PlanApprovalTests(unittest.TestCase):
             for row in (first, last):
                 self.assertIsInstance(row.result, Started)
                 self.assertIs(load(row.number).state, ItemState.WORKING)
+            done = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            self.assertTrue(done.approved)
+            self.assertIsInstance(done.lines[1].result, Started)
+            self.assertEqual((done.lines[0], done.lines[2]), (first, last))
+            self.assertEqual(done.for_producer, ())
 
         for case, after, second_owner in (
-            ("missing prerequisite", "item 4", OWNER),
-            ("invalid queue", "none", RUNNER),
+            ("busy prerequisite", "item 4", OWNER),
+            ("busy queue", "none", RUNNER),
+            ("busy staff row", "none", RUNNER),
         ):
             with self.subTest(case=case), private_plan() as plan:
-                _ = the_list.reserve_numbers(KEEPER, 2)
+                _ = the_list.reserve_numbers(KEEPER, 3)
                 text = line(2, "First", after=after) + line(3, "Second", owner=second_owner.name)
-                if case == "invalid queue":
-                    with queue_order.locked(OWNER.id):
-                        _ = queue_order.path(OWNER.id).write_text('{"items": 42}', encoding="utf-8")
-                result = plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST)
-                failed, moved = result.lines
+                read = queue_order.read
+
+                def read_queue(owner: staff.StaffId) -> tuple[str, ...]:
+                    if owner == OWNER.id and case == "busy staff row":
+                        raise staff.StaffSlotBusy("Another operation holds this row.") from BlockingIOError()
+                    if owner == OWNER.id:
+                        raise OSError("The queue file is busy.")
+                    return read(owner)
+
+                if case != "busy prerequisite":
+                    fault = patch.object(queue_order, "read", read_queue)
+                else:
+                    text = line(4, "Prerequisite") + text
+                    fault = busy_item(4)
+                with fault:
+                    result = plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST)
+                failed, moved = result.lines[-2:]
                 self.assertTrue(failed.made)
                 self.assertIsInstance(failed.result, Failed)
                 self.assertEqual(moved.result, Moved())
@@ -484,21 +524,73 @@ class PlanApprovalTests(unittest.TestCase):
                 self.assertFalse(result.approved)
                 self.assertEqual(load(plan.number), plan)
 
-                if case == "invalid queue":
-                    with queue_order.locked(OWNER.id):
-                        queue_order.write(OWNER.id, ())
-                else:
-                    _ = the_list.add(KEEPER, "Prerequisite", owner=OWNER.id, source="nate",
-                                     number=4, changes={"item_type": ItemType.BUG})
                 retry = plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST)
                 self.assertTrue(retry.approved)
-                self.assertEqual([row.result for row in retry.lines], [Moved(), Moved()])
-                if case == "invalid queue":
+                self.assertEqual({row.result for row in retry.lines}, {Moved()})
+                self.assertEqual(retry.for_producer, ())
+                if case != "busy prerequisite":
                     self.assertEqual(queue_order.read(OWNER.id), ("L2",))
                     self.assertEqual(queue_order.read(RUNNER.id), ("L3",))
                 else:
                     self.assertEqual(the_list.after_numbers(load(2)), (4,))
-                    self.assertEqual(queue_order.read(OWNER.id), ("L2", "L3"))
+                    self.assertEqual(queue_order.read(OWNER.id), ("L4", "L2", "L3"))
+
+    def test_a_fault_that_cannot_end_by_itself_completes_the_press(self) -> None:
+        for case, buttons in (("number not reserved", BUTTONS), ("rule refuses the start", BUTTONS[:1]),
+                              ("producer not active", BUTTONS), ("record does not load", BUTTONS),
+                              ("missing prerequisite", BUTTONS), ("invalid queue", BUTTONS[1:])):
+            for button in buttons:
+                with self.subTest(case=case, button=button), private_plan() as plan, ExitStack() as faults:
+                    log = faults.enter_context(redirect_stderr(io.StringIO()))
+                    _ = the_list.reserve_numbers(KEEPER, 1 if case == "number not reserved" else 2)
+                    producer = MORTY.name
+                    match case:
+                        case "rule refuses the start":
+                            start = the_list.work_on_now
+
+                            def refuse(keeper: staff.StaffId, identity: str, request: str, *,
+                                       check: Callable[[ListItem], None],
+                                       start: Callable[..., ListItem] = start) -> ListItem:
+                                if identity == "L3":
+                                    raise list_records.ListError("A rule refuses\nthe start.")
+                                return start(keeper, identity, request, check=check)
+
+                            _ = faults.enter_context(patch.object(the_list, "work_on_now", refuse))
+                        case "producer not active":
+                            _ = the_list.update(KEEPER, plan.id, {"producer": BOB.id}, source="nate")
+                            rows = [row.to_json() for row in staff.snapshot().rows if row.id != BOB.id]
+                            _ = Path(os.environ["STAFF_FILE"]).write_text(json.dumps({"schema": 1, "rows": rows}), encoding="utf-8")
+                            producer = "the producer"
+                        case "record does not load":
+                            _ = list_records.item_store(KEEPER).path("L3").write_text("{", encoding="utf-8")
+                        case "invalid queue":
+                            with queue_order.locked(OWNER.id):
+                                _ = queue_order.path(OWNER.id).write_text('{"items": 42}', encoding="utf-8")
+                        case _:
+                            pass
+                    after = "item 99" if case == "missing prerequisite" else "none"
+                    text = line(2, "Draft", owner=RUNNER.name) + line(3, "Review", after=after)
+                    result = plan_approval.approve(KEEPER, plan.id, text, button, REQUEST)
+                    self.assertTrue(result.approved)
+                    draft, review = result.lines
+                    self.assertEqual(review.result, Refused())
+                    press = plan_press.read(KEEPER, plan.id)
+                    assert isinstance(press, plan_press.CompletePress)
+                    prefix = "Did not start" if button == "Work on now" else "Not added"
+                    self.assertEqual(press.texts[3], f"{prefix}: {producer} must repair this item.")
+                    refused = [draft, review] if case == "producer not active" else [review]
+                    if case != "producer not active":
+                        self.assertIsInstance(draft.result, Started if button == "Work on now" else Moved)
+                    self.assertEqual([issue.title for issue in result.for_producer], [row.title for row in refused])
+                    for issue in result.for_producer:
+                        self.assertNotIn("\n", issue.reason)
+                    logged = log.getvalue()
+                    self.assertEqual(logged.count(f"Plan item {plan.number}, item "), len(refused))
+                    if case == "missing prerequisite":
+                        self.assertIn(ItemMark.BLOCKED, load(3).marks)
+                        self.assertEqual(load(3).next_step, "After item 99")
+                    self.assertEqual(plan_approval.approve(KEEPER, plan.id, text, button, REQUEST), result)
+                    self.assertEqual(log.getvalue(), logged)
 
     def test_retry_after_each_write(self) -> None:
         text = line(3, "Review", after="item 4") + line(4, "Draft") + line(2, "Existing")

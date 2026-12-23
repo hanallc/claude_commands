@@ -5982,10 +5982,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.browser_failure(503, reason, error)
             return
         if isinstance(submission, list_page.PlanApprovalDelivery) and submission.pending:
+            direct = self.direct_save
             try:
                 self.json_response(202, {"outcome": "pending"})
             finally:
-                list_page.deliver(submission)
+                # The reply of a direct save waits for this handler. The next pass delivers the notices.
+                if direct is None or not direct.follow_hold:
+                    list_page.deliver(submission)
             return
         server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold_id))
         saved_fields: dict[str, object] = {"detail_unavailable": True} if current is None else dict(current)

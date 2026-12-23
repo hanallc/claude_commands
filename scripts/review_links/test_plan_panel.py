@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import unittest
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -17,7 +18,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.production import list_records, list_settings, plan_approval, plan_document, plan_press, plan_results, staff, the_list, workflow
 from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
-from scripts.production.test_plan_approval import BUTTONS, line
+from scripts.production.test_plan_approval import BUTTONS, busy_item, line
 from scripts.production.test_workflow import with_words
 from scripts.review_links import change_page, list_page, send_hold
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER, load_tests as load_tests
@@ -134,7 +135,8 @@ class PlanPanelTests(ListPageFixture):
         moved = plan_approval.LineResult(3, "Review", True, plan_approval.Moved())
         approval = plan_approval.PlanApprovalResult("c" * 64, (moved,), (), True)
         words = plan_results.results(approval, {}, staff.snapshot(), lambda item: item.title,
-                                   complete=False, definition=workflow.read(), button="Work on now")
+                                   complete=False, definition=workflow.read(), button="Work on now",
+                                   producer=MORTY.name)
         self.assertEqual(words[3], "Waiting")
 
     def test_both_buttons_explain_a_missing_owner_and_use_the_configured_words(self) -> None:
@@ -153,7 +155,8 @@ class PlanPanelTests(ListPageFixture):
         for button in BUTTONS:
             with self.subTest(button=button):
                 texts = plan_results.results(result, items, staff.snapshot(), lambda item: item.title,
-                                             complete=True, definition=workflow.read(), button=button)
+                                             complete=True, definition=workflow.read(), button=button,
+                                             producer=MORTY.name)
                 prefix = "Did not start: " if button == "Work on now" else "Not added: "
                 word = "Begin" if button == "Work on now" else "Line up"
                 self.assertEqual(texts, {2: prefix + "it has no owner.", 3: prefix + "it is Ready for review.",
@@ -249,7 +252,8 @@ class PlanPanelTests(ListPageFixture):
         after = row_html(self.page(), plan).split('data-list-card-version="', 1)[1].split('"', 1)[0]
         self.assertNotEqual(before, after)
         self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
-        result = plan_approval.approve(MORTY.id, plan.id, changed, "Add to queue", "b" * 32)
+        with patch.object(the_list, "add", side_effect=OSError("The item file is busy.")):
+            result = plan_approval.approve(MORTY.id, plan.id, changed, "Add to queue", "b" * 32)
         self.assertFalse(result.approved)
         self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
         closed = the_list.close(MORTY.id, plan.id, "Finished.", source="nate")
@@ -281,7 +285,7 @@ class PlanPanelTests(ListPageFixture):
         _ = config.write_text(labels, encoding="utf-8")
         plan = self.add("Prepare the build", ItemState.NEW, item_type=ItemType.PLAN)
         retry = self.add("Publish the build", ItemState.NEW, item_type=ItemType.PLAN)
-        _ = the_list.reserve_numbers(MORTY.id, 5)
+        _ = the_list.reserve_numbers(MORTY.id, 6)
         _ = self.document(plan, line(3, "Draft", owner=OWNER.name)
                           + line(4, "Review", owner=OWNER.name, after="item 3")
                           + "### Item 5 — Proof\n**After:** none\n" + line(6, "Check", owner=OTHER.name))
@@ -332,6 +336,9 @@ class PlanPanelTests(ListPageFixture):
        'Keep these notes.','Approval must keep the item open and preserve the words.');
 """)
             _ = the_list.update(MORTY.id, "L4", {"title": "Review the draft"}, source="morty")
+            busy = ExitStack()
+            self.addCleanup(busy.close)
+            busy.enter_context(busy_item(8))
             with patch.object(send_hold, "result_wait", return_value=0):
                 self.studio_review_check(r"""
  const panel=()=>recordDetails(row(1)).querySelector('[data-plan-items]');
@@ -379,7 +386,7 @@ class PlanPanelTests(ListPageFixture):
 """)
             note, = the_list.feedback_requests(list_records.load(MORTY.id, retry.id)).values()
             self.assertEqual((note.words, note.state), ("Check the release notes.", "sent"))
-            _ = the_list.reserve_numbers(MORTY.id, 1)
+            busy.close()
             self.studio_review_check(r"""
  const current=()=>recordDetails(row(2));
  await until(()=>current().querySelector('[data-plan-number="8"] td:nth-child(3)')?.textContent==='Rank 2');
@@ -394,7 +401,9 @@ class PlanPanelTests(ListPageFixture):
  check(window.approvals.length===2,'Each Plan needs only one press.');
 """)
             pending = self.add("Check the build", ItemState.NEW, item_type=ItemType.PLAN)
+            _ = the_list.reserve_numbers(MORTY.id, 1)
             _ = self.document(pending, line(10, "Check the package", owner=OWNER.name))
+            busy.enter_context(busy_item(10))
             self.open_studio_review_fixture(origin, "?show=all")
             with patch.object(send_hold, "result_wait", return_value=0):
                 self.studio_review_check(r"""
@@ -432,7 +441,7 @@ class PlanPanelTests(ListPageFixture):
  check(detail.querySelectorAll('[value="approve-plan"]:disabled').length===2,
        'A refresh must keep both buttons disabled.');
 """)
-            _ = the_list.reserve_numbers(MORTY.id, 1)
+            busy.close()
             self.studio_review_check(r"""
  const answer=await fetch('/send-hold/'+sessionStorage.getItem('plan-hold'));
  check(answer.status===200,'The stored press must complete.');
