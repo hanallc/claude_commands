@@ -253,6 +253,62 @@ class UnappliedTests(ReviewLinksServerFixture):
                 send.assert_called_once()
                 self.assertIn("Keep the old note.", str(send.call_args))
 
+    def test_missing_record_keeps_the_key_of_the_first_send(self) -> None:
+        for held in (False, True):
+            for restart in (False, True):
+                with self.subTest(held=held, restart=restart):
+                    self.check_missing_record(held, restart)
+
+    def check_missing_record(self, held: bool, restart: bool) -> None:
+        """The producer gets the words at the first send, but the result does not confirm it."""
+        case = self.review_fixture(changes=1)
+        with patch.object(review_link, "review_root", return_value=case.root):
+            fields = parse_qs(case.body("page-owner/C1", "feedback", "Keep the old note."))
+            note = unapplied_saves.keep(case.root, fields, send_hold.new_hold_id(), "Send feedback",
+                                        "The item changed.", datetime.now(UTC))
+            received: dict[str, str] = {}
+            results: list[change_page.DeliveryOutcome] = [change_page.DeliveryUnconfirmed(held=held)]
+
+            def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str) -> change_page.DeliveryOutcome:
+                self.assertEqual(recipient, note.producer)
+                _ = received.setdefault(key, message)
+                return results[-1]
+
+            missing = review_items.ReviewRecordMissing("This item is no longer on the list.")
+            with patch.object(change_page, "send_to_staff", side_effect=send):
+                self.assertFalse(unapplied_saves.finish(note, list_page.deliver))
+                with patch.object(review_items, "read_reply_target", side_effect=missing):
+                    self.assertFalse(unapplied_saves.finish(note, list_page.deliver))
+                    results.append(change_page.DeliveryConfirmed())
+                    with patch.object(staff, "delivery_recorded", return_value=held):
+                        if restart:
+                            self.restart_server(case.root).retry_studio_notices()
+                        _ = unapplied_saves.finish(note, list_page.deliver)
+                    self.assertTrue(unapplied_saves.finish(note, list_page.deliver))
+            message, = received.values()
+            self.assertIn("Keep the old note.", message)
+
+    def test_missing_record_without_a_first_send_survives_a_restart(self) -> None:
+        case = self.review_fixture(changes=1)
+        missing = review_items.ReviewRecordMissing("This item is no longer on the list.")
+        with (patch.object(review_link, "review_root", return_value=case.root),
+              patch.object(review_items, "read_reply_target", side_effect=missing)):
+            fields = parse_qs(case.body("page-owner/C1", "feedback", "Keep the old note."))
+            for durable in (False, True):
+                with self.subTest(durable=durable):
+                    note = unapplied_saves.keep(case.root, fields, send_hold.new_hold_id(), "Send feedback",
+                                                str(missing), datetime.now(UTC))
+                    with patch.object(change_page, "send_to_staff",
+                                      return_value=change_page.DeliveryUnconfirmed(held=durable, kept=durable)):
+                        self.assertEqual(unapplied_saves.finish(note, list_page.deliver), durable)
+                    with capture_sender("send_message") as send:
+                        restarted = self.restart_server(case.root)
+                        restarted.retry_studio_notices()
+                    messages = self.sent_messages(send).get(f"session:{note.producer}", [])
+                    self.assertEqual(len(messages), 0 if durable else 1, messages)
+                    self.assertTrue(all("Keep the old note." in message for message in messages))
+                    self.assertTrue(unapplied_saves.finish(note, list_page.deliver))
+
     def test_kept_repair_completes_the_browser_request(self) -> None:
         self.prepare_server()
         _, fields, hold = self.held_repair()

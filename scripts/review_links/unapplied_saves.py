@@ -246,27 +246,30 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
 
 
 def _review_comment(note: Note) -> bool:
+    """Save the message of a Review row. A missing record keeps the delivery identity of its first send."""
     root = review_link.review_root()
     status = change_page.DeliveryStatus(root)
     words = note.feedback().words
     try:
         item = review_items.read_reply_target(root, note.row, staff.snapshot())
+        title = item.title
     except review_items.ReviewRecordMissing:
-        outcome = change_page.send_to_staff(note.producer, change_page.SENDER, f"{words}\n{note.reason}", key=note.hold)
-        if isinstance(outcome, change_page.DeliveryConfirmed) or isinstance(outcome, change_page.DeliveryUnconfirmed) and outcome.held:
-            return True
-        # No record can keep this message. The error makes the saved request repeat, also after a restart.
-        raise OSError("The producer message is not sent.") from None
+        item, title = None, note.reason or note.row
 
     def comment(delivery: review_actions.ReviewActionWordsDelivery | review_actions.NoReviewActionWordsDelivery) -> str:
         del delivery
-        review_actions.record_action(item, words, root=root)
+        if item is not None:
+            review_actions.record_action(item, words, root=root)
         return ""
 
-    delivery, _ = review_actions.save_unapplied_words(note.row, note.producer, item.title, note.action, words,
+    delivery, _ = review_actions.save_unapplied_words(note.row, note.producer, title, note.action, words,
                                                        comment, status, revision=note.hold)
-    return (not isinstance(delivery, change_page.MessageDelivery)
-            or isinstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryConfirmed))
+    if not isinstance(delivery, change_page.MessageDelivery):
+        return True
+    outcome = change_page.deliver_with_outcome(delivery, status)
+    # A sender that holds an unknown result does not complete the message. Only a durable copy does.
+    return (isinstance(outcome, change_page.DeliveryConfirmed)
+            or (isinstance(outcome, change_page.DeliveryUnconfirmed) and outcome.kept))
 
 
 def finish(note: Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> bool:
