@@ -281,9 +281,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             report = {name: first[name] for name in ("keeper", "id", "request", "token")}
             report.update(row=f'{first["keeper"]}/{first["id"]}', feedback=words, failure_attempt=attempt,
                           reason="The reply was lost.")
-            status, _, receipt = self.held_http("POST", review_page.SAVE_FAILURE_PATH, urlencode(report).encode(),
-                                                headers={"Content-Type": headers["Content-Type"]})
-            self.assertEqual((status, receipt.get("outcome")), (200, "saved"), receipt)
+            with patch.object(self.server.review_attempts, "outcome", return_value=serve.SavedReviewAttempt(True)):
+                for token, expected in ((report["token"], (200, "saved")), ("0" * 64, (403, None))):
+                    status, _, receipt = self.held_http(
+                        "POST", review_page.SAVE_FAILURE_PATH, urlencode({**report, "token": token}).encode(),
+                        headers={"Content-Type": headers["Content-Type"]})
+                    self.assertEqual((status, receipt.get("outcome")), expected, receipt)
         item = list_records.load(staff.StaffId(first["keeper"]), first["id"])
         self.assertIn(words, str(item))
         self.assertTrue(image_store.is_removed(picture))
