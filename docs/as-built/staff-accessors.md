@@ -536,6 +536,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
 | `scripts/production/session_staff.py` | read | active, snapshot |
 | `scripts/production/refused_actions.py` | write | `snapshot` finds the unit and its showrunner. The scan removes handoff markers after it saves outgoing sessions. |
+| `scripts/production/retired_units.py` | read | `retain_local_staff_read` and `authority_snapshot` supply current staff data. `by_id` checks retirement. `all_rows` and `retirement_cleanup` protect names that staff or open retirements hold. |
 | `scripts/production/showrunner_parent.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/showrunner_tree.py` | read | active, snapshot |
 | `scripts/production/showrunners.py` | read | initial_snapshot, runtime_id, snapshot |

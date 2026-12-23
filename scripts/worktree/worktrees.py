@@ -5640,7 +5640,8 @@ def ref_exists(repo: Path, ref: str) -> bool:
 def require_complete_store(repo: Path) -> None:
     if rescue_git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
         raise Refused(1, "cannot verify the full history in a shallow repository")
-    if any(line.startswith("alternate:") for line in rescue_git(repo, "count-objects", "-v").stdout.splitlines()):
+    if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or any(
+            line.startswith("alternate:") for line in rescue_git(repo, "count-objects", "-v").stdout.splitlines()):
         raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
 
 

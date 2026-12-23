@@ -649,7 +649,9 @@ After staff removes the unit and clears the cleanup receipt, the worktree host s
 A forwarding host also saves proof after the worktree host confirms completion.
 Each host writes `retired_units/<staff-id>.json` beside the `retire-worktrees` folder under `SHUTDOWN_STATE_DIR` (default `~/.local/state/shutdown`).
 The file records the staff ID, unit name, former names and retirement time in nanoseconds since the Unix epoch.
-A write failure leaves the journal for retry. A retry preserves the original time.
+A write failure leaves the journal for retry.
+A retry keeps the record unless it adds a name for the same staff ID.
+If it adds a name, the host records the current name, all other known names and the new retirement time.
 The record proves retirement even when the unit kept work. It cannot prove that a name remains free.
 Test units, showrunners, workers, pauses, exits, restarts and renames produce no record.
 
