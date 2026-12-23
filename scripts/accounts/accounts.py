@@ -31,12 +31,12 @@ from collections.abc import Callable, Collection, Generator, Iterable, Mapping, 
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from functools import cache, cached_property, partial
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import time_ns
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import override, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TextIO, cast, get_args, overload
 from importlib import import_module
 from uuid import uuid4
@@ -2352,7 +2352,7 @@ def _profile_reset_usage_ready(entry: next_moves.ProfileNextMove, reset: datetim
 
 def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
     """Resume a recorded submission or make a fresh preview at the trigger."""
-    if not moves.is_profile_pilot_registry(entry.registry):
+    if entry.scope.member and not moves.is_profile_pilot_registry(entry.registry):
         raise ValueError("Use the configured pilot registry to run this move.")
     request = entry.controller_request
     saved = moves.profile_submission_for_request(request)
@@ -2392,7 +2392,8 @@ def _apply_queued_profile_move(entry: next_moves.ProfileNextMove) -> bool:
         print(str(error), file=sys.stderr)
         return False
     saved = moves.profile_submission_for_request(request)
-    if saved is not None and saved.result:
+    # A role move can continue the open move of an earlier request. This request then has no receipt.
+    if saved.result if saved is not None else result.report.get("status") != "pending":
         return True
     reason = next((member["reason"] for member in result.report.get("members", ())
                    if member["status"] == "pending" and member["reason"]), result.report["reason"])
@@ -4791,6 +4792,13 @@ class SessionMoveRefused:
     returncode: int = 1
 
 
+class UnconfirmedMove(StrEnum):
+    """The worker runs on the target account, and a repeat of the move confirms its last step."""
+
+    CONTINUATION = "continuation unconfirmed"
+    COMPLETION = "move completion unconfirmed"
+
+
 @dataclass(frozen=True)
 class IdleWorkerPaneClose:
     """An idle worker can keep its conversation without a pane."""
@@ -4829,12 +4837,13 @@ class PaneMoves(Protocol):
     def select_workers(self, rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> WorkerMoveSelection: ...
 
     def move_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                    why: str, run: Path, *, operation: str = "") -> SessionMoveOutcome: ...
+                    why: str, run: Path, *, operation: str = "", restart: bool = False) -> SessionMoveOutcome: ...
 
     def run_for_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot) -> Path: ...
 
     def preview_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                       why: str, run: Path) -> WorkerResumePreview | IdleWorkerPaneClose | SessionMoveRefused | stop_results.ClaudeUp: ...
+                       why: str, run: Path, *, restart: bool = False
+                       ) -> WorkerResumePreview | IdleWorkerPaneClose | SessionMoveRefused | stop_results.ClaudeUp: ...
 
 
 class AccountWorkerActivity(Protocol):
@@ -4872,6 +4881,7 @@ class SessionBatchMove(Protocol):
                  refused_members: Mapping[str, str] = ...,
                  initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
                  operation: str = "",
+                 restart: bool = False,
                  ) -> list[stop_results.MoveResult]: ...
 
 
@@ -4926,7 +4936,8 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
                   moves.ExplicitMoveTarget.REQUESTED_ACCOUNT,
                   staff_members: tuple[staff.StaffRow, ...] = (), user_command: bool = False,
                   check_target: bool = True,
-                  initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> tuple[SessionMoveOutcome, ...]:
+                  initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
+                  restart: bool = False) -> tuple[SessionMoveOutcome, ...]:
     """Stop and resume each selected local owner through the shared move API.
 
     Only a user command sets user_command. It has priority over an automatic move.
@@ -4934,6 +4945,7 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
     They send SIGKILL if the job still holds the row after the grace period.
     By the placeholder (x) default, a newer user command also wins over an older one.
     check_target is False for a session already on the target, which skips the quota check.
+    With restart, a live session on the target account stops and resumes too.
     """
     preparation = moves.current_move_preparation.get() or moves.MovePreparation(time.monotonic())
 
@@ -4949,6 +4961,8 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
     batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
     if initiator is not moves.MoveInitiator.HAND:
         batch = partial(batch, initiator=initiator)
+    if restart:
+        batch = partial(batch, restart=True)
     staff_ids = frozenset(row.id for row in staff_members)
     if isinstance(intent, moves.ExplicitMoveTarget) and check_target:
         checked = check_move_target(target, datetime.now(timezone.utc), account_config=account_config)
@@ -4991,7 +5005,7 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
         if identity in refused:
             continue
         if isinstance(result, stop_results.SessionNotFound):
-            if isinstance(intent, moves.FollowGroupAccount) or cause != "by hand":
+            if isinstance(intent, moves.FollowGroupAccount) or cause != "by hand" or restart:
                 outcomes[identity] = SessionMoveRefused(identity, "no saved session was found")
             else:
                 account_anomaly(f"{identity}: no saved session was found")
@@ -5064,6 +5078,9 @@ class GroupMoveStarted:
     outcomes: tuple[SessionMoveOutcome, ...] = field(default=(), kw_only=True)
 
 
+NO_WORKER_RESTART: Mapping[staff.StaffId, str] = MappingProxyType({})
+
+
 @dataclass(frozen=True)
 class FollowWorkersRole:
     """Move Codex workers to the current workers role."""
@@ -5078,9 +5095,14 @@ class FixedClaudeWorkersTarget:
 
 def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                  follow_role: bool = False, cause: moves.MoveCause = "by hand", user_command: bool = False,
-                 account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
+                 account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
+                 restart: Mapping[staff.StaffId, str] = NO_WORKER_RESTART
                  ) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
-    """Follow the Codex workers role or move Claude workers to the requested account."""
+    """Follow the Codex workers role or move Claude workers to the requested account.
+
+    The members in restart start again with their role settings, on the same account too.
+    Each one names the operation of its restart, so a repeat continues it.
+    """
     target = note_file.canonical_label(target)
     if not follow_role or dry_run:
         if _label_is(target, "codex"):
@@ -5094,8 +5116,33 @@ def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                 return checked
     if not dry_run:
         destination = FollowWorkersRole() if _label_is(target, "codex") else FixedClaudeWorkersTarget(target)
-        return _run_worker_moves(destination, why, target=target, cause=cause, user_command=user_command)
+        return _run_worker_moves(destination, why, target=target, cause=cause, user_command=user_command, restart=restart)
     return _preview_worker_moves(target, why)
+
+
+@settings_report_scope()
+def restart_workers(restart: Mapping[staff.StaffId, str], target: str, *, why: str) -> dict[staff.StaffId, SessionMoveOutcome]:
+    """Start these workers again with their role settings. No other session moves."""
+    from scripts.production import staff
+
+    pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
+    record = staff.local_snapshot()
+    rows = [row for row in record.rows if row.id in restart]
+
+    def move(row: staff.StaffRow) -> SessionMoveOutcome:
+        return _move_worker_row(pane_moves, row, record, target, why, cause="by hand", user_command=True,
+                                restart=restart[row.id])
+
+    with _worker_moves_run():
+        return dict(zip((row.id for row in rows), _move_in_parallel(rows, move), strict=True))
+
+
+def _move_in_parallel[Outcome](workers: list[staff.StaffRow], move: Callable[[staff.StaffRow], Outcome]) -> list[Outcome]:
+    if len(workers) < 2:
+        return [move(row) for row in workers]
+    with ThreadPoolExecutor(max_workers=conf.read("shutdown").whole("restart.start_parallel")) as pool:
+        jobs = [pool.submit(copy_context().run, move, row) for row in workers]
+        return [job.result() for job in jobs]
 
 
 def _workers_move_rows(record: staff.StaffSnapshot, family: str) -> tuple[staff.StaffRow, ...]:
@@ -5158,8 +5205,31 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
     return GroupMoveDryRun(identities, tuple(lines))
 
 
+def workers_to_restart(record: staff.StaffSnapshot, target: str, restart: frozenset[staff.StaffId]
+                       ) -> tuple[staff.StaffRow, ...]:
+    """Select the sessions that stop and resume when these workers restart and all workers use the target."""
+    from scripts.production import staff
+
+    pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
+    family = "codex" if _label_is(target, "codex") else "claude"
+
+    def resumes(row: staff.StaffRow) -> bool:
+        if base_kind(row.kind) != "worker":
+            return isinstance(row.home, staff.SessionHome) and codex_home_label(row.home.path) != target
+        try:
+            run = pane_moves.run_for_worker(row, record)
+            decision = pane_moves.preview_worker(row, record, target, "", run, restart=row.id in restart)
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure):
+            return False
+        return not isinstance(decision, (IdleWorkerPaneClose, SessionMoveRefused, stop_results.ClaudeUp))
+
+    selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
+    return tuple(row for row in selection.selected if resumes(row))
+
+
 def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.StaffSnapshot,
-                     target: str, why: str, *, cause: moves.MoveCause, user_command: bool) -> SessionMoveOutcome:
+                     target: str, why: str, *, cause: moves.MoveCause, user_command: bool,
+                     restart: str = "") -> SessionMoveOutcome:
     from scripts.production import staff
 
     try:
@@ -5181,7 +5251,7 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
                 return result
             return SessionMoveRefused(row.current_session, result.reason)
         run = pane_moves.run_for_worker(row, record)
-        return pane_moves.move_worker(row, record, target, why, run)
+        return pane_moves.move_worker(row, record, target, why, run, operation=restart, restart=bool(restart))
     except (OSError, ValueError, AccountsError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
         return SessionMoveRefused(row.id, str(error).replace("\n", " "))
 
@@ -5225,7 +5295,8 @@ def _codex_target_credit_block(label: str, now: datetime) -> TargetCanWork | Cre
 
 @settings_report_scope()
 def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *, target: str,
-                      cause: moves.MoveCause, user_command: bool) -> GroupMoveStarted | GroupMoveStartFailed:
+                      cause: moves.MoveCause, user_command: bool, restart: Mapping[staff.StaffId, str] = NO_WORKER_RESTART
+                      ) -> GroupMoveStarted | GroupMoveStartFailed:
     from scripts.production import staff
 
     pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
@@ -5270,7 +5341,8 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                             if isinstance(block, CreditsOffTarget):
                                 return destination_label, SessionMoveRefused(row.id, block.reason)
                         return destination_label, _move_worker_row(
-                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command)
+                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command,
+                            restart=restart.get(row.id, ""))
                 except Exception as error:
                     reason = " ".join(str(error).splitlines()) or type(error).__name__
                     return destination_label, SessionMoveRefused(row.id, reason)
@@ -5278,11 +5350,8 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
             # Session moves and test roles use the caller's lock and reporting context.
             workers = [row for row in pending_rows if row.kind == "worker"]
             if len(workers) > 1:
-                limit = conf.read("shutdown").whole("restart.start_parallel")
-                with ThreadPoolExecutor(max_workers=limit) as pool:
-                    jobs = [pool.submit(copy_context().run, move, row) for row in workers]
-                    for row, job in zip(workers, jobs, strict=True):
-                        attempted[row.id], results[row.id] = job.result()
+                for row, (destination_label, outcome) in zip(workers, _move_in_parallel(workers, move), strict=True):
+                    attempted[row.id], results[row.id] = destination_label, outcome
                 pending_rows = [row for row in pending_rows if row.kind != "worker"]
             for row in pending_rows:
                 attempted[row.id], results[row.id] = move(row)
@@ -5302,8 +5371,8 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                 break
     outcomes = tuple(results.values())
     stdout, stderr, code = _move_output(outcomes, ())
-    outcome = GroupMoveStartFailed if code else GroupMoveStarted
-    return outcome(tuple(str(identity) for identity in results), target, stdout, stderr, code, outcomes=outcomes)
+    finished = GroupMoveStartFailed if code else GroupMoveStarted
+    return finished(tuple(str(identity) for identity in results), target, stdout, stderr, code, outcomes=outcomes)
 
 
 
@@ -6431,7 +6500,7 @@ def codex_home_label(home: Path) -> str:
     return agent_accounts.codex_home_role_label(home)
 
 
-WorkerMoves = Literal["wait", "detach"]
+WorkerMoves = Literal["wait", "detach", "none"]
 
 
 @dataclass(frozen=True)
@@ -6665,6 +6734,8 @@ def _swap_workers(label: str, *, dry_run: bool, why: str = "by hand",
         _ = _write_role("workers", account_label if _label_is(account_label, "codex") else label, why=why, cause=cause)
     except OSError as error:
         raise AccountsError(f"accounts: could not move the workers role: {error}") from error
+    if worker_moves == "none":
+        return WorkersSwapStarted(())
     moved = move_workers(account_label, why=why, follow_role=True, cause=cause, user_command=user_command)
     if isinstance(moved, MoveRefused):
         raise AccountsError(moved.reason)
@@ -6680,6 +6751,7 @@ def swap(role: str, label: str, *, dry_run: bool = False, why: str = "by hand",
     """Move workers; included_only requires room without paid credits at the live check.
 
     "detach" writes the role, then moves the workers in their own process and returns at once.
+    "none" writes the role only: the caller moves the workers.
     Only the user's swap command sets user_command.
     """
     _validate_role(role)

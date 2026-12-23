@@ -447,7 +447,8 @@ A live worker takes the role model for its current program.
 
 `--dry-run` prints a preview without changes.
 With `--remove-override`, it also says when a new conversation starts.
-Without `--member`, use `--account` with `--dry-run` to check the account in a group preview, or with the `--request-id` and `--preview-id` of a saved move.
+Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.
+Add `--dry-run` to see the sessions that restart. For workers, the account changes for all worker roles.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.
 Use `agents move` to change only the account.

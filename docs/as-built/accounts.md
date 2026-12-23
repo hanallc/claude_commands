@@ -1810,16 +1810,46 @@ A role default change leaves that profile in effect.
 Retirement removes the selected member’s pins and unshared named profile.
 A document job keeps its saved profile and has no member row.
 
+### Role moves
+
+**Move** on a producer, showrunner, unit or worker role changes the default of that role.
+The designer and reviewer rows have no button.
+The window has the model, the effort, the accounts of the selected program and the three times: **Now**, a reset or a percent.
+It names each live session that restarts. A session with its own profile is not named and does not change.
+**Save** does these steps:
+
+1. It saves the role default one time.
+2. If the account changes, it selects that account for the role.
+3. It restarts the named sessions. Each session stops one time and continues its conversation.
+
+A session without work now uses the default at its next start. New sessions of the role also use it.
+An account move of a role with a live session on its own profile pins that session to its current account.
+If the role account does not change, a session with its own account restarts on its own account.
+All worker roles use one account for each program, so an account change in one worker window applies to all four worker rows.
+The window then says that the account changes for all four rows, and it names every worker in work on that program.
+That list includes workers with their own profile and Codex producers. They keep their profile.
+Without an account change, only the workers of that role restart.
+A worker in work on the other program changes at its next task. The window names it.
+A Codex producer uses the workers account. A different Codex account in the producer window applies only to the named sessions.
+Units and showrunners accept only Claude models.
+
+If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
+If a change of program fails, the session returns to its old profile and keeps it as its own profile.
+If a session does not confirm its restart, the role row shows **Pending:** with the session and the reason.
+**Save** again, or the same command again, continues the open move. It restarts only the sessions that did not start again.
+Sessions on the Mac and sessions that Accounts cannot read do not restart. They use the default at their next start.
+`agents set-model ROLE MODEL EFFORT --account ACCOUNT` does the same move.
+Without `--account`, the command changes the model in the open sessions and does not restart them.
+
 ### Profile pilot
 
-Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to allow role default changes.
-The listener rejects the installed registry for pilot changes.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to change the defaults of test members.
+With the installed registry, the same window and requests change the live roles.
 
 **Next** in the Accounts table and **Move** on the Role profiles line open the same dialog for a pilot group of test members.
 When the roster has no group members, **Next** opens the account form.
 The Role profiles **Move** control still opens the shared dialog with an empty member list.
 For groups outside the pilot, including groups with live members, **Next** opens the account form immediately.
-**Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
 
 For test members, **Move to** lists the Claude and Codex destinations together.
@@ -1853,7 +1883,7 @@ The preview binds the member IDs, registry revision, and destination.
 Accounts stores the original request and result in `profile-move-requests` beside the move journal.
 A second listener can read the publication record to recover the request.
 The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
-If the result of a schedule is unavailable, **Save** checks the same request.
+If the server does not answer a scheduled save, the row shows **Not saved:** and **Save** sends the choices again.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.
