@@ -756,7 +756,7 @@ class ReleaseScopeTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
               mock.patch.object(process_stop, "user_scope_available", return_value=False),
               mock.patch.object(subprocess, "Popen") as launch):
-            review_hold.start_kept_delivery(STAFF_ID)
+            _ = review_hold.start_kept_delivery(STAFF_ID)
             child = cast(dict[str, str], launch.call_args.kwargs.get("env", os.environ))
             self.assertEqual(child, {key: value for key, value in os.environ.items() if key != "CLAUDE_CONFIG_DIR"})
             self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], "/fixture/claude1")
@@ -774,7 +774,7 @@ class ReleaseScopeTests(unittest.TestCase):
     def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
               mock.patch.object(subprocess, "Popen") as launch):
-            review_hold.start_kept_delivery(STAFF_ID)
+            _ = review_hold.start_kept_delivery(STAFF_ID)
         command = cast(list[str], launch.call_args.args[0])
         self.assertEqual(command[2:], ["release-worker", "start", "deliver-kept", STAFF_ID])
         from scripts.message import send
@@ -794,7 +794,7 @@ class ReleaseScopeTests(unittest.TestCase):
     def test_a_kept_delivery_starts_directly_without_a_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=False),
               mock.patch.object(subprocess, "Popen") as launch):
-            review_hold.start_kept_delivery(STAFF_ID)
+            _ = review_hold.start_kept_delivery(STAFF_ID)
         command = cast(list[str], launch.call_args.args[0])
         self.assertEqual(command[0], sys.executable)
         self.assertEqual(command[-2:], ["deliver-kept", STAFF_ID])

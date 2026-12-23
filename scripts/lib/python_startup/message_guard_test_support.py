@@ -27,9 +27,7 @@ def _paths_type() -> type[MessagePaths]:
 
     module = ModuleType("_guard_paths")
     SourceFileLoader(module.__name__, os.path.join(os.path.dirname(__file__), "message_paths.py")).exec_module(module)
-    from typing import cast
-
-    return cast("type[MessagePaths]", module.MessagePaths)
+    return module.MessagePaths  # pyright: ignore[reportAny]
 
 
 _MAC = os.uname().sysname == "Darwin"
@@ -417,11 +415,8 @@ def _run_target(mode: str, target: str, options: list[str]) -> None:
 
         if not sys.flags.safe_path:
             sys.path[0] = os.getcwd()
-        from typing import cast
-
         # The CLI for python -m uses this function. runpy gives no public name for it.
-        run_as_main = cast(Callable[[str], object], getattr(runpy, "_run_module_as_main"))
-        _ = run_as_main(target)
+        runpy._run_module_as_main(target)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         return
     if mode == "file":
         filename = os.path.abspath(target)
