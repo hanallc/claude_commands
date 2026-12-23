@@ -27,11 +27,12 @@ from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.list_copy import manifest
 from scripts.list_copy.box import CLOCK_OFFSET, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, set_clock
 from scripts.list_copy.inside import OutboxLine, PageServer, ScriptedRole, box_browser
-from scripts.list_copy.proof import TYPE, Failed, Item, Page, wait_for
+from scripts.list_copy.proof import TYPE, Item, Page
 from scripts.list_copy.validation_list import (
     FIRST, OPERATIONS, PRODUCER, SECOND, AnswerQuestion, FileQuestion, MoveUp, Operation, Press, Refusal, Tool,
 )
 from scripts.list_copy.validation_result import Names, NotBuilt, OperationResult, write_report
+from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import list_records, queue_order, record_store, staff, the_list
 from scripts.review_links import page_frame
 
