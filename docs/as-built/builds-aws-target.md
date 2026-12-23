@@ -554,7 +554,8 @@ The bootstrap removes each known signed URL and its query from the result record
 Older paired candidates can send logs directly. The bootstrap cannot filter those uploads.
 The upload count and measured result fields remain unchanged.
 
-`cloud_gate.log_cloud_progress` reads stages for both paired trials and gate runs.
+When the worker publishes progress, `cloud_gate.BoxLog` reads the log one line at a time.
+The same pass reads the stage, module results, box use, Spot notices and upload marker.
 The progress record adds `stage`, `region`, and `zone` beside the existing fields.
 Before the first box log line, the state is `requesting` and the stage is `launch`.
 The last UTC `stage=` line supplies the stage text.
@@ -989,7 +990,9 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
-It adds their charges in the version 2 order to preserve the same Decimal rounding.
+The reader fetches ended bookings in groups.
+The pricing code selects launch terms in groups and applies bill corrections after the last group.
+It adds charges in the version 2 order to preserve the same Decimal rounding.
 The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
@@ -1742,6 +1745,8 @@ If the run time rules remove every variant, the gate refuses before launch.
 The median check uses past box times.
 The worker checks request expiry before and after each test history read.
 It checks expiry before it reads startup history.
+The worker reads only the time and attempt from the launch index for this calculation.
+It keeps the newest launch in the window for each attempt.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
@@ -2092,11 +2097,21 @@ Preparation, its worker, the service launcher, and the online worker hold folder
 The locks and cleanup receipts stay in `.locks` under the trial root.
 New trials store inputs in `<build root>/claude/.aws/trial-<id>`.
 The target folder stays available after preparation ends.
-After AWS confirms that no machine remains open, the stop step removes the assigned Hana run's input folder.
-If preparation stops, the runner ends the preparation program and starts a removal service.
-The service waits for the runner to end and removes the input folder for this trial.
-If the service cannot start, the runner removes the folder.
-If SIGKILL stops the runner before it starts the service, the input folder stays.
+On SIGTERM, SIGINT or SIGHUP, a direct Hana runner tries to create `stop-requested` in the trial folder.
+During preparation, the runner requests input removal before it waits for the preparation program to end.
+After submission, the runner requests a stop of its service by name even if the write fails.
+If systemd cannot find the service, the runner requests normal service cleanup for a trial with `online.json`.
+For a trial without `online.json`, it requests input removal under the trial lock.
+If the removal service cannot start, the runner releases its leases before it tries local removal.
+A worker that finds a stop request before the trial starts reports an error.
+An online worker can recover a saved result. It checks for a stop request before each new launch.
+SIGKILL can interrupt the runner before it finishes these steps.
+
+Service cleanup first waits for AWS to confirm that no machine remains open.
+It removes the build folder of an assigned Hana run, including any partial upload.
+For a direct Hana run, it removes the folder after a terminal result or a recorded stop request.
+A direct run without either record keeps its inputs for a retry.
+A manual service stop alone does not record a request.
 Manifest schema 3 uses the trial ID to find the inputs.
 Manifest schema 2 reads the inputs from the state folder.
 
