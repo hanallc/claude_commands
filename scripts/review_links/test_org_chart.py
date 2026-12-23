@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_records
+from scripts.production import list_records, list_settings, queue_order
 from scripts.production import list_destination, list_exchange, staff, the_list, workflow
 from scripts.review_links import (
     change_page, console, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
@@ -72,15 +72,17 @@ class OrgChartTests(ListPageFixture):
             "state": state, "next_step": "Read the page.", "latest_status": "Not started.",
             "done_when": "The checks pass.", "eta": eta})
 
-    def queue_body(self, item: list_records.ListItem, action: str, words: str = "") -> str:
+    def queue_body(self, item: list_records.ListItem, action: str, words: str = "", *,
+                   keeper: staff.StaffId = MORTY.id) -> str:
         reviews = self.root / "reviews"
-        current = list_records.load(MORTY.id, item.id)
-        request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, current), list_page.form_secret(reviews))
-        return urlencode(dict(keeper=MORTY.id, id=item.id, request=request, token=token,
+        current = list_records.load(keeper, item.id)
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper, current), list_page.form_secret(reviews))
+        return urlencode(dict(keeper=keeper, id=item.id, request=request, token=token,
                               action=action, words=words, until=""))
 
-    def post(self, item: list_records.ListItem, action: str, words: str = "") -> object:
-        return org_chart.save(self.root / "reviews", self.queue_body(item, action, words))
+    def post(self, item: list_records.ListItem, action: str, words: str = "", *,
+             keeper: staff.StaffId = MORTY.id) -> object:
+        return org_chart.save(self.root / "reviews", self.queue_body(item, action, words, keeper=keeper))
 
     def rows(self, owner: staff.StaffRow) -> list[tuple[str, str, int | None]]:
         read = org_chart.queues((entry.item for entry in list_page.records()), [owner.id], staff.snapshot())[owner.id]
@@ -201,27 +203,79 @@ class OrgChartTests(ListPageFixture):
         with self.assertRaisesRegex(list_records.ListError, "Use a button of the queue view"):
             _ = self.post(first, "queue-done")
 
+    def test_free_drag_across_list_folders(self) -> None:
+        for keeper in (MORTY.id, DWIGHT.id):
+            list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        queued = list_records.ItemState.QUEUED
+        first = self.item("First", ALPHA, queued)
+        second = self.item("Second", ALPHA, queued)
+        _ = write_config_fixture(self.root / "config/console.conf", f"page.list.owner={DWIGHT.id}\n")
+        third = the_list.add(DWIGHT.id, "Third", owner=ALPHA.id, source="nate", changes={"state": queued})
+        for order, a, b, c in (((), first, second, third), ((third.id,), third, first, second)):
+            for item, target, expected in (
+                (a, b.id, (a, b, c)), (a, c.id, (b, a, c)), (a, "", (b, c, a)),
+                (b, a.id, (b, a, c)), (b, c.id, (a, b, c)), (b, "", (a, c, b)),
+                (c, a.id, (c, a, b)), (c, b.id, (a, c, b)), (c, "", (a, b, c)),
+            ):
+                with self.subTest(order=order, item=item.id, target=target):
+                    with queue_order.locked(ALPHA.id):
+                        queue_order.write(ALPHA.id, order)
+                    _ = self.post(item, "queue-move", target, keeper=item.producer)
+                    self.assertEqual(self.rows(ALPHA), [(row.id, "Queued", place)
+                                                        for place, row in enumerate(expected, 1)])
+
+    def test_a_closed_copy_does_not_hide_a_drag_target(self) -> None:
+        for keeper in (MORTY.id, DWIGHT.id):
+            list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        target, item = (self.item(title, ALPHA, list_records.ItemState.QUEUED) for title in ("First", "Second"))
+        copy = list_records.folder(DWIGHT.id) / f"{target.id}.md"
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        _ = copy.write_bytes((list_records.folder(MORTY.id) / copy.name).read_bytes())
+        _ = the_list.close(DWIGHT.id, target.id, "Moved.", source="nate")
+        _ = self.post(item, "queue-move", target.id)
+        self.assertEqual(queue_order.read(ALPHA.id), (item.id, target.id))
+
+    def test_bottom_places_a_new_item_after_the_unsaved_queue_rows(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        fresh = self.item("Fresh", ALPHA)
+        queued = self.item("Earlier work", ALPHA, list_records.ItemState.QUEUED)
+        _ = self.post(fresh, "queue-bottom")
+        self.assertEqual(self.rows(ALPHA), [(queued.id, "Queued", 1), (fresh.id, "Queued", 2)])
+
+    def test_old_model_keeps_the_file_when_the_target_is_missing(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
+        item = self.item("First", ALPHA)
+        _ = self.post(item, "queue-bottom")
+        target = self.item("Second", ALPHA, list_records.ItemState.QUEUED)
+        path = queue_order.path(ALPHA.id)
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, f"^{target.id} is not in this queue$"):
+            _ = self.post(item, "queue-move", target.id)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_a_repeated_move_keeps_the_later_queue_order(self) -> None:
         reviews = self.root / "reviews"
-        target = self.item("Target", ALPHA)
-        _ = self.post(target, "queue-bottom")
-        for action, words, first in (("queue-top", "", True), ("queue-bottom", "", False),
-                                     ("queue-move", target.id, True), ("queue-move", "", False)):
-            with self.subTest(action=action, words=words):
-                item = self.item("Move me", ALPHA)
-                if action == "queue-move":
-                    _ = self.post(item, "queue-bottom" if first else "queue-top")
-                body = self.queue_body(item, action, words)
-                _ = org_chart.save(reviews, body)
-                moved = list_records.load(MORTY.id, item.id)
-                self.assertEqual([entry.what.action for entry in moved.log
-                                  if isinstance(entry.what, list_records.PageRequest) and entry.what.action == action],
-                                 [action])
-                _ = the_list.queue_item(MORTY.id, item.id, top=not first, source="nate")
-                later = self.rows(ALPHA)
-                _ = org_chart.save(reviews, body)
-                self.assertEqual(self.rows(ALPHA), later)
-                self.assertEqual(list_records.load(MORTY.id, item.id).log, moved.log)
+        for model in list_settings.Model:
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            target = self.item("Target", ALPHA)
+            _ = self.post(target, "queue-bottom")
+            for action, words, first in (("queue-top", "", True), ("queue-bottom", "", False),
+                                         ("queue-move", target.id, True), ("queue-move", "", False)):
+                with self.subTest(model=model, action=action, words=words):
+                    item = self.item("Move me" if model is list_settings.Model.OLD else "Movable item", ALPHA)
+                    if action == "queue-move":
+                        _ = self.post(item, "queue-bottom" if first else "queue-top")
+                    body = self.queue_body(item, action, words)
+                    _ = org_chart.save(reviews, body)
+                    moved = list_records.load(MORTY.id, item.id)
+                    self.assertEqual([entry.what.action for entry in moved.log
+                                      if isinstance(entry.what, list_records.PageRequest) and entry.what.action == action],
+                                     [action])
+                    _ = the_list.queue_item(MORTY.id, item.id, top=not first, source="nate")
+                    later = self.rows(ALPHA)
+                    _ = org_chart.save(reviews, body)
+                    self.assertEqual(self.rows(ALPHA), later)
+                    self.assertEqual(list_records.load(MORTY.id, item.id).log, moved.log)
 
     def test_a_repeated_start_completes_only_the_missing_feedback(self) -> None:
         reviews = self.root / "reviews"
