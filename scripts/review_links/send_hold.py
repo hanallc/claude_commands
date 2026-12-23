@@ -413,6 +413,24 @@ class Holds:
             self._write(request_id, {"state": "joined", "hold": hold_id, "joined_at": time.time()})
         return self._held_fields(hold_id)
 
+    def last_other_send(self, path: str, body: bytes, items: frozenset[str]) -> str:
+        """Name the latest save of these items that is not this same form. An unread log makes the form a new send."""
+        digest = _digest(path, body)
+        try:
+            with self._lock:
+                for request in save_log.sends(self._folder.parent, (items | {save_log.target(path, body).item}) - {""}):
+                    direct = self._direct.get(request)
+                    if direct is not None and isinstance(direct.result, HeldResponse) and 400 <= direct.result.status < 500:
+                        # This refusal has no line in the log yet.
+                        continue
+                    saved = self._existing(request)
+                    if saved is BadFile.UNREADABLE or saved.get("digest") != digest:
+                        return request
+        except OSError as error:
+            print(f"review-links save log: {error}", file=sys.stderr)
+            return new_hold_id()
+        return ""
+
     def request_key(self, request: str, path: str, body: bytes) -> str:
         """Choose the hold before the server reserves an action receipt."""
         if not request:

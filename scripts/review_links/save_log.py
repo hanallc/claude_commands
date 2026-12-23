@@ -1,6 +1,7 @@
 """Record the progress of Studio saves without the form text or page token."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -47,6 +48,30 @@ def target(path: str, body: bytes) -> Target:
     item = name("studio_item", "item", "id", "image", "row_id", "row", "card", "key")
     action = name("action", "outcome", "kind") or path.partition("?")[0].rsplit("/", 1)[-1]
     return Target(item, action)
+
+
+def sends(folder: Path, items: frozenset[str]) -> list[str]:
+    """Return the request IDs of the saves of these items, the latest first. A refused or undone send saved nothing."""
+    requests: dict[str, None] = {}
+    try:
+        lines = (folder / FILE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    for line in lines:
+        try:
+            entry = cast(dict[str, str], json.loads(line))
+            item, action, request, state = (entry[name] for name in ("item", "action", "request_id", "state"))
+        except (ValueError, KeyError, TypeError):
+            # A damaged line can be a save of any item. Its text names it, so a later repeat gets the same answer.
+            _ = requests.setdefault(hashlib.sha256(line.encode()).hexdigest()[:24])
+            continue
+        if item not in items or action == "read":
+            continue
+        if state in ("refused", "undone"):
+            _ = requests.pop(request, None)
+        else:
+            _ = requests.setdefault(request)
+    return list(reversed(requests))
 
 
 def record(folder: Path, request: str, target: Target, state: State, due: float) -> None:
