@@ -3073,7 +3073,7 @@ const until=async(test,message)=>{
             partial = cast(dict[str, object], json.loads(self.request("/console/for-you.json").body))
             self.assertIs(partial.get("partial"), True)
             folder.unlink()
-            index.maintain()
+            self.assertTrue(index.maintain())
             self.assertIn(b"Sending answer.", self.request(for_you_page.PAGE_PATH).body)
             self.assertEqual(json.loads(self.request("/console/for-you.json").body)["count"], 1)
 
@@ -3688,11 +3688,11 @@ const until=async(test,message)=>{
         original = path.read_bytes()
         _ = path.write_bytes(b'---\n\xff\n')
         with patch.object(self.server, 'root', case.root):
-            self.server.publish_list_projections()
+            self.assertFalse(self.server.publish_list_projections())
             response = self.request(studio_page.PAGE_PATH)
             updates = self.request(f'{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}')
             _ = path.write_bytes(original)
-            self.server.publish_list_projections()
+            self.assertTrue(self.server.publish_list_projections())
             repaired = self.request(studio_page.PAGE_PATH)
         self.assertEqual(response.status, 200)
         self.assertIn(open_item.title.encode(), response.body)
@@ -3705,6 +3705,46 @@ const until=async(test,message)=>{
         self.assertEqual(repaired.status, 200)
         self.assertIn(damaged.title.encode(), repaired.body)
         self.assertNotIn(b'<p data-list-source-failure', repaired.body)
+
+    def test_index_repairs_run_again_only_after_a_change_of_their_files(self) -> None:
+        keeper = self.configure_list_keeper()
+        server = self.server
+        directory = images.images_root(server.root)
+        directory.mkdir(exist_ok=True)
+
+        def tick() -> None:
+            server.next_list_projection_check = server.next_code_check = 0
+            serve.ReviewLinksServer.service_actions(server)
+            for worker in (server.list_projection_repair, server.refusal_index_recovery, server.image_answer_recovery):
+                if worker is not None:
+                    worker.join(TEST_HANG_GUARD_SECS)
+                    self.assertFalse(worker.is_alive())
+
+        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(the_list, "refresh_list_projections", wraps=the_list.refresh_list_projections) as list_index,
+              patch.object(server.refusal_index, "maintain", wraps=server.refusal_index.maintain) as refusal_index,
+              patch.object(images, "recover_answers", wraps=images.recover_answers) as image_answers):
+            def runs() -> tuple[int, int, int]:
+                before = list_index.call_count, refusal_index.call_count, image_answers.call_count
+                tick()
+                return (list_index.call_count - before[0], refusal_index.call_count - before[1],
+                        image_answers.call_count - before[2])
+
+            # The first repairs write their own index files, so the second repairs check these writes.
+            tick()
+            tick()
+            self.assertEqual(runs(), (0, 0, 0))
+            item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
+                                source="nate", changes={})
+            self.assertEqual(runs()[0], 1)
+            self.assertIn(f"{keeper.id}/{item.id}", server.delivered_draft_keys.keys)
+            tick()
+            self.assertEqual(runs(), (0, 0, 0))
+            _ = (server.root / f"{change_routing.DELIVERY_PREFIX}{'0' * 64}").write_text("{}")
+            self.assertEqual(runs(), (0, 1, 0))
+            (directory / "new-answer").touch()
+            self.assertEqual(runs(), (0, 0, 1))
+            self.assertEqual(runs(), (0, 0, 0))
 
     def test_studio_top_priority_post_names_the_item_and_refuses_other_requests(self) -> None:
         morty, item = self.list_keeper_item("Make this the top item")
@@ -4532,6 +4572,7 @@ const until=async(test,message)=>{
             browser.navigate(f'http://127.0.0.1:{self.port}{url}')
             words = 'Keep these words after the copy changes.'
             _ = browser.command('Runtime.evaluate', {'expression': r"""
+ const heldReply=Promise.withResolvers();
  const selectedForm=document.querySelector('[data-review-form]');
  const draft=selectedForm.elements.feedback;
  draft.value=WORDS;
@@ -4552,7 +4593,10 @@ const until=async(test,message)=>{
    const response=await fetchBefore(...args);
    if(response.headers.get('Content-Type')?.includes('application/json')){
     const reply=await response.clone().json();
-    if(reply.kept || !response.ok) resolve([response.status,reply.applied,reply.words_saved]);
+    if(reply.kept || !response.ok){
+     resolve([response.status,reply.applied,reply.words_saved]);
+     await heldReply.promise;
+    }
    }
    return response;
   };
@@ -4564,6 +4608,12 @@ const until=async(test,message)=>{
             self.assertNotIn('exceptionDetails', result, result)
             value = cast(dict[str, object], result['result']).get('value')
             self.assertEqual(value, [200, False, True])
+            # The page reloads when it gets the saved reply, so the test releases the reply and waits for that load.
+            browser.loaded.clear()
+            _ = browser.command('Runtime.evaluate', {'expression': 'heldReply.resolve()'}, browser.session)
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not browser.loaded:
+                _ = browser.read(deadline)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_called_once()
             saved = list_records.load(keeper, identity)

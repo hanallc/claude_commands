@@ -886,6 +886,10 @@ def warm_minutes() -> float:
     return _watch_settings().number("studio_cache_warm_minutes")
 
 
+def idle_build_seconds() -> float:
+    return 60 * _watch_settings().number("page_idle_build_minutes")
+
+
 @dataclass
 class PageReader:
     """Wake the worker on the first read after a quiet period."""
@@ -916,7 +920,7 @@ class PageReader:
         with self._lock:
             if self.last_build == -math.inf or self.active():
                 return 0
-        return max(0, self.last_build + 60 * _watch_settings().number("page_idle_build_minutes") - time.monotonic())
+        return max(0, self.last_build + idle_build_seconds() - time.monotonic())
 
     def idle_cause(self) -> str:
         minutes = _watch_settings().number("page_idle_build_minutes")

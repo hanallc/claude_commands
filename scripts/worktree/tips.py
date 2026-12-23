@@ -348,8 +348,6 @@ class TipChecks:
         items = land_queue.read_items()
         if isinstance(items, land_queue.NoLine):
             return items
-        if not isinstance(cast(object, items), list):
-            raise Refused("invalid checkpoint queue")
         places: dict[str, land_queue.Place] = {}
         for number, item in enumerate(items, 1):
             if not isinstance(cast(object, item["commits"]), list) or not isinstance(cast(object, item["label"]), str):

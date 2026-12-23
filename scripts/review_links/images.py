@@ -1747,15 +1747,17 @@ class FeedbackRetry:
 
 def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
                     maintenance: image_store.AnswerMaintenance | None = None, *,
-                    stopping: Callable[[], bool] = lambda: False) -> None:
-    """Send saved feedback through the same delivery path as a form."""
+                    stopping: Callable[[], bool] = lambda: False) -> bool:
+    """Send saved feedback through the same delivery path as a form. Return False while work is left."""
     directory = images_root(root)
-    if stopping() or not directory.is_dir():
-        return
+    if stopping():
+        return False
+    if not directory.is_dir():
+        return True
     scan = (maintenance if maintenance is not None else image_store.AnswerMaintenance()).refresh(
         directory, stopping=stopping)
     if stopping():
-        return
+        return False
     attempts = {(identity, key) for identity, keys in scan.retry_keys.items() for key in keys}
     alerts = {(path.name, "alert"): path for path in directory.glob(".review-link-image-receipt-*.alert")}
     attempts.update(alerts)
@@ -1764,7 +1766,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
             del retries[address]
     for identity, key in sorted(attempts):
         if stopping():
-            return
+            return False
         address = (identity, key)
         previous = retries.get(address)
         if previous is not None and monotonic() < previous.due:
@@ -1785,6 +1787,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
         delay = (MOCKUPS_RECOVERY_INITIAL_SECONDS if previous is None
                  else min(MOCKUPS_RECOVERY_MAX_SECONDS, previous.delay * 2))
         retries[address] = FeedbackRetry(monotonic() + delay, delay)
+    return scan.complete and not retries
 
 
 # The group index is as wide as its cells need above 900px, so no name or time wraps.
@@ -2231,13 +2234,35 @@ function videoLength(video) {
   const ranges = video.seekable;
   return ranges.length ? ranges.end(ranges.length - 1) : 0;
 }
-function videoFailed(video) {
+function reloadVideo(video) {
+  const time = video.currentTime;
+  video.load();
+  video.currentTime = time;
+}
+async function videoFailed(video) {
+  const {error, reloaded} = video;
+  if (error.code !== MediaError.MEDIA_ERR_DECODE) {
+    // Code 4 is an unknown format or a failed request. A second load of a file that the server sends shows which one.
+    const readable = error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED &&
+      await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store'}).then(reply => reply.ok, () => false);
+    if (video.error !== error) return;
+    if (!readable) return video.pause();
+    if (!reloaded) {
+      const playing = !video.paused;
+      video.reloaded = true;
+      reloadVideo(video);
+      if (playing) video.play().catch(() => {});
+      return;
+    }
+  }
   const player = video.parentElement;
   video.hidden = player.querySelector('.video-bar').hidden = true;
   player.querySelector('p').hidden = false;
 }
 function playVideo(video) {
-  video.play().catch(error => { if (error.name !== 'AbortError') videoFailed(video); });
+  if (video.error) reloadVideo(video);
+  // The error event reports a failed load.
+  video.play().catch(() => {});
 }
 function bindVideo(player) {
   const video = player.querySelector('video'), button = player.querySelector('button');
@@ -2264,6 +2289,7 @@ function bindVideo(player) {
   for (const event of ['durationchange','progress','loadeddata','play','pause','ended','seeked','timeupdate']) {
     video.addEventListener(event, update);
   }
+  video.addEventListener('loadedmetadata', () => { video.reloaded = false; });
   video.addEventListener('error', () => videoFailed(video));
   if (video.error) videoFailed(video);
   update();
@@ -2297,7 +2323,7 @@ function bindVideo(player) {
 function replaceImages(fresh) {
   const players = new Map();
   for (const video of list.querySelectorAll('.video-slot video')) {
-    if (!video.hidden && !video.error) players.set(video.src, video);
+    if (!video.hidden) players.set(video.src, video);
   }
   const moves = [];
   for (const slot of fresh.querySelectorAll('.video-slot')) {
