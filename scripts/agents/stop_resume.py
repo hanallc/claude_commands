@@ -6962,7 +6962,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
         caller = staff.lead_identity()
         force_child = _detached_moves.get()
         if (batch.user_command or batch.transfer_held) and held and (
-                force_child or any(row.identity == caller for row in (*locks.values(), *held.values()))):
+                force_child or caller and any(row.identity == caller for row in (*locks.values(), *held.values()))):
             chosen = {session: row.identity for session, row in locks.items()}
             chosen.update((session, row.identity) for session, row in held.items())
             handoff(chosen, target)

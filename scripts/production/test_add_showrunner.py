@@ -234,8 +234,10 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
         def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
                    kind: str, agent: str, agent_arguments: list[str], opening: object,
-                   timeout_ms: int, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+                   timeout_ms: int, unset_environment: frozenset[str],
+                   configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
             del agent, timeout_ms
+            self.assertIn("MODELS_CONFIG_FILE", unset_environment)
             self.assertEqual((space, title, Path(cwd)), (name, name, doc.parent))
             self.assertEqual(kind, "codex")
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
