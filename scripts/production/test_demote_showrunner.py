@@ -216,6 +216,14 @@ class DemoteShowrunnerTests(StaffTestCase):
     def journal(self) -> Path:
         return demote.record_path(read_production(self.parent), self.child_name)
 
+    def save_open_promotion(self, worktree: Path) -> Path:
+        path = promote_showrunner.promotion_record(read_production(self.parent), "former-name")
+        path.parent.mkdir()
+        write_text_atomic(path, json.dumps({
+            "unit": "former-name", "session_id": self.child.current_session, "session": "fixture", "pane": "w1:p1",
+            "socket": "fixture.sock", "pid": "4242", "worktree": str(worktree), "unit_type": "merge"}))
+        return path
+
     def assert_no_actions(self, before: bytes) -> None:
         self.assertEqual(self.events, [])
         self.account.assert_not_called()
@@ -278,7 +286,6 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     def test_agents_demote_brings_back_a_unit_whose_promotion_did_not_start(self) -> None:
         self.unit_type = "merge"
-        parent = read_production(self.parent)
         _ = unit_config.write(self.child_tree, unit_config.UnitConfig(unit_config.PlanFile(self.plan_relative), self.port, ()))
         self.observed.side_effect = None
         self.observed.return_value = session_staff.SessionLabelObservations(())
@@ -286,11 +293,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(code, 2, err)
         self.assertIn("cannot read the live pane", err)
 
-        promotion = promote_showrunner.promotion_record(parent, "former-name")
-        promotion.parent.mkdir()
-        write_text_atomic(promotion, json.dumps({
-            "unit": "former-name", "session_id": self.child.current_session, "session": "fixture", "pane": "w1:p1",
-            "socket": "fixture.sock", "pid": "4242", "worktree": str(self.child_tree), "unit_type": "merge"}))
+        promotion = self.save_open_promotion(self.child_tree)
         showrunner_parent.save_notice(self.child_name, showrunner_parent.PendingParentNotice("attach", self.parent_name))
 
         def detach(args: list[str]) -> int:
@@ -317,6 +320,29 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
         self.assertFalse(promotion.exists())
         self.assertFalse(self.journal().exists())
+
+    def test_demotion_from_an_open_promotion_keeps_another_unit_worktree_and_branch(self) -> None:
+        self.unit_type = "merge"
+        merge_tree, merge_branch = self.child_tree, self.child_branch
+        self.child_tree, self.child_branch = self.root / "unit-tree", "unit-branch"
+        _ = self.git("worktree", "add", "-q", "-b", self.child_branch, str(self.child_tree), merge_branch)
+        _ = unit_config.write(self.child_tree, unit_config.UnitConfig(unit_config.PlanFile(self.plan_relative), self.port, ()))
+        self.assertEqual(read_production(self.child).checkout, merge_tree)
+        promotion = self.save_open_promotion(self.child_tree)
+        self.observed.side_effect = None
+        self.observed.return_value = session_staff.SessionLabelObservations(())
+        self.stop.side_effect = None
+        self.stop.return_value = True
+        code, out, err = self.agents_demote()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.events, ["detach", "timer", "start", "place"])
+        self.stop.assert_called_once()
+        self.assertFalse(promotion.exists())
+        row = staff.by_id(self.child.id)
+        assert row is not None
+        self.assertEqual(row.worktree, staff.PresentWorktree(remote.local_machine(), self.child_tree))
+        self.assertEqual([self.git("-C", str(tree), "branch", "--show-current") for tree in (self.child_tree, merge_tree)],
+                         [self.child_branch, merge_branch])
 
     def test_agents_demotion_preview_keeps_a_finished_journal(self) -> None:
         journal = self.journal()
