@@ -11,7 +11,7 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 2. The payload names the worker's berth identity (`CARGO_BERTH_SESSION_ID`, set by the pane launch) in
    place of the Codex session id, so the change goes to the worker's reservation.
 3. When cargo-berth sets `berth.stop`, the hook stops the worker's turn at once, with cargo-berth's reason.
-   A stop only for an overlap with another holder is a notice, as in step 4 (morty, 2026-12-23, List 6006, under the
+   A stop only for an overlap with another holder is a notice, as in step 4 (the List producer, 2026-12-23, List 6006, under the
    words of nate of that day). The notice has the report of cargo-berth first, because cargo-berth tells an overlap one
    time. The hook then checks each changed path again and adds the result. That result can be a refusal, which stops the
    turn. A stop with a cause that the hook does not know stays a stop.
