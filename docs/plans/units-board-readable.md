@@ -187,7 +187,7 @@ The summary rules below combine their states into one unit state.
 | Required source is unreadable | `<source> unavailable; <fact> cannot be determined.` | Preserve all other known facts. Do not treat unreadable data as empty. |
 
 Map `impl` to `writes`, `fix` to `fixes the review findings`, `review` to `reviews`, and `test` to `tests`.
-Map `astra-designer` to `writes the design` and `verification` to `runs the checks`.
+Map `designer` to `writes the design` and `verification` to `runs the checks`.
 Use a recorded specific activity when it provides a clearer action.
 For an unknown role, use `<worker> works on <work>`; do not expose `<role> dispatch`.
 

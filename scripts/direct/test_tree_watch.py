@@ -4,28 +4,110 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from typing import final
 
 from scripts.direct import tree_watch
+from scripts.lib import module_budget, process_group, waits
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 
 from scripts.direct.tree_watch_test_support import (
     WATCH_DEADLINE,
-    EventWatcher,
     TreeWatchFixture,
     write_workspace as write_workspace,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
+BASH32 = os.environ.get("TREE_WATCH_BASH32", "/bin/bash" if sys.platform == "darwin" else "")
+
+
+@final
+class ShellWatcher:
+    def __init__(self, process: subprocess.Popen[str], ready: int, advance: int) -> None:
+        self.process = process
+        self.ready = ready
+        self.permit = advance
+
+    def observed(self) -> None:
+        readable, _, _ = select.select([self.ready], [], [], WATCH_DEADLINE)
+        if not readable or os.read(self.ready, 1) != b".":
+            raise AssertionError("The shell did not finish its check.")
+
+    def advance(self) -> None:
+        _ = os.write(self.permit, b"\n")
+
 
 @final
 class TreeWatchTests(TreeWatchFixture):
+    def shell_watcher(self, parent: int, package: str = "sample", *,
+                      paced: bool = True, shell: str = "", python: str = sys.executable,
+                      check_memory: bool = False) -> tuple[ShellWatcher, Path, str]:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
+        start, fired, metadata = (folder / name for name in ("start", "fired", "metadata"))
+        before = self.key(package, start=str(start))
+        _ = metadata.write_text(json.dumps(self.metadata))
+        ready, report = os.pipe()
+        permit, advance = os.pipe()
+        for fd in (ready, advance):
+            self.addCleanup(os.close, fd)
+        environment = dict(self.environment)
+        if paced:
+            startup = folder / "bash-env"
+            _ = startup.write_text("""
+if [[ "$0" == */tree_watch.sh ]]; then
+    watch_pause() {
+        printf '%s\n' "$1" > "$TREE_WAIT_INTERVAL_FILE"
+        printf . >&"$TREE_READY_FD"
+        builtin read -r -u "$TREE_WAIT_FD" _ || :
+    }
+    read() {
+        if [[ "${2:-}" == -t ]]; then
+            watch_pause "$3"
+            return 1
+        fi
+        builtin read "$@"
+    }
+    sleep() { watch_pause "$1"; }
+fi
+""")
+            environment.update(BASH_ENV=str(startup), TREE_READY_FD=str(report), TREE_WAIT_FD=str(permit),
+                               TREE_WAIT_INTERVAL_FILE=str(folder / "interval-used"))
+        tree = Path(tree_watch.__file__)
+        command = [str(tree.with_suffix(".sh")), "--wait", python, str(tree), str(start), str(fired),
+                   str(parent), str(metadata), *self.key_arguments(package)]
+        try:
+            process = subprocess.Popen([shell, *command] if shell else command,
+                                       cwd=self.root, env=environment, pass_fds=(report, permit),
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        finally:
+            os.close(report)
+            os.close(permit)
+        self.addCleanup(self.stop_watcher, process)
+        watcher = ShellWatcher(process, ready, advance)
+        if paced:
+            watcher.observed()
+        if check_memory:
+            self.assert_shell_waiter_memory(process)
+        return watcher, fired, before
+
+    def assert_shell_fires(self, watcher: ShellWatcher, fired: Path, before: str) -> None:
+        watcher.advance()
+        self.assert_fires(watcher.process, fired, before)
+
+    def assert_shell_observes(self, watcher: ShellWatcher) -> None:
+        for _ in range(2):
+            watcher.advance()
+            watcher.observed()
+            self.assertIsNone(watcher.process.poll())
+
     def test_nested_workspace_build_identity_uses_its_own_output_roots(self) -> None:
         workspace = self.nested_workspace()
         output = self.root / "build-inputs"
@@ -107,41 +189,190 @@ class TreeWatchTests(TreeWatchFixture):
         self.assertRegex(watched, r"^[0-9a-f]{64}$")
 
     def test_fired_path_names_the_changed_watched_file(self) -> None:
-        process, fired, before = self.start_watcher(os.getpid())
+        process, fired, before = self.shell_watcher(os.getpid())
         relative = "sample/src/lib.rs"
         _ = (self.root / relative).write_text("// changed input\n")
-        self.assert_fires(process, fired, before)
+        self.assert_shell_fires(process, fired, before)
         self.assertEqual(fired.with_name(fired.name + ".path").read_text(), relative + "\n")
+
+    def test_startup_discards_details_that_omit_a_key_input(self) -> None:
+        source = self.root / "sample/src/created.rs"
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
+        start = folder / "start"
+        prepare_stats = tree_watch.prepare_watch_stats
+
+        def add_source(inputs: tree_watch.TreeInputs, start: Path) -> Path:
+            state = prepare_stats(inputs, start)
+            _ = source.write_text("// created during startup\n")
+            return state
+
+        with mock.patch.object(tree_watch, "prepare_watch_stats", side_effect=add_source):
+            _ = self.key(start=str(start))
+        self.assertIn("sample/src/created.rs", start.with_suffix(".paths").read_text())
+        self.assertFalse((start.with_suffix(".stat") / "values").exists())
+
+    def test_the_watcher_starts_and_detects_an_edit_under_bash_32(self) -> None:
+        if not BASH32:
+            self.skipTest("Bash 3.2 is unavailable. Set TREE_WATCH_BASH32 to its executable.")
+        version = subprocess.check_output([BASH32, "-c", 'printf "%s\\n" "$BASH_VERSION"'], text=True,
+                                          timeout=WATCH_DEADLINE)
+        self.assertTrue(version.startswith("3.2."), version)
+        watcher, fired, before = self.shell_watcher(os.getpid(), shell=BASH32, paced=False)
+        _ = (self.root / "sample/src/lib.rs").write_text("// edit under Bash 3.2\n")
+        self.assert_fires(watcher.process, fired, before)
+
+    def test_the_watcher_retries_after_a_check_is_killed(self) -> None:
+        marker = self.root / "kill-next-check"
+        wrapper = self.root / "tools/check-python"
+        _ = wrapper.write_text("#!/usr/bin/env bash\n"
+            + f"if [[ -e {shlex.quote(str(marker))} ]]; then\n"
+            + f"    unlink {shlex.quote(str(marker))}\n"
+            + '    kill -KILL "$PPID"\n'
+            + "    exit 0\n"
+            + "fi\n"
+            + f"exec {shlex.quote(sys.executable)} \"$@\"\n")
+        wrapper.chmod(0o755)
+        watcher, fired, before = self.shell_watcher(os.getpid(), python=str(wrapper))
+        marker.touch()
+        _ = (self.root / "sample/src/lib.rs").write_text("// edit before the killed check\n")
+        watcher.advance()
+        watcher.observed()
+        self.assertFalse(marker.exists())
+        self.assertFalse(fired.exists())
+        self.assert_shell_fires(watcher, fired, before)
+
+    def test_stopping_the_watcher_kills_a_stalled_git_check(self) -> None:
+        git = shutil.which("git")
+        assert git is not None
+        blocked = self.root / "git-blocked"
+        fifo = self.root / "git-wait"
+        ready = self.root / "git-ready"
+        os.mkfifo(fifo)
+        os.mkfifo(ready)
+        ready_fd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, ready_fd)
+        wrapper = self.root / "tools/git"
+        _ = wrapper.write_text("#!/usr/bin/env bash\n"
+            + f"if [[ -e {shlex.quote(str(blocked))} ]]; then\n"
+            + f'    printf "%s\\n" "$BASHPID" > {shlex.quote(str(ready))}\n'
+            + f"    exec cat {shlex.quote(str(fifo))}\n"
+            + "fi\n"
+            + f"exec {shlex.quote(git)} \"$@\"\n")
+        wrapper.chmod(0o755)
+        watcher, fired, _ = self.shell_watcher(os.getpid())
+        blocked.touch()
+        watcher.advance()
+        readable, _, _ = select.select([ready_fd], [], [], WATCH_DEADLINE)
+        self.assertTrue(readable, "Git did not start the stalled check.")
+        child = int(os.read(ready_fd, 64))
+        with process_group.fixture_process_cleanup((child,)):
+            watcher.process.terminate()
+            # The stalled Git child also holds the output pipes open.
+            output, errors = watcher.process.communicate(timeout=WATCH_DEADLINE)
+        self.assertEqual(watcher.process.returncode, 0, output + errors)
+        self.assertFalse(fired.exists())
+
+    def test_watched_change_stops_the_workload_without_signalling_verify(self) -> None:
+        signals: list[int] = []
+        previous = signal.signal(signal.SIGUSR2, lambda received, _: signals.append(received))
+        self.addCleanup(signal.signal, signal.SIGUSR2, previous)
+        self.environment["VERIFY_TREE_WATCH_NOTIFY"] = "1"
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              env=self.environment, stdin=subprocess.PIPE) as workload:
+            try:
+                watcher, fired, before = self.shell_watcher(os.getpid())
+                _ = fired.with_suffix(".workload").write_text(f"child {workload.pid}\n")
+                _ = (self.root / "sample/src/lib.rs").write_text("// change the workload input\n")
+                self.assert_shell_fires(watcher, fired, before)
+                _ = workload.wait(timeout=WATCH_DEADLINE)
+                self.assertEqual(workload.returncode, -signal.SIGTERM)
+                self.assertEqual(signals, [])
+            finally:
+                if workload.poll() is None:
+                    workload.kill()
+
+    def test_a_global_excludes_change_updates_the_watch_key(self) -> None:
+        config = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
+        self.environment["XDG_CONFIG_HOME"] = str(config)
+        relative = "sample/src/local.rs"
+        source = self.root / relative
+        _ = source.write_text("// local input\n")
+
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        default = config / "git/ignore"
+        default.parent.mkdir()
+        _ = default.write_text(relative + "\n")
+        self.assert_shell_fires(watcher, fired, before)
+
+        excludes = config / "custom ignores"
+        _ = excludes.write_text(relative + "\n")
+        _ = subprocess.run(["git", "config", "--local", "core.excludesFile", str(excludes)], env=self.environment,
+                           cwd=self.root, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        _ = excludes.write_text("")
+        _ = source.write_text("// newly visible input\n")
+        self.assert_shell_fires(watcher, fired, before)
+        self.assertEqual(fired.with_suffix(".path").read_text(), relative + "\n")
+
+    def test_exported_errexit_keeps_the_watcher_live_after_an_unchanged_key(self) -> None:
+        self.environment["SHELLOPTS"] = "errexit"
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        _ = (self.root / "unwatched").touch()
+        self.assert_shell_observes(watcher)
+        _ = (self.root / "sample/src/lib.rs").write_text("// a watched edit\n")
+        self.assert_shell_fires(watcher, fired, before)
+
+    def test_the_shell_uses_the_normalized_scientific_interval(self) -> None:
+        self.environment["VERIFY_TREE_WATCH_S"] = "1e-2"
+        watcher, fired, before = self.shell_watcher(os.getpid())
+        self.assertEqual(fired.with_name("interval-used").read_text(), "0.01\n")
+        _ = (self.root / "sample/src/lib.rs").write_text("// a watched edit\n")
+        self.assert_shell_fires(watcher, fired, before)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
+    def test_shell_waiter_memory_stays_below_the_limit(self) -> None:
+        _ = self.shell_watcher(os.getpid(), check_memory=True)
+
+    def assert_shell_waiter_memory(self, process: subprocess.Popen[str]) -> None:
+        pid = process.pid
+        memory = module_budget.process_memory(pid)
+        limit = waits.wait_memory_limit_kb()
+        used = memory.pss_kb + memory.swap_kb
+        print(f"tree watch Pss plus swap {used} kB, limit {limit} kB", file=sys.__stdout__)
+        self.assertLessEqual(used, limit)
+        proc = Path("/proc") / str(pid)
+        self.assertIn(b"tree_watch.sh", (proc / "cmdline").read_bytes().split(b"\0")[1])
+        self.assertEqual((proc / "task" / str(pid) / "children").read_text().strip(), "")
 
     def test_in_scope_edit_table_fires(self) -> None:
         for relative in ("sample/src/lib.rs", "dep/src/lib.rs", "sample/fixtures/input.bin",
                          "Cargo.toml", "Cargo.lock", ".cargo/config.toml",
                          "rust-toolchain", "rust-toolchain.toml", "unrelated/Cargo.toml"):
             with self.subTest(path=relative):
-                process, fired, before = self.start_watcher(os.getpid())
+                process, fired, before = self.shell_watcher(os.getpid())
                 path = self.root / relative
                 _ = path.write_text(path.read_text() + "\n# changed\n")
-                self.assert_fires(process, fired, before)
+                self.assert_shell_fires(process, fired, before)
 
     def test_out_of_scope_edit_table_does_not_fire(self) -> None:
         for relative in ("docs/design.md", "plans/work.md", "scripts/helper.py",
                          "unrelated/src/lib.rs", "session/board.log"):
             with self.subTest(path=relative):
-                process, fired, before = self.start_watcher(os.getpid())
+                process, fired, before = self.shell_watcher(os.getpid())
                 path = self.root / relative
                 _ = path.write_text(path.read_text() + "changed\n")
-                self.assert_observes_without_firing(process)
+                self.assert_shell_observes(process)
                 self.assertFalse(fired.exists(), "out-of-scope edit cancelled the run")
                 self.assertEqual(self.key(), before)
                 # Prove the watcher was alive and observing, rather than silently broken.
                 source = self.root / "sample/src/lib.rs"
                 _ = source.write_text(source.read_text() + "// in scope\n")
-                self.assert_fires(process, fired, before)
+                self.assert_shell_fires(process, fired, before)
 
     def test_added_deleted_and_staged_member_inputs_fire(self) -> None:
         for change in ("untracked", "deleted", "staged", "executable"):
             with self.subTest(change=change):
-                process, fired, before = self.start_watcher(os.getpid())
+                process, fired, before = self.shell_watcher(os.getpid())
                 source = self.root / "sample/src/lib.rs"
                 if change == "untracked":
                     _ = (source.parent / "new.rs").write_text("// new input\n")
@@ -153,7 +384,7 @@ class TreeWatchTests(TreeWatchFixture):
                     _ = source.write_text(source.read_text() + "// staged input\n")
                     _ = subprocess.run(["git", "add", "sample/src/lib.rs"], env=self.environment, cwd=self.root,
                                        check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assert_fires(process, fired, before)
+                self.assert_shell_fires(process, fired, before)
 
     def test_workspace_watch_includes_every_member_but_excludes_external_docs(self) -> None:
         before = self.key("--workspace")
@@ -166,14 +397,14 @@ class TreeWatchTests(TreeWatchFixture):
         parent = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                                   env=self.environment, stdin=subprocess.PIPE)
         try:
-            watcher, fired, _ = self.start_watcher(parent.pid, real_process=True)
+            watcher, fired, _ = self.shell_watcher(parent.pid, paced=False)
             parent.terminate()
             _ = parent.communicate(timeout=TEST_HANG_GUARD_SECS)
             try:
-                output, errors = watcher.communicate(timeout=WATCH_DEADLINE)
+                output, errors = watcher.process.communicate(timeout=WATCH_DEADLINE)
             except subprocess.TimeoutExpired:
                 self.fail("The watcher did not exit after its parent exited.")
-            self.assertEqual(watcher.returncode, 3, output + errors)
+            self.assertEqual(watcher.process.returncode, 3, output + errors)
             self.assertFalse(fired.exists())
         finally:
             if parent.poll() is None:
@@ -196,24 +427,23 @@ class TreeWatchTests(TreeWatchFixture):
             f"exec {shlex.quote(git)} \"$@\"\n")
         wrapper.chmod(0o755)
         # Workspace mode used to turn a failed ls-tree into an empty key.
-        process, fired, before = self.start_watcher(os.getpid(), "--workspace")
+        process, fired, before = self.shell_watcher(os.getpid(), "--workspace")
         fault.touch()
-        self.assert_observes_without_firing(process)
+        self.assert_shell_observes(process)
         self.assertTrue(observed.exists(), "fault injection never reached Git")
-        self.assert_observes_without_firing(process)
+        self.assert_shell_observes(process)
         self.assertFalse(fired.exists(), "an uncertain snapshot cancelled an unchanged tree")
         source = self.root / "sample/src/lib.rs"
         _ = source.write_text(source.read_text() + "// edit during unreadable snapshot\n")
-        self.assert_observes_without_firing(process)
+        self.assert_shell_observes(process)
         self.assertFalse(fired.exists(), "an unreadable edit was treated as proven stale")
         fault.unlink()
-        assert isinstance(process, EventWatcher)
         process.advance()
         try:
-            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            output, errors = process.process.communicate(timeout=TEST_HANG_GUARD_SECS)
         except subprocess.TimeoutExpired:
             self.fail("The watcher did not finish after Git could read the changed snapshot.")
-        self.assertEqual(process.returncode, 0, output + errors)
+        self.assertEqual(process.process.returncode, 0, output + errors)
         self.assertNotEqual(fired.read_text().strip(), before)
         self.assertEqual(fired.read_text().strip(), self.key("--workspace"))
 
@@ -222,22 +452,22 @@ class TreeWatchTests(TreeWatchFixture):
         for relative in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml",
                          "rust-toolchain", "rust-toolchain.toml"):
             with self.subTest(path=relative):
-                process, fired, before = self.start_watcher(os.getpid())
+                process, fired, before = self.shell_watcher(os.getpid())
                 path = cargo_root / relative
                 _ = path.write_text(path.read_text() + "\n# changed nested root input\n")
-                self.assert_fires(process, fired, before)
+                self.assert_shell_fires(process, fired, before)
 
     def test_git_root_inputs_outside_nested_cargo_workspace_do_not_cancel(self) -> None:
         cargo_root = self.nested_workspace()
-        process, fired, before = self.start_watcher(os.getpid())
+        process, fired, before = self.shell_watcher(os.getpid())
         for relative in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml",
                          "rust-toolchain", "rust-toolchain.toml"):
             path = self.root / relative
             _ = path.write_text(path.read_text() + "\n# outside Cargo workspace\n")
-        self.assert_observes_without_firing(process)
+        self.assert_shell_observes(process)
         self.assertFalse(fired.exists(), "Git root inputs were confused with Cargo root inputs")
         _ = (cargo_root / "Cargo.lock").write_text("# changed actual Cargo root input\n")
-        self.assert_fires(process, fired, before)
+        self.assert_shell_fires(process, fired, before)
 
 
 if __name__ == "__main__":

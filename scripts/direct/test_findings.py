@@ -14,17 +14,22 @@ from typing import cast
 import unittest
 from unittest.mock import patch
 
+from scripts.direct import recorder_state
 from scripts.direct.findings_test_support import FindingsLedgerFixture, findings
+from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.history.routed import routed_work
+from scripts.production.staff_test_support import isolated_staff_file
 
 
 class FindingsLedgerTests(FindingsLedgerFixture):
-    def hold_finding(self) -> str:
+    def accept_finding(self) -> str:
         self.write_progress_state("decision-phase")
-        return self.open_simplify("Remove retry behavior", held=True)
+        finding_id = self.open_finding("minor", "Remove retry behavior")
+        _ = self.run_command("verdict", "--id", finding_id, "--state", "accepted")
+        return finding_id
 
     def decided_finding(self, answer: str, words: str, *, at: int = 1_000) -> str:
-        finding_id = self.hold_finding()
+        finding_id = self.accept_finding()
         _ = self.run_command("decision", "--id", finding_id, "--answer", answer,
                              "--user-words", words, at=at)
         return finding_id
@@ -55,7 +60,7 @@ class FindingsLedgerTests(FindingsLedgerFixture):
                 expected_history.append({**previous, "withdrawn_epoch": at, "withdraw_reason": reason})
                 current: dict[str, object] = {"answer": answer, "user_words": words, "timestamp_epoch": at}
                 entry = self.finding_rows()[0]
-                self.assertEqual(entry["state"], "decided")
+                self.assertEqual(entry["state"], "accepted")
                 self.assertEqual(entry["decision"], current)
                 self.assertEqual(entry["decision_history"], expected_history)
                 events = [event for event in self.events() if event["event_type"] == "finding_decision"]
@@ -69,6 +74,7 @@ class FindingsLedgerTests(FindingsLedgerFixture):
 
     def test_retry_after_a_failed_decision_event_preserves_one_withdrawal(self) -> None:
         finding_id = self.decided_finding("declined", "Keep the retry.", at=1_010)
+        events_before = self.events()
         decide = cast(Callable[[Namespace], None], vars(findings)["_decision"])
         args = Namespace(session_dir=str(self.session_dir), phase="", id=finding_id,
                          answer="approved", user_words="Remove the retry.", withdraw="The user changed the answer.")
@@ -78,7 +84,7 @@ class FindingsLedgerTests(FindingsLedgerFixture):
             with self.assertRaisesRegex(OSError, "The event append failed"):
                 decide(args)
         saved = self.ledger()
-        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.events(), events_before)
         for at in (1_030, 1_040):
             with self.subTest(at=at):
                 _ = self.run_command("decision", "--id", finding_id, "--answer", "approved",
@@ -114,12 +120,12 @@ class FindingsLedgerTests(FindingsLedgerFixture):
                 self.assert_refused(message, "decision", "--id", finding_id, "--answer", "approved",
                                     "--user-words", "Remove the retry.", *options)
 
-    def test_withdraw_on_a_held_finding_is_refused(self) -> None:
-        finding_id = self.hold_finding()
+    def test_withdraw_without_a_saved_ruling_is_refused(self) -> None:
+        finding_id = self.accept_finding()
         for reason in ("No ruling exists.", ""):
             with self.subTest(reason=reason):
                 self.assert_refused(
-                    "--withdraw requires a decided finding", "decision", "--id", finding_id,
+                    "--withdraw requires an existing ruling", "decision", "--id", finding_id,
                     "--answer", "approved", "--user-words", "Remove the retry.", "--withdraw", reason,
                 )
 
@@ -129,7 +135,7 @@ class FindingsLedgerTests(FindingsLedgerFixture):
         for options in ((), ("--withdraw", "Withdraw the ruling.")):
             with self.subTest(options=options):
                 self.assert_refused(
-                    "Only a held, decided or accepted finding can receive an answer", "decision", "--id", finding_id,
+                    "Only an accepted finding can receive an answer", "decision", "--id", finding_id,
                     "--answer", "approved", "--user-words", "Remove repeated parsing.", *options,
                 )
 
@@ -162,37 +168,112 @@ class FindingsLedgerTests(FindingsLedgerFixture):
         self.assert_refused("use --withdraw", "decision", "--phase", "62", "--id", finding_id,
                             "--answer", "declined", "--user-words", "Remove the allow.")
 
-    def test_a_decided_finding_a_verdict_accepted_changes_its_ruling_with_withdraw(self) -> None:
-        finding_id = self.decided_finding("approved", "Remove the retry.", at=1_010)
+    def complete_phase(self) -> str:
+        self.write_progress_state("finished-instance", "finished")
+        finding_id = self.open_finding("minor", "Remove retry behavior")
         _ = self.run_command("verdict", "--id", finding_id, "--state", "accepted")
-        _ = self.run_command("decision", "--id", finding_id, "--answer", "declined", "--user-words", "Keep the retry.",
-                             "--withdraw", "The user changed the answer.", at=1_020)
-        entry = self.finding_rows()[0]
+        path = self.session_dir / recorder_state.STATE_FILENAME
+        progress = cast(dict[str, object], json.loads(path.read_text()))
+        phase = recorder_state.open_phases(progress)[0]
+        progress["phase"] = {**phase, "status": "completed"}
+        progress[recorder_state.OPEN_PHASES_KEY] = []
+        _ = path.write_text(json.dumps(progress))
+        return finding_id
+
+    def test_finished_phase_refuses_repair_commands_with_or_without_a_later_phase(self) -> None:
+        finding_id = self.complete_phase()
+        commands = (
+            ("open", "--severity", "minor", "--title", "Late change", "--caught-by", "worker"),
+            ("gate",),
+            ("dispatch", "--covers", finding_id),
+            ("route", "--id", finding_id, "--reason", "spec-gap", "--owner", "later",
+             "--work-order", "docs/plan.md — Phase later — Retry", "--due", "later checkpoint"),
+        )
+        for parked in (False, True):
+            if parked:
+                self.write_progress_state("later-instance", "later")
+                _ = self.open_finding("minor", "Remove later repeated parsing")
+            before = {path: path.read_bytes() for path in self.session_dir.glob("*.json")}
+            phase_options = (("--phase", "finished"),) if parked else ((), ("--phase", "finished"))
+            for command in commands:
+                # A named closed phase takes a late finding, so only an unnamed open with no later phase is refused.
+                late_options: tuple[tuple[str, ...], ...] = () if parked else ((),)
+                for options in late_options if command[0] == "open" else phase_options:
+                    with self.subTest(parked=parked, command=command[0], options=options):
+                        result = self.run_failing_command(*command, *options)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("Phase finished is not open", result.stderr)
+                        self.assertEqual({path: path.read_bytes() for path in before}, before)
+            with self.history_file.open("a", encoding="utf-8") as history:
+                _ = history.write(json.dumps({"event_type": "phase_started", "phase_id": "finished",
+                                              "phase_instance_id": "finished-instance"}) + "\n")
+            late = self.run_command("open", "--phase", "finished", "--severity", "nit",
+                                    "--title", f"Late change, parked={parked}", "--caught-by", "main")
+            titles = [entry["title"] for entry in cast(list[dict[str, object]], self.phase_status("finished")["findings"])]
+            self.assertIn(f"Late change, parked={parked}", titles, late)
+
+    def test_status_keeps_the_last_decision_without_a_later_phase(self) -> None:
+        finding_id = self.complete_phase()
+        _ = self.run_command("decision", "--phase", "finished", "--id", finding_id,
+                             "--answer", "declined", "--user-words", "Keep the retry behavior.")
+        status = self.phase_status("finished")
+        entry = cast(list[dict[str, object]], status["findings"])[0]
         self.assertEqual(entry["state"], "accepted")
-        self.assertEqual(cast(dict[str, object], entry["decision"])["answer"], "declined")
-        history = cast(list[dict[str, object]], entry["decision_history"])
-        self.assertEqual([(row["answer"], row["withdrawn_epoch"]) for row in history], [("approved", 1_020)])
+        self.assertEqual(entry["decision"], {
+            "answer": "declined", "user_words": "Keep the retry behavior.", "timestamp_epoch": 1_000,
+        })
 
-    def test_an_approved_decision_permits_a_closure_verdict(self) -> None:
-        finding_id = self.decided_finding("approved", "Remove the retry.")
-        self.assertEqual(self.run_command("verdict", "--id", finding_id, "--state", "accepted"),
-                         f"{finding_id} accepted")
-        entry = self.finding_rows()[0]
-        self.assertEqual(entry["state"], "accepted")
-        self.assertEqual(cast(dict[str, object], entry["decision"])["answer"], "approved")
-        self.assertEqual(self.events()[-1]["event_type"], "finding_verdict")
+    def test_closed_phase_lookup_uses_the_parked_path_rule_and_the_latest_ledger(self) -> None:
+        _ = self.complete_phase()
+        ledger = cast(dict[str, object], json.loads(self.ledger()))
+        self.write_progress_state("later-instance", "later")
+        _ = self.open_finding("minor", "Remove later repeated parsing")
+        for instance, started_at in (("a-newer", 2_000), ("z-older", 500)):
+            ledger.update({"phase_instance_id": instance, "started_at": started_at, "findings": {}})
+            _ = (self.session_dir / f"archived-{instance}.json").write_text(json.dumps(ledger))
 
-    def test_a_declined_decision_refuses_a_closure_verdict(self) -> None:
-        finding_id = self.decided_finding("declined", "Keep the retry.")
-        for outcome in ("accepted", "still_open", "reopened"):
-            with self.subTest(outcome=outcome):
-                self.assert_refused("closed by the declined decision", "verdict", "--id", finding_id, "--state", outcome)
+        def archived_path(session_dir: Path, instance_id: str) -> Path:
+            return session_dir / f"archived-{instance_id}.json"
 
-    def test_a_held_finding_refuses_a_closure_verdict(self) -> None:
-        finding_id = self.hold_finding()
-        for outcome in ("accepted", "still_open", "reopened"):
-            with self.subTest(outcome=outcome):
-                self.assert_refused("requires the user's decision", "verdict", "--id", finding_id, "--state", outcome)
+        phase_identity = cast(Callable[..., tuple[str, str]], vars(findings)["_phase_identity"])
+        with patch.object(findings, "_parked_path", side_effect=archived_path):
+            identity = phase_identity(self.session_dir, "finished", closed_phase_ok=True)
+        self.assertEqual(identity, ("a-newer", "finished"))
+
+    def test_phase_finishes_with_retired_findings_only_in_saved_history(self) -> None:
+        environment = self.environment(1_000)
+        environment.update({"TZ": "UTC", "USER_ZONE": "UTC"})
+        self.enterContext(isolated_staff_file(self.root / "staff.json", environment))
+        for arguments in (
+            ["start-run", "--working-dir", str(self.root), "--main-family", "codex", "--main-model", "fixture-model",
+             "--main-effort", "high", "--main-session-id", "phase-fixture"],
+            ["start-phase", "--phase-id", "repair", "--phase-title", "Repair"],
+        ):
+            result = invoke_recorder([*arguments, "--session-dir", str(self.session_dir)], environment, self.root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        retired_ids = [self.open_finding("minor", title) for title in ("Remove retry", "Change the retry interface")]
+        repair_id = self.run_command("open", "--severity", "minor", "--title", "Remove repeated parsing",
+                                     "--caught-by", "worker", "--lens", "contract")
+        ledger = cast(dict[str, object], json.loads(self.ledger()))
+        entries = cast(dict[str, dict[str, object]], ledger["findings"])
+        for finding_id, state in zip(retired_ids, ("held_for_decision", "decided"), strict=True):
+            entries[finding_id].update(state=state, lens="old-review")
+        entries[repair_id]["lens"] = "contract,old-review"
+        _ = (self.session_dir / "findings_state.json").write_text(json.dumps(ledger), encoding="utf-8")
+
+        batch = cast(list[dict[str, object]], self.gate()["batch"])
+        self.assertEqual([(entry["id"], entry["lens"]) for entry in batch], [(repair_id, "contract")])
+        self.assert_refused(f"Unknown finding id: {retired_ids[0]}", "verdict", "--id", retired_ids[0],
+                            "--state", "accepted")
+        self.close_round([repair_id])
+        self.assertEqual(self.gate()["verdict"], "converged")
+        result = invoke_recorder(["finish-phase", "--session-dir", str(self.session_dir), "--status", "completed"],
+                                 environment, self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(entry["id"], entry["lens"], entry["state"]) for entry in self.finding_rows()],
+                         [(repair_id, "contract", "accepted")])
+        saved = cast(dict[str, dict[str, object]], cast(dict[str, object], json.loads(self.ledger()))["findings"])
+        self.assertEqual({key: saved[key] for key in retired_ids}, {key: entries[key] for key in retired_ids})
 
     def test_changed_config_is_read_on_the_next_command_with_comments(self) -> None:
         _ = self.open_finding("blocker", "needs a repair")

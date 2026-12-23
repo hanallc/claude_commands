@@ -16,6 +16,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.copies import copies
 from scripts.lib import conf
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
@@ -48,7 +49,7 @@ elif tool == "pgrep":
 '''
 
 
-def command_pattern(scope: offload.MirrorScope) -> re.Pattern[str]:
+def command_pattern(scope: offload_folder_record.MirrorScope) -> re.Pattern[str]:
     assignment = offload.mirror_selector_script(scope).splitlines()[0]
     value, = shlex.split(assignment.removeprefix("mirror_command_pattern="))
     return re.compile(value.replace("[:space:]", r"\s"))
@@ -83,17 +84,18 @@ class MirrorScriptTests(unittest.TestCase):
               mock.patch.object(controller, "capture", return_value=reply) as capture):
             _ = offload.probe_mac_host(
                 controller, eligibility.probe_settings(self.settings), "mac",
-                tuple(repository.name for repository in self.repositories),
+                tuple(offload.MacClaimProbe(repository.name, offload_folder_record.SavedOffloadFolder(Path("fixture.folder")))
+                      for repository in self.repositories),
             )
         arguments = cast(Sequence[str], capture.call_args.args[0])
         return arguments[-1]
 
     def test_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
         shared_scripts = (self.host_probe_script(), mac_test.mac_activity_script())
-        all_mirrors = command_pattern(offload.ALL_MIRRORS)
+        all_mirrors = command_pattern(offload_folder_record.ALL_MIRRORS)
         for repository in self.repositories:
             path = f"{self.root.relative}/{repository.name}"
-            observe = offload.leftover_check_script(repository, observe=True, mirror_root=self.root)
+            observe = offload.leftover_check_script(repository, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root)
             for script in (*shared_scripts, observe):
                 with self.subTest(repository=repository.name, script=script):
                     self.assertNotIn(path, script)
@@ -108,14 +110,14 @@ class MirrorScriptTests(unittest.TestCase):
     def assert_control_scripts_skip_selectors(self, repositories: tuple[eligibility.KnownRepository, ...]) -> None:
         config = eligibility.read_config(self.settings.source)
         paths = [offload.remote_mirror(repository) for repository in repositories]
-        patterns = [command_pattern(scope) for scope in (*repositories, offload.ALL_MIRRORS)]
+        patterns = [command_pattern(scope) for scope in (*repositories, offload_folder_record.ALL_MIRRORS)]
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         fence = offload.start_fence_relative(identity, "mac").with_suffix(".lock")
         machine = "d764b59a-1a37-4c78-8a1a-9c0aa3e5962b"
         controller = offload.ProcessController()
         captured: list[str] = []
 
-        def capture(arguments: Sequence[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: Sequence[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             captured.append(arguments[-1])
             return offload.CommandOutput(0, "free_gib=120\nhost=fixture-mac\nrc=0\n", "")
 
@@ -143,7 +145,8 @@ class MirrorScriptTests(unittest.TestCase):
             )
             mirror = offload.request_remote_folder(config, request, repository)
             cleanup = offload.remote_cleanup_command(config, request, repository)
-            observe = offload.leftover_check_script(repository, fence=fence, observe=True, mirror_root=self.root)
+            observe = offload.leftover_check_script(
+                repository, fence=fence, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root)
             fetch_size = offload.fetch_size_command(repository, "mac", 1, offload.FetchFolder("target/shots"))
             receiver = copies.remote_rsync(CONFIG, mirror, CONFIG / "exclude", offload.ssh_options(config.connection))
             sender = ["rsync", f"{mirror.host}:{mirror.path}/target/shots/", str(CONFIG)]
@@ -206,7 +209,7 @@ class MirrorScriptTests(unittest.TestCase):
                                          owner="verify", holder_session="fixture-session")
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         checks = (self.host_probe_script(), mac_test.mac_activity_script(), offload.probe_script(repository),
-                  offload.leftover_check_script(repository, observe=True, mirror_root=self.root),
+                  offload.leftover_check_script(repository, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root),
                   offload.remote_cleanup_command(config, request, repository),
                   offload.start_fence_command(identity, "mac", settle=True, report_holders=True))
         # The lost run has no process; other runs' check commands run from the home folder.

@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
-from typing import Literal, cast
+from typing import Literal
+from urllib.parse import quote
 
-from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, set_model, stop_resume
-from scripts.herdr import herdr, herdr_types, pane_launch
-from scripts.lib import claude_flags, codex_models_cache, models_registry
+from scripts.accounts import accounts
+from scripts.agents import member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
+from scripts.lib import build_folders, claude_flags, models_registry, session_footer
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
+from scripts.production.development_roles import base_kind
+from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES, named_account_environment
 
 
 AgentKind = Literal["claude", "codex"]
@@ -27,11 +29,11 @@ _ACCOUNT_KEYS = {
 }
 
 
-def _account_environment(kind: AgentKind, process: herdr.NativeAgentProcess) -> dict[str, str]:
+def _account_environment(kind: AgentKind, process: pane_reader.NativeAgentProcess) -> dict[str, str]:
     return {key: process.environment[key] for key in _ACCOUNT_KEYS[kind] if key in process.environment}
 
 
-def _account_home(kind: AgentKind, process: herdr.NativeAgentProcess) -> Path:
+def _account_home(kind: AgentKind, process: pane_reader.NativeAgentProcess) -> Path:
     configured = process.environment.get(_ACCOUNT_VARIABLE[kind])
     path = Path(configured) if configured else Path(process.environment.get("HOME", "")) / f".{kind}"
     if not path.is_absolute():
@@ -46,10 +48,31 @@ class CloneSource:
     kind: AgentKind
     launch: herdr.ForegroundLaunch
     producer_clone: staff.ProducerClone | staff.NotAClone
+    owner_kind: staff.Kind | None = None
 
     @property
     def identity(self) -> str:
         return self.launch.process.current_identity
+
+
+@dataclass(frozen=True)
+class ProducerForkProfile:
+    owner: staff.StaffRow
+    configuration: models_registry.LaunchModelConfiguration
+    settings: models_registry.LaunchSettings
+
+
+def _fork_account(source: CloneSource, home: Path, owner: staff.StaffRow | None) -> tuple[Path, dict[str, str]]:
+    environment = _account_environment(source.kind, source.launch.process)
+    if owner is None or owner.kind != "test_producer":
+        return home, environment
+    selected = member_account.resume_account(source.kind, owner)
+    target = selected.home if isinstance(selected, accounts.CodexWorkersAccount) else selected.dir
+    if target.resolve() == home.resolve():
+        return home, environment
+    retained = {"HOME": environment["HOME"]} if "HOME" in environment else {}
+    account = ({"CODEX_HOME": str(target)} if source.kind == "codex" else named_account_environment(target))
+    return target, {**retained, **account}
 
 
 def _source_id(reference: str, record: staff.StaffSnapshot) -> str:
@@ -91,8 +114,8 @@ def _source(reference: str, record: staff.StaffSnapshot) -> tuple[CloneSource, h
             raise ValueError(f"{reference}: {reason}")
     places: set[herdr.HerdrPlace] = set()
     for pid in live.pids:
-        place = herdr.herdr_place_of(pid)
-        if isinstance(place, herdr.UnprovedHerdrPlacement):
+        place = pane_reader.herdr_place_of(pid)
+        if isinstance(place, pane_reader.UnprovedHerdrPlacement):
             raise ValueError(f"{reference}: {place.reason}")
         if isinstance(place, herdr.HerdrPlace):
             places.add(place)
@@ -108,55 +131,26 @@ def _source(reference: str, record: staff.StaffSnapshot) -> tuple[CloneSource, h
         raise ValueError(f"{reference}: the source pane changed sessions")
     member = record.by_current_session(identity)
     label = next((tab.label for tab in tabs if tab.pane_id == place.pane and tab.label), reference)
-    producer_clone = staff.ProducerClone(member.id) if member is not None and member.kind == "producer" else staff.NotAClone()
-    return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone), client
-
-
-_CODEX_MODEL = r"gpt-[a-z0-9][a-z0-9.-]*"
-_CODEX_MODEL_AND_EFFORT = re.compile(rf"(.+?) (none|minimal|{set_model.DISPLAY_EFFORT})(?: (?:fast|standard|flex))?")
-
-
-def _codex_models(home: Path) -> dict[str, set[str]]:
-    try:
-        cache = codex_models_cache.read_models_cache(home / "models_cache.json", retry_delays=())
-    except codex_models_cache.ModelsCacheUnreadable:
-        return {}
-    names: dict[str, set[str]] = {}
-    for value in cast(list[object], cache["models"]):
-        if not isinstance(value, dict):
-            continue
-        row = cast(dict[str, object], value)
-        slug = row.get("slug")
-        label = row.get("display_name")
-        if isinstance(slug, str) and slug:
-            names.setdefault(slug, set()).add(slug)
-            if isinstance(label, str) and label:
-                names.setdefault(label, set()).add(slug)
-    return names
-
-
-def _codex_model(name: str, catalog: dict[str, set[str]]) -> str:
-    if name in catalog:
-        slugs = catalog[name]
-        return next(iter(slugs)) if len(slugs) == 1 else ""
-    return name if re.fullmatch(_CODEX_MODEL, name) else ""
+    producer_clone = staff.ProducerClone(member.id) if member is not None and base_kind(member.kind) == "producer" else staff.NotAClone()
+    return CloneSource(member.name if member is not None else label, place.pane, live.kind, launch, producer_clone,
+                       member.kind if member is not None else None), client
 
 
 def _live_settings(source: CloneSource, client: herdr.Herdr, home: Path) -> models_registry.LaunchSettings:
     terminal = client.command_terminal(source.pane)
-    footer = client.command_footer(source.pane, terminal, target=source.identity, codex=source.kind == "codex")
+    footer = client.command_footer(source.pane, terminal, target=source.identity, codex=source.kind == "codex",
+                                   owner_kind=source.owner_kind)
     if source.kind == "claude":
-        current = set_model.current_claude_model(footer)
+        current = session_footer.current_claude_model(footer)
         model = f"claude-{current.model}" if current.model else ""
         effort = current.effort
     else:
-        fields = {part.strip() for line in footer for part in line.split(" · ")}
-        catalog = _codex_models(home)
-        pairs = {(model, match[2]) for part in fields if (match := _CODEX_MODEL_AND_EFFORT.fullmatch(part))
-                 and (model := _codex_model(match[1], catalog))}
+        pairs = accounts.codex_pane_models(
+            client, source.pane, terminal, source.identity, home, footer, retry_rollout=True, owner_kind=source.owner_kind)
         if len(pairs) > 1:
             raise ValueError(f"{source.name}: the live pane reports conflicting model and effort")
-        model, effort = next(iter(pairs), ("", ""))
+        shown = next(iter(pairs), session_footer.ScreenModel())
+        model, effort = shown.model, shown.effort
     if not model or not effort:
         missing = "model and effort" if not (model or effort) else "effort" if model else "model"
         raise ValueError(f"{source.name}: cannot prove the current {missing} from the live pane")
@@ -173,7 +167,8 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
                   f"Messages to {source.name} are for the source session. "
                   "Wait for a request addressed to you.")
     if source.kind == "codex":
-        return ["fork", source.identity, *models_registry.codex_model_arguments(settings), "--", prompt]
+        return member_launch.codex_command(("--", prompt), operation="fork", identity=source.identity,
+            settings=settings).arguments
     launched = claude_flags.parse_claude_arguments(source.launch.arguments)
     arguments = pane_record.claude_conversation_arguments(source.identity, name,
         pane_record.ClaudeResumeSettings(settings.model, settings.effort),
@@ -181,13 +176,82 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
     return [*arguments, "--", prompt]
 
 
+def _clone_record(name: str) -> Path:
+    return pane_record.record_directory() / f".clone-{quote(name.casefold(), safe='')}"
+
+
+def _publish_clone(name: str, native: str, folder: Path, home: Path,
+                   provenance: staff.ProducerClone | staff.NotAClone) -> staff.StaffRow:
+    machine = remote.local_machine()
+    if isinstance(provenance, staff.ProducerClone):
+        return producer_creation.admit_clone(name, native, provenance, staff.PresentWorktree(machine, folder),
+                                             staff.SessionHome(home))
+    return staff.create_session(name, native, staff.SessionLaunchFolder(machine, folder), staff.SessionHome(home))
+
+
+def _finish_clone(name: str, client: herdr.Herdr, pane: str, row: staff.StaffRow) -> None:
+    _clone_record(name).unlink()
+    try:
+        client.remember_row_tab(row.id, pane)
+    except (herdr_types.HerdrFailure, OSError, ValueError) as error:
+        print(f"{name}: clone admitted. Cannot save the tab position ({error}).", file=sys.stderr)
+
+
+def _recover_clone(reference: str, name: str, saved: dict[str, object]) -> int:
+    match saved:
+        case {"name": str() as label, "source": str() as source, "native": str() as native,
+              "server": str() as server, "pane": str() as pane, "folder": str() as directory,
+              "home": str() as account, "producer": str() as producer} if label == name:
+            pass
+        case _:
+            raise ValueError(f"{name}: the saved clone record does not match this request")
+    native = staff.native_id(native)
+    folder, home = Path(directory), Path(account)
+    path = _clone_record(name)
+    with build_folders.hold_checkout_publication(folder), producer_creation.operation(name):
+        if producer_creation.read_record(path) != saved or _source_id(reference, staff.initial_snapshot()) != source:
+            raise ValueError(f"{name}: the saved fork changed or has a different source")
+        entry = pane_record.read_strict(server).get(pane)
+        if entry is None:
+            raise ValueError(f"{name}: the saved launch does not identify the fork")
+        if "staff_id" in entry:
+            authority = staff.authority_snapshot()
+            if authority.completeness is staff.StaffCompleteness.INCOMPLETE:
+                raise staff.StaffUnreadable("the staff authority snapshot is incomplete")
+            owner = authority.by_id(staff.StaffId(entry["staff_id"]))
+            if owner is None or owner.id != native or owner.current_session != native:
+                raise ValueError(f"{name}: the staff reference does not identify the saved fork")
+            kind = pane_launch.current_kind(owner)
+        else:
+            if entry["session_id"] != native:
+                raise ValueError(f"{name}: the saved launch does not identify the fork")
+            kind = pane_launch.saved_kind(entry)
+        client = herdr.Herdr(server)
+        launch = client.foreground_launch(pane, kind)
+        if (launch.process.current_identity != native or Path(launch.cwd).resolve() != folder
+                or _account_home(kind, launch.process) != home):
+            raise ValueError(f"{name}: the fork no longer matches its saved launch")
+        provenance = staff.ProducerClone(staff.StaffId(producer)) if producer else staff.NotAClone()
+        machine = remote.local_machine()
+        location = (staff.PresentWorktree(machine, folder) if isinstance(provenance, staff.ProducerClone)
+                    else staff.SessionLaunchFolder(machine, folder))
+        row = staff.recover_clone_publication(name, native, location, staff.SessionHome(home), provenance)
+        if row is None:
+            if "staff_id" in entry:
+                raise ValueError(f"{name}: the staff authority cannot confirm the saved fork")
+            row = _publish_clone(name, native, folder, home, provenance)
+        _finish_clone(name, client, pane, row)
+    print(f"{name}: recovered clone {native} in pane {pane}")
+    return 0
+
+
 def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: herdr.ForkLaunched,
                  prepared: herdr.PreparedAgentEnvironment, environment: dict[str, str], home: Path,
-                 profile: models_registry.ProducerProfile | staff.NotAClone) -> str:
+                 profile: ProducerForkProfile | staff.NotAClone) -> str:
     pane, terminal = launched.pane, launched.terminal
     try:
         native = stop_resume.wait_for_native_session(client, pane,
-            monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS, kind=source.kind)
+            monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS, kind=source.kind)
         clone = client.foreground_launch(pane, source.kind)
         if native == source.identity or native != clone.process.current_identity:
             raise ValueError(f"{name}: pane {pane} did not start a separate session")
@@ -198,6 +262,13 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
         if client.command_terminal(pane) != terminal:
             raise ValueError(f"{name}: pane {pane} changed terminals")
         record = staff.initial_snapshot()
+        if isinstance(profile, ProducerForkProfile):
+            current_owner = record.by_id(profile.owner.id)
+            if (current_owner is None or current_owner.current_session != source.identity
+                    or current_owner.ownership != profile.owner.ownership
+                    or client.foreground_launch(source.pane, source.kind) != source.launch):
+                raise ValueError(f"{source.name}: the source owner changed during the fork")
+            pane_record.verify_native_profile(profile.settings, clone.arguments, clone.process.environment, home)
         if any(row.name.casefold() == name.casefold() for row in record.all_rows):
             raise ValueError(f"{name}: another staff row has this name")
         if any(native in (row.id, row.current_session) for row in record.all_rows):
@@ -205,34 +276,40 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
         entry = pane_record.launch(pane, native, clone.cwd, clone.process.environment, clone.arguments, kind=source.kind)
         entry.update(name=name, pid=clone.pid, proc_start=clone.process.started, config_dir=str(home))
         pane_launch.retain_implicit_claude_home(entry, clone.process.environment)
+        path = _clone_record(name)
         try:
             pane_record.write(client.session, entry)
+            provenance = source.producer_clone
+            producer_creation.write_record(path, {
+                "name": name, "source": source.identity, "native": native, "server": client.session,
+                "pane": pane, "folder": str(prepared.directory), "home": str(home),
+                "producer": provenance.source if isinstance(provenance, staff.ProducerClone) else "",
+            })
             try:
-                machine = remote.local_machine()
-                if isinstance(source.producer_clone, staff.ProducerClone):
-                    assert isinstance(profile, models_registry.ProducerProfile)
-                    row = producer_creation.admit_clone(
-                        name, native, source.producer_clone, staff.PresentWorktree(machine, prepared.directory),
-                        staff.SessionHome(home), profile=profile)
-                else:
-                    row = staff.create_session(name, native, staff.SessionLaunchFolder(machine, prepared.directory),
-                                               staff.SessionHome(home))
+                row = _publish_clone(name, native, prepared.directory, home, provenance)
             except staff.StaffUnreadable as error:
-                # A lost reply can follow a committed staff write.
                 raise _AdmissionUnconfirmed(
                     f"{name}: staff admission is unconfirmed. Pane {pane} and its launch are retained."
                 ) from error
         except (OSError, ValueError, staff.StaffRefused):
+            path.unlink(missing_ok=True)
             pane_launch.retire_launch(pane_record.record_path(client.session), pane, entry)
             raise
     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused) as error:
         if not client.close_terminal_pane(pane, terminal):
             raise ValueError(f"{name}: fork pane {pane} closure is unconfirmed ({error})") from error
         raise ValueError(f"{name}: fork pane {pane} closed after refusal ({error})") from error
-    try:
-        client.remember_row_tab(row.id, pane)
-    except (herdr_types.HerdrFailure, OSError, ValueError) as error:
-        print(f"{name}: clone admitted. Cannot save the tab position ({error}).", file=sys.stderr)
+    if isinstance(profile, ProducerForkProfile):
+        receipt = pane_launch.ProducerForkReceipt(profile.owner.id, staff.StaffId(source.identity),
+            row.id, row.current_session, clone.pid, clone.process.started, pane)
+        request = pane_record.producer_launch_request(
+            row, row.current_session, prepared.directory, home, profile.settings, profile.configuration, fork=receipt)
+        with (pane_launch.producer_launch_request(request), pane_launch.producer_publication_configuration(profile.configuration)):
+            row = pane_launch.staff_admitted(row)
+        binding = pane_record.read(client.session).get(pane)
+        if binding is None or not binding.get("producer_binding", False):
+            raise _AdmissionUnconfirmed(f"{name}: the fork pane publication is unconfirmed. The staff and pane are retained.")
+    _finish_clone(name, client, pane, row)
     return native
 
 
@@ -243,35 +320,54 @@ class _AdmissionUnconfirmed(RuntimeError):
 def run(reference: str, name: str) -> int:
     staff.validate_name("session", name)
     producer_creation.check_name(name)
-    with producer_creation.operation(name):
+    if saved := producer_creation.read_record(_clone_record(name)):
+        return _recover_clone(reference, name, saved)
+    record = staff.initial_snapshot()
+    producer_lifecycle.require_free_name(name, record)
+    source, client = _source(reference, record)
+    checkout = Path(source.launch.cwd).resolve()
+    with build_folders.hold_checkout_publication(checkout), producer_creation.operation(name):
+        if _clone_record(name).exists():
+            raise ValueError(f"{name}: a fork is saved. Run the clone command again.")
         record = staff.initial_snapshot()
         producer_lifecycle.require_free_name(name, record)
         if producer_creation.record_path(name).exists():
             raise ValueError(f"{name}: producer creation is pending")
-        source, client = _source(reference, record)
-        home = _account_home(source.kind, source.launch.process)
-        environment = _account_environment(source.kind, source.launch.process)
+        source_home = _account_home(source.kind, source.launch.process)
+        owner = None
+        configuration = None
+        profile: ProducerForkProfile | staff.NotAClone = staff.NotAClone()
+        if isinstance(source.producer_clone, staff.ProducerClone):
+            configuration = models_registry.launch_configuration(os.environ)
+            owner = record.by_id(source.producer_clone.source)
+            source_kind = owner.kind if owner is not None else None
+            bound = source_kind == "test_producer" and (
+                models_registry.producer_profile_is_bound(source.name, configuration)
+                or models_registry.producer_profile_is_bound(name, configuration))
+            settings = models_registry.producer_launch_settings(
+                name=source.name if bound else "", kind=source_kind if bound else None, configuration=configuration)
+            if bound and (owner is None or owner.current_session != source.identity):
+                raise ValueError(f"{source.name}: the producer owner changed before the fork")
+            if settings.kind != source.kind:
+                if not bound:
+                    raise ValueError(f"{source.name}: the producer family differs from the live conversation")
+                settings = _live_settings(source, client, source_home)
+            if bound and owner is not None:
+                profile = ProducerForkProfile(owner, configuration, settings)
+        else:
+            settings = _live_settings(source, client, source_home)
+        home, environment = _fork_account(source, source_home, owner)
         unset = _ACCOUNT_KEYS[source.kind].difference(environment)
         prepared = herdr.prepare_agent_environment(source.launch.cwd, environment, unset)
         if isinstance(prepared, herdr.nix_env.Refused):
             raise ValueError(prepared.reason)
+        if prepared.directory != checkout:
+            raise ValueError(f"{reference}: source folder changed before the fork")
         prepared = replace(prepared, env={**{key: value for key, value in prepared.env.items() if key not in unset},
                                           **environment},
                            unset_environment=(prepared.unset_environment | unset).difference(environment))
-        profile: models_registry.ProducerProfile | staff.NotAClone = staff.NotAClone()
-        if isinstance(source.producer_clone, staff.ProducerClone):
-            configuration = models_registry.launch_configuration(os.environ)
-            profiles = models_registry.parse_registry(configuration.text).get("producers", {})
-            try:
-                profile = models_registry.parse_producer_profile(profiles.get(source.name, ""))
-            except ValueError as error:
-                raise ValueError(f"invalid launch settings for producers.{source.name}: {error}") from error
-            if profile.family != source.kind:
-                raise ValueError(f"{source.name}: the registered family differs from the live conversation")
-            settings = models_registry.producer_settings(name, *profile, configuration=configuration)
+        if configuration is not None:
             prepared = replace(prepared, env=configuration.environment(prepared.env))
-        else:
-            settings = _live_settings(source, client, home)
         if client.foreground_launch(source.pane, source.kind) != source.launch:
             raise ValueError(f"{reference}: source changed before the fork")
         arguments = _arguments(source, settings, name)

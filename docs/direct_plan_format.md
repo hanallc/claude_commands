@@ -35,7 +35,9 @@ to rediscover after a context compaction lives in the doc.
 > **As-built disposition: <amend | create>** — <amend: name the target as-built docs>
 
 <!-- Style units use /unit:style and <StandingPlanRefill/> in docs/direct/style_unit.md.
-     Git-exclude the standing plan; the ledger is its record. -->
+     Git-exclude the standing plan. The ledger stores tickets, checkpoints and pinned rule texts.
+     It omits the plan head (Delegation Context) and hand-written phases.
+     Keep a copy of both with the production. -->
 > **Standing:** style_plan.py
 
 <!-- Optional; the hanadocs issues whose work this plan builds (/showrunner:proposal).
@@ -68,8 +70,20 @@ to rediscover after a context compaction lives in the doc.
 
 ## Phases
 
+The reader accepts an optional uppercase letter followed by an integer or a decimal.
+An optional suffix has one or two lowercase letters. An integer can also have digits
+after that suffix. Examples include `14.5`, `D0a`, and `5p2`.
+
+The reader uses the status in the heading first. Otherwise, it uses the first
+`**Status:**` line outside a closed column-zero fence in that phase. A heading at the
+same or a higher level ends the search. This includes headings underlined with `---`
+or `===`. The reader ignores case and recognizes the first word, `in progress`, or
+`not started`.
+`PHASE_STATUS_DONE` in `scripts/direct/plan_history.py` lists the recognized values.
+An unknown status keeps the phase pending and produces a diagnostic.
+With no status, a dash heading is complete and a colon heading is pending.
+
 <!-- PHASE NUMBERING — binds every command that edits this doc.
-     Readers accept an optional uppercase letter, digits, an optional dot and digits, and up to two lowercase letters.
      N is a bare integer, numbered from 1, contiguous, in execution order.
      Never a letter suffix (`4a`, `2b1a`) — those stop sorting and make ranges
      unreadable. Any spine edit (insert, split, merge, reorder, delete)
@@ -82,10 +96,9 @@ to rediscover after a context compaction lives in the doc.
      Full procedure: /plan:to_phased_plan → <PhaseNumbering/>. -->
 
 ### Phase N — <title>  · status: todo
-<!-- status ∈ {todo, done}. The checkpoint flips it in loop/verbose, and
-     /unit:direct shrinks the phase to As-built after the code commit
-     (~/.claude/docs/direct/phase_end.md → <PhaseEnd/>). Review prose never
-     enters this document. -->
+<!-- Write todo for a new phase. The checkpoint changes it to done in loop and verbose modes.
+     /unit:direct shrinks the phase to As-built after the code commit.
+     See <PhaseEnd/> in ~/.claude/docs/direct/phase_end.md. Keep review prose out of this document. -->
 
 #### Work Order
 <!-- The dispatch prompt. Self-contained against Delegation Context + named files.
@@ -151,6 +164,135 @@ by consumer *title* — never by forward phase number, which resequencing moves 
 a frozen `done` phase cannot follow; omit if none>
 **Gotchas:** <durable traps; omit if none>
 **Ruled out:** <rejected proposals, one clause each; omit if none>
+```
+
+---
+
+## Sequenced plan
+
+A sequenced plan lists results in work order. Each result represents one List item.
+Use this format for a document with `### Item` headings.
+For a new plan, run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format`.
+It prints `sequenced` after the owner moves to the List.
+It prints `phased` before the move or when the session has no staff row.
+Existing phased plans keep their format.
+
+Keep the Status line, Delegation Context, Work Order and As-built sections from the phased format.
+Use this form for each result.
+
+```markdown
+### Item 12 — <result that nate can check>
+**Owner:** sleepy
+**After:** item 10, item 11
+
+#### Work Order
+```
+
+- **Number.** Write `### Item — <title>` for a new result. The save command assigns the List number.
+  Keep the number when you move or edit the result.
+- **Owner.** Write `**Owner:** <staff name>` to assign the work.
+  You can omit the field or write `**Owner:** none`.
+  The item then has no owner. The page shows "No owner".
+- **After.** List the items that the result waits for. Write `**After:** none` for independent work.
+  Use a title in double quotes to name another new result.
+  The save command replaces a unique title with the item number when it numbers new results.
+- **Order.** Put each result after the work that it needs.
+- **State.** The List holds the state of each result. Omit the state from the heading.
+
+### Save
+
+A new result has no number until you run the save command.
+Do not link the document or request approval before the command finishes.
+
+1. Edit the document in place.
+2. Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py save --plan <document>`.
+3. Link a new document to its item after the command finishes.
+
+The command prints the revision and the results, then reports problems to the producer.
+It leaves malformed lines in place. It skips the write when no result needs a number.
+If the document changes before replacement, the command reads it again and uses the reserved numbers first.
+A reserved number that no result uses stays unused.
+Approval creates the items for the revision that nate approved.
+Use `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py show --plan <document>` to read the revision, owners and dependencies.
+
+---
+
+## Found work
+
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format` in the director's session.
+The owner's work source determines how to handle new work, even if the plan still uses phases.
+
+- `phased` means the owner still uses the existing next-items file and pending add-on list.
+  Follow `~/.claude/commands/unit/add_ons.md` until the owner moves.
+- `sequenced` means the owner has a queue map and uses the List.
+  Skip all instructions to use `NEXT_ITEMS_PATH` or `NEXT_ITEMS_PENDING`.
+  Do not write a `-next.md` file or an add-on list.
+
+### Ask nate about new work
+
+After the move, ask nate about each necessary result that the approved work does not cover.
+Include candidates from <ConsiderNextItems/> and proposals from the architect.
+Combine proposals for the same result. Keep repairs to the current work in its existing review process.
+
+1. Choose a distinct `--request` ID for each question on the item.
+   Combine the phase ID and a short word without spaces, for example `p6-export`.
+2. Ask the question on the item where you found the work.
+3. Keep the question ID that the command prints, for example `W2` on `L42`.
+4. Continue the current work. Do not create an item, add a result or start the proposed work before nate answers.
+
+After a stop, repeat the same command as the same asker with the same request ID and inputs.
+The List returns the original question. A different request ID creates a second question.
+
+For example, the director finds a missing export option while working on L42.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py found-work L42 \
+  --title "Export the filtered rows" \
+  --words "The table shows filtered rows. Export includes every row." \
+  --done-when "The exported file contains only the visible rows." \
+  --item-type Enhancement --recommend "queue: The current task covers only the table." \
+  --request p6-export
+```
+
+Use `Bug`, `Enhancement`, `Feature`, `Investigation` or `Task` for `--item-type`.
+Give `--recommend` one answer code followed by a colon and a reason.
+The question leaves the item in its current state. Nate's answer determines the action.
+
+| Answer | Code | Result |
+| --- | --- | --- |
+| Add it to this item | `add` | Do the work on this item. A Delivered item returns to Working. |
+| Deny it | `deny` | The question closes. The work stays unchanged. |
+| New item, work on now | `start` | The List creates and starts a related item. |
+| New item, add to queue | `queue` | The List creates a related item and puts it last in the owner's queue. |
+
+### Propose removal of planned work
+
+Ask a regular question on the item you propose to remove. Keep the planned work until nate answers.
+Only the owner or the producer of an item can ask on it, and the item needs an owner.
+If you cannot ask on that item, ask on your own item and name the target item in the words.
+Use the same request ID rule. Use `--work continues` when work can continue or `--work waits` when it must wait.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py question L53 \
+  --words "L42 now covers export. Should we remove the separate export task?" \
+  --work continues --request p6-remove-export
+```
+
+### Record a late showrunner answer
+
+If a showrunner answers an old add-on after the move, find its entry in the mapping file for that move.
+A late answer creates no item and starts no work.
+
+1. Record the answer in the mapping file. If the entry has a question, include the question ID.
+2. If you own the item that holds the question or the work, and it is not Delivered or Closed, also record the answer in its log.
+
+Only nate's answer decides a question. The log entry leaves the question unchanged.
+
+Use `update` to write the log entry. For example, the showrunner recommended the next run for W2 on L42.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py update --id L42 \
+  --latest-status "The showrunner recommended the next run for W2 after the move."
 ```
 
 ---

@@ -155,7 +155,8 @@ class ManagedProcess[Output: (str, bytes)]:
     def send_group_signal(self, signum: int) -> None:
         from scripts.lib.process_group import send_process_group
 
-        if self.poll() is None:
+        # A signal handler can interrupt wait() while it holds the status lock.
+        if self.returncode is None:
             with suppress(ProcessLookupError):
                 if os.getsid(self.pid) == self.session_id:
                     send_process_group(self.pid, signum)
@@ -222,15 +223,20 @@ class ManagedProcess[Output: (str, bytes)]:
         if self._closed or os.getpid() != self._owner.owner:
             return
         self._owner.close()
+        interrupted = False
         try:
             status = self._guardian.wait(timeout=CLEANUP_SECONDS)
             if status:
                 raise ChildProcessError(f"The guardian exited with status {status}.")
             _ = self.wait(0)
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         finally:
-            self._closed = True
-            os.close(self._status.descriptor)
-            _close_streams(self._guardian)
+            if not interrupted:
+                self._closed = True
+                os.close(self._status.descriptor)
+                _close_streams(self._guardian)
 
 
 def _exited(_timeout: float) -> None:

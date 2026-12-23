@@ -21,9 +21,9 @@ from scripts.production.staff_test_support import (
     create_staff_launch_claude_account, fixture_member, fixture_runtime_id, write_staff_launch_accounts,
 )
 from scripts.accounts import accounts
-from scripts.agents import pane_record, remote, restart, shutdown_record
+from scripts.agents import pane_record, remote, restart, shutdown_record, worker_lifecycle
 from scripts.agents.test_support import ShutdownTestCase
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_models_registry import write_registry
@@ -42,6 +42,30 @@ class ShutdownRecordTests(ShutdownTestCase):
             "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root / "notes"),
             "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "HERDR_BIN": MISSING_HERDR_BIN})))
         create_staff_launch_claude_account("claude2", "claude2@example.invalid")
+
+    def test_command_limit_ends_before_a_free_record_lock(self) -> None:
+        output = io.StringIO()
+        with (shutdown_record.active_operation(record_lock_seconds=5),
+              worker_lifecycle.operation_deadline(deadline=10),
+              patch("time.monotonic", return_value=11),
+              self.assertRaises(shutdown_record.RecordBusy) as caught):
+            shutdown_record.remove_started(["worker"])
+        self.assertIn("command time limit", str(caught.exception))
+        self.assertNotIn("busy", str(caught.exception))
+        with redirect_stderr(output):
+            restart._report_record_busy("worker", "worker", caught.exception, "retry-command")  # pyright: ignore[reportPrivateUsage]
+        self.assertIn("Nate runs retry-command there.", output.getvalue())
+        self.assertNotIn("Nate waits", output.getvalue())
+
+    def test_lock_wait_ends_before_the_command_limit(self) -> None:
+        with (shutdown_record.active_operation(record_lock_seconds=5),
+              shutdown_record.record_path().with_suffix(".lock").open("a") as holder,
+              worker_lifecycle.operation_deadline(deadline=30)):
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with (patch("time.monotonic", side_effect=[10, 11, 15, 15]),
+                  patch("select.select"),
+                  self.assertRaisesRegex(shutdown_record.RecordBusy, "the record is busy")):
+                shutdown_record.remove_started(["worker"])
 
     def test_row_folder_translates_only_local_saved_paths(self) -> None:
         old = self.root / "former"
@@ -89,7 +113,7 @@ class ShutdownRecordTests(ShutdownTestCase):
               patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", row.current_session])),
               patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": str(home)}),
               patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.NewTab(row.name, row.name)),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
               patch.object(herdr.Herdr, "remember_row_tab"),
               patch.object(herdr, "prepare_session_environment", side_effect=prepare),
               patch.object(herdr, "launch_prepared_agent", return_value=launch_result) as launch):
@@ -137,7 +161,7 @@ class ShutdownRecordTests(ShutdownTestCase):
                       patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", row.current_session])),
                       patch.object(restart, "named_account_environment", return_value={}),
                       patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.NewTab(row.name, row.name)),
-                      patch.object(herdr.Herdr, "panes", return_value=[]),
+                      patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
                       patch.object(herdr.Herdr, "remember_row_tab"),
                       patch.object(herdr, "launch_prepared_agent") as launch,
                       self.assertRaises(OSError) as refused):

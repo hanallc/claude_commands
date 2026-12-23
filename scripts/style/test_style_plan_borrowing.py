@@ -9,7 +9,7 @@ from pathlib import Path
 from contextlib import redirect_stdout
 from unittest import mock
 
-from scripts.style import style_plan, style_ledger, style_proposals, rules, unit_plans
+from scripts.style import style_plan, style_ledger, style_proposals
 from scripts.style.ledger_test_support import ticket_owner_id
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style.style_plan_test_support import StylePlanFixture
@@ -76,40 +76,3 @@ class StylePlanTests(StylePlanFixture):
         _ = ledger.ticket_merge(ticket["id"])
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names")), ())
         self.assertEqual(issue.read_bytes(), approval)
-
-    def test_owned_selection_uses_widened_paths_and_rename_references(self) -> None:
-        _ = self.types_unit()
-        values = self.rule("values", "tier: C\nfamily: values\ninput_scope: file\n")
-        names = self.rule("read")
-        self.commit_files({self.sources[2]: "pub fn refer() { Outcome::Old; }\n"})
-        foreign = self.borrowing_decision(values, "values", self.sources[0])
-        ledger = self.ledger()
-        original, = ledger.proposal_findings(foreign)
-        rename = ledger.hold(values, self.sources[0], 1, "rename item", "rename",
-                             "Outcome::Old", "Outcome::New", original.rule_blob, "18001")
-        ledger.file_held(rename.finding_id, foreign)
-        self.finish_judging()
-        ledger.ticket_add("12001", ticket_owner_id("values"), "proposal", "values", "crates/alpha",
-                          [self.sources[0]], [values], proposal=str(foreign),
-                          finding_ids=(original.finding_id, rename.finding_id))
-        ledger.ticket_assign("12001", "style/main")
-        for path in self.sources:
-            self.record(names, path, self.tip)
-        own = self.borrowing_decision(names, "names", self.sources[1])
-        finding, = ledger.proposal_findings(own)
-        extra = ledger.hold(names, self.sources[2], 1, "candidate reference", "type",
-                            "u32", "u64", finding.rule_blob, "18001")
-        ledger.file_held(extra.finding_id, own)
-        self.finish_judging()
-        self.widen_for_pipeline("12001", self.sources[1])
-        busy = style_plan.busy_files(self.repo, self.doc, ledger, ticket_owner_id("names"), self.board())
-        for path in self.sources[:3]:
-            self.assertTrue(busy.contains(path), path)
-        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-        with redirect_stdout(io.StringIO()):
-            result = style_plan._select_phase(  # pyright: ignore[reportPrivateUsage]
-                ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo, self.doc,
-                self.plan.read_text(), unit_plans.AllCrates(), busy, frozenset(), definitions,
-                style_plan.MainChanges(self.tip), family="names")
-        self.assertNotIsInstance(result, style_plan.PhaseWritten)
-        self.assertEqual(ledger.ticket_open(ticket_owner_id("names")), ())

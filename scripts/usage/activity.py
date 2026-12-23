@@ -1,7 +1,4 @@
-"""Classify what one model request did: work, wait on a running job, or post a status.
-
-Standard library only: the collector ships this module to the Mac.
-"""
+"""Classify each model request as work, a wait or a status update."""
 
 from __future__ import annotations
 
@@ -43,21 +40,6 @@ def activity_name(value: RequestActivity) -> Activity:
 
 def wait_action(value: RequestActivity) -> str | None:
     return value.action if isinstance(value, Waiting) else None
-
-
-def decode_activity(activity: object, action: object) -> RequestActivity:
-    """Read a stored or transmitted pair strictly; raise ValueError for any other pair."""
-    if activity == "wait":
-        if not isinstance(action, str) or not action:
-            raise ValueError("a waiting request needs its action")
-        return Waiting(action)
-    if action is not None:
-        raise ValueError("only a waiting request carries an action")
-    if activity == "work":
-        return Working()
-    if activity == "status":
-        return PostingStatus()
-    raise ValueError("unknown request activity")
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,23 @@
+processor	: 0
+cpu MHz		: 2600.250
+physical id	: 0
+core id		: 0
+cpu cores	: 1
+
+processor	: 2
+cpu MHz		: 2800.500
+physical id	: 0
+core id		: 0
+cpu cores	: 1
+
+processor	: 4
+cpu MHz		: 3000.750
+physical id	: 1
+core id		: 0
+cpu cores	: 1
+
+processor	: 6
+cpu MHz		: 3200.000
+physical id	: 1
+core id		: 0
+cpu cores	: 1

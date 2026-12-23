@@ -1,63 +1,23 @@
-"""Measure each configured drive into the Disks page data file.
-
-One measure at a time: a second call while a measure runs exits at once.
-Each drive's du walk runs at the lowest CPU priority under a memory cap.
-du holds only the folders on its current path, so its memory does not grow with the number of files.
-The drives run at the same time.
-"""
+"""Read the cargo-tonnage report and request a new walk."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import re
-import shutil
-import socket
 import subprocess
 import sys
-import time
-from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path, PurePath
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.buildlog import disk, filesystem
-from scripts.disks import disks_page
-from scripts.disks.disks_page import DATA_FILE, LOCK_FILE
-from scripts.lib import conf, file_lock, process_stop
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import atomic_file, conf
 
-LOCK_BUSY_EXIT = 3
 MOUNT_TABLE = Path("/proc/self/mountinfo")
-# The mount table writes a space, a tab, a newline and a backslash in a path as an octal escape.
 MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
-
-
-class Folder(TypedDict):
-    name: str
-    size: int
-    other: int
-    children: list[Folder]
-
-
-class Drive(TypedDict):
-    mount: str
-    total: NotRequired[int]
-    used: NotRequired[int]
-    free: NotRequired[int]
-    floor: NotRequired[int | None]
-    tree: NotRequired[Folder]
-    error: NotRequired[str]
-
-
-class DisksData(TypedDict):
-    generation: NotRequired[int]
-    measured_at: float
-    render_seconds: float
-    keep_bytes: int
-    drives: list[Drive]
+COMPLETE_SAMPLES_FILE = ".review-link-disks-complete.json"
 
 
 @dataclass(frozen=True)
@@ -84,254 +44,208 @@ def read_mounts(table: Path = MOUNT_TABLE) -> tuple[Mount, ...]:
     return tuple(Mount(fields[2], path(fields[3]), path(fields[4])) for fields in map(str.split, lines) if len(fields) > 4)
 
 
-def drive_path(path: PurePath, mounts: Sequence[Mount]) -> PurePath:
-    """Where the measure finds a path. A path under a mount of a subfolder, such as /session on natedev,
-    is measured under the mount of its whole file system, such as /home/natepiano/session."""
-    # The last mount at a point covers the earlier ones.
-    holding = max(((len(mount.point.parts), index, mount) for index, mount in enumerate(mounts)
-                   if mount.point == path or mount.point in path.parents), default=None)
-    if holding is None or holding[2].root == PurePath("/"):
-        return path
-    mount = holding[2]
-    whole = next((other for other in mounts if other.device == mount.device and other.root == PurePath("/")), None)
-    return whole.point / mount.root.relative_to("/") / path.relative_to(mount.point) if whole else path
+class SizeSample(TypedDict):
+    bytes: int
+    measured_at: int | None
 
 
-def tree_size(data: DisksData | None, path: PurePath) -> int | None:
-    """A path's measured size: 0 when its drive lists no such folder, None when no measured drive holds it."""
-    drives = sorted(data["drives"] if data else [], key=lambda drive: len(drive["mount"]), reverse=True)
-    for drive in drives:
-        mount = PurePath(drive["mount"])
-        if path != mount and mount not in path.parents:
-            continue
-        node: Folder | None = drive.get("tree")
-        if node is None:
-            return None
-        parts = path.relative_to(mount).parts
-        while parts:
-            # A chain of single children is one node, such as "home/natepiano".
-            match = next((child for child in node["children"]
-                          if PurePath(child["name"]).parts[:len(parts)] == parts[:len(PurePath(child["name"]).parts)]), None)
-            if match is None:
-                return 0
-            node, parts = match, parts[len(PurePath(match["name"]).parts):]
-        return node["size"]
-    return None
+class Walk(TypedDict):
+    path: str
+    state: Literal["walking", "ready", "error"]
+    walked_at: int | None
+    error: str | None
+    attempt_id: NotRequired[int]
 
 
-def read_data() -> DisksData | None:
-    """The last measure, or None before the first measure."""
-    try:
-        return cast(DisksData, json.loads((disks_page.output_folder() / DATA_FILE).read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return None
+class RootReport(Walk):
+    folders: dict[str, SizeSample]
 
 
-@dataclass(frozen=True)
-class MeasureSettings:
-    drives: tuple[str, ...]
-    keep_bytes: int
-    memory_max: str
-    timeout_seconds: int
-    output_folder: Path
-    max_depth: int
-    max_lines: int
+class ReportTime(TypedDict):
+    updated_at: int
+    publication_ns: NotRequired[str]
 
 
-def read_settings() -> MeasureSettings:
-    settings = conf.read("disks")
-    return MeasureSettings(settings.words("drives"), settings.whole("measure.keep_bytes"),
-                           settings.text("measure.memory_max"), settings.whole("measure.timeout_seconds"),
-                           Path(os.path.expanduser(settings.text("output_folder"))),
-                           settings.whole("measure.max_depth"), settings.whole("measure.max_lines"))
+class SizeReport(ReportTime):
+    version: Literal[2]
+    roots: list[RootReport]
 
 
-Runner = Callable[[Sequence[str], int], subprocess.CompletedProcess[str]]
+class NoCompleteSamples:
+    """There are no saved folder sizes for this report."""
 
 
-def run_command(argv: Sequence[str], timeout_seconds: int) -> subprocess.CompletedProcess[str]:
-    if shutil.which("du") is None:
-        raise FileNotFoundError("du is not on PATH")
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout_seconds, check=False)
+class StaleSizeReport(ValueError):
+    """The report is older than the active fault."""
 
 
-# du exits 1 when it cannot read some folders; it still prints the sizes of all that it read.
-UNREADABLE_FOLDERS_EXIT = 1
+class RewalkRequest(ReportTime):
+    roots: list[Walk]
+    failures: list[str]
 
 
-def walk_command(mount: str, settings: MeasureSettings) -> list[str]:
-    """Walk one filesystem with du under a memory cap at the lowest CPU priority.
-
-    du lists each folder of at least keep_bytes, in bytes of disk use, one entry per NUL.
-    """
-    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-            *process_stop.scope_slice_args(), "-p", f"MemoryMax={settings.memory_max}", "--",
-            "nice", "-n", "19", "du", "-x", "-B1", "-t", str(settings.keep_bytes),
-            "-d", str(settings.max_depth), "-0", mount]
+def _object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("expected an object in the size report")
+    return cast(dict[str, object], value)
 
 
-def parse_du(output: str, max_lines: int) -> dict[str, int]:
-    """Read the du entries, "<bytes>\t<path>", and keep the max_lines largest folders."""
-    sizes: dict[str, int] = {}
-    for entry in output.split("\0"):
-        if entry:
-            size, path = entry.split("\t", 1)
-            sizes[os.path.normpath(path)] = int(size)
-    return dict(sorted(sizes.items(), key=lambda item: -item[1])[:max_lines])
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def folder_tree(mount: str, sizes: dict[str, int], keep_bytes: int) -> Folder:
-    """Build the folder tree: each folder's parent is its nearest listed ancestor.
-
-    `other` is the folder's size less its listed children: its own files and its folders below the limit.
-    """
-    root_path = os.path.normpath(mount)
-    nodes: dict[str, Folder] = {root_path: {"name": root_path, "size": sizes.get(root_path, 0), "other": 0,
-                                            "children": []}}
-    for path in sorted((path for path in sizes if path != root_path), key=lambda path: path.count(os.sep)):
-        parent = os.path.dirname(path)
-        while parent not in nodes and parent != os.path.dirname(parent):
-            parent = os.path.dirname(parent)
-        if parent not in nodes:
-            continue
-        node: Folder = {"name": os.path.relpath(path, parent), "size": sizes[path], "other": 0, "children": []}
-        nodes[parent]["children"].append(node)
-        nodes[path] = node
-    root = nodes[root_path]
-    if root_path not in sizes:
-        root["size"] = sum(child["size"] for child in root["children"])
-    finish(root)
-    for child in root["children"]:
-        collapse(child, keep_bytes)
-    return root
+def _timestamp(value: object) -> bool:
+    return value is None or _whole(value)
 
 
-def finish(node: Folder) -> None:
-    node["children"].sort(key=lambda child: (-child["size"], child["name"]))
-    for child in node["children"]:
-        finish(child)
-    node["other"] = max(0, node["size"] - sum(child["size"] for child in node["children"]))
+def read_report(path: Path) -> SizeReport:
+    """Read one complete version 2 report."""
+    return _parse_report(_object(cast(object, json.loads(path.read_bytes()))))
 
 
-def collapse(node: Folder, keep_bytes: int) -> None:
-    """Join a folder with its only child when the folder's own files are below the limit, as home/natepiano."""
-    while len(node["children"]) == 1 and node["other"] < keep_bytes:
-        child = node["children"][0]
-        node["name"] = f"{node['name']}/{child['name']}"
-        node["other"] += child["other"]
-        node["children"] = child["children"]
-    for child in node["children"]:
-        collapse(child, keep_bytes)
+def _parse_report(report: Mapping[str, object], *, samples_only: bool = False) -> SizeReport:
+    roots = report.get("roots")
+    version = report.get("version")
+    if not _whole(version) or version != 2 or not _whole(report.get("updated_at")) or not isinstance(roots, list):
+        raise ValueError("expected a version 2 size report")
+    seen: set[str] = set()
+    for value in cast(list[object], roots):
+        root = _object(value)
+        name, reason = root.get("path"), root.get("error")
+        if (not isinstance(name, str) or not name.startswith("/") or name in seen
+                or root.get("state") not in ("walking", "ready", "error")
+                or "walked_at" not in root or not _timestamp(root["walked_at"]) or "error" not in root
+                or (reason is not None and not isinstance(reason, str))):
+            raise ValueError("invalid root in the size report")
+        if "attempt_id" in root:
+            attempt = root["attempt_id"]
+            if type(attempt) is not int or not 0 <= attempt < 1 << 64:
+                if not samples_only:
+                    raise ValueError("invalid attempt ID in the size report")
+                # The cache supplies folder sizes. Older caches can contain string IDs.
+                del root["attempt_id"]
+        seen.add(name)
+        for folder, value in _object(root.get("folders")).items():
+            sample = _object(value)
+            if ((folder != name and not folder.startswith(name.rstrip("/") + "/"))
+                    or not _whole(sample.get("bytes")) or "measured_at" not in sample
+                    or not _timestamp(sample["measured_at"])):
+                raise ValueError("invalid folder in the size report")
+    return cast(SizeReport, report)
 
 
-def drive_floors(mounts: Sequence[str]) -> dict[int, int | None]:
-    """The sweep's free-space floor of each drive's filesystem, by device."""
-    from scripts.lint import sweep
+class ReportSamples:
+    """Keep the last complete samples for each root across server restarts."""
 
-    floor = disk.read_floor()
-    floors = sweep.filesystem_floors(floor or 0, mounts, lint_settings=conf.read("lint"))
-    return {entry.device: None if entry.root_device and floor is None else entry.floor_bytes for entry in floors}
+    def __init__(self, cache: Path | None = None) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._cache: Path | None = cache
+        self._path: Path | None = None
+        self._complete: dict[str, RootReport] = {}
+        self._saved: dict[str, RootReport] = {}
+
+    def _read_cache(self, source: Path) -> SizeReport | NoCompleteSamples:
+        if self._cache is None:
+            return NoCompleteSamples()
+        try:
+            data = _object(cast(object, json.loads(self._cache.read_bytes())))
+            if data.get("source") != str(source):
+                return NoCompleteSamples()
+            report = _parse_report(data, samples_only=True)
+        except FileNotFoundError:
+            return NoCompleteSamples()
+        except (OSError, ValueError) as error:
+            print(f"disks complete samples: {error}", file=sys.stderr)
+            return NoCompleteSamples()
+        return {"version": 2, "updated_at": report["updated_at"],
+                "roots": [root for root in report["roots"] if root["state"] == "ready"]}
+
+    def last_complete(self, settings: conf.ConfigRead) -> SizeReport | NoCompleteSamples:
+        """Read the saved sizes when a live report is absent."""
+        with self._lock:
+            return self._read_cache(_report_path(settings))
+
+    def _save_cache(self, source: Path, updated_at: int, complete: dict[str, RootReport]) -> None:
+        if self._cache is None or complete == self._saved:
+            return
+        data = {"version": 2, "source": str(source), "updated_at": updated_at, "roots": list(complete.values())}
+        try:
+            atomic_file.write_text_atomic(self._cache, json.dumps(data), new_file_mode=0o600)
+        except OSError as error:
+            print(f"disks complete samples: {error}", file=sys.stderr)
+        else:
+            self._saved = complete
+
+    def read(self, settings: conf.ConfigRead, *, updated_since: int = 0) -> SizeReport:
+        path = _report_path(settings)
+        with self._lock:
+            with path.open("rb") as stream:
+                report = _parse_report(_object(cast(object, json.load(stream))))
+                report["publication_ns"] = str(os.fstat(stream.fileno()).st_mtime_ns)
+            if report["updated_at"] < updated_since:
+                raise StaleSizeReport("The size report has not been updated.")
+            if path != self._path:
+                self._path = path
+                cached = self._read_cache(path)
+                self._complete = self._saved = (
+                    {root["path"]: root for root in cached["roots"]}
+                    if isinstance(cached, dict) and cached["updated_at"] <= report["updated_at"] else {})
+            complete: dict[str, RootReport] = {}
+            for root in report["roots"]:
+                name = root["path"]
+                if root["state"] == "ready":
+                    complete[name] = root
+                    continue
+                saved = self._complete.get(name)
+                if saved is not None:
+                    complete[name] = saved
+                if root["state"] == "walking":
+                    root["folders"] = saved["folders"] if saved is not None else {
+                        folder: {"bytes": 0, "measured_at": None} for folder in root["folders"]
+                    }
+            self._complete = complete
+            self._save_cache(path, report["updated_at"], complete)
+        return report
 
 
-def measure_drive(mount: str, settings: MeasureSettings, floors: dict[int, int | None], runner: Runner) -> Drive:
-    drive: Drive = {"mount": mount}
-    try:
-        usage = filesystem.filesystem_usage(mount)
-        device = os.stat(mount).st_dev
-    except OSError as error:
-        drive["error"] = f"cannot read the drive: {error}"
-        return drive
-    if isinstance(usage.total, int):
-        drive["total"] = usage.total
-    drive["used"], drive["free"] = usage.used, usage.free
-    drive["floor"] = floors.get(device)
-    try:
-        result = runner(walk_command(mount, settings), settings.timeout_seconds)
-    except subprocess.TimeoutExpired:
-        drive["error"] = f"the measure stopped after {settings.timeout_seconds} seconds"
-        return drive
-    except OSError as error:
-        drive["error"] = f"the measure did not start: {error}"
-        return drive
-    if result.returncode not in (0, UNREADABLE_FOLDERS_EXIT) or not result.stdout.strip("\0\n"):
-        last = (result.stderr.strip().splitlines() or ["no output"])[-1]
-        drive["error"] = f"du exited {result.returncode}: {last}"
-        return drive
-    sizes = parse_du(result.stdout, settings.max_lines)
-    drive["tree"] = folder_tree(mount, sizes, settings.keep_bytes)
-    return drive
+def _report_path(settings: conf.ConfigRead) -> Path:
+    return Path(os.path.expanduser(settings.text("tonnage_file")))
 
 
-@dataclass(frozen=True)
-class MeasureReservation:
-    generation: int
-    lock: file_lock.ExclusiveLock
-
-
-class TimerMeasure(Enum):
-    REQUEST = "request"
-
-
-def measure(settings: MeasureSettings, runner: Runner = run_command,
-            floors: Callable[[Sequence[str]], dict[int, int | None]] = drive_floors,
-            *, reservation: MeasureReservation | TimerMeasure = TimerMeasure.REQUEST) -> int:
-    settings.output_folder.mkdir(parents=True, exist_ok=True)
-    active = settings.output_folder / disks_page.ACTIVE_FILE
-    coordination = settings.output_folder / disks_page.COORD_FILE
-    if isinstance(reservation, TimerMeasure):
-        with file_lock.exclusive(coordination):
-            lock = file_lock.take_exclusive(settings.output_folder / LOCK_FILE)
-            if lock is file_lock.LockResult.BUSY:
-                print("a measure is already running")
-                return LOCK_BUSY_EXIT
+def rewalk(report: SizeReport, timeout_seconds: int) -> RewalkRequest:
+    """Request each root and keep its state from before the request."""
+    targets: list[Walk] = []
+    failures: list[str] = []
+    for root in report["roots"]:
+        path = root["path"]
+        if root["state"] != "walking":
             try:
-                generation = disks_page.published_generation(settings.output_folder) + 1
-                write_text_atomic(active, str(generation) + "\n", new_file_mode=0o644)
-            except BaseException:
-                lock.release()
-                raise
-            reservation = MeasureReservation(generation, lock)
-    data: DisksData = {"generation": reservation.generation, "measured_at": 0.0, "render_seconds": 0.0,
-                       "keep_bytes": settings.keep_bytes, "drives": []}
-    complete = False
-    try:
-        started = time.perf_counter()
-        found = floors(settings.drives)
-        with ThreadPoolExecutor(max_workers=len(settings.drives)) as pool:
-            drives = [pool.submit(measure_drive, mount, settings, found, runner) for mount in settings.drives]
-            data["drives"] = [drive.result() for drive in drives]
-        data["render_seconds"] = time.perf_counter() - started
-        complete = True
-    finally:
-        with file_lock.exclusive(coordination):
-            try:
-                if complete:
-                    data["measured_at"] = time.time()
-                    write_text_atomic(settings.output_folder / DATA_FILE, json.dumps(data) + "\n", new_file_mode=0o644)
-            finally:
-                try:
-                    active.unlink(missing_ok=True)
-                finally:
-                    reservation.lock.release()
-    print(f"measured {len(settings.drives)} drives on {socket.gethostname()}")
-    return 0
+                result = subprocess.run(["cargo-tonnage", "rewalk", "--root", path], capture_output=True,
+                                        text=True, errors="replace", timeout=timeout_seconds, check=False)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                failures.append(f"{path}: {error}")
+                continue
+            if result.returncode:
+                lines = result.stderr.strip().splitlines()
+                cause = lines[0] if lines else f"cargo-tonnage exited {result.returncode}"
+                failures.append(f"{path}: {cause}")
+                continue
+        target: Walk = {"path": path, "state": root["state"], "walked_at": root["walked_at"], "error": root["error"]}
+        if "attempt_id" in root:
+            target["attempt_id"] = root["attempt_id"]
+        targets.append(target)
+    request: RewalkRequest = {"updated_at": report["updated_at"], "roots": targets, "failures": failures}
+    if "publication_ns" in report:
+        request["publication_ns"] = report["publication_ns"]
+    return request
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("--generation", type=int, default=0)
-    _ = parser.add_argument("--lock-fd", type=int, default=-1)
-    args = parser.parse_args(argv, namespace=MeasureArguments())
-    if args.generation == 0 and args.lock_fd == -1:
-        return measure(read_settings())
-    if args.generation <= 0 or args.lock_fd < 0:
-        parser.error("--generation and --lock-fd must specify one reservation")
-    return measure(read_settings(), reservation=MeasureReservation(args.generation, file_lock.ExclusiveLock(args.lock_fd)))
+    from scripts.disks import capacity
 
-
-class MeasureArguments(argparse.Namespace):
-    generation: int = 0
-    lock_fd: int = -1
+    _ = argparse.ArgumentParser(description="Publish drive capacity.").parse_args(argv)
+    _ = capacity.publish(conf.read("disks"), force=True)
+    return 0
 
 
 if __name__ == "__main__":

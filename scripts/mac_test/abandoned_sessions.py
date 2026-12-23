@@ -1,47 +1,119 @@
-"""Generate the shared removal command for abandoned compiler sessions."""
+"""Remove abandoned compiler sessions before a Mac build."""
 
+from contextlib import suppress
+from pathlib import Path
+import fcntl
+import os
 import shlex
+import stat
+import subprocess
+import time
 
-from scripts.mac_test.floor_claims import MIRROR_LEASE_FDS
+from scripts.lib import build_folder_lock, build_folders
+
+
+_PRUNED_FOLDERS = {"deps", "build", ".fingerprint", "examples"}
+_TARGET_ENV = "ABANDONED_SESSION_TARGET"
+_RECORD = """
+import os, sys, time
+from scripts.lib.finished_output import record_sweep_removal
+
+saved = record_sweep_removal(os.environ["ABANDONED_SESSION_TARGET"], "abandoned session",
+                             int(sys.argv[1]), "partial", time.time())
+sys.exit(0 if saved else 1)
+"""
+_REMOVE = """
+import os, sys
+if sys.version_info < (3, 12):
+    sys.exit(125)
+try:
+    from scripts.mac_test.abandoned_sessions import remove_sessions
+except ModuleNotFoundError as error:
+    if error.name != "scripts":
+        raise
+    sys.exit(125)
+
+remove_sessions(os.environ["ABANDONED_SESSION_TARGET"], int(sys.argv[1]))
+"""
 
 
 def removal_script(target: str, minutes: int) -> str:
-    """Return a silent removal group for the caller's quoted build folder."""
-    remove_sessions = (
-        'freed_kib=0; for session do '
-        'size=$(du -sk "$session") || size=; '
-        'rm -rf -- "$session" "${session%-working}.lock" || :; '
-        'if [ ! -e "$session" ] && [ ! -L "$session" ] && [ -n "$size" ]; then '
-        'kib=${size%%[[:space:]]*}; freed_kib=$((freed_kib + kib)); '
-        'fi; done; '
-        'if [ "$freed_kib" -gt 0 ]; then printf "%s\\n" "$freed_kib"; fi'
-    )
-    target_env = "ABANDONED_SESSION_TARGET"
-    recorder = (
-        'import os; os.closerange(3, os.sysconf("SC_OPEN_MAX")); '
-        'import sys, time; from scripts.lint.sweep import record_sweep_removal; '
-        'freed_bytes = sum(map(int, sys.argv[1].split())) * 1024; '
-        f'saved = record_sweep_removal(os.environ["{target_env}"], '
-        '"abandoned session", freed_bytes, "partial", time.time()); '
-        'sys.exit(0 if saved else 1)'
-    )
-    # Use /bin/sh because zsh rejects this redirection for descriptors above 9.
-    prepare_recorder = (
-        'cd / || exit; '
-        f'lease_fds="${{{MIRROR_LEASE_FDS}:-}},"; '
-        'while [ -n "$lease_fds" ]; do '
-        'fd=${lease_fds%%,*}; lease_fds=${lease_fds#*,}; '
-        'case "$fd" in ""|*[!0-9]*) ;; *) eval "exec $fd>&-" ;; esac; '
-        'done; exec "$@"'
-    )
+    """Return a silent cleanup command for the caller's quoted target."""
+    args = f'-B -c {shlex.quote(_REMOVE)} {minutes}'
+    # Use the loaded scripts when the caller already supplied a Python path.
     return (
-        f"{{ {{ abandoned_session_kib=$(find {target} -maxdepth 5 -type d "
-        + r"\( -name deps -o -name build -o -name .fingerprint -o -name examples \) -prune -o "
-        + f"-type d -name 's-*-working' -mmin +{minutes} -prune "
-        + f"-exec sh -c {shlex.quote(remove_sessions)} sh {{}} +); "
-        + 'if [ -n "$abandoned_session_kib" ]; then '
-        + f'{target_env}={target} /bin/sh -c {shlex.quote(prepare_recorder)} sh '
-        + f'nohup "$HOME/.claude/scripts/lib/py" -B -c {shlex.quote(recorder)} '
-        + '"$abandoned_session_kib" </dev/null >/dev/null 2>&1 & '
-        + 'fi; } >/dev/null 2>&1 || :; }'
+        f'( {_TARGET_ENV}={target}; export {_TARGET_ENV}; '
+        f'if [ -z "${{PYTHONPATH:-}}" ]; then status=125; '
+        f'else PYTHONSAFEPATH=1 python3 {args}; status=$?; fi; '
+        f'if [ "$status" = 125 ]; then "$HOME/.claude/scripts/lib/py" {args}; fi; '
+        ') >/dev/null 2>&1 || :'
     )
+
+
+def _remove_old_sessions(parent: build_folders.AuthorizedRemovalParent, depth: int, cutoff: float) -> int:
+    if not depth:
+        return 0
+    freed = 0
+    for name in os.listdir(parent.directory):
+        if name in _PRUNED_FOLDERS:
+            continue
+        with suppress(OSError):
+            info = parent.check_entry(name)
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            path = parent.path / name
+            abandoned = name.startswith("s-") and name.endswith("-working") and info.st_mtime < cutoff
+            if not abandoned:
+                with parent.open_child(name, info) as child:
+                    freed += _remove_old_sessions(child, depth - 1, cutoff)
+                continue
+            stem = path.with_name(name.removesuffix("-working"))
+            lock = stem.name + ".lock"
+            try:
+                descriptor = build_folder_lock.open_lock(stem, parent.directory, create=True)
+            except ValueError:
+                continue
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                original_lock = os.fstat(descriptor)
+                with parent.open_child(name, info) as session:
+                    size = subprocess.run(["du", "-sk", str(session.path)], capture_output=True, text=True, check=False)
+                if not os.path.samestat(original_lock, parent.check_entry(lock)):
+                    continue
+                tree = build_folders.CheckedRemovalTree(path, parent, info)
+                tree.remove()
+                if size.returncode == 0 and (blocks := size.stdout.split()) and blocks[0].isdecimal():
+                    freed += int(blocks[0]) * 1024
+                if os.path.samestat(original_lock, parent.check_entry(lock)):
+                    os.unlink(lock, dir_fd=parent.directory)
+            finally:
+                os.close(descriptor)
+    return freed
+
+
+def remove_sessions(target: str, minutes: int) -> None:
+    """Keep the target hold through deletion and recording."""
+    from scripts.copies import copies
+
+    path = Path(target).absolute()
+    tree, boundary = copies.mirror_removal_location(path.parent)
+    path = tree / path.name
+    names = copies.mirror_publication_names(tree, path) or (build_folders.PublicationName(tree, path),)
+    with build_folders.hold_publication_names(names):
+        try:
+            with build_folders.authorized_removal_parent(path, root=boundary) as parent:
+                info = parent.check_entry(path.name)
+                with parent.open_child(path.name, info) as directory:
+                    # find -mmin +N selects ages of at least N plus one whole minute.
+                    freed = _remove_old_sessions(directory, 5, time.time() - (minutes + 1) * 60)
+        except FileNotFoundError:
+            return
+        if freed:
+            # The recorder inherits the target hold. Close the mirror lease and path descriptors.
+            shim = Path.home() / ".claude/scripts/lib/py"
+            environment = {**os.environ, _TARGET_ENV: target,
+                           "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+            _ = subprocess.Popen([str(shim), "-B", "-c", _RECORD, str(freed)],
+                                 cwd="/", env=environment, start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 pass_fds=build_folders.held_publication_descriptors())

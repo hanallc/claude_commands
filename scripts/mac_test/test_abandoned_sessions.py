@@ -1,20 +1,26 @@
 """Check the build-log record for abandoned compiler sessions."""
 
+from contextlib import suppress
 import fcntl
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from typing import override
+from unittest import mock
 
+from scripts.build_queue.program_start_test_support import FixtureChildPidPipe
 from scripts.buildlog import store
-from scripts.mac_test.abandoned_sessions import removal_script
+from scripts.lib import build_folders, conf_fixture
+from scripts.lib.build_copies_test_support import write_private_build_roots
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test.abandoned_sessions import removal_script, remove_sessions
 from scripts.mac_test.floor_claims import MIRROR_LEASE_FDS
 
 
@@ -27,6 +33,7 @@ class AbandonedSessionTests(unittest.TestCase):
     target: Path = Path()
     buildlog: Path = Path()
     recorder_status: Path = Path()
+    config: Path = Path()
 
     @override
     def setUp(self) -> None:
@@ -37,6 +44,11 @@ class AbandonedSessionTests(unittest.TestCase):
         self.target.mkdir(parents=True)
         self.buildlog = root / "buildlog"
         self.recorder_status = root / "recorder-status"
+        self.config = root / "config"
+        self.config.mkdir()
+        settings = self.config / "build_folders.conf"
+        _ = write_config_fixture(settings)
+        write_private_build_roots(settings, root, store.host_name())
         recorder = self.home_directory / ".claude/scripts/lib/py"
         recorder.parent.mkdir(parents=True)
         capture_status = (
@@ -76,7 +88,7 @@ class AbandonedSessionTests(unittest.TestCase):
         result = subprocess.run(
             ["/bin/sh", "-c", removal_script(target, 3)],
             cwd=self.mirror,
-            env={"HOME": str(self.home_directory), "PATH": path,
+            env={"HOME": str(self.home_directory), "PATH": path, "CONF_DIR": str(self.config),
                  MIRROR_LEASE_FDS: lease_fds,
                  "BUILDLOG_DIR": str(self.buildlog), "PYTHONPATH": str(Path(__file__).resolve().parents[2])},
             pass_fds=pass_fds, capture_output=True, text=True, check=False, timeout=FIXTURE_WAIT_SECONDS,
@@ -132,6 +144,20 @@ class AbandonedSessionTests(unittest.TestCase):
         self.run_removal()
 
         self.assertEqual([row["cause"] for row in self.recorded_rows()], ["abandoned session"])
+
+    def test_old_session_stays_while_the_compiler_holds_the_lock(self) -> None:
+        session, lock = self.create_session("busy")
+        self.age_session(session)
+        with lock.open("rb") as compiler:
+            fcntl.flock(compiler.fileno(), fcntl.LOCK_EX)
+            self.run_removal()
+            self.assertTrue(session.is_dir())
+            self.assertTrue(os.path.samestat(os.fstat(compiler.fileno()), lock.stat()))
+            self.assertFalse(self.recorder_status.exists())
+        self.run_removal()
+        self.assertFalse(session.exists())
+        self.assertFalse(lock.exists())
+        self.assertEqual(len(self.recorded_rows()), 1)
 
     def test_failed_record_write_still_removes_the_session(self) -> None:
         session, lock = self.create_session("old")
@@ -193,6 +219,7 @@ class AbandonedSessionTests(unittest.TestCase):
     def assert_shim_paths(self, pid: int) -> None:
         lsof = shutil.which("lsof")
         proc = Path(f"/proc/{pid}")
+        open_paths: list[Path]
         if lsof is not None:
             result = subprocess.run(
                 [lsof, "-n", "-P", "-p", str(pid), "-Ffn"],
@@ -204,12 +231,40 @@ class AbandonedSessionTests(unittest.TestCase):
             open_paths = [Path(field[1:]) for field in fields if field.startswith("n/")]
         elif Path("/proc/self/cwd").is_symlink():
             self.assertEqual((proc / "cwd").readlink(), Path("/"))
-            open_paths = [fd.readlink() for fd in (proc / "fd").iterdir()]
+            open_paths = []
+            for fd in (proc / "fd").iterdir():
+                with suppress(FileNotFoundError):
+                    open_paths.append(fd.readlink())
         else:
             return
 
         mirror = self.mirror.resolve()
         self.assertEqual([path for path in open_paths if path.is_absolute() and path.resolve().is_relative_to(mirror)], [])
+
+    @unittest.skipUnless(Path("/proc/self/cwd").is_symlink(), "The test needs proc descriptor links.")
+    def test_shim_path_check_skips_a_closed_descriptor_and_rejects_an_open_mirror_file(self) -> None:
+        proc = Path(f"/proc/{os.getpid()}")
+        readlink = Path.readlink
+        with Path(os.devnull).open("rb") as transient:
+            descriptor = proc / "fd" / str(transient.fileno())
+
+            def close_after_listing(path: Path) -> Path:
+                if path == proc / "cwd":
+                    return Path("/")
+                if path == descriptor and not transient.closed:
+                    transient.close()
+                return readlink(path)
+
+            with (mock.patch.object(shutil, "which", return_value=None),
+                  mock.patch.object(Path, "readlink", autospec=True, side_effect=close_after_listing)):
+                self.assert_shim_paths(os.getpid())
+                self.assertTrue(transient.closed)
+
+                retained = self.target / "open-file"
+                retained.touch()
+                with retained.open("rb"), self.assertRaises(AssertionError) as refusal:
+                    self.assert_shim_paths(os.getpid())
+                self.assertIn(str(retained), str(refusal.exception))
 
     def test_recorder_releases_listed_lease_before_python_starts(self) -> None:
         session, _lock = self.create_session("old")
@@ -217,59 +272,88 @@ class AbandonedSessionTests(unittest.TestCase):
         lease = self.target / "mirror.lease"
         recorder = self.home_directory / ".claude/scripts/lib/py"
         shim_body = recorder.read_text().removeprefix("#!/bin/sh\n")
-        test_socket, shim_socket = socket.socketpair()
-        with test_socket, shim_socket:
-            shim_fd = shim_socket.fileno()
+        ready = self.buildlog.parent / "ready"
+        resume = self.buildlog.parent / "resume"
+        os.mkfifo(ready)
+        os.mkfifo(resume)
+        with (os.fdopen(os.open(ready, os.O_RDWR), "r") as ready_pipe,
+              os.fdopen(os.open(resume, os.O_RDWR), "w") as resume_pipe):
             _ = recorder.write_text(
                 "#!/bin/sh\n"
-                + f"printf '%s\\n' \"$$\" >&{shim_fd}\n"
-                + f"IFS= read -r resume <&{shim_fd} || exit 99\n"
+                + f"printf '%s\\n' \"$$\" > {shlex.quote(str(ready))} || exit 98\n"
+                + f"IFS= read -r resume < {shlex.quote(str(resume))} || exit 99\n"
                 + shim_body
             )
             with lease.open("wb") as owner:
                 fcntl.flock(owner.fileno(), fcntl.LOCK_EX)
-                self.run_removal(pass_fds=(owner.fileno(), shim_fd), lease_fds=f"invalid,,{owner.fileno()},*")
-            shim_socket.close()
-            test_socket.settimeout(FIXTURE_WAIT_SECONDS)
-            with test_socket.makefile("rb") as ready:
-                pid = int(ready.readline())
-            with lease.open("r+b") as contender:
-                try:
+                self.run_removal(pass_fds=(owner.fileno(),),
+                                 lease_fds=f"invalid,,{owner.fileno()},*")
+            self.assertTrue(select.select([ready_pipe], [], [], FIXTURE_WAIT_SECONDS)[0], "the shim did not report its PID")
+            started = FixtureChildPidPipe()
+            try:
+                _ = os.write(started.writer, os.read(ready_pipe.fileno(), 64))
+                pid = started.receive()
+            finally:
+                os.close(started.writer)
+                os.close(started.reader)
+            try:
+                with lease.open("r+b") as contender:
                     fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    lease_released = False
-                else:
-                    lease_released = True
-            self.assert_shim_paths(pid)
-            command_line = subprocess.run(
-                ["ps", "-ww", "-o", "args=", "-p", str(pid)],
-                capture_output=True, text=True, check=True, timeout=FIXTURE_WAIT_SECONDS,
-            )
-            self.assertNotIn(str(self.mirror), command_line.stdout)
-            test_socket.sendall(b"run\n")
+                self.assert_shim_paths(pid)
+                command_line = subprocess.run(
+                    ["ps", "-ww", "-o", "args=", "-p", str(pid)],
+                    capture_output=True, text=True, check=True, timeout=FIXTURE_WAIT_SECONDS,
+                )
+                self.assertNotIn(str(self.mirror), command_line.stdout)
+            finally:
+                _ = resume_pipe.write("run\n")
+                resume_pipe.flush()
 
         rows = self.recorded_rows()
-        self.assertTrue(lease_released, "the shim kept the listed lease before Python started")
         self.assertEqual([(row["cause"], row["folder"]) for row in rows], [("abandoned session", str(self.target))])
+
+    def test_target_prefix_stays_held_until_the_removal_record_is_written(self) -> None:
+        session, lock = self.create_session("old")
+        self.age_session(session)
+        names = (build_folders.PublicationName(self.mirror, self.target),)
+        log = self.buildlog / store.host_name() / f"{store.month(time.time())}.jsonl"
+        log.parent.mkdir(parents=True)
+        with (mock.patch.dict(os.environ, {"HOME": str(self.home_directory), "CONF_DIR": str(self.config)}),
+              log.open("a+") as held):
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            with build_folders.hold_publication_names(names, borrow=False):
+                self.run_removal()
+                self.assertTrue(session.is_dir())
+                self.assertTrue(lock.is_file())
+            self.run_removal()
+            self.assertFalse(session.exists())
+            self.assertFalse(lock.exists())
+            self.assertEqual(held.read(), "")
+            with (self.assertRaises(build_folders.PublicationNameHeld),
+                  build_folders.hold_publication_names(names, borrow=False)):
+                self.fail("the recorder released the target before writing the row")
+        self.assertEqual([row["cause"] for row in self.recorded_rows()], ["abandoned session"])
 
     def test_session_bytes_count_when_lock_removal_fails(self) -> None:
         session, lock = self.create_session("old")
         self.age_session(session)
         expected_bytes = self.session_bytes(session)
-        rm = shutil.which("rm")
-        assert rm is not None
-        fixture_rm = self.home_directory / "bin/rm"
-        fixture_rm.parent.mkdir()
-        _ = fixture_rm.write_text(
-            "#!/bin/sh\n"
-            + f'[ "$3" = {shlex.quote(str(session))} ] && [ "$4" = {shlex.quote(str(lock))} ] || exit 99\n'
-            + f'{shlex.quote(rm)} -rf -- "$3" || exit 99\n'
-            + 'printf "%s\\n" "fixture cannot remove the lock" >&2\n'
-            + 'exit 1\n'
-        )
-        fixture_rm.chmod(0o755)
+        unlink = os.unlink
 
-        self.run_removal()
+        def deny_lock(path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                      *, dir_fd: int | None = None) -> None:
+            if path == lock.name and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), lock.parent.stat()):
+                raise PermissionError("fixture cannot remove the lock")
+            unlink(path, dir_fd=dir_fd)
+
+        environment = {"HOME": str(self.home_directory), "BUILDLOG_DIR": str(self.buildlog),
+                       "CONF_DIR": str(self.config),
+                       "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+        with (mock.patch.dict(os.environ, environment), build_folders.host_publications(),
+              conf_fixture.host_account_home(self.home_directory),
+              build_folders.independent_publications(),
+              mock.patch.object(os, "unlink", side_effect=deny_lock)):
+            remove_sessions(str(self.target), 3)
 
         self.assertFalse(session.exists())
         self.assertEqual(lock.read_text(), "compiler lock")

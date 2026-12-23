@@ -19,6 +19,7 @@ from scripts.lint.memory_test_support import config_environment
 
 from scripts.direct.test_verify_untested_examples import FIXED_RUSTC, rust_tool_path
 from scripts.buildlog import cli as buildlog_cli, machine_facts, sample as sample_reader
+from scripts.buildlog import ci
 from scripts.buildlog.test_index import Record, call, encode, point_root_at, sample, step
 from scripts.lib import test_hang_guard
 
@@ -48,6 +49,7 @@ class MemoryRecordTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"PATH": tools}))
         self.root = self.base / "buildlog"
         point_root_at(self, self.root)
+        _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
 
     def env(self, **extra: str) -> dict[str, str]:
         return {**os.environ, "BUILDLOG_DIR": str(self.root), "TZ": "America/New_York", **extra}

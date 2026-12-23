@@ -12,17 +12,17 @@ import subprocess
 import sys
 
 from scripts.lib.helper_tree_test_support import runtime_files as runtime_files
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES, TEST_RUNNER_FILES, startup_pythonpath
+from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES, TEST_RUNNER_FILES, startup_pythonpath
 
 
 SOURCE = Path(__file__).resolve().parents[2]
 WITHOUT_GATE_ANCESTRY = """import sys
 startup = sys.modules["_devtools_python_startup"]
-startup._descends_from_gate_module = lambda: False
+startup.runtime_test_proof._descends_from_gate_module = lambda: False
 """
 # Model a launch outside a gate and outside an existing direct test scope.
 STANDALONE_TEST_STARTUP = WITHOUT_GATE_ANCESTRY + """
-startup._direct_test_scope_enforces_deadline = lambda unit: False
+startup.runtime_test_proof._direct_test_scope_enforces_deadline = lambda unit: False
 """
 
 
@@ -116,7 +116,7 @@ def copy_runtime(checkout: Path, *, configuration: bool = True) -> None:
 
 def copy_startup(checkout: Path) -> None:
     """Install the shared startup files in a temporary checkout."""
-    for relative in STARTUP_FILES:
+    for relative in TEST_STARTUP_FILES:
         destination = checkout / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.is_symlink():

@@ -58,7 +58,7 @@ The JSON output contains the newest record fields with the joined `reason`.
 
 ## Typed reader
 
-`read_needs() -> list[MachineNeeds]` gives the status line the same summaries as the list command.
+`read_needs() -> list[MachineNeeds]` gives Studio and the Rebuilds page the same summaries as the list command.
 Each `MachineNeeds` contains `newest: NeedRecord` and `reasons: tuple[str, ...]`.
 Its `records: tuple[NeedRecord, ...]` retains each open record, from oldest to newest.
 Its `record()` method returns the newest fields with the joined reason.
@@ -71,10 +71,11 @@ Without an errors list, the reader reports problems to stderr.
 
 ## Status line
 
-On a Linux status line cache miss, `scripts/statusline/rebuild_row.py` combines cached system comparisons with the open needs from `read_needs()`.
-A fresh render uses the saved fields and skips the scan.
-Its `read()` answer keeps the compared machines in `compared` and the needs in `needs`.
-The console Rebuilds page renders that answer, so the page and the row name the same machines.
+The status line uses `read_comparison_cache()` in `scripts/statusline/rebuild_row.py` to decide when to start a comparison.
+It checks the deadline again after the read and skips the request folder.
+For page readers, `read()` combines the comparison with open requests from `read_needs()`.
+It returns the compared machines in `compared` and the requests in `needs`.
+Studio and the Rebuilds page read the comparison cache that the status line on natedev refreshes.
 The refresh also writes each machine's change list to `<rebuild.cache>-changes.json`.
 It reads the active system and `rebuild.generations` on each machine.
 It connects to the Mac over `rebuild.ssh`.
@@ -91,18 +92,9 @@ A new session id costs one scan; a known id costs none.
 The refresh writes each of the two files only when its text changes (List 1104).
 An unchanged file keeps its stamp, so the console does not render Studio or rebuild Review for it.
 A failed probe keeps the last list and its system identities.
-The status line names each waiting rebuild once in the `For you:` row.
-The status line shows the first cached commit subject for a rebuild found by the system check.
-It cuts the subject to fit and adds `+N` when more commits wait.
-For a filed need, it shows the latest open reason.
-Linux reads the cached details during the render.
-The Mac reads the same short reasons from `rebuild_reasons` in the console count response.
-The console reads the cached details for that request.
-These reads run no Git commands.
-The rebuild reasons remain available when a damaged action record prevents a count.
-The status line shows `reason not read` if the response has a machine with no reason.
+The Mac status line refreshes the local cache for the Mac review server.
 Open needs appear even when evaluation has no result or the cache does not exist.
-Completed needs leave the row unless the cached system comparison still requires a rebuild.
+Completed needs leave the card unless the cached system comparison still requires a rebuild.
 The For you card lists the open reasons and uses the oldest open request for its age.
 Review and Rebuilds keep the history for an old request with a blank reason.
 They also show the cached comparison for that request when the system check found a rebuild.
@@ -127,6 +119,8 @@ A successful evaluation clears the failure record.
 `rebuild.eval_timeout` in `config/statusline.conf` sets the evaluation time limit to 120 seconds.
 Other commands retain their 30-second limit.
 `rebuild.interval` sets the refresh interval to 60 seconds.
+A status line read starts a refresh only when no refresh runs: the reader takes the refresh lock and passes it to the refresh.
+The refresh holds that lock until it ends (List 2924).
 
 ## Clear rule
 

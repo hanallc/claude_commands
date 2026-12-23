@@ -7,12 +7,16 @@ try:
 except FileNotFoundError:
     pass
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+from typing import NamedTuple, cast
 
-from scripts.lib import code_pin, land_main, live_settings, main_push_lock, waiting_rows
+from scripts.lib import code_pin, land_main, live_settings, main_publish, main_push_lock
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import checkpoint_gate, integration_push, production_doc, session_staff, staff, unit_lookup
 from scripts.production.integration_push import PushCommand
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
@@ -60,7 +64,7 @@ class ApprovedPromotion:
     def install(self, checkout: Path, expected_head: str) -> None:
         # The steps after a promotion must not import new modules beside old ones.
         _ = code_pin.pin_before_move(checkout)
-        waiting_rows.move_to(checkout, self.sha, fast_forward=True, expected_head=expected_head)
+        main_publish.install_live_checkout(checkout, self.sha, fast_forward=True, expected_head=expected_head)
 
     def land(self, checkout: Path, *, installation: MainInstallation | None = None) -> land_main.Landed:
         advance = installation.advance if installation else None
@@ -143,6 +147,75 @@ def is_main_branch(branch: str) -> bool:
     return branch.removeprefix("refs/heads/") == "main"
 
 
+class CheckpointMainNotice(NamedTuple):
+    unit: str
+    phase: str
+    merge: str
+
+    def on_main(self, main: str) -> None:
+        print(f"send {self.unit}: phase {self.phase} on main {main}; continue with the next step", flush=True)
+
+
+def _checkpoint_notices(source: Path) -> Path:
+    return main_push_lock.common_directory(source) / "checkpoint-main-notices"
+
+
+def _on_main(source: Path, merge: str, main: str) -> bool:
+    result = land_main.run_git(source, "--no-replace-objects", "merge-base", "--is-ancestor", merge, main)
+    if result.returncode == 1:
+        return False
+    _ = land_main.git_output(result, "merge-base")
+    return True
+
+
+def report_checkpoint_publication(source: Path, branch: str, notice: CheckpointMainNotice) -> None:
+    """Report the checkpoint and save its later notice if main lacks the merge."""
+    if is_main_branch(branch):
+        print(f"send {notice.unit}: phase {notice.phase} merged and pushed as {notice.merge}; continue with the next step")
+        return
+    with main_push_lock.main_push_lock(source):
+        saved = json.dumps(notice)
+        path = _checkpoint_notices(source) / (sha256(saved.encode()).hexdigest() + ".json")
+        try:
+            main = land_main.remote_branch_commit(source, "origin", "main")
+            if _on_main(source, notice.merge, main):
+                notice.on_main(main)
+                path.unlink(missing_ok=True)
+                return
+            status = "not on main"
+        except land_main.LandError as error:
+            checkpoint_gate.report("main notice", "warning", str(error))
+            status = "main status unknown"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, saved + "\n")
+        print(f"send {notice.unit}: phase {notice.phase} published to {branch} as {notice.merge}, {status}; "
+              + "wait for the on-main notice before the next step", flush=True)
+
+
+def _report_promoted_checkpoints(source: Path) -> None:
+    """Send a notice for each saved checkpoint that origin main now contains."""
+    try:
+        paths = sorted(_checkpoint_notices(source).glob("*.json"))
+        if not paths:
+            return
+        main = land_main.remote_branch_commit(source, "origin", "main")
+    except (OSError, land_main.LandError) as error:
+        checkpoint_gate.report("main notice", "warning", str(error))
+        return
+    for path in paths:
+        try:
+            row = cast(object, json.loads(path.read_text(encoding="utf-8")))
+            match row:
+                case [str(unit), str(phase), str(merge)]:
+                    if _on_main(source, merge, main):
+                        CheckpointMainNotice(unit, phase, merge).on_main(main)
+                        path.unlink()
+                case _:
+                    raise ValueError(f"{path}: invalid checkpoint notice")
+        except (OSError, ValueError, land_main.LandError) as error:
+            checkpoint_gate.report("main notice", "warning", str(error))
+
+
 def integration_push_script(production: production_doc.ProductionDocument) -> str:
     if is_main_branch(production.merge_branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         return ""
@@ -157,8 +230,11 @@ def require_exact_commit(source: Path, tip: str) -> None:
 
 
 def _push_exact(source: Path, tip: str, destination: str, run_push: PushCommand) -> None:
+    def publish(checkout: Path, _command: str, _remote: str, refspec: str) -> str:
+        return land_main.push_to_origin(checkout, refspec, run_push)
+
     try:
-        integration_push.push_exact(source, tip, destination, run_push)
+        integration_push.push_exact(source, tip, destination, publish)
     except integration_push.PushStop as error:
         raise stop("promote", error) from error
 
@@ -171,18 +247,30 @@ def push_integration(source: Path, tip: str, branch: str, *, run_push: PushComma
         raise stop("push", error) from error
     try:
         _push_exact(source, tip, destination, run_push)
+    except checkpoint_gate.OriginUnreachable:
+        raise
     except checkpoint_gate.Stop as error:
         raise checkpoint_gate.Stop("push", error.state, error.detail, "repair the integration push and retry") from error
 
 
 def push_checkpoint(production: production_doc.ProductionDocument, tip: str, *, run_push: PushCommand) -> None:
-    """Push the tested SHA to the branch that accepts checkpoints."""
+    """Push the exact commit to the branch that accepts checkpoints."""
     source, branch = production.checkout, production.merge_branch
     if is_main_branch(branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         with main_push_lock.main_push_lock(source):
+            add_before_direct_main(production, tip)
             _push_exact(source, tip, "refs/heads/main", run_push)
     else:
         push_integration(source, tip, branch, run_push=run_push)
+
+
+def add_before_direct_main(production: production_doc.ProductionDocument, tip: str) -> None:
+    """List 2607 (Opus read point 2): a legacy production that pushes main itself adds its changes first.
+
+    Call it inside the main push lock, before the push. Other productions push no main here.
+    """
+    if not integration_push_script(production):
+        add_changes(production.checkout, production.doc, "main", tip)
 
 
 def publish_waiting_rows(source: Path) -> None:
@@ -195,22 +283,58 @@ def publish_waiting_rows(source: Path) -> None:
         checkpoint_gate.report("settings", "warning" if published.failed else "ok", "; ".join(published.lines))
 
 
+def add_changes(source: Path, document: Path, branch: str, tip: str,
+                record: staff.StaffSnapshot | None = None) -> None:
+    """List 2607: add each change to its item before main moves; a change not added stops the push.
+
+    The add runs inside the main push lock, so each of its file lock waits has the review publication time
+    limit (merge_checkpoint.conf review_publication_timeout_seconds; Opus read point 7). A lock that another
+    writer holds then stops this push before a write, and main stays free for the next one. The limit is
+    a context value, so it holds in any thread: the merge checkpoint, gate.py and fast_track call this from the
+    thread of their command.
+    """
+    from scripts.lib import conf, file_lock
+    from scripts.production import change_review
+
+    limit = conf.read_or_repository("merge_checkpoint", missing_keys_from_repository=True).whole(
+        "review_publication_timeout_seconds")
+    try:
+        with file_lock.wait_limit(limit):
+            added = change_review.add_changes(source, document, branch, tip, record)
+    except file_lock.LockWaitExpired as error:
+        raise checkpoint_gate.Stop("promote", "failed", f"a List lock stayed held past {limit} seconds: {error}",
+                                   "rerun this checkpoint when the List is free; main did not move") from error
+    except (change_review.ChangeReviewError, OSError, UnicodeError) as error:
+        raise checkpoint_gate.Stop("promote", "failed", str(error),
+                                   "repair the change list, then rerun this checkpoint; main did not move") from error
+    if added:
+        checkpoint_gate.report("changes", "ok", f"{len(added)} change(s) added to their items before main moved")
+
+
 def publish(approval: PromotionApproval, source: Path, branch: str, tip: str,
-                    destinations: Callable[[ApprovedPromotion], None]) -> PublishedMain:
+                    destinations: Callable[[ApprovedPromotion], None], *,
+                    record: staff.StaffSnapshot | None = None) -> PublishedMain:
     """Return the approved SHA after the destinations publish it."""
     with main_push_lock.main_push_lock(source):
         require_exact_commit(source, tip)
         require_approval(source, branch, tip, approval)
-        destinations(ApprovedPromotion(tip))
+        if not isinstance(approval, FastTrackInstall):
+            add_changes(source, approval.document, branch, tip, record)
+        try:
+            destinations(ApprovedPromotion(tip))
+        finally:
+            _report_promoted_checkpoints(source)
         publish_waiting_rows(source)
         return PublishedMain(tip)
 
 
 def publish_legacy_main(source: Path, tip: str,
-                                destinations: Callable[[ApprovedPromotion], None]) -> PublishedMain:
+                                destinations: Callable[[ApprovedPromotion], None], document: Path, *,
+                                record: staff.StaffSnapshot | None = None) -> PublishedMain:
     """Complete publication for the legacy direct-main production."""
     with main_push_lock.main_push_lock(source):
         require_exact_commit(source, tip)
+        add_changes(source, document, "main", tip, record)
         destinations(ApprovedPromotion(tip))
         publish_waiting_rows(source)
         return PublishedMain(tip)

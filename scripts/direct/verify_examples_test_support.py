@@ -10,7 +10,6 @@ from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lint.memory_test_support import config_environment, write_pressure_reading
 
 import json
-import os
 import subprocess
 import shutil
 import tempfile
@@ -116,6 +115,9 @@ if [ "$1" = metadata ]; then
     exit 0
 fi
 printf "%s\n" "$*" >> "$CARGO_CALLS"
+if [ -n "${CARGO_ENV_PROBE:-}" ] && [ "$1 $2" = "nextest run" ]; then
+    eval "printf '%s\\n' \"\${$CARGO_ENV_PROBE-unset}\"" >> "$CARGO_CALLS.env"
+fi
 if [ "$1 $2" = "nextest run" ]; then
     case " $* " in
         *" --lib "*)
@@ -349,20 +351,23 @@ class SeededExampleWorkspaceFixture(ExampleWorkspaceFixture):
     def prepare_edit_after_watch_snapshot(self) -> None:
         """Let the watcher take one snapshot before the Cargo stub edits the tree."""
         control = self.prepare_edit_event("watch-read", before=True)
-        _ = (control / "sitecustomize.py").write_text('''
-import os
-from pathlib import Path
-import sys
-import time
-
-if Path(sys.argv[0]).name == "tree_watch.py" and not sys.argv[1].startswith("--"):
-    def stop_after_read(_interval: float) -> None:
-        (Path(os.environ["TEST_EDIT_CONTROL"]) / "watch-read").touch()
-        raise SystemExit(3)
-    time.sleep = stop_after_read
+        startup = control / "watch-env.sh"
+        _ = startup.write_text('''
+if [[ "$0" == */tree_watch.sh && "${1:-}" == --wait ]]; then
+    read() {
+        if [[ "${2:-}" == -t ]]; then
+            : > "$TEST_EDIT_BEFORE"
+            exit 3
+        fi
+        builtin read "$@"
+    }
+    sleep() {
+        : > "$TEST_EDIT_BEFORE"
+        kill -TERM "$$"
+    }
+fi
 ''')
-        startup = Path(__file__).resolve().parents[1] / "lib/python_startup"
-        self.environment["PYTHONPATH"] = os.pathsep.join((str(startup), str(control)))
+        self.environment["BASH_ENV"] = str(startup)
 
     def side_by_side_phases(self, edited: str) -> subprocess.CompletedProcess[str]:
         """Test alpha, which depends on gamma, while another phase edits `edited`."""

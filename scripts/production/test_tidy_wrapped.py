@@ -2,6 +2,8 @@
 """Tests for tidy_wrapped.py: only a wrapped production with no update timer loses its state files."""
 from __future__ import annotations
 
+from scripts.production.question_test_support import legacy_question_store
+from scripts.copies import remote_copy_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import remote
 
@@ -27,6 +29,7 @@ from scripts.lib.showrunner_state import state_root
 from scripts.buildlog import record as buildlog_record
 from scripts.notify import review as notify_review
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
+from scripts.lib import process_supervisor
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.staff_test_support import (
@@ -38,12 +41,18 @@ from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli, process
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders
-from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
+from scripts.copies.copies_test_support import activate_fixture_receive, copies_environment, fake_remote_removal
 from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_proofs, reply_tokens, review_actions, review_items, review_later, review_submissions
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 SCRIPT = Path(__file__).with_name("tidy_wrapped.py")
+PUBLISH_MIRROR = """import json, sys
+from scripts.copies import copies, remote_copy_records
+from scripts.copies.copies_test_support import publish_mirror
+owner, repository, host, path, session = json.loads(sys.argv[1])
+sys.exit(publish_mirror(remote_copy_records.RemoteMirror(owner, copies.SelectedRepository(repository), host, path, session)))
+"""
 
 
 @contextmanager
@@ -180,7 +189,7 @@ class TidyWrappedTests(unittest.TestCase):
         closed = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.BUG, child.id, 2))
         self.assertTrue(review_submissions.answer(closed.key, "Fixed", closed.reply_token))
         _ = investigation.mark_read(child.id, closed.id)
-        native = investigation.file(child.id, "Native report", "Keep the unit filing in its native store.",
+        native = investigation.write_record(child.id, "Native report", "Keep the unit filing in its native store.",
                                     waiting_why="Check the report")
         originals = {item.key: item.path.read_bytes() for item in saved}
 
@@ -372,6 +381,7 @@ class TidyWrappedTests(unittest.TestCase):
             else:
                 self.assertEqual(kept.answer, "Destination reply")
 
+    @legacy_question_store()
     def test_wrap_preserves_a_pending_scoped_question_reply(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id)
@@ -400,6 +410,7 @@ class TidyWrappedTests(unittest.TestCase):
         self.assertNotIn("followup", replied.item)
         self.assertFalse(reply_tokens.path().exists())
 
+    @legacy_question_store()
     def test_wrap_moves_a_legacy_question_proof(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id)
@@ -435,7 +446,7 @@ class TidyWrappedTests(unittest.TestCase):
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.BUG, child.id)
         sent = review_submissions.submit(request)
-        other = investigation.file(parent.id, "Parent report", "Keep the parent report.", waiting_why="Check it")
+        other = investigation.write_record(parent.id, "Parent report", "Keep the parent report.", waiting_why="Check it")
         other_path = investigation.folder(parent.id) / f"{other.id}.md"
         occupied = self.write(other_path.with_name(f"{sent.id}.md"),
                               other_path.read_text().replace(f'id: "{other.id}"', f'id: "{sent.id}"', 1))
@@ -819,8 +830,8 @@ class TidyWrappedTests(unittest.TestCase):
     def test_wrap_removes_only_the_owners_remote_mirrors(self) -> None:
         from scripts.production import tidy_wrapped
         doc = self.doc("done", "wrapped")
-        mine = copies.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac", "mirror/done", "done-session")
-        other = copies.RemoteMirror("live", copies.SelectedRepository("hana"), "mac", "mirror/live", "live-session")
+        mine = remote_copy_records.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac", "mirror/done", "done-session")
+        other = remote_copy_records.RemoteMirror("live", copies.SelectedRepository("hana"), "mac", "mirror/live", "live-session")
         with fake_remote_removal((mine, other)) as remove:
             _ = tidy_wrapped.tidy("done", doc)
         remove.assert_called_once_with(mine)
@@ -830,24 +841,31 @@ class TidyWrappedTests(unittest.TestCase):
         from scripts.production import tidy_wrapped
         doc = self.doc("done", "wrapped")
         state = self.state_files("done")
-        mirror = copies.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac", "mirror/done", "done-session")
+        mirror = remote_copy_records.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac", "mirror/done", "done-session")
         copies.register_remote(mirror)
         with copies.remote_lease(mirror):
             with self.assertRaisesRegex(tidy_wrapped.TidyRefused, "mirror/done.*done-session"):
                 _ = tidy_wrapped.tidy("done", doc)
         self.assertTrue(all(path.exists() for path in state))
-        self.assertTrue(copies.remote_record_path(mirror).exists())
+        self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
 
     def test_wrap_removes_an_idle_remote_mirror_through_the_remote_command(self) -> None:
         from scripts.production import tidy_wrapped
         doc = self.doc("done", "wrapped")
-        mirror = copies.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac",
+        mirror = remote_copy_records.RemoteMirror(str(self.owner("done").id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/done"), "done-session")
         with local_mirror_removal_transport(self.root):
-            self.assertEqual(publish_mirror(mirror), 0)
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors\n")
+            _ = activate_fixture_receive(self.root)
+            # A test runner such as bwrap shares this process group, and the mirror record keeps the
+            # group of its publisher. A managed publisher has its own session, so no runner is in the lease group.
+            published = process_supervisor.run([sys.executable, "-c", PUBLISH_MIRROR, json.dumps(
+                [mirror.owner, mirror.repository.name, mirror.host, mirror.path, mirror.session])],
+                timeout=TEST_HANG_GUARD_SECS, cwd=Path(__file__).resolve().parents[2])
+            self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
             _ = tidy_wrapped.tidy("done", doc)
         self.assertFalse(Path(mirror.path).exists())
-        self.assertFalse(copies.remote_record_path(mirror).exists())
+        self.assertFalse(remote_copy_records.remote_record_path(mirror).exists())
 
 
 if __name__ == "__main__":

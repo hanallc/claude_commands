@@ -3,28 +3,192 @@
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
+A unit or showrunner can use `the_list.py update` on its own item (List 1674).
+It can change only the latest status, next step and ETA.
+The List checks the saved owner under the write lock and names the caller in the log.
+
+## The cull report and the New list
+
+Run these commands from the repository root. Keep the reports outside the List store.
+
+1. Create the cull report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py cull --next ~/.claude/docs/plans --asked asked.txt --words words.txt --out cull.md
+   ```
+
+2. Read each item or plan line.
+3. Enter `keep as a Proposal` or `close` in each Answer cell.
+4. Enter the reason in the same row.
+5. Check the report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py check cull.md
+   ```
+
+6. Create the New list.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py new --out new.md
+   ```
+
+The cull counts each item outside Closed. It compares the totals with the counts from Dec 5.
+A Proposal with the `efficiency` tag counts in both totals. It has one row under Proposals.
+The report counts Proposals that nate requested but gives them no rows.
+Two moves saved nate as the requester of each Proposal that they made: `moved from Review` and `efficiency ledger`.
+These saved requesters prove nothing, thus each of these Proposals has a row with `requester not known`.
+When the original record shows that nate asked, put the item number and the words of the record on one line of the `--asked` file.
+The report then gives the item no row. It shows the words above the tables.
+When nate only answered questions about the Proposal, put the line in the `--words` file.
+The item keeps its row, and the Requester cell shows the words.
+
+Supply `--next` once for each folder. The tool reads lines that start with `- [ ]` in each `*-next.md` file.
+Git blame supplies the author time for each line. Outside Git, the tool uses the file modification time.
+The reports show the time in nate's zone. Age counts full days since the item opened or the line changed.
+An item without an opening time shows `Unknown`.
+
+Keep the counts and source comments when you edit the report.
+The check names missing rows and incomplete decisions. It returns 1 for errors and 0 for a complete report.
+The New list groups New items by owner and excludes Questions.
+Neither command changes the List. A failed read leaves the previous report intact.
+
+## List pages
+
+Each List page calls `workflow.read()` once per build.
+It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
+Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
+
+The List flushes records to disk but replaces rebuildable index entries atomically without a disk flush.
+The live server serves pages while a background worker repairs the index.
+The Delivered page keeps drafts until the first complete scan.
+The fixture server repairs the index before it serves pages.
+
+The time zone and any allowance stamp must match.
+A version 7 entry with the current record stamp needs no record read.
+For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+Version 6 also requires a record header without `design` or `later_reports`.
+The reader caches the result until the record or the entry changes.
+For a stale row, the reader builds the display from the record.
+The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
+
+Writers take the question owner lock first, then the destination lock, then the List lock.
+A writer that already holds the destination lock tries the owner lock without waiting.
+A List message save takes its question locks before the owner lock.
+A writer that holds an owner lock tries a question lock without waiting.
+A writer with only the List lock takes the owner lock second, also without waiting.
+If the owner lock is busy, the error names the item and owner and asks the caller to retry.
+
+If the configured List folder has no such item, an owner update uses a unique legacy folder that holds it.
+The owner update counts links to the same folder once.
+It reads and saves the item with the physical folder's keeper.
+When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
+The owner cannot select a folder with `--keeper`.
+An owner or producer update marks a work item unread.
+On a Question, a field update from the owner or producer leaves the unread mark and unread updates unchanged.
+The List sends no message for this update.
+The item producer can also update the other fields that `the_list.py update` permits for producers.
+Morty can update any item with its full set of update fields.
+Producers and Morty must use `--keeper` to update an item in a legacy folder.
+Use `the_list.py update --description "<text>"` to save the Description as the item's producer or Morty (List 2272).
+The command trims the text and refuses an empty Description.
+The CLI checks the text and uses the character limit for the latest status.
+Studio and the CLI save line breaks as LF.
+The CLI checks that the encoded Studio form can hold the saved Description and a one-character replacement.
+The update logs the producer's name or Morty's `--source`.
+Only nate can change a Description that he saved in Studio.
+Before the first save, Description shows the report words or the words that filed the item.
+A List CLI `add` or `update` draft gets one refusal in total, over all fields of the item.
+Each caller has its own draft, so the save of another caller does not clear the refusal.
+A refusal by a length limit, a fixed text rule or the model counts as that refusal.
+That refusal names the findings of all sent fields. Each finding starts with its field name.
+After the refusal, later calls skip model review for all fields of the item.
+A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
+Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
+So the refusal of one new item does not spend or clear the refusal of another.
+A successful `add` clears all refusals of its draft.
+The List checks character limits and fixed text rules on every call.
+After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
+For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
+The New item page and `/new_item` keep nate's words as the description. They skip the title limit and text review for his words.
+For a session's own words, `/new_item` skips both checks for a Bug, Enhancement or Feature.
+For other types, the model sees the title once. A refusal includes both the title limit and the model findings.
+A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
+The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
+The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
+Review answers use the saved item and exchange as the draft identity.
+Image captions, change text, nightly candidates, and For You decision text also use the shared check.
+The image caption check covers the title, Look for lines, picture names, and all three review answers together.
+Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
-An After link sets the Blocked mark and keeps the state.
+With the new model, a Task waits for an open After item in its owner's queue.
+The link gives the reason. It does not set the Blocked mark.
+The row shows **Waits for item N**. The log shows **After**.
+For other items and the old model, an After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
-The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+The List saves the owner message with the start and then sends it (Lists 1114 and 5881).
+The message names the completed items.
+A failed send keeps the item Working and the message pending.
+At server start, Studio retries each pending message with its original key to prevent duplicates.
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
 The scheduled run does the next step of the item, and the message names the start time.
-`the_list.save_start_delay` sets the delay. A clock that runs moves its start by the change; the start is never before now.
-The delay belongs to the After links: an unlink that removes the last After link sets it to 0.
+`the_list.save_start_delay` sets the delay.
+A running clock moves its start by the change. The start cannot move before now.
+Removing the last After link sets the delay to 0.
 
-Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
+The Studio Sequence uses the connected group of After and Related links (List 2257).
+An After link is a `blocked_by` entry with the condition Delivered.
+A Related link is a `related_to` entry.
+Each After link places the waiting item in a later step.
+An item with only Related links joins the step of its nearest item with an After link.
+A group with only Related links has one step.
+`the_list.save_sequence_add` saves links on the added item.
+Add after sets an After link to each item in the selected step.
+Add in parallel checks that the new item and all items in the selected step will share that step.
+It saves a Related link to a readable item in that step.
+`the_list.save_sequence_unlink` removes the links to and from the removed item.
+If removal splits a group, a readable item gets Related links to keep its other members in the group.
+The writes check the links shown by the page.
+Each changed record keeps its request receipt for a retry.
+If an unlink write fails, the List tries to restore every record it tried to write before it releases the lock.
+The error names each record the List could not restore.
+
+Bug, Enhancement, Feature, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
 The details keep the user's words and the source evidence.
 The item shows when it entered its current state.
 
 Studio reuses each producer's availability check for `list.producer_availability_seconds`.
 A session change requires a new check.
+A page waits a maximum of 0.5 seconds for a new check, then it shows the last known answer.
+A question on a linked work card uses the same conversation as a question on the List item.
+The List saves the words and the recipient before delivery.
+The recipient uses `the_list.py answer` with the item, keeper and question ID.
+The conversation gives the recipient the turn until the reply arrives.
+An open question on another card can keep the turn with its recipient.
+
 Ask checks live availability before it saves a new question.
-It uses the producer when available and the List keeper otherwise.
-Ask a follow-up uses the same route and names its recipient on the button.
-An open follow-up puts the item under Working.
+It uses the producer when available and the List producer otherwise.
+Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List producer.
+Mark read with words and Tell use the same recipient in the same box.
+A question stays Working while it waits for the reply.
+The saved recipient can answer from the List command.
+
+A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and to a question on an open change.
+
+- The owner gets the first order after `question_answer.owner_minutes`.
+- The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
+- For a change, the owner is the unit in the Producer cell. If that unit is retired or exited, its showrunner gets the order.
+- For a change with no owner at work, the producer gets the only order, at the time of the first order. If the producer is not at work, the List producer gets it.
+- The wait on a change starts at the hand-over time of the question. Each new question has this time. If the time is absent or bad, the question is old: the first order goes at once and its text shows no time.
+- An answered question gets no order. A question on a List item gets no order when the item is closed or parked.
+- A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
+- A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
+- A fault in the change read does not stop the orders for List items.
+- `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.
+- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. If a question is open on a change with no item, the move must rename its receipts to the number of the new item. The job does not read questions in a conversation.
 
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.
@@ -88,7 +252,7 @@ A failed validation shows the validator's words under **Validation result** on t
 The item with the report shows its reply regardless of the review link location.
 
 The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
-The section counts the changes with a **Works** verdict.
+The section counts **Works** verdicts and changes closed by the backfill.
 Both verdicts stay available while a change waits for a reply.
 A verdict ends a pending showrunner check.
 An open question can still receive its reply after either verdict.
@@ -108,20 +272,137 @@ An unparked item appears under **Answers** until the user selects **Mark read** 
 Reading a linked change answer keeps the item state and saves no next-step notice.
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
+A title states the work to do. A Bug title states the fix.
+An Enhancement title states the new ability. Put results and details in the status.
+The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
+New item makes the title from the first line with words.
+The page accepts up to 40,000 characters by default (`new_item.max_words_chars`).
+The title limit is 100 characters for a Question and 120 for other types.
+If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
+If no word fits, the List cuts the first word. The limit includes the ellipsis.
+The New item message asks the producer for a short summary title.
+A Scheduled item uses the same title rule for its instruction. Its description and run keep the full instruction.
+The start must be a valid future time. `--preview` checks the start and repeat without saving.
+
+| Type | Bad title | Good title |
+| --- | --- | --- |
+| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
+| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
+
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
-The List refuses **Mark read** if a linked answer arrives after the form loads.
+On an open item, the latest answer to a Studio question shows above **Latest status**, with its author, time, and text.
+The answer stays visible after **Mark read**. The folded Log keeps the history.
+The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
+
+The history move uses the same message writer and turn rule.
+It keeps the original read marks and pending send IDs.
+The List item keeps the source evidence in `question_history`.
+The tool saves these records only in `question_history` as evidence.
+
+- Review asks and outstanding history lines
+- Answer receipts, feedback records and picture answer files
+- Delivery metadata and the original Review logs
+
+Each delivery question must match a separate Ask in the conversation.
+The tool checks message IDs and slot IDs first. It compares words for older records without a matching ID.
+Only an Answer or Reply to that Ask can confirm the answer.
+The tool lists unresolved staff replies and conflicting exchange IDs in `failures.json`.
+It skips the entire List item when a linked note fails this check.
+It keeps a superseded original question in the conversation as a closed question.
+A saved reply link proves the order of a single question and answer when the times are missing.
+A record without a verified message order stays in the archive if the writer cannot save the item.
+See the history move instructions in `review-links.md`.
+
+Staff, Studio and refusal cards use the List writer when they create a question.
+The item stores the Q number and the first message together.
+If the system cannot assign a Q number, the refusal command reports the error and stops.
+The refusal stays pending. Retry the command after you correct the error.
+The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
+The same writer records replies there. Review gives no public List receipt while the keeper is absent.
+When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
+A retry keeps public messages and adds missing private messages.
+If two copies disagree on a message, recovery reports the conflict and keeps both copies.
+A registration with an invalid value does not stop recovery of other questions.
+A registration without an `asked_by` field stops recovery of the remaining questions.
+If the private question was withdrawn before publication ends, recovery keeps the open public copy.
+Answer and withdraw check pending questions under the List lock.
+The question queue saves the answer words before delivery.
+Studio reads the pending question and replies from the conversation.
+A reply with an Ask ID selects that Ask, even when another Ask has the same words.
+Without an ID, the staff command checks all replies since the latest active Ask.
+If several Asks have that reply, the command requires the Ask ID.
+If none match, the command selects the latest open follow-up.
+A read mark does not change the reply target. A repeat succeeds without another write.
+A new Ask lets the command accept the same words again.
+For old Q numbers, the command checks the legacy record and files a missing List item when it can verify the link.
+List and Review reuse a saved send intent when the request has a stable ID.
+Without a request ID, Review assigns a new ID and sends the List reply command.
+When the turn is Nate's, the first question's direction selects Questions or Answered.
+When the turn is the owner's, the item shows who is answering.
+Records with an unresolved source binding still use the previous flow.
+If a follow-up is pending, the command gives its words and who can answer it.
+Studio actions can still save while a follow-up is pending.
+A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
+A reopen clears the closing words, time, and caller.
+A closed question to nate reopens as **Answered** if it has a saved answer.
+Without a saved answer, it reopens as **New**.
+Ask a follow-up on a reopened New question moves it to Working.
+Filing the same closed source again keeps the item open.
+For both directions, Studio shows each question and answer once in the card or log.
+If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.
 An interrupted command with the same words resumes the filing until it prints the ID.
+`investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
+The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
+The command leaves the List item unchanged for the owner or a parent.
+Outside that chain, the requester can use the same command with the owner's staff ID.
+The List must name the caller's staff ID as the requester.
+The item must be New. The command refuses questions, scheduled items and items where nate wrote or made a page edit.
+The command closes the List item with “Filed in error” and records the caller's name.
+It then removes the Review entry. If that step fails, repeat the command.
+
+The List stores `nate`, the fixed staff ID of the requester, or a filing session that has no staff row. It stores no name.
+The reader refuses a name, and the refusal names the record, the value and `repair_list_requesters.py --write`.
+Studio shows the staff name as plain text. The Added log records the same requester.
+`the_list.py add` uses the staff member in the exported session as the default requester.
+It refuses an exported session that has no current staff owner.
+With no exported session, it defaults to `nate`. Use `--requested-by` to set another requester.
+New change rows from a merge use the routed change owner. A manual change uses the staff caller.
+The manual command refuses an unknown exported session. It files for nate when no session is set.
+New staff question rows use the asker from the question record.
+The New item window files for nate. The New item command files for the current staff session unless it uses `--for-nate`.
+The command saves the requester with each new draft. A retry can still recover an older draft without a saved requester.
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
 It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
-a Needs me item without a sentence, a Working item without an owner or an ETA (a date, or `Waiting for nate`),
+a Needs me item without a sentence, a Working item without an owner or ETA (a date or `No ETA yet`),
 a Blocked item without item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
 
+Run `the_list.py eta-move` from the Morty session to preview the ETA changes and requests.
+Use `--write` to replace retired ETA words and missing Working ETAs with `No ETA yet`.
+The move keeps marks and old log entries.
+Before the move, routine edits keep retired ETA words in the record. The List shows them as `No ETA yet`.
+Picture answers keep retired ETA words for the move.
+An explicit ETA replaces the retired word in the record.
+The move checks the current state of records saved with an old wait state.
+The move asks for an ETA only on Working items without the Paused mark.
+It groups requests by recipient and includes a `start` command for each item.
+The producer receives the request when the owner has no active staff row.
+The move reports a missing recipient and keeps its request pending.
+A repeat run sends requests that the sender did not accept.
+
+Clear Paused with `update --clear-mark Paused` or **Unpause** in Studio.
+Without an explicit ETA, the tool saves `No ETA yet` and sends a request to the producer.
+The request names the owner who gives the new ETA and includes an update command with `--keeper` and `--id`.
+Studio includes the words from the box in the producer's notice.
+Studio Unpause keeps the unread state.
+
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
+For a new List item, the command records the staff asker for a question to Nate and `nate` for a question from Nate.
 The command retains the native record and adds `moved to List item <n>` to its log.
 A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.
@@ -130,6 +411,325 @@ Native replies appear with the List report and stay out of Review counts and `/n
 Studio shows readable List rows when a record fails to load.
 The page names the unavailable source and offers **Retry**.
 A refresh clears a failed action notice when the saved row changes or leaves the List.
+
+## Words of the List
+
+`config/workflow.conf` defines the words for states, marks and types.
+Each List page reads the shown words once per build.
+`scripts/production/workflow.py` uses the common config reader once per pass.
+For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
+If the live file is missing, the reader uses the repository file.
+If a word is missing or blank, the reader uses the repository word.
+It keeps the other live words.
+
+## Workflow scan
+
+No command or page uses the scan.
+`scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
+`scan(keeper)` takes no List lock and writes no files.
+It continues after a damaged record.
+It skips readable Closed records and records that disappear before the read.
+
+`workflow.read_rules()` reads the workflow for each type from `config/workflow.conf`.
+It reads each workflow, even if no type selects it.
+It applies local host overrides to marks and workflow rules.
+The start states, steps and end states form separate sets.
+`none` gives an empty set. A missing or blank end for Plan also gives an empty set.
+`findings(items, rules)` uses these rules without reading a file or the clock.
+It accepts Answered and Feature.
+
+Each finding gives the item number, kind and cause.
+The cause groups records with the same fault.
+It uses fixed keys and contains no title or item number.
+A change to a shown word leaves the cause unchanged.
+
+| Kind | Condition | Cause |
+| --- | --- | --- |
+| `UNREADABLE` | `list_records.load` cannot read the record, even if its state is Closed. | `unreadable/<error class>` |
+| `NO_TYPE` | `recorded_item_type` returns `NoItemType`. It ignores the title. | `no_type/none/none` |
+| `STATE` | The item is New or Scheduled and the workflow omits that start state. | `state/<workflow>/<state>` |
+| `STEP` | The workflow omits the step that `shown_step` returns. A Task also permits each code step. | `step/<workflow>/<step>` |
+| `STEP_MISSING` | A Working item has no current step and its workflow has steps. | `step_missing/<workflow>/none` |
+| `MARK` | The file omits the mark. An item without a type uses `none` for the workflow. | `mark/<workflow>/<mark>` |
+
+### Clean days
+
+`scripts/production/scan_days.py` uses dates in nate's time zone.
+`with_result` adds the findings from all scans on each date.
+A day counts once as clean if every scan that day finds zero faults.
+`clean_days` counts clean days after the last day with a finding.
+A day without a scan leaves the count unchanged.
+
+The caller supplies the dates and the limits from `config/the_list.conf`.
+`decide` applies the first rule that matches.
+
+1. Return `REMOVE` when the count reaches `workflow_scan.clean_days` (14).
+2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
+3. Return `CONTINUE` otherwise.
+
+After the question, the scan continues until the count reaches the clean day limit.
+
+## Owner report
+
+Run `~/.claude/scripts/lib/py scripts/production/owner_report.py` from the repository root.
+The report reads the List and the staff file. It changes no records and proposes no owner.
+It counts each open item once. It excludes Delivered and Closed items.
+
+| Unit value | Count | Show the item |
+| --- | --- | --- |
+| Blank | empty | No |
+| The owner's staff ID or current name | owner | No |
+| A unit whose parent is the owner | own production | Yes |
+| Another staff ID or a unit outside the owner's production | other unit | Yes |
+| No unique match | not resolved | Yes |
+
+The report tries the staff ID first, then the owner's current name, then the current name of a unit.
+A unit name takes precedence over a worker name in the unit search.
+If several units share a name, exactly one must have the owner as its parent for a match.
+
+After the counts, the report groups items by producer and sorts each group by item number.
+Each entry shows the title, owner, Unit value, match and Next step.
+The producer reads the Next step to decide who does the work.
+
+## List record format
+
+The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
+The old model keeps the previous menu and commands.
+Each record keeps the Unit field. The format release does not change the active model.
+
+The header omits empty fields.
+
+- `part_of` names another item by its positive number.
+- `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
+- `working_count` defaults to zero. `not_before` holds an ISO time.
+- `report` holds the first report. Each entry in `later_reports` uses the same format.
+- The optional `record_details` header holds a JSON object by record key. Each update keeps it.
+- A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
+- The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
+- The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
+- Each entry in `proofs` holds an ID, time, source, words and a link. The link can be empty.
+- `sections` lists the heading and character count of each extra section between Done when and Log.
+
+The first report sets the item type, description and Delivered check. Studio shows this report.
+The List rejects later reports without a first report.
+The List searches all reports by key, scope or kind. An exact key takes priority over a shared scope.
+Review uses the current key and submission scope for handoff. Saved links also keep the original key.
+A failed change verdict adds its report after the existing reports unless another item holds it.
+A linked failure with words adds a report only if the item already has a report.
+A linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.
+An update replaces the report with the same kind and key in its original position.
+The log keeps the verdicts in order. Review and Studio omit report words from their summary records.
+
+Each delivery with proof saves the words, source and delivery time.
+The item ID and delivery log position identify the proof. If that ID exists, the writer adds a unique numeric suffix.
+The List normally refuses a repeat while the item remains Delivered.
+With the new model, the same delivery on a Delivered Task or Scheduled item succeeds without a write.
+This rule also applies while a repeat waits for its next run.
+If the run changes during delivery, the List refuses the delivery.
+A new delivery after a return to Working adds another proof.
+
+Added and Updated entries can record the parent, design, Working count and earliest start time.
+A removal uses JSON null except for `not_before`, which records the time.
+The log also accepts Step started, Not before passed, Queue done and Plan approved.
+Only a Working item has a current step. The first event with each event ID counts.
+The latest start time for the current Working count selects the step. The last entry wins a tie.
+The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
+The unit board supplies the display words. No List page uses this rule yet.
+
+The new model adds one to `working_count` each time an item enters Working.
+A type change in Working also starts a new count.
+The same write records the first step.
+
+- Code starts at `writing`.
+- A study starts at `investigating`.
+- A Task or Scheduled item starts at `task_working`.
+- A Question or Plan has no first step.
+
+A tool calls `the_list.record_step` with a `StepStarted` event.
+For a retry, the tool uses the same event ID and start time.
+The List checks the ID and saves a new event under one write lock.
+The step leaves the unread mark unchanged and sends no message.
+The old model keeps the count and adds no step events.
+
+A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
+The writer calculates section lengths, the scheduled check and question push fields again.
+Studio hides unknown log entries. A partial display record cannot replace the full record.
+
+The List folder can contain three settings files. Atomic writes keep unknown keys.
+No command changes these settings in this release.
+
+- `.model.json` selects old or new. The default is old.
+- `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
+- `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
+
+The queue map keeps rows in queue order.
+Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
+A moved row stays open until its item has a Queue done entry for that row ID.
+
+When `/unit:queue` creates an item, the unit requests the work.
+The title determines the type. A Proposal title gives an Enhancement because only nate can request a Proposal.
+For `--after`, the queue ignores work on main and items in Delivered or Closed.
+If all referenced items have finished, the queue adds no link, mark or next step.
+If the queue finds no item for unfinished work, it records the reference as words.
+
+`reserve_numbers` reserves consecutive List numbers without creating items.
+`add` accepts a `ReservedNumber` once. Unused numbers stay empty.
+`wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
+It rejects circles. A repeat adds no log entry.
+A Queued item with only After links stays Queued when the last linked item finishes. In the new model, a Task starts then.
+For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
+
+`end_queue_row` saves the Queue done entry and the item change together.
+Opening a row starts the owner's Queued item. A start preserves the working count.
+Removing a row closes only a New or Queued item that the row created and the owner still owns.
+When only the entry changes, the item keeps its other fields and its unread mark.
+A retry repairs the queue order without a second entry.
+
+## Design work on a New item
+
+The old model adds no design field and shows no new controls.
+The new model uses the mockup choice for a New Bug, Enhancement or Feature.
+The List reads the final mockup paragraph only for requests from nate in New item and `/new_item`.
+An agent’s own words cannot select a mockup.
+A New Plan needs a design unless the caller supplies an existing plan document.
+
+Each design change keeps the unread state and saves the log entry in the same write.
+The model setting does not affect later changes to a saved design.
+
+- **Mockup first** sets the design to needed. **No mockup** changes needed or started to skipped.
+- The owner uses `the_list.py design-take --id L42 --run R` to start a needed design.
+- Needs me, Waiting on question, Blocked and Paused prevent a take or restart.
+- A repeat by run R keeps the start time. A competing run receives the current run ID and start time.
+- After R ends without a result, the owner uses `the_list.py design-restart --id L42 --ended R --run R2`.
+- A new owner receives a needed design if the previous owner had started it. Other values stay the same.
+- `images.py register` accepts `--design-run R` with `--list-item`. It links the picture before it updates the design.
+- Only the current run can set ready and replace an earlier picture with the same title. A failed update keeps the picture and prints the `design-ready` command for a retry.
+- **Send Feedback** changes ready to needed on a New item. Approval and questions keep the design.
+
+With the new model, assigned New Bugs, Enhancements, Features, Investigations and Proposals show **Work on now** and **Add to queue**.
+Queued items of these types show **Work on now**.
+**Add to queue** puts the item last.
+**Make top priority** starts the same items as **Work on now** before it moves the flag.
+A refused start keeps the old flag. A failed flag save leaves the item Working.
+A retry of the same request reuses the start notice. The producer receives any words in the text box.
+A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
+The filled chip shows the current choice. Select the other chip to change it. The setting disappears when work starts.
+**Work on now** removes only Paused. A priority start keeps **Mark read** available.
+The other page actions mark what nate saw as read.
+The List saves Working and one pending start message together without a readiness check.
+Both start buttons replace a retired ETA with No ETA yet.
+A retry keeps the first message and recipient and completes any missing queue update.
+The page saves each action in the background and shows errors on the item.
+Neither action changes the design.
+
+## Studies and Tasks in the new model
+
+Investigations and Proposals start in New. Only nate can request a Proposal.
+Each study delivery needs a report URL or file path in its own proof.
+The page links a web address and shows a file path as plain text.
+Use `deliver` for studies, Tasks and Scheduled items. An update cannot set Delivered.
+A Delivered study shows **Report** with the link.
+The row offers **Close item** and a **Turn into ▾** menu at the right end.
+A new Enhancement or Bug starts in New with the design set to needed.
+It keeps the report, proofs, text and log.
+
+A Task needs an owner. The List refuses New for a Task.
+A Task and a Scheduled item have no mockup or work buttons.
+
+- A unit queue adds a Task without dependencies at the end of the owner's queue.
+  The Task stays Queued until the owner reaches its row with `done`.
+- Outside a unit queue, a Task without open dependencies or a start time starts in Working with No ETA yet.
+- A Task with any open dependency enters the end of the owner's queue.
+  The List refuses a start time with an open dependency.
+- When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
+  A delay sets a scheduled start instead. The List saves the owner notice with the start.
+  At server start, Studio retries pending notices with the same key to prevent duplicate messages.
+- A Task with a start time keeps its type and enters Scheduled.
+
+Select **Scheduled** in **New item** to create a Scheduled item.
+Enter the instruction in the words box.
+Use the date, time, and repeat controls for the schedule.
+The browser sends the local start, the IANA time zone, and the repeat rule with the instruction.
+An empty rule gives one run.
+**Edit schedule** uses the same controls.
+The type filter shows the clock icon. **Start now** remains available.
+The scheduled job starts the work and sends the owner a message.
+Confirmation keeps the item Working. Delivery needs proof.
+Each delivery saves the proof and status. A repeat returns to Scheduled until the next run.
+The last delivery sets Delivered. Then nate can close the item.
+When a repeat is Working, **Close item** asks which runs to close.
+A reopened Task or Scheduled item starts again with No ETA yet unless it must wait for another item.
+The List saves the item before it updates the queue order. An order error does not stop the other starts or messages.
+
+## Questions on a List item
+
+The new model lets the owner or producer ask nate a question on an item with an owner. Closed items take no questions.
+The List keeps these questions in `agent_questions`, separate from Go and approval requests.
+The writer omits the field when the item has no questions.
+Each item numbers its questions from W1.
+The log records each question, answer and withdrawal.
+
+- `the_list.py question L42 --words "Which page?" --work waits --request r1` asks a question.
+- Use `--work continues` if the work can continue.
+- The asker, owner or producer can use `the_list.py question-withdraw L42 --question W1 --reason "I found the page."`.
+- Closing the item withdraws all open questions.
+
+**Questions to me** shows questions to Nate and, with the new model, open work questions.
+The List and Studio can use `list_page.has_question_to_me` with the row chip, parking status and open ask status.
+The row chip accounts for unread replies to parked conversations.
+Each box says whether the work waits.
+Only an open waiting question adds **Waiting on question** to a New, Queued or Working item.
+The mark stays until the last such question ends or the item leaves those states.
+A filed question to nate marks a work item **Needs me**.
+A question in `agent_questions` does not set **Needs me** or change the design.
+**Ask question back** keeps the original question open. The owner at the time of each send gets the question.
+**Answer** saves the answer and the message to the current owner together.
+The List accepts an answer to an existing question even after a switch to the old model.
+
+### Found work
+
+The owner, producer or a worker of the owner can report work with this command.
+
+```
+the_list.py found-work L42 --title "Repair the link" --words "The link opens Help." --done-when "The link opens Studio." --item-type Bug --recommend "add: The page needs the link." --request r2
+```
+
+The command accepts Bug, Enhancement, Feature, Investigation and Task.
+A repeat with the same request and inputs returns the same question.
+Found work adds no mark. The box highlights the recommended answer.
+
+- **Add it to this item** (`add`) tells the owner to do the work here. A Delivered item returns to Working.
+- **Deny it** (`deny`) answers the question without a work change.
+- **New item, work on now** (`start`) starts a related item with No ETA yet.
+- **New item, add to queue** (`queue`) puts a related item last in the owner's queue.
+
+**Add it to this item** keeps the reason in the answer log.
+Code returns to `writing` and a study returns to `investigating`.
+A Task returns to `writing` if the new work has a code type.
+It also returns to `writing` if the current count includes `writing`, `reviewing`, `testing` or `merging`.
+The `proving` step alone does not indicate code work.
+Other Tasks return to `task_working`.
+A return from a later step starts a new count.
+If the item already shows the return step, the answer keeps the count and adds no step.
+
+The related item keeps the owner and producer. It names nate as requester and skips New.
+Its description holds the original words. Its status names the item and question that led to it.
+A Bug, Enhancement or Feature starts with design needed. An Investigation or Task has no design field.
+The List saves the answer in `.found-work-L42-W2` with the new number, choice, words and request ID.
+After a stop, the next item change or server start finishes the saved answer with the same number.
+The List removes the reservation after it saves the answer on L42.
+
+### Turn into
+
+**Turn into** keeps the item number, tags and open questions.
+Start a Scheduled Question before you change its type.
+An answered Question can become a Bug, Enhancement, Investigation, Proposal, Task or Plan.
+The **Turn into ▾** menu for a Delivered Investigation or Proposal offers Bug, Enhancement and Plan.
+An open Investigation, Proposal or Enhancement offers only Plan.
+A Task starts in Working with the selected assignee. Other targets start in New.
+A Plan belongs to the producer and needs a plan document first.
+A Bug or Enhancement needs a mockup first.
+An owner change sends a message to the former owner. A Queued item leaves its queue.
 
 ## Work queue
 
@@ -144,24 +744,65 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py move <item> --before <item>` changes the order. Both items are Queued for the same owner.
   The move writes only the order file.
 - `the_list.py start <item> --eta <eta> [--work-group <branch>]` sets Working and takes the item out of the order.
-  The ETA can be `No time yet` here. `the_list.py update` still refuses a Working item with that ETA.
+  Both `start` and `update` accept `No ETA yet` for a Working item.
 - `the_list.py update` refuses a move to Queued and names the queue command.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.
   The read leaves out Question items. A question has no work.
-  A marked item keeps its state and place. The read shows the first mark in this order: Needs me, New answer, Blocked, Paused.
+  A marked item keeps its state and place.
+  The read shows the first mark in this order. Needs me comes first, then Waiting on question, New answer, Blocked and Paused.
   Queued items not in the order file come after the ordered ones, by number.
   The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
+
+### Readiness
+
+`scripts/production/readiness.py` checks a Queued item from its owner, marks, number and state.
+It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
+It returns `Ready` or `NotReady` with all reasons in order.
+It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
+It raises `ListError` for other states. The work read calls it for Queued items.
+
+### Work read
+
+`scripts/production/work_read.py` calculates the work that one owner sees.
+The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
+The function reads no file or clock and takes no lock. No page or command calls it yet.
+
+Each `WorkRow` gives the item, state, case, action, queue place, reasons and step from `shown_step`.
+The result excludes Questions and old Answered items.
+It uses the counted state for approved Plans and omits Delivered and Closed items.
+Plan counts and After links include items of other owners and Closed items.
+An After link to a Plan uses its counted state.
+
+The rows follow this order.
+
+1. Working items appear by number.
+2. Queued items take consecutive places from 1 in queue order. Items outside that order follow by number.
+   Queued Plans come last by number and have no place.
+3. Scheduled items appear by number.
+4. New items appear by number.
+
+Approved Plans and Scheduled items have no action.
+A holding mark takes priority over style work and other actions. New answer does not hold work.
+Held Queued items keep all readiness reasons. Other held items show only their holding marks.
+Style items without a hold allow the owner to take style tickets.
+The owner can continue other Working items.
+
+Held items and items that are not ready keep their places.
+The first READY item has the TAKE action. Each ready Task with an After link also has TAKE at any place.
+New items can require design, allow design to continue, or wait for a button.
+New Plans without approval follow the hold and design rules.
 
 ### Marks
 
 Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
 Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
 Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
+For a question with fixed answers, name the answers with `ask --kind choice`.
 Blocked requires `--blocked-by`.
-A question to nate marks a work item Needs me. An unread reply to nate marks it New answer until Mark read.
+An unread reply to nate marks the item New answer until Mark read.
 The record and its log save the `marks` field. Answered is a state of Question items.
 
 `the_list.py mark-move` prints the changes. Add `--write` to save them under the List lock.
@@ -186,7 +827,7 @@ It writes `<holder>.md` for each showrunner or producer that owns open items.
 It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
 Each holder corrects its Owner and State cells. morty settles the producer rows.
 
-`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List keeper.
+`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List producer.
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
 - Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
 - `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
@@ -227,11 +868,23 @@ Only `done` and `refused` store `result` and `result_at`.
 
 ### Commands and callers
 
+- `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
+  The owner, the item producer and the List producer can open a choice.
+  `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
+  Give each label and the next action on one line.
+  The first label names the primary button.
+  `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
+  The current owner can withdraw any choice on the item.
+  The State column shows each open choice with its answers. The item log keeps the selected answer.
+  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
+  A different sentence keeps the Needs me mark after a choice.
+  A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
-  The List keeper, the item producer, or the named team that owns the item can open it.
-  The CLI reads the List keeper from `page.list.owner`.
+  The List producer, the item producer, or the named team that owns the item can open it.
+  The CLI reads the List producer from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.
-- The existing Go button calls `give_go` to save the grant. Approval uses the existing Approved button.
+- The Go button in the Studio Go box calls `give_go` to save the grant. Approval uses the Approved button in the row.
+- The No button in the Studio Go box calls `close_go_no`. The server tells the team to drop the step.
 - `undo_go` reopens the request with the current grant ID during the first 10 seconds.
   Undo clears the grant ID. A check of that ID then fails.
 - `go_check.py <go id>` verifies the target and uses the grant once.
@@ -254,3 +907,12 @@ The key is `<item>/<ask>`, such as `L12/A1`.
 The List holds the item lock during the call to keep notice order.
 The hook has no delivery implementation yet.
 Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
+
+The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
+
+## Closed imports
+
+Studio shows the saved verdict and the available fields from each live review on an imported Closed item.
+It skips deleted proposals and changes.
+When Studio hides Closed items, the page omits the list of import keys.
+An old link requests only its item.

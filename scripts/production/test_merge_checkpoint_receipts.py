@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from scripts.direct import progress_history
+from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production import staff
 from scripts.production.cli_fixture import process_boundary
 
 import json
+import os
+from unittest.mock import patch
 import subprocess
 import sys
 import unittest
@@ -15,12 +19,14 @@ from typing import cast, final
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, SCRIPT, configure_test_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 @final
@@ -160,6 +166,49 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual((wait["wait_kind"], wait["phase_instance_id"], phase["wait_n"]),
                          ("WaitingForMergeGate", phase["phase_instance_id"], 1))
         self.assertEqual(cast(dict[str, object], wait["wait_end"])["state"], "Finished")
+    def assert_active_phase_wait(self, across_runs: bool, checkpoint_events: int) -> None:
+        checkpoint = self.checkpoint(push=False)
+        first = self.start_history_run("first", self.unit)
+        _ = self.record_history("start-phase", "--session-dir", str(first), "--phase-id", "2", "--phase-title", "First")
+        if checkpoint_events:
+            _ = self.record_history("checkpoint", "--session-dir", str(first), "--phase", "2", "--commit", checkpoint)
+        _ = self.record_history("finish-phase", "--session-dir", str(first), "--phase-id", "2", "--status", "completed")
+        if across_runs:
+            _ = self.record_history("finish-run", "--session-dir", str(first), "--status", "completed")
+        second = self.start_history_run("second", self.unit) if across_runs else first
+        _ = self.record_history("start-phase", "--session-dir", str(second), "--phase-id", "2", "--phase-title", "Second")
+        if checkpoint_events == 2:
+            _ = self.record_history("checkpoint", "--session-dir", str(second), "--phase", "2", "--commit", checkpoint)
+
+        with patch.dict(os.environ, self.env, clear=True):
+            attribution = progress_history.resolve_checkpoint(checkpoint, self.unit, "2")
+        started = invoke_recorder(["start-checkpoint-wait", "--commit", checkpoint, "--working-dir", str(self.unit),
+                                   "--phase-id", "2", "--unit", "alpha"], self.env, self.unit, check=True)
+        _ = self.record_history("finish-external-wait", "--wait-id", started.stdout.strip())
+        report = self.record_history("waits")
+        phases = cast(list[dict[str, object]], report["phases"])
+        waits = cast(list[dict[str, object]], report["waits"])
+        self.assertEqual(len(phases), 2)
+        self.assertEqual(phases[0]["run_id"] != phases[1]["run_id"], across_runs)
+        if checkpoint_events == 1:
+            assert isinstance(attribution, progress_history.ResolvedCheckpointPhase)
+            expected = phases[0]["run_id"], phases[0]["phase_instance_id"]
+            self.assertEqual((attribution.identity["run_id"], attribution.identity["phase_instance_id"]), expected)
+            self.assertEqual(len(waits), 1)
+            self.assertEqual((waits[0]["run_id"], waits[0]["phase_instance_id"]), expected)
+            self.assertEqual([phase["wait_n"] for phase in phases], [1, 0])
+        else:
+            assert isinstance(attribution, progress_history.UnresolvedWaitAttribution)
+            self.assertEqual(len(attribution.candidates), 2)
+            self.assertIn(f"has {checkpoint_events} records", attribution.reason)
+            self.assertEqual(waits, [])
+            self.assertEqual(report["missing_record_n"], 1)
+            for phase in phases:
+                self.assertEqual(phase["state"], "UncertainCoverage")
+                self.assertNotIn("wait_n", phase)
+                self.assertTrue(phase["reason"])
+                self.assertTrue(phase["candidates"])
+
     def test_checkpoint_event_selects_the_first_repeated_phase_instance(self) -> None:
         for across_runs in (False, True):
             for second_active in (False, True):
@@ -168,8 +217,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                     fixture = MergeCheckpointTests("runTest")
                     fixture.setUp()
                     try:
-                        fixture.assert_checkpoint_provenance(across_runs=across_runs, second_active=second_active,
-                                                             checkpoint_events=1)
+                        if second_active:
+                            fixture.assert_active_phase_wait(across_runs, 1)
+                        else:
+                            fixture.assert_checkpoint_provenance(across_runs=across_runs, second_active=False,
+                                                                 checkpoint_events=1)
                     finally:
                         self.assertTrue(fixture.doCleanups())
     def test_missing_or_duplicate_checkpoint_events_make_every_candidate_uncertain(self) -> None:
@@ -180,8 +232,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                         fixture = MergeCheckpointTests("runTest")
                         fixture.setUp()
                         try:
-                            fixture.assert_checkpoint_provenance(across_runs=across_runs, second_active=second_active,
-                                                                 checkpoint_events=checkpoint_events)
+                            if second_active:
+                                fixture.assert_active_phase_wait(across_runs, checkpoint_events)
+                            else:
+                                fixture.assert_checkpoint_provenance(across_runs=across_runs, second_active=False,
+                                                                     checkpoint_events=checkpoint_events)
                         finally:
                             self.assertTrue(fixture.doCleanups())
     def test_child_handoff_wait_has_production_ownership_without_phase_coverage(self) -> None:
