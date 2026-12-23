@@ -4792,27 +4792,45 @@ class SessionBatchMove(Protocol):
 
 def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, operation: str,
                          source: str) -> SessionMoveOutcome:
-    """Move one selected test member on its existing account-move path."""
+    """Move one continuing member through the existing hand move."""
     from scripts.production import development_roles
 
-    if not development_roles.is_test_kind(row.kind):
-        return SessionMoveRefused(row.id, "an account submission requires a test member")
     account = note_file.parse_account_label(target)
     if not isinstance(account, note_file.NumberedAccountLabel):
-        return SessionMoveRefused(row.id, f"{target}: expected a numbered test account")
-    try:
-        _ = moves.test_member_account(role_map.member_account_role(moves.member_group(row), account.tool), requested=target)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return SessionMoveRefused(row.id, str(error))
+        return SessionMoveRefused(row.id, f"{target}: expected a numbered account")
+    if development_roles.is_test_kind(row.kind):
+        try:
+            group = role_map.member_account_role(moves.member_group(row), account.tool)
+            _ = moves.test_member_account(group, requested=target)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return SessionMoveRefused(row.id, str(error))
     reason = "account move by hand"
     if base_kind(row.kind) == "worker":
         pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
         return pane_moves.move_worker(row, record, target, reason, pane_moves.run_for_worker(row, record), operation=operation)
+    revision = ""
+    previous = moves.FollowMemberGroup()
+    if account.tool == "codex" and not development_roles.is_test_kind(row.kind):
+        previous = moves.member_pin(row.id, "workers", test_member=False)
+        revision = moves.member_move_revision("workers", member=row.id, test_member=False)
+        if not revision or not moves.pin_member(row.id, "workers", target, test_member=False,
+                                                action=moves.MemberPinAction.PROFILE, expected_revision=revision):
+            return SessionMoveRefused(row.id, "the destination account changed")
     batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
-    result, = batch([row.id], target, why=reason, cause="by hand", source_accounts={row.id: source},
-                    staff_members=(row.id,), user_command=True, operation=operation)
-    if isinstance(result, (stop_results.ClaudeUp, stop_results.MoveHandedOff, stop_results.ResumePending, moves.MoveWaitingForRow)):
-        return result
+    accepted = False
+    try:
+        result, = batch([row.id], target, why=reason, cause="by hand", source_accounts={row.id: source},
+                        staff_members=(row.id,), user_command=True, operation=operation)
+        if isinstance(result, (stop_results.ClaudeUp, stop_results.MoveHandedOff, stop_results.ResumePending, moves.MoveWaitingForRow)):
+            accepted = True
+            return result
+    finally:
+        if revision and not accepted:
+            if isinstance(previous, note_file.NumberedAccountLabel):
+                prior, action = previous.label, moves.MemberPinAction.ROLLBACK
+            else:
+                prior, action = read_authoritative_role_map().workers, moves.MemberPinAction.MOVE
+            _ = moves.pin_member(row.id, "workers", prior, test_member=False, expected_revision=revision, action=action)
     if isinstance(result, stop_results.SessionNotFound):
         return SessionMoveRefused(row.id, "no saved session was found")
     return SessionMoveRefused(row.id, result.reason)
@@ -11631,10 +11649,10 @@ def _member_pin_command(arguments: list[str]) -> int:
             if isinstance(pin, note_file.NumberedAccountLabel):
                 print(pin.label)
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
-              "test-role", "paused-profile"] if moves.development_move_member(identity):
+              "test-role", "paused-profile"] if moves.move_member(identity) is not None:
             print(moves.paused_profile_operation(staff.StaffId(identity), group))
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
-              "test-role", "paused-profile-route"] if moves.development_move_member(identity):
+              "test-role", "paused-profile-route"] if moves.move_member(identity) is not None:
             pending = moves.paused_profile_publication(staff.StaffId(identity), group)
             if pending is not None:
                 print(json.dumps({"operation": pending.operation, "registry_host": pending.registry_host,
@@ -11656,10 +11674,10 @@ def _member_pin_command(arguments: list[str]) -> int:
                 print("changed")
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
               "test-role", "paused-profile", "move" | "profile" as action, "stage" | "publish" as phase,
-              operation, *host] if len(host) <= 1 and moves.development_move_member(identity):
+              operation, *host] if len(host) <= 1 and (row := moves.move_member(identity)) is not None:
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     paused_profile=moves.PausedProfilePin(operation, phase == "stage", next(iter(host), "")),
-                                    test_member=True):
+                                    test_member=development_roles.is_test_kind(row.kind)):
                 print("changed")
         case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire" | "expire-stale" as verb,
               selection_id, *members]:

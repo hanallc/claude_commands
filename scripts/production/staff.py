@@ -5455,11 +5455,13 @@ class ProfileOperationReceipt:
                         cast(list[tuple[object, object, list[str], list[str]]], fields["members"]))
         parents = tuple(StaffRow.from_json(row) for row in cast(list[object], fields["parents"]))
         approved_rename = fields.get("approved_rename") is True and fields["kind"] == "rename"
-        if not members or (not approved_rename and not all(
-                is_test_kind(row.kind) for member in members for row in (member.before, member.after))):
-            raise StaffRefused("the profile receipt does not contain only test members")
-        if not approved_rename and not all(is_test_kind(parent.kind) for parent in parents):
-            raise StaffRefused("the profile receipt does not contain only test parents")
+        if not members:
+            raise StaffRefused("the profile receipt has no members")
+        test = is_test_kind(members[0].before.kind)
+        if not approved_rename and (any(is_test_kind(row.kind) != test for member in members
+                                        for row in (member.before, member.after))
+                                    or any(is_test_kind(parent.kind) != test for parent in parents)):
+            raise StaffRefused("the profile receipt mixes live and test members")
         after = members[0].after
         match fields["kind"]:
             case "move":
@@ -5643,6 +5645,15 @@ def _staff_profile_keys(row: StaffRow, record: StaffSnapshot) -> tuple[str, ...]
     if row.kind == "test_unit" and any(unit.name == row.name for unit in active(record, "unit")):
         return _profile_registry().member_profile_keys(record, row)
     return qualified, bare
+
+
+def has_director_profile(record: StaffSnapshot, directors: Sequence[StaffRow]) -> bool:
+    """Check the named settings that follow a director to a new address."""
+    from scripts.lib import registry_rows
+
+    saved = registry_rows.role_values(_profile_registry().registry_text())
+    return any(("roles", setting) in saved for row in directors for key in _staff_profile_keys(row, record)
+               for setting in registry_rows.parse_role_key(key).settings())
 
 
 def _profile_member_changes(original: StaffSnapshot, desired: StaffSnapshot,
@@ -5880,7 +5891,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         before = _required(rows, identity)
         named_role = base_kind(before.kind) in ("unit", "showrunner", "producer")
         approved_rename = named_role and isinstance(destination, ProfileRename)
-        if not named_role or (not approved_rename and not is_test_kind(before.kind)):
+        if not named_role:
             legacy = True
             return edit(rows)
         proposed = list(rows)
@@ -5889,11 +5900,15 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         desired = StaffSnapshot(tuple(proposed))
         member_ids = _tracked_profile_members(original, desired, identity, destination)
         parents = _profile_parents(original, desired, member_ids)
-        affected = (*[row for row in (*rows, *proposed) if row.id in member_ids], *parents)
-        if not approved_rename and not all(is_test_kind(row.kind) for row in affected):
-            legacy = True
-            rows[:] = proposed
-            return after
+        if not approved_rename:
+            test = is_test_kind(before.kind)
+            directors = tuple(row for row in rows if row.id in member_ids)
+            if any(is_test_kind(row.kind) != test for row in (*directors, *parents)):
+                raise StaffRefused("cannot move a director between live and test productions")
+            if not test and not operation and not has_director_profile(original, directors):
+                legacy = True
+                rows[:] = proposed
+                return after
         request = _profile_conversion(after) if isinstance(destination, ProfileConversion) else destination
         if operation:
             attempt = _profile_attempt(operation,
@@ -5991,16 +6006,14 @@ class TransferProfileRecovery:
 
 
 def recover_profile_transfer(giving: StaffId, unit: str, receiving: StaffId) -> TransferProfileRecovery | None:
-    """Recover a test transfer by the parent IDs and the original unit selector."""
+    """Recover a transfer by the parent IDs and the original unit selector."""
     if not is_owner():
         result = _remote(["profile-operation", "recover-transfer"], input_text=json.dumps([giving, unit, receiving]))
         return None if result is None else TransferProfileRecovery.decode(result)
     record = authority_snapshot()
-    if not all((parent := record.by_id(identity)) is not None
-               and base_kind(parent.kind) == "showrunner" and is_test_kind(parent.kind) for identity in (giving, receiving)):
-        return None
-    selected = record.by_id(StaffId(unit))
-    if selected is not None and not is_test_kind(selected.kind):
+    source, target = record.by_id(giving), record.by_id(receiving)
+    if (source is None or target is None or base_kind(source.kind) != "showrunner"
+            or source.kind != target.kind):
         return None
     matches: list[ProfileOperationReceipt] = []
     for receipt in _profile_receipts():
@@ -6012,7 +6025,7 @@ def recover_profile_transfer(giving: StaffId, unit: str, receiving: StaffId) -> 
         if isinstance(receipt.stage, ProfileComplete) and not _profile_state(record.all_rows, receipt, after=True):
             continue
         member = record.by_id(original.id)
-        if member is not None and is_test_kind(member.kind):
+        if member is not None and is_test_kind(member.kind) == is_test_kind(source.kind):
             matches.append(receipt)
     if not matches:
         return None
@@ -6050,8 +6063,6 @@ def test_director_group(record: StaffSnapshot, source: StaffRow, parent: StaffId
 def restore_profile_directors(operation: str, source: StaffRow, children: tuple[StaffId, ...], *,
                               validate_only: bool = False) -> StaffRow:
     """Validate or restore the saved director group and its saved profile rows."""
-    if not is_test_kind(source.kind):
-        raise StaffRefused(f"{source.id}: profile restoration requires a test director")
     if not is_owner():
         response = _remote(["profile-operation", "restore-directors"],
                            input_text=json.dumps([operation, source.to_json(), children, validate_only]))
@@ -6061,8 +6072,10 @@ def restore_profile_directors(operation: str, source: StaffRow, children: tuple[
     def prepare(rows: list[StaffRow], _pending: set[StaffId],
                 cleanup: dict[StaffId, RetirementCleanupReceipt]) -> ProfileOperationReceipt | StaffRow:
         record = StaffSnapshot(tuple(rows))
-        if not isinstance(source.parent, ReportsTo) or not test_director_group(record, source, source.parent.id, children):
-            raise StaffRefused(f"{source.id}: the journal has no proven test director group")
+        if not isinstance(source.parent, ReportsTo) or not all(
+                (row := record.by_id(identity)) is not None and is_test_kind(row.kind) == is_test_kind(source.kind)
+                for identity in (source.id, source.parent.id, *children)):
+            raise StaffRefused(f"{source.id}: the journal has no proven director group")
         saved_group = source.id, frozenset(children)
         inverse = _profile_attempt(
             inverse_id, lambda saved: saved.destination == ProfileRestore(operation)
@@ -6214,16 +6227,15 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
         return _profile_edit(identity, ProfileConversion(destination), edit, operation=profile_operation,
                              expected_children=profile_children, publication=publication)
 
-    local_write = convert_profile if current is not None and is_test_kind(current.kind) else None
     if isinstance(destination, UnitRole):
         return _publish_staff_location(arguments, destination.worktree, edit, previous=previous, prepare=prepare,
-                                       local_write=local_write)
+                                       local_write=convert_profile)
     if isinstance(previous, PresentWorktree):
-        return _publish_staff_location(arguments, previous, edit, prepare=prepare if local_write else None,
-                                       local_write=local_write)
+        return _publish_staff_location(arguments, previous, edit, prepare=prepare,
+                                       local_write=convert_profile)
     if not is_owner():
         return _remote_row(arguments)
-    return convert_profile() if local_write else _transaction(edit)
+    return convert_profile()
 
 
 def promote_unit(identity: StaffId, *, name: str, parent: StaffId, doc: LiveDoc,
@@ -6993,6 +7005,10 @@ def retire(staff_id: StaffId) -> StaffRow | None:
     else:
         require_stopped(staff_id)
         removed = _retirement_transaction(lambda rows: _retire_row(rows, staff_id))
+        if removed is not None and removed.kind == "worker":
+            cleanup = cast(Callable[[Sequence[StaffRow]], None],
+                           import_module("scripts.agents.shutdown").cleanup_retired_test_state)
+            cleanup((removed,))
     if removed is not None:
         _forget_restart([staff_id])
         # A caller with the row lock removes this state after local cleanup.

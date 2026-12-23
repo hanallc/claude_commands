@@ -7,7 +7,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import subprocess
 import sys
 from typing import cast
@@ -30,10 +30,12 @@ def build(from_name: str, given: str, to_name: str) -> UnitTransfer:
     record = staff.snapshot()
     giving = read_production(from_name, record=record)
     receiving = read_production(to_name, record=record)
+    if is_test_kind(giving.owner.kind) != is_test_kind(receiving.owner.kind):
+        raise ValueError("cannot transfer between live and test productions")
     selected = record.by_id(staff.StaffId(given))
     if (selected is not None and base_kind(selected.kind) == "unit"
             and (selected.reports_to(giving.owner.id) or selected.reports_to(receiving.owner.id))
-            and all(is_test_kind(row.kind) for row in (selected, giving.owner, receiving.owner))):
+            and is_test_kind(selected.kind) == is_test_kind(giving.owner.kind)):
         return UnitTransfer(selected, receiving.owner, receiving, selected.name)
     found = staff_sources.member(staff_sources.UnitMember(giving.name, given), record)
     if isinstance(found, staff_sources.NoSuchMember):
@@ -44,23 +46,27 @@ def build(from_name: str, given: str, to_name: str) -> UnitTransfer:
     return UnitTransfer(found.row, parent.row, receiving, found.row.name)
 
 
-def _test_transfer_parents(from_name: str, to_name: str, record: staff.StaffSnapshot,
+def _transfer_parents(from_name: str, to_name: str, unit: str, record: staff.StaffSnapshot,
                            ) -> tuple[staff.StaffRow, staff.StaffRow] | None:
     try:
         giving = showrunners.owner_for(from_name, record)
         receiving = showrunners.owner_for(to_name, record)
     except ValueError:
         return None
-    if not (is_test_kind(giving.kind) and is_test_kind(receiving.kind)):
+    if giving.kind != receiving.kind:
         return None
+    if not is_test_kind(giving.kind):
+        member = next((row for row in record.rows if row.kind == "unit" and unit in (row.id, row.name)
+                       and (row.reports_to(giving.id) or row.reports_to(receiving.id))), None)
+        if member is None or not staff.has_director_profile(record, (
+                replace(member, parent=staff.ReportsTo(giving.id)), replace(member, parent=staff.ReportsTo(receiving.id)))):
+            return None
     return giving, receiving
 
 
 def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
     record = staff.snapshot()
-    selected = record.by_id(staff.StaffId(unit))
-    parents = (_test_transfer_parents(from_name, to_name, record)
-               if selected is None or is_test_kind(selected.kind) else None)
+    parents = _transfer_parents(from_name, to_name, unit, record)
     recovered = None if parents is None else staff.recover_profile_transfer(parents[0].id, unit, parents[1].id)
     if recovered is None:
         with staff.supplied_snapshot(record):
@@ -69,10 +75,8 @@ def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
         assert parents is not None
         receiving = parents[1]
         request = UnitTransfer(recovered.member, receiving, read_production(receiving), recovered.member.name)
-    if parents is None and is_test_kind(request.member.kind):
-        parents = _test_transfer_parents(from_name, to_name, record)
     selectors = None
-    if parents is not None and is_test_kind(request.member.kind):
+    if parents is not None:
         selectors = parents[0].id, request.member.id, request.parent.id
     with staff.row_operation(str(request.member.id)):
         saved = staff.recover_profile_transfer(*selectors) if selectors is not None else None

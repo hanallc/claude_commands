@@ -463,7 +463,7 @@ def _admit_worker_move(needed: WorkerMoveNeedsAdmission, claim_renewals: ExitSta
         if not revision:
             if move.account_role == "workers" and not test_member:
                 configured = role_map.read_authoritative_role_map().workers
-                raise ValueError(f"{move.target} is not the configured worker account {configured}")
+                raise ValueError(moves.worker_account_refusal(move.target, configured))
             return moves.NoAdmittedMemberMove.NONE
     pending = claims.pending
     authority_generation = 0

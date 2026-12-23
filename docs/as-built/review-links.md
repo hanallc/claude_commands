@@ -1821,6 +1821,33 @@ Approve or Send feedback sets the mark to `done`.
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+
+The page loads **Role profiles** between **Roles** and **Models** from `?view=move-data`.
+The address `?view=move-form` shows the same form.
+Select a role with members to show or hide their names.
+The tab keeps open roles across refreshes.
+If the read fails, the card shows a warning and keeps any previous rows.
+The next successful read clears the warning.
+Each live worker name includes the parent name, for example `gomez/impl`.
+Document jobs keep their saved profiles.
+
+1. Select **Move** beside a member.
+2. Select a model and effort within the current family.
+3. Select an account with capacity or **Keep current account**.
+4. Select **Save** to move the live member immediately.
+
+A live Codex worker can use only the workers account.
+The page hides **Move** for that worker if the account is unknown or has no capacity.
+**Remove** stays available for a worker with its own profile.
+The window offers **Keep current account** for a live Codex worker only if it uses the workers account.
+The row shows the move status while the request runs.
+A failed save keeps the choices in the dialog.
+Select **Remove** to restore the role default.
+A later group move replaces the account pin.
+A role default change keeps each member’s own profile.
+The pilot registry keeps role moves for test members.
+Test members keep both model families and the timing choices.
+
 The **GitHub access** card shows one line per machine that needs attention.
 Each refresh uses the saved check time for each machine.
 The local check is late after 15 minutes.

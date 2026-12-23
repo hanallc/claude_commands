@@ -843,6 +843,34 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(registry.read_bytes(), original)
                     self.assertEqual(self.accounts_move_data(self.port)["receipts"], [])
 
+    def test_accounts_resolve_shared_worker_profiles_once_per_read(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.lib.test_models_registry import write_registry
+
+        self.accounts_form_config(Path(os.environ["CONF_DIR"]))
+        registry = write_registry(self.root / "models.conf", {"roles": {
+            "worker": "codex:sol:high, claude:opus:medium"}}, base_text=MODEL_CONFIG_FIXTURE)
+        parents = tuple(fixture_member("showrunner", name=name) for name in ("zulu", "alpha"))
+        workers = tuple(staff.StaffRow(staff.StaffId(f"member-{i}"), "worker", f"review-{i // 2:03}",
+                        staff.ReportsTo(parents[i % 2].id), current_session=staff.StaffId(f"session-{i}"),
+                        role=staff.KnownWorkerRole("review"), home=staff.SessionHome(self.root / ".claude1"),
+                        worktree=staff.PresentWorktree("natedev", self.root)) for i in range(400))
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
+                                      "MODELS_CONFIG_TIER_ONLY": "1"}),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            for size in (2, 400):
+                record = staff.StaffSnapshot((*parents, *workers[:size]))
+                with (staff.supplied_snapshot(record), patch.object(subprocess, "run", wraps=subprocess.run) as run):
+                    data = console.accounts_move_data()
+                shells = [cast(list[str], call.args[0]) for call in run.call_args_list if "launch-settings" in call.args[0]]
+                entries = [item for item in cast(list[dict[str, object]], data["members"]) if item["group"] == "workers"]
+                self.assertEqual(len(entries), size)
+                self.assertEqual((entries[0]["id"], entries[0]["name"], entries[-1]["name"]),
+                                 (workers[1].id, "alpha/review-000", f"zulu/review-{size // 2 - 1:03}"))
+                self.assertEqual({item["profile"] for item in entries}, {"claude:opus:medium"})
+                self.assertEqual(len(shells), len({tuple(command[-3:-1]) for command in shells}))
+                self.assertGreater(len(shells), 0)
+
     def test_accounts_capacity_preselects_the_picker_fallback(self) -> None:
         from scripts.accounts import accounts
         from scripts.lib.test_models_registry import write_registry
@@ -876,6 +904,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertTrue(all("profile_key" in row for row in rows))
                 choices = cast(dict[str, list[dict[str, object]]], data["capacity"])
                 self.assertEqual(choices["codex:sol"], expected)
+            _ = fixture_member("producer", name="live-fallback")
+            live = self.accounts_move_data(self.port)
+            self.assertEqual(cast(dict[str, object], live["capacity"])["codex:sol"], expected)
             parent = fixture_member("test_showrunner", name="i1716-fixture-5-fallback-parent")
             _ = fixture_member("test_unit", name="i1716-fixture-5-fallback-unit", parent=parent.id)
             choices = cast(dict[str, list[dict[str, object]]], self.accounts_move_data(self.port)["capacity"])
@@ -1011,7 +1042,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(status, 400, refused)
                 self.assertIn("must belong to a test role", str(refused["reason"]))
             self.assertEqual(member(initial, worker.id)["profile"], "codex:sol:medium")
-            self.assertNotIn(control.id, {row["id"] for row in cast(list[dict[str, object]], initial["members"])})
+            self.assertTrue(member(initial, control.id)["live"])
+            self.assertFalse(member(initial, director.id)["live"])
+            self.assertEqual(member(initial, control.id)["profile"], "claude:sonnet:medium")
 
             profile = {"profile": "claude:fable:medium"}
             stale = self.accounts_move_preview(member_scope, profile)
@@ -1022,7 +1055,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 ({**stale, "preview_id": ""}, "fields"),
                 ({**stale, "request_id": ""}, "fields"),
                 ({**stale, "scope": {"group": "units"}}, "member"),
-                ({**stale, "scope": {"group": "units", "member": control.id}}, "test member"),
+                ({**stale, "scope": {"group": "units", "member": control.id}}, "preview is stale"),
                 ({**stale, "target": {"remove_override": True, "account": "claude2"}}, "no account or profile"),
                 ({**stale, "target": {"remove_override": True, **profile}}, "no account or profile"),
                 ({**stale, "scope": {"profile_key": "reviewer"}}, "exact named"),
@@ -1188,7 +1221,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=send),
               patch.object(restart, "session_launch", return_value=("claude", {"CLAUDE_CONFIG_DIR": str(source)},
-                             ["--model", "opus-4-8", "--effort", "high"])),
+                             ["--model", "claude-opus-4-8", "--effort", "high"])),
               patch.object(fixture.world, "command_footer", return_value=("Opus 4.8 high",)),
               patch.object(accounts, "move_profile_account", wraps=accounts.move_profile_account) as executor):
             submit = self.accounts_move_preview({"group": "workers", "member": worker.id}, {"account": "claude2"})
@@ -1438,7 +1471,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 markup = re.sub(rb"<script\b[^>]*>.*?</script>", b"", content, flags=re.S)
                 return b"data-pilot-fields" in markup
 
-            self.assertFalse(has_controls(reply.body))
+            self.assertTrue(has_controls(reply.body))
             controls = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
             self.assertEqual(controls.status, 200)
             self.assertTrue(has_controls(controls.body))

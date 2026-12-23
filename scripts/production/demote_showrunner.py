@@ -284,17 +284,17 @@ def restore(path: Path) -> int:
     with build_folders.hold_checkout_publication(*paths), retained, staff.operation():
         if staff.initial_snapshot().by_id(source.id) != current:
             raise ValueError(f"{source.name}: the director changed before restore")
-        test_group = bool(profile_operation) or is_test_kind(source.kind) and staff.test_director_group(
+        tracked = bool(profile_operation) or is_test_kind(source.kind) and staff.test_director_group(
             staff.authority_snapshot(), source, source.parent.id, children)
         session = source.current_session
         restored = source
         berth_environment: dict[str, str] = {}
-        if test_group:
+        if tracked:
             _ = staff.restore_profile_directors(profile_operation, source, children, validate_only=True)
             member = staff.authority_snapshot().by_id(source.id)
             if member is not None:
                 session = member.current_session
-        codex = test_group and fields.get("family") == "codex"
+        codex = tracked and fields.get("family") == "codex"
         if codex and "restore_pane" in fields:
             pending = cast(PendingCodexRestore, fields["restore_pane"])
             if pending["native"] != session:
@@ -307,7 +307,7 @@ def restore(path: Path) -> int:
         result = stop_resume.stop(session, "codex") if codex else stop_resume.stop(session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
-        if test_group:
+        if tracked:
             fields["profile_restore_started"] = True
             save(path, fields, saved_step(fields))
             restored = staff.restore_profile_directors(profile_operation, source, children)
@@ -321,7 +321,7 @@ def restore(path: Path) -> int:
             for identity in children:
                 _ = staff.move(identity, staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
-        if test_group:
+        if tracked:
             entry["session_id"] = session
         from scripts.agents import member_launch
 
@@ -401,8 +401,9 @@ def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], re
     if completed < Step.CONVERTED:
         profile_operation = cast(str, fields.get("profile_operation", ""))
         children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
-        if not profile_operation and staff.test_director_group(
-                record, request.child.owner, request.parent.owner.id, children):
+        if not profile_operation and (staff.test_director_group(record, request.child.owner, request.parent.owner.id, children)
+                or not is_test_kind(request.child.owner.kind) and staff.has_director_profile(
+                    record, (request.child.owner, *(row for row in record.rows if row.id in children)))):
             profile_operation = uuid4().hex
             fields["profile_operation"] = profile_operation
             save(path, fields, Step.STOPPED)

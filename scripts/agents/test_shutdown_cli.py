@@ -401,6 +401,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((owner.native_session, owner.family, owner.generation), (destination, "codex", 2))
 
     def test_account_only_cli_binds_source_and_replays_the_same_move(self) -> None:
+        for name in ("i1716-gomez-2-cli-account", "live-cli-account"):
+            with self.subTest(name=name):
+                self.check_account_submission(name)
+
+    def check_account_submission(self, name: str) -> None:
         from scripts.accounts import role_map
         from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests, set_fixture_test_route
         from scripts.agents.test_stop_resume import profile_switch_configuration
@@ -412,7 +417,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(fixture.root)})))
         _ = self.enterContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
         set_fixture_test_route(fixture.root, claude="claude2")
-        name = "i1716-gomez-2-cli-account"
         row = replace(fixture.member(name), id=staff.native_id(fixture_runtime_id(name + "-staff")),
                       current_session=staff.native_id(fixture_runtime_id(name + "-source")),
                       ownership=staff.RecordedOwnership(1, "claude", remote.local_machine()))
@@ -441,7 +445,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                             {"CLAUDE_CONFIG_DIR": str(observed_home)})
 
         arguments = ("producers", "--member", row.name, "--account", "claude2", "--request-id", name)
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        capacity = accounts.ProfileAccountCapacity("claude2", (choice,))
         with (mock.patch.object(accounts, "check_profile_switch_account", return_value=destination),
+              mock.patch.object(accounts, "profile_account_capacity", return_value=capacity),
               mock.patch.object(restart, "session_launch", side_effect=account_source),
               mock.patch.object(stop_resume, "move_sessions", side_effect=move_native),
               mock.patch.object(herdr, "shared_session", return_value="fixture"),
@@ -625,16 +632,12 @@ STOP_SESSION = stop_resume.stop
 
 
 class NamedModelCommandTests(StaffTestCase):
-    def test_a_live_role_or_profile_refuses_a_named_model_edit(self) -> None:
+    def test_document_roles_refuse_a_named_model_edit_for_an_unlisted_member(self) -> None:
         _ = fixture_list_producer()
-        row = fixture_member("producer", name="fixture-i1716-model-5-producer")
-        name = "i1716-model-live-producer"
-        _ = staff.rename(row.id, name)
         registry = write_registry(self.root / "models.conf", {"roles": {"producer": "claude:opus:high"}})
         before = registry.read_bytes()
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
-            for role, selector, flags in (("producers", name, []), ("producers", str(row.id), ["--dry-run"]),
-                                          ("astra-designer", "fixture-i1716-design-5", []),
+            for role, selector, flags in (("astra-designer", "fixture-i1716-design-5", []),
                                           ("astra-reviewer", "fixture-i1716-review-5", ["--dry-run"])):
                 with self.subTest(role=role, selector=selector), redirect_stderr(io.StringIO()) as errors:
                     status = shutdown.main(["set-model", role, "opus", "high", "--member", selector, *flags])
@@ -644,6 +647,23 @@ class NamedModelCommandTests(StaffTestCase):
 
 
 class RetiredTestStateTests(StaffTestCase):
+    def test_individual_worker_retirement_removes_its_named_profile_and_pin(self) -> None:
+        from scripts.accounts import moves
+        from scripts.lib import registry_rows
+
+        _, _, worker = self.tree()
+
+        key = f"worker.{worker.id}"
+        registry = write_registry(self.root / "retire.conf", {"roles": {key: "claude:sonnet:high"}})
+        with (mock.patch.object(staff, "require_stopped"),
+              mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True)):
+            _ = moves.pin_member(worker.id, "showrunners", "claude3", test_member=False)
+            self.assertEqual(staff.retire(worker.id), worker)
+            self.assertNotIn(("roles", key), registry_rows.values(registry.read_text()))
+            groups = cast(dict[str, dict[str, object]], json.loads(role_map.groups_file().read_text()))
+            self.assertNotIn(worker.id, groups[role_map.LIVE_MEMBER_PINS])
+
     def test_prune_reports_the_recovery_command_once(self) -> None:
         from scripts.accounts import moves
 
@@ -652,7 +672,7 @@ class RetiredTestStateTests(StaffTestCase):
             with (self.subTest(reason=reason),
                   mock.patch.object(role_map, "is_role_map_host", return_value=True),
                   mock.patch.object(moves, "test_pin_members", return_value=frozenset()),
-                  mock.patch.object(models_registry, "remove_retired_test_models", side_effect=OSError(message))):
+                  mock.patch.object(models_registry, "remove_retired_models", side_effect=OSError(message))):
                 with self.assertRaises(staff.StaffRefused) as refusal:
                     shutdown.cleanup_retired_test_state()
                 self.assertEqual(str(refusal.exception), f"test retirement cleanup is incomplete: {message}")
@@ -733,16 +753,16 @@ class RetiredTestStateTests(StaffTestCase):
         with mock.patch.dict(os.environ, environment):
             with (mock.patch.object(staff, "clear_retired_test_model_keys", side_effect=OSError("staff write failed")),
                   self.assertRaisesRegex(OSError, "staff write failed")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertEqual(staff.authority_snapshot().retired_test_model_keys, {removed_key, missing_key})
             self.assertNotIn(removed_key.removesuffix(".model"), models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertFalse(staff.authority_snapshot().retired_test_model_keys)
             live_profiles = {removed_key.removesuffix(".model"): "claude:opus:high",
                              missing_key.removesuffix(".model"): "claude:sonnet:high"}
             _ = write_registry(registry, {"roles": live_profiles}, replace_sections=("roles",))
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], live_profiles)
 
     def test_prune_uses_test_showrunner_retirement_receipts_and_keeps_live_namesakes(self) -> None:
@@ -773,7 +793,7 @@ class RetiredTestStateTests(StaffTestCase):
                 staff.remove_showrunner_for_retirement(row, (), token)
                 members = shutdown.ShowrunnerCleanupMembers(row, token, ())
                 shutdown.save_showrunner_retirement(shutdown.CompletedShowrunnerCleanup(members))
-                with (mock.patch.object(models_registry, "remove_retired_test_models", side_effect=OSError("registry unavailable")),
+                with (mock.patch.object(models_registry, "remove_retired_models", side_effect=OSError("registry unavailable")),
                       self.assertRaisesRegex(staff.StaffRefused, "Run agents prune-test-state")):
                     _ = shutdown.finish_showrunner_retirement(shutdown.CompletedShowrunnerCleanup(members), original)
             live = fixture_member("showrunner", name=shared.name)
@@ -860,7 +880,7 @@ class RetiredTestStateTests(StaffTestCase):
               mock.patch.object(role_map, "is_role_map_host", return_value=True),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
             if retry:
-                with mock.patch.object(models_registry, "remove_retired_test_models",
+                with mock.patch.object(models_registry, "remove_retired_models",
                                        side_effect=OSError("registry unavailable")):
                     self.assertNotEqual(shutdown.main(command), 0)
                 self.assertIsNone(staff.authority_snapshot().by_id(member.id))

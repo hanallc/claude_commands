@@ -585,7 +585,7 @@ def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path,
                                  cleanup_profile: Callable[[staff.StaffRow], None] | None) -> None:
     pane_record.forget_retired_producer(row)
     _forget_producer_creation(row)
-    if is_test_kind(row.kind) and cleanup_profile is not None:
+    if cleanup_profile is not None:
         cleanup_profile(row)
     if row.kind == "test_producer":
         _remove_test_documents(row)

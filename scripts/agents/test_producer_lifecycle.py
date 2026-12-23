@@ -1411,6 +1411,15 @@ class ProducerLifecycleTests(unittest.TestCase):
         handoff = self.root / "documents/dwight/handoff.md"
         _ = handoff.write_text("No items.\n", encoding="utf-8")
         _ = (handoff.parent / ".gitignore").write_text("media/")
-        self.assert_retirement_cleans_up(row)
+        from scripts.accounts import moves, role_map
+
+        _ = write_registry(self.registry, {"roles": {"producer.dwight": "claude:opus:high"}})
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.registry)})):
+            _ = moves.pin_member(row.id, "producers", "claude3", test_member=False)
+            self.assert_retirement_cleans_up(row)
+            self.assertNotIn("producer.dwight", models_registry.parse_registry(self.registry.read_text())["roles"])
+            groups = cast(dict[str, dict[str, object]], json.loads(role_map.groups_file().read_text()))
+            self.assertNotIn(row.id, groups[role_map.LIVE_MEMBER_PINS])
         self.assertTrue(handoff.is_file())
         self.assertEqual({path.name for path in handoff.parent.iterdir()}, {"README.md", ".gitignore", "handoff.md"})

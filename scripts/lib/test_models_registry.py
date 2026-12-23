@@ -301,7 +301,7 @@ mac.hosts=mac-fixture.local
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
 
         def prune() -> None:
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _key, _value, _record: False)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=lambda _key, _value, _record: False)
 
         with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
               patch.object(staff, "authority_snapshot", return_value=record),
@@ -368,7 +368,7 @@ mac.hosts=mac-fixture.local
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
 
         def prune() -> None:
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _key, _value, _record: False)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=lambda _key, _value, _record: False)
 
         with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
               patch.object(staff, "authority_snapshot", return_value=record),
@@ -415,7 +415,7 @@ mac.hosts=mac-fixture.local
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
 
         def retire() -> None:
-            models_registry.remove_retired_test_models((owner, worker), frozenset({worker.id}),
+            models_registry.remove_retired_models((owner, worker), frozenset({worker.id}),
                                                       pilot_reserved=lambda _key, _value, _record: False)
 
         with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
@@ -455,7 +455,7 @@ mac.hosts=mac-fixture.local
               patch.object(staff, "is_owner", return_value=False),
               main_push_lock.merge_lock(self.repo, "prune-test"),
               patch.object(models_registry, "_fetch", side_effect=advance_head)):
-            models_registry.remove_retired_test_models(None, frozenset({worker}),
+            models_registry.remove_retired_models(None, frozenset({worker}),
                                                        pilot_reserved=lambda _key, _value, _record: False)
         self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
 
@@ -482,7 +482,7 @@ mac.hosts=mac-fixture.local
         with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
               patch.object(staff, "authority_snapshot", return_value=record),
               patch.object(staff, "is_owner", return_value=False)):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=advance_main)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=advance_main)
         self.assertEqual(checked, commits)
         shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
         self.assertNotIn(("roles", key), registry_rows.role_values(shared))
@@ -513,7 +513,7 @@ mac.hosts=mac-fixture.local
               patch.object(staff, "is_owner", return_value=True),
               patch.object(staff, "local_snapshot", return_value=record),
               patch.object(staff, "clear_retired_test_model_keys") as clear):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=reserve)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=reserve)
         shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
         roles = registry_rows.role_values(shared)
         self.assertNotIn(("roles", key), roles)
@@ -589,8 +589,10 @@ mac.hosts=mac-fixture.local
                 _ = models_registry.apply_profile_edit(retire, enrolled_owner)
             self.assertEqual((path.read_bytes(), self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout), before)
 
-    def test_role_store_refuses_a_named_row_for_a_live_role(self) -> None:
-        path = write_registry(self.repo / "config/models.conf", {'roles': {'unit': 'claude:opus:high'}})
+    def test_role_store_refuses_missing_owners_and_live_family_changes(self) -> None:
+        path = write_registry(self.repo / "config/models.conf", {"roles": {
+            "unit": "claude:opus:high", "producer": "claude:opus:high",
+            "showrunner": "claude:opus:high", "worker": "codex:gpt-test:high, claude:opus:high"}})
         self.seed()
         before = path.read_bytes()
         environment = {**self.environment, "CONF_DIR": str(path.parent), "MODELS_CONFIG_PUBLISH": "0"}
@@ -603,7 +605,8 @@ mac.hosts=mac-fixture.local
             staff.StaffRow(showrunner_id, "showrunner", "fixture-i1716-showrunner", staff.StaffRoot(),
                            current_session=showrunner_id),
             staff.StaffRow(worker_id, "worker", "fixture-i1716-worker", staff.ReportsTo(showrunner_id),
-                           current_session=worker_id, role=staff.KnownWorkerRole("impl")),
+                           current_session=worker_id, role=staff.KnownWorkerRole("impl"),
+                           home=staff.SessionHome(self.root / ".claude2")),
         ))
         for key, role in (("unit.fixture-i1716-unit.model", "unit"),
                           ("unit.i1716-test-parent/fixture-i1716-unit.model", "unit"),
@@ -615,7 +618,7 @@ mac.hosts=mac-fixture.local
                                     ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
                                     environment, self.repo)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"named {role} profiles require a test role", result.stderr)
+                self.assertIn("no unique unit" if role == "unit" else "must stay in the claude family", result.stderr)
                 self.assertEqual(path.read_bytes(), before)
 
     def test_role_store_accepts_a_test_unit_without_a_reserved_name(self) -> None:
@@ -1419,7 +1422,7 @@ class LaunchSettingsTests(unittest.TestCase):
               patch.object(staff, "is_owner", return_value=False),
               patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save,
               self.assertRaisesRegex(OSError, "agents prune-test-state")):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=replace_registry)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=replace_registry)
         save.assert_called_once()
         self.assertEqual(registry.read_text(), before)
 
@@ -1437,7 +1440,7 @@ class LaunchSettingsTests(unittest.TestCase):
             self.assertEqual((address.encoded(), saved, authority), (key, value, record))
             if checks > 1:
                 return True
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _address, _value, _record: False)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=lambda _address, _value, _record: False)
             self.assertNotIn(("roles", key), registry_rows.role_values(registry.read_text()))
             write_text_atomic(registry, before)
             return False
@@ -1445,9 +1448,26 @@ class LaunchSettingsTests(unittest.TestCase):
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(staff, "authority_snapshot", return_value=record),
               patch.object(staff, "is_owner", return_value=False)):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=reserve)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=reserve)
         self.assertEqual(checks, 2)
         self.assertEqual(registry.read_text(), before)
+
+    def test_selected_retirement_removes_only_unshared_live_profiles(self) -> None:
+        parent, other, unit, active = self.namesake_units("desk").rows
+        worker = staff.StaffRow(staff.StaffId("seat-id"), "worker", "seat", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("seat-session"), role=staff.KnownWorkerRole("impl"))
+        record = staff.StaffSnapshot((parent, other, active))
+        removed = {f"unit.{registry_rows.encode_component(parent.name)}/desk", "worker.seat-id"}
+        kept = {"unit", "unit.desk", "worker", "worker.implement", "designer.seat", "reviewer.seat",
+                f"unit.{registry_rows.encode_component(other.name)}/desk"}
+        registry = write_registry(self.path, {"roles": dict.fromkeys(kept | removed, "claude:opus:high")})
+        kept.update(set(models_registry.parse_registry(registry.read_text())["roles"]) - removed)
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(staff, "authority_snapshot", return_value=record),
+              patch.object(staff, "is_owner", return_value=False)):
+            for selected, expected in ((None, kept | removed), ((worker, unit), kept)):
+                models_registry.remove_retired_models(selected, frozenset(), pilot_reserved=lambda _key, _value, _record: False)
+                self.assertEqual(set(models_registry.parse_registry(registry.read_text())["roles"]), expected)
 
     def test_retirement_retry_keeps_an_identical_pilot_replacement(self) -> None:
         parent, _, unit, _ = self.namesake_units("desk").rows
@@ -1464,7 +1484,7 @@ class LaunchSettingsTests(unittest.TestCase):
             nonlocal replaced
             if not replaced:
                 replaced = True
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=lambda _address, _value, _record: False)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=lambda _address, _value, _record: False)
                 self.assertNotIn(("roles", key), registry_rows.role_values(registry.read_text()))
                 write_text_atomic(registry, before)
             return record
@@ -1472,7 +1492,7 @@ class LaunchSettingsTests(unittest.TestCase):
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(staff, "authority_snapshot", side_effect=snapshot),
               patch.object(staff, "is_owner", return_value=False)):
-            models_registry.remove_retired_test_models((retired,), frozenset(), pilot_reserved=lambda _address, _value, _record: True)
+            models_registry.remove_retired_models((retired,), frozenset(), pilot_reserved=lambda _address, _value, _record: True)
         self.assertEqual(registry.read_text(), before)
 
     def test_conditional_unit_edit_keeps_namesake_profiles_separate(self) -> None:

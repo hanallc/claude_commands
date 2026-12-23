@@ -838,6 +838,60 @@ class GroupMoveLockTests(unittest.TestCase):
             role_map.write_role_map(role_map.RoleMapChange("workers", "codex3", "Fixture pool changed.", at))
             self.assertEqual(moves.member_move_revision("workers", member=member, target="codex9", test_member=True), revision)
 
+    def test_a_later_group_selection_replaces_a_staged_pin(self) -> None:
+        member = self.add_director("director")
+        at = datetime.now(timezone.utc).isoformat()
+        stage = moves.PausedProfilePin("a" * 32, stage=True)
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            cases: tuple[tuple[role_map.Role, str, str, str], ...] = (
+                ("units", "claude1", "claude2", "claude3"), ("workers", "codex1", "codex1", "codex2"))
+            for group, initial, target, later in cases:
+                with self.subTest(group=group):
+                    role_map.write_role_map(role_map.RoleMapChange(group, initial, "Initial.", at))
+                    self.assertTrue(moves.pin_member(member, group, target, test_member=False, paused_profile=stage))
+                    role_map.write_role_map(role_map.RoleMapChange(group, later, "Changed.", at))
+                    self.assertTrue(moves.pin_member(member, group, target, test_member=False, paused_profile=stage))
+                    self.assertTrue(moves.pin_member(member, group, target, test_member=False,
+                                                     paused_profile=replace(stage, stage=False)))
+                    self.assertEqual(moves.member_pin(member, group, test_member=False), moves.FollowMemberGroup())
+
+    def test_retirement_removes_only_the_selected_absent_live_pins(self) -> None:
+        member = self.add_director("director")
+        other = self.add_director("other")
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            for identity in (member, other):
+                self.assertTrue(moves.pin_member(identity, "units", "claude2", test_member=False))
+            self.assertTrue(moves.pin_member(member, "units", "claude3", test_member=False,
+                                             paused_profile=moves.PausedProfilePin("b" * 32, stage=True)))
+            with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())):
+                moves.remove_retired_test_pins((), live_members=(member,))
+            self.assertEqual(moves.member_pin(member, "units", test_member=False), moves.FollowMemberGroup())
+            self.assertEqual(moves.member_pin(other, "units", test_member=False), note_file.NumberedAccountLabel("claude", 2))
+
+    def test_live_codex_director_keeps_a_hand_move_until_the_workers_account_changes(self) -> None:
+        identity = self.add_director("director")
+        record = staff.local_snapshot()
+        row = record.by_id(identity)
+        assert row is not None
+        at = datetime.now(timezone.utc).isoformat()
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(stop_resume, "move_sessions", return_value=[stop_results.ClaudeUp(identity, "w1:p1", "codex3")])):
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at))
+            for prior in (moves.FollowMemberGroup(), note_file.NumberedAccountLabel("codex", 4)):
+                with self.subTest(prior=prior), patch.object(stop_resume, "move_sessions",
+                        return_value=[stop_results.SessionNotFound(identity)]):
+                    if isinstance(prior, note_file.NumberedAccountLabel):
+                        _ = moves.pin_member(identity, "workers", prior.label, test_member=False, action=moves.MemberPinAction.PROFILE)
+                    refused = accounts.move_profile_account(row, record, "codex3", "fixture", "codex2")
+                    self.assertIsInstance(refused, accounts.SessionMoveRefused)
+                    self.assertEqual(moves.member_pin(identity, "workers", test_member=False), prior)
+            _ = accounts.move_profile_account(row, record, "codex3", "fixture", "codex2")
+            self.assertEqual(moves.member_pin(identity, "workers", test_member=False), note_file.NumberedAccountLabel("codex", 3))
+            self.assertTrue(moves.member_move_revision("workers", member=identity, target="codex3", test_member=False))
+            self.assertEqual(role_map.read_role_map().workers, "codex2")
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture pool changed.", at))
+            self.assertEqual(moves.member_pin(identity, "workers", test_member=False), moves.FollowMemberGroup())
+
     def test_stopping_a_batch_keeps_recovery_on_its_original_destination(self) -> None:
         at = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
         failure = moves.MemberMoveFailed(at, timedelta(), "The start failed.", "claude5", stopped=True)
@@ -2773,8 +2827,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         live = fixture.owner
         before = registry.read_bytes()
         forms = (
-            (("--account", "claude2", "--dry-run", "--request-id", "request"), "the following arguments are required: MODEL"),
-            (("opus", "high", "--account", "claude2", "--request-id", "request", "--preview-id", "preview"),
+            (("--account", "claude2", "--request-id", "request"), "the following arguments are required: MODEL"),
+            (("opus", "high", "--account", "claude2", "--preview-id", "preview"),
              "--account requires --dry-run"),
         )
         for selector in (live.name, live.id):
@@ -2961,9 +3015,9 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
         from scripts.herdr.test_worker_panes import PaneWorld
 
-        for condition in ("lost-progress", "wrong-account", "idle"):
+        for condition in ("lost-progress", "wrong-account", "idle", "live"):
             with self.subTest(condition=condition), ExitStack() as stack:
-                fixture = set_up_fixture(stack.callback, PaneWorkerMoveTests(test_roles=True))
+                fixture = set_up_fixture(stack.callback, PaneWorkerMoveTests(test_roles=condition != "live"))
                 world = cast(object, fixture.world)
                 assert isinstance(world, PaneWorld)
                 _ = stack.enter_context(world.process_starts())
@@ -2975,7 +3029,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         from scripts.production import unit_lookup
 
         set_test_account("claude2")
-        worker = fixture.worker(f"i1716-gomez-2-account-{condition}")
+        worker = fixture.worker("live-worker" if condition == "live" else f"i1716-gomez-2-account-{condition}")
         fixture.dispatch(worker, status="completed" if condition == "idle" else "active")
         WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")
         _ = self.profile_registry(fixture, "claude")
@@ -3018,7 +3072,9 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 process.environment["CLAUDE_CONFIG_DIR"] = str(source)
             return outcome
 
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
         with (patch.object(fixture.world, "command_footer", return_value=("Opus 4.8 high",)),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude2", (choice,))),
               patch.object(unit_lookup, "observed_session_labels", side_effect=observed_pane),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
               patch.object(accounts, "move_profile_account", side_effect=move)):

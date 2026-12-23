@@ -902,10 +902,10 @@ class ProfileResumeTests(StaffTestCase):
         with patch.object(testing_folders, "run_environment", return_value=environment):
             super().setUp()
 
-    def private_pane_move(self) -> PaneWorkerMoveTests:
+    def private_pane_move(self, *, test_roles: bool = True) -> PaneWorkerMoveTests:
         from scripts.agents.test_set_model import set_up_pane_move
 
-        fixture = set_up_pane_move(self, self.root / "move-templates")
+        fixture = set_up_pane_move(self, self.root / "move-templates", test_roles=test_roles)
         config = fixture.root / "conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "MODELS_CONFIG_FILE": str(config / "models.conf"),
@@ -914,6 +914,18 @@ class ProfileResumeTests(StaffTestCase):
 
     def test_resume_publishes_the_staged_profile_before_starting_a_worker(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False)
+
+    def test_live_worker_resume_publishes_the_staged_profile(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True)
+
+    def test_live_worker_publishes_before_parent_restore(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, route="parent")
+
+    def test_live_worker_publishes_before_forward_to_mac(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, route="mac")
+
+    def test_live_worker_resume_keeps_the_published_profile(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, pending=False)
 
     def test_resume_refuses_a_legacy_pilot_receipt_without_a_registry(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=True)
@@ -942,7 +954,8 @@ class ProfileResumeTests(StaffTestCase):
                 start.assert_not_called()
 
     def assert_resume_publishes_the_staged_profile(self, *, legacy_group: bool, alternate_registry: bool = False,
-                                                  remote_receipt: bool = False) -> None:
+                                                  remote_receipt: bool = False, live: bool = False,
+                                                  pending: bool = True, route: str = "local") -> None:
         from datetime import datetime, timezone
 
         from scripts.accounts import accounts, moves, role_map
@@ -951,8 +964,8 @@ class ProfileResumeTests(StaffTestCase):
         from scripts.agents import member_launch
         from scripts.lib import models_registry
 
-        fixture = self.private_pane_move()
-        member = fixture.worker("i1716-fixture-paused-publication", live=False)
+        fixture = self.private_pane_move(test_roles=not live)
+        member = fixture.worker("live-paused-publication" if live else "i1716-fixture-paused-publication", live=False)
         fixture.dispatch(member, status="completed")
         registry = ProfileWorkerGroupTests.profile_registry(fixture, "claude")
         at = datetime.now(timezone.utc).isoformat()
@@ -960,25 +973,36 @@ class ProfileResumeTests(StaffTestCase):
         _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
         set_fixture_test_route(fixture.root / "home", claude="claude2")
-        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_member=True))
+        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_member=not live))
         scope = (moves.ProfileMoveScope("impl") if legacy_group else
                  moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
         if legacy_group or alternate_registry:
             _ = cast(object, self.enterContext(patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: str(registry)})))
         target = moves.ProfileMoveTarget("sonnet", "medium", "claude2")
         request = "paused-profile-resume-fixture"
+        if live:
+            reason = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "fixture")
+            capacity = accounts.ProfileAccountCapacity("claude2", (reason,))
+            _ = self.enterContext(patch.object(accounts, "profile_account_capacity", return_value=capacity))
         preview = accounts.preview_move(scope, target, request, pilot=legacy_group)
         self.assertTrue(preview["eligible"], preview)
         before = registry.read_bytes()
 
-        with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption.")):
-            with self.assertRaisesRegex(OSError, "Fixture interruption"):
-                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=legacy_group)
-        self.assertEqual(registry.read_bytes(), before)
+        if pending:
+            with patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption.")):
+                with self.assertRaisesRegex(OSError, "Fixture interruption"):
+                    _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=legacy_group)
+            self.assertEqual(registry.read_bytes(), before)
+        else:
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(result.exit_code, 0, result)
         marker = moves.paused_profile_publication(member.id, "showrunners")
-        assert marker is not None
-        self.assertIs(marker.action, moves.MemberPinAction.PROFILE if legacy_group else moves.MemberPinAction.MOVE)
-        self.assertEqual(marker.registry_host, role_map.ROLE_MAP_HOST)
+        if pending:
+            assert marker is not None
+            self.assertIs(marker.action, moves.MemberPinAction.PROFILE if legacy_group else moves.MemberPinAction.MOVE)
+            self.assertEqual(marker.registry_host, role_map.ROLE_MAP_HOST)
+        else:
+            self.assertIsNone(marker)
         if alternate_registry:
             saved = moves.profile_submission_for_request(request)
             assert saved is not None
@@ -996,6 +1020,7 @@ class ProfileResumeTests(StaffTestCase):
         other_registry = self.root / "other-models.conf"
         _ = other_registry.write_bytes(before)
         if remote_receipt:
+            assert marker is not None
             groups = fixture_groups_file(fixture.root / "home")
             data = cast(dict[str, object], json.loads(groups.read_text()))
             pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
@@ -1022,6 +1047,23 @@ class ProfileResumeTests(StaffTestCase):
               patch.object(shutdown, "_message", return_value={"kind": "accepted"}),
               patch.object(shutdown_record, "remove_started"), redirect_stdout(io.StringIO()),
               redirect_stderr(io.StringIO()) as errors):
+            if route != "local":
+                def launch(*_args: object, **_kwargs: object) -> int:
+                    _ = start(member.current_session)
+                    return worker.ExitCode.OK
+
+                def machine(row: staff.StaffRow) -> str:
+                    if route == "mac":
+                        return "mac"
+                    return "" if row.id == member.id else remote.local_machine()
+
+                _ = stack.enter_context(patch.object(stop_resume, "member_machine", side_effect=machine))
+                _ = stack.enter_context(patch.object(shutdown, "unit_machine_is_local", return_value=route == "parent"))
+                endpoint = (worker, "restore") if route == "parent" else (shutdown, "_resume_on")
+                forwarded = stack.enter_context(patch.object(*endpoint, side_effect=launch))
+                self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
+                forwarded.assert_called_once()
+                return
             if alternate_registry:
                 _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)})))
             if alternate_registry or legacy_group or remote_receipt:

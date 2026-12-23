@@ -35,7 +35,8 @@ class PaneMoveRecoveryTests(unittest.TestCase):
                                                      datetime.now(timezone.utc).isoformat()))
         pin = moves.member_pin(row.id, "workers", test_member=False)
         result = pane_moves.move_worker(row, staff.snapshot(), "codex2", "Hand move.", fixture.run_dir)
-        self.assertEqual(result, accounts.SessionMoveRefused(row.id, "codex2 is not the configured worker account codex1"))
+        self.assertEqual(result, accounts.SessionMoveRefused(row.id,
+            "codex2 is not the configured worker account codex1. To move all live workers, run accounts.py move workers codex2."))
         self.assertEqual(moves.read_member_move_claims(row.id), moves.MemberMoveClaims())
         self.assertEqual(moves.member_pin(row.id, "workers", test_member=False), pin)
 

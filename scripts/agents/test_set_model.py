@@ -97,6 +97,7 @@ class FakePane:
     final_status: str | None = None
     conversation: str = ""
     next_conversation: str = ""
+    account_home: Path | None = None
     scrolled_up: bool = False
 
     def screen(self) -> str:
@@ -284,7 +285,7 @@ unit.director=flex
         identity = fixture.conversation or f"native-{pane}"
         home_key = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
         return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start",
-                                        {home_key: str(self.root)})
+                                        {home_key: str(fixture.account_home or self.root)})
 
     def write_catalog(self, directory: Path, opus: str) -> None:
         catalog = directory / "cache/model-catalog/fixture-cc.json"
@@ -1141,16 +1142,208 @@ unit.director=flex
                 self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "codex:sol:medium")
                 self.assertEqual(FakeHerdr.calls, [(name, f"native-{name}", "/model gpt-6.1-sol --reasoning=medium")])
 
-    def test_live_uuid_submission_uses_base_member_validation(self) -> None:
+    def test_live_member_moves_and_returns_to_the_role_profile(self) -> None:
+        from scripts.accounts import pane_moves
+        from scripts.agents import stop_results
+
+        east = self.member("east", "showrunner")
+        west = self.member("west", "showrunner")
+        unit = replace(self.member("same", "unit"), parent=staff.ReportsTo(east.id))
+        other = replace(self.member("second", "unit"), name=unit.name, parent=staff.ReportsTo(west.id))
+        worker = replace(self.member("writer", "worker"), parent=staff.ReportsTo(unit.id), role=staff.KnownWorkerRole("impl"))
+        producer = self.member("producer-one")
+        rows = tuple(replace(row, home=staff.SessionHome(self.root / ".claude1"))
+                     for row in (producer, east, west, unit, other, worker))
+        record = staff.StaffSnapshot(rows)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude1", units="claude1",
+                                                                  showrunners="claude1"), "codex1")
+        destination = accounts.NamedAccount("claude2", self.root / ".claude2")
+        self.write_catalog(destination.dir, OPUS_ID)
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        capacity = accounts.ProfileAccountCapacity("claude2", (choice,))
+        with (patch.dict(os.environ, {"HOME": str(self.root)}), staff.supplied_snapshot(record),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(accounts, "profile_account_capacity", return_value=capacity),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(accounts, "check_profile_switch_account", return_value=destination),
+              patch.object(pane_moves, "finish_worker_authority_claim", return_value=True),
+              patch.object(pane_moves, "run_for_worker", return_value=self.root)):
+            for row, selector, key in (
+                    (producer, producer.name, "producer.producer-one"), (producer, producer.id, "producer.producer-one"),
+                    (east, east.id, "showrunner.east"), (unit, unit.id, "unit.east/same"),
+                    (worker, worker.id, f"worker.{worker.id}")):
+                with self.subTest(selector=selector):
+                    _ = self.registry.write_text(REGISTRY.replace("worker=codex:gpt-6.1-sol", "worker=claude:opus"))
+                    before = self.registry.read_bytes()
+                    scope = moves.ProfileMoveScope(row.kind, selector)
+                    request = uuid4().hex
+                    account = moves.ProfileMoveTarget(account="claude2")
+                    preview = accounts.preview_move(scope, account, request, pilot=True)
+                    self.assertEqual((preview.get("owner"), preview["account"]), (row.id, "claude2"), preview)
+                    moved = stop_results.ClaudeUp(row.id, "w1:p1", "claude2")
+                    with (patch.object(set_model, "_account_process_home", return_value=destination.dir),
+                          patch.object(stop_resume, "move_sessions", return_value=[moved]),
+                          patch.object(pane_moves, "move_worker", return_value=moved),
+                          patch.object(set_model, "_account_pane_profile", return_value=preview["actual_profile"])):
+                        result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=account, pilot=True)
+                    self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
+                    self.assertEqual(self.registry.read_bytes(), before)
+                    request = uuid4().hex
+                    model = "opus" if row == producer else "fable"
+                    arguments = (row.kind, model, "high", "--member", selector, "--request-id", request, "--account", "claude2")
+                    dry = self.profile_preview(*arguments, "--dry-run", members=rows)
+                    self.assertEqual(self.registry.read_bytes(), before)
+                    current = record.by_id(row.id)
+                    assert current is not None
+                    fixture = FakePane("claude", "Fixture history", status="Fable 5.2 high" if row == producer else "Opus 5.5 medium",
+                                       account_home=destination.dir)
+                    pane = self.row(row.name, fixture, member=current)
+                    code, output, error = self.invoke(*arguments, "--preview-id", dry["preview_id"], panes=(pane,),
+                                                     absent=tuple(item for item in rows if item.id != row.id))
+                    self.assertEqual(code, 0, error or output)
+                    roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+                    self.assertEqual(roles[key], f"claude:{model}:high")
+                    self.assertEqual(fixture.status, "Opus 5.5 high" if row == producer else "Fable 5.2 high")
+                    self.assertIn('"observed_account": "claude2"', output)
+                    if row == unit:
+                        self.assertNotIn("unit.same", roles)
+                        self.assertNotIn("unit.west/same", roles)
+                    request = uuid4().hex
+                    removal = moves.ProfileMoveTarget(remove_override=True)
+                    preview = accounts.preview_move(scope, removal, request, pilot=True)
+                    with patch.object(remote, "run_remote", return_value=(0, json.dumps({row.id: ["absent", ""]}))):
+                        result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=removal, pilot=True)
+                    self.assertEqual(result.exit_code, 0, result)
+                    self.assertNotIn(key, models_registry.parse_registry(self.registry.read_text())["roles"])
+
+    def test_idle_worker_keeps_the_account_and_uses_the_new_model_at_start(self) -> None:
+        worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
+                         home=staff.SessionHome(self.root / ".claude1"))
+        _ = self.registry.write_text(REGISTRY.replace("worker=codex:gpt-6.1-sol:medium",
+            "worker=codex:gpt-6.1-sol:medium, claude:opus:medium"))
+        scope = moves.ProfileMoveScope("worker", worker.id)
+        target = moves.ProfileMoveTarget("fable", "high", "claude1")
+        choice = accounts.PickReason("claude1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with (staff.supplied_snapshot(staff.StaffSnapshot((worker,))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude1", (choice,))),
+              patch.object(accounts, "check_profile_switch_account", return_value=accounts.NamedAccount("claude1", self.root / ".claude1")),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(remote, "run_remote", return_value=(0, json.dumps({worker.id: ["absent", ""]}))),
+              patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup())):
+            for selection, expected in ((target, "fable"), (moves.ProfileMoveTarget(remove_override=True), "opus")):
+                request = uuid4().hex
+                preview = accounts.preview_move(scope, selection, request, pilot=True)
+                self.assertEqual(preview["profile"]["model"], expected)
+                self.assertEqual(preview["profile"]["family"], "claude")
+                result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=selection, pilot=True)
+                self.assertEqual(result.report.get("status"), "scheduled", result)
+                roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+                self.assertEqual(f"worker.{worker.id}" in roles, selection == target)
+
+    def test_live_account_preview_requires_the_running_family_and_model_capacity(self) -> None:
+        row = self.member("desk", "showrunner")
+        scope = moves.ProfileMoveScope("showrunner", row.id)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")
+        _ = self.registry.write_text(REGISTRY.replace("showrunner=claude:opus:medium", "showrunner=claude:fable:medium"))
+        with (patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(accounts, "check_profile_switch_account", return_value=accounts.NamedAccount("claude2", self.root)),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            for family in ("claude", "codex"):
+                member = replace(row, home=staff.SessionHome(self.root / f".{family}1"))
+                with self.subTest(family=family), staff.supplied_snapshot(staff.StaffSnapshot((member,))):
+                    target = moves.ProfileMoveTarget(account=f"{family}2")
+                    if family == "codex":
+                        with self.assertRaisesRegex(ValueError, "no configured codex model"):
+                            _ = accounts.preview_move(scope, target, uuid4().hex)
+                    else:
+                        preview = accounts.preview_move(scope, target, uuid4().hex)
+                        self.assertFalse(preview["eligible"])
+                        self.assertIn("no capacity for fable", preview["reason"])
+
+    def test_account_only_move_uses_the_peer_unit_pane(self) -> None:
+        from scripts.agents import stop_results
+
+        parent = self.member("parent", "showrunner")
+        row = replace(self.member("desk", "unit"), parent=staff.ReportsTo(parent.id),
+                      home=staff.SessionHome(self.root / ".claude1"))
+        fixture = FakePane("claude", "Fixture", status="Opus 5.5 medium", account_home=self.root / ".claude1")
+        _, pane = self.row(row.name, fixture, member=row)
+        destination = accounts.NamedAccount("claude2", self.root / ".claude2")
+        self.write_catalog(destination.dir, OPUS_ID)
+        self.write_catalog(self.root / ".claude1", OPUS_ID)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex1")
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        calls: list[str] = []
+
+        def move(*_args: object, **_options: object) -> list[stop_results.ClaudeUp]:
+            calls.append("peer")
+            fixture.account_home = destination.dir
+            return [stop_results.ClaudeUp(row.id, row.name, destination.label)]
+
+        def peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple[int, str]:
+            del limit
+            output = io.StringIO()
+            with (patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations((pane,))),
+                  patch.object(stop_resume, "move_sessions", side_effect=move), redirect_stdout(output)):
+                code = set_model.on_remote(arguments[1:])
+            return code, output.getvalue()
+
+        with (staff.supplied_snapshot(staff.StaffSnapshot((parent, row))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude2", (choice,))),
+              patch.object(accounts, "check_profile_switch_account", return_value=destination),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(remote, "run_remote", side_effect=peer)):
+            scope = moves.ProfileMoveScope("unit", row.id)
+            target = moves.ProfileMoveTarget(account="claude2")
+            request = uuid4().hex
+            preview = accounts.preview_move(scope, target, request)
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(calls, ["peer"])
+            self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
+            self.assertEqual(result.report.get("observed_profile"), preview["profile"])
+
+    def test_live_worker_refuses_another_family_a_timed_move_and_another_codex_account(self) -> None:
+        worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
+                         home=staff.SessionHome(self.root / ".codex1"))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")
+        scope = moves.ProfileMoveScope("worker", worker.id)
+        target = moves.ProfileMoveTarget("sol", "high", "codex2")
+        before = self.registry.read_bytes()
+        with (staff.supplied_snapshot(staff.StaffSnapshot((worker,))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(set_model, "_observe", return_value={worker.id: set_model.SessionResult(set_model.SessionState.ABSENT)}),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError)):
+            with self.assertRaisesRegex(ValueError, "stay in the codex family"):
+                _ = accounts.preview_move(scope, moves.ProfileMoveTarget("opus", "high"), uuid4().hex, pilot=True)
+            for choice in (target, moves.ProfileMoveTarget(account="codex2")):
+                with self.subTest(choice=choice):
+                    request = uuid4().hex
+                    with self.assertRaisesRegex(ValueError, "Only test members"):
+                        _ = accounts.preview_move(scope, choice, request, pilot=True, scheduled=True)
+                    preview = accounts.preview_move(scope, choice, request, pilot=True)
+                    self.assertFalse(preview["eligible"])
+                    with self.assertRaisesRegex(ValueError, "configured worker account codex1"):
+                        _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=choice, pilot=True)
+            self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_live_uuid_submission_refuses_a_stale_preview(self) -> None:
         identity = staff.native_id(fixture_runtime_id("live-model-member"))
         member = replace(self.member("live-model-member"), id=identity, name="i1716-live-model-member")
         before = self.registry.read_bytes()
-        with patch.object(moves, "store_file", side_effect=AssertionError("read a saved submission")):
+        with patch.object(accounts, "read_authoritative_role_map", return_value=role_map.RoleMap(
+                role_map.StoredGroupSelections(producers="claude1"), "codex1")):
             code, output, error = self.invoke("producers", "opus", "high", "--member", identity,
                                              "--request-id", "fixture-request", "--preview-id", "fixture-preview",
                                              absent=(member,))
         self.assertEqual((code, output), (2, ""))
-        self.assertEqual(error, "set-model: i1716-live-model-member: --member requires a test role\n")
+        self.assertEqual(error, "set-model: the preview is stale or belongs to a different request\n")
         self.assertEqual(self.registry.read_bytes(), before)
 
     def check_group_submission_conflict(self, member: staff.StaffRow,

@@ -1741,9 +1741,33 @@ The default is 1 minute. A value of 0 shows only running moves.
 The browser updates **goes away in** each second without a server request.
 At zero, the browser removes the entry and removes the card if no entries remain.
 
+### Role profiles
+
+Accounts and `?view=move-form` show the same Role profiles table.
+Select **Move** beside a member to change its account, model or effort.
+A live member stays in its current family and moves immediately.
+The move does not wait for the running step.
+You can select any account in that family with capacity for the model.
+A live Codex worker must use the configured workers account.
+Use `accounts.py move workers <label>` to move all live workers.
+The table shows each live worker as `parent/worker`.
+Accounts uses the recorded family, then the account home, then the profile.
+The preview checks capacity for the current model on an account-only move.
+The machine that runs a unit moves it and checks its new account and model.
+A refused move keeps the previous account pin.
+A later group selection also replaces a pending pin for a paused member.
+With **Keep current account**, an idle worker with a closed pane uses the new profile at its next start.
+A test member must use the test account for its family.
+
+An account move keeps the profile. A later group move replaces the account pin.
+A model or effort change saves a named profile.
+A role default change leaves that profile in effect.
+**Remove** deletes the named profile and restores the role default for the current family.
+Retirement removes the selected member’s pins and unshared named profile.
+A document job keeps its saved profile and has no member row.
+
 ### Profile pilot
 
-Open Accounts with `?view=move-form` to use the pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to allow role default changes.
 The listener rejects the installed registry for pilot changes.
 
@@ -1754,7 +1778,7 @@ For groups outside the pilot, including groups with live members, **Next** opens
 **Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
 
-**Move to** lists the configured Claude and Codex destinations together.
+For test members, **Move to** lists the Claude and Codex destinations together.
 Search **Model** across both families and select an effort.
 The model determines the family. The dialog has no **Family** field.
 With the current profile selected, choosing an account in the other family selects a profile for that family.
@@ -1772,15 +1796,13 @@ A Codex group outside the aggregate workers group offers only **Now** for an acc
 A scoped account move includes test members in the destination family. Each member keeps its profile, including any override.
 Restoring the current profile restores the account and timing choices.
 
-A profile change can run **Now**, at the destination account's weekly reset, or at a quota percent.
+A test profile change can run **Now**, at the destination account's weekly reset, or at a quota percent.
 A percent trigger uses the group's current account or the selected member's current account.
 The **Fable** measure requires a Claude trigger account. The account-only workers queue uses **all models**.
 The profile queue can schedule either family for a pilot group.
 
-The preview lists live members of the selected role. Its count and profile request include only test members.
+The pilot role preview shows live members in muted text. Only test members count and move.
 A role default applies to test members that inherit it.
-Each test member has a **Move** control. Saving a member profile writes a named override in the active registry.
-**Remove** deletes the override and restores the inherited profile.
 The named designer and reviewer controls set the profile for the next job.
 
 The preview binds the member IDs, registry revision, and destination.
