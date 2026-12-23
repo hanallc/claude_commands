@@ -521,16 +521,17 @@ holds.result("f"*24, wait=10)
         self.addCleanup(holds.stop_if_idle)
         for path, first, same, other in (
                 (settings_page.PAGE_PATH, b"theme=dark", b"theme=light", b"seconds=5"),
-                (alerts_page.PAGE_PATH, b"alert=1&switch=on", b"alert=1&switch=off", b"alert=2&switch=on"),
+                (alerts_page.PAGE_PATH, b"alert=1&switch=on", b"alert=2&switch=off", b"alert=2&duty=builds&recipient=x"),
                 (accounts_page.PAGE_PATH, b"key=x&value=1", b"key=x&value=2", b"key=y&value=1"),
-                (pause_actions.PATH, b'{"verb":"pause","target":"s00000000001"}', b'{"verb":"resume","target":"s00000000001"}',
-                 b'{"verb":"pause","target":"s00000000002"}')):
+                (pause_actions.PATH, b'{"verb":"pause","target":"s00000000001"}', b'{"verb":"resume","target":"s00000000002"}',
+                 b"")):
             with self.subTest(path=path):
                 with holds.direct(path, {}, first, send_hold.new_hold_id()) as action:
                     assert isinstance(action, send_hold.DirectSave)
                     later = holds.hold(path, {}, same, 0)["hold"]
-                    independent = holds.hold(path, {}, other, 0)["hold"]
-                    self.assertEqual(holds.result(independent, wait=3), OK)
+                    if other:
+                        independent = holds.hold(path, {}, other, 0)["hold"]
+                        self.assertEqual(holds.result(independent, wait=3), OK)
                     self.assertIs(holds.result(later, wait=0), HoldState.PENDING)
                     action.result = OK
                 self.assertEqual(holds.result(later, wait=3), OK)

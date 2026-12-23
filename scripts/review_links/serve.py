@@ -7289,13 +7289,14 @@ class StudioSendHolds(send_hold.Holds):
         if path in SETTING_PATHS or path == pause_actions.PATH:
             body = base64.b64decode(saved["body"])
             if path == pause_actions.PATH:
-                target = pause_actions.Request.read(cast(object, json.loads(body))).target
-                return frozenset((f"{path}/{target}",))
+                # A command changes the whole tree of its target, so the last press must apply last.
+                return frozenset((path,))
             fields = dict(parse_qsl(body.decode(errors="replace"), keep_blank_values=True))
             for field in ("theme", "studio-closed", "seconds", "zone", "duty", "alert", "key",
                           "credit_account", "quota_account", "context_role"):
                 if field in fields:
-                    target = "" if path == settings_page.PAGE_PATH else fields[field]
+                    # The alert switches share one config value.
+                    target = "" if path == settings_page.PAGE_PATH or field == "alert" else fields[field]
                     return frozenset((f"{path}/{field}/{target}",))
             return frozenset()
         if path in CARD_SAVE_PATHS:

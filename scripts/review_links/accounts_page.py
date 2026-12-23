@@ -3527,16 +3527,16 @@ function leaveAtPress(button,node=button){
   if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
  };
 }
-const pendingCreditChanges=new Set();
+const pendingCreditChanges=new Map(), quotaSaves=new Set();
 let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
-let quotaButton=null, quotaSaving=false;
+let quotaButton=null;
 const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
  : view.querySelector('[data-context-editing]') ? 'Max context is being edited.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
  : pendingCreditChanges.size ? 'Credit use is being saved.'
  : loginReading ? 'Login dates are being read.'
- : quotaSaving ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
+ : quotaSaves.size ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
 const sortSelector='th[aria-sort]';
 const sortKey=header=>header.dataset.accountSort ?? header.dataset.modelSort ?? header.dataset.roleSort;
 const sortTables=new WeakMap();
@@ -4872,16 +4872,17 @@ async function saveMove(form,button=null){
 }
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-credit-account]') : null;
- if(!button || button.disabled) return;
- const {creditAccount}=button.dataset, previous=button.getAttribute('aria-checked');
- const on=previous!=='true', switches=creditSwitches(creditAccount);
- const focused=switches.includes(document.activeElement) ? document.activeElement : null;
- pendingCreditChanges.add(creditAccount);
- for(const item of switches){item.setAttribute('aria-checked',String(on));item.disabled=true;}
+ if(!button) return;
+ const {creditAccount}=button.dataset, shown=button.getAttribute('aria-checked');
+ const on=shown!=='true', switches=creditSwitches(creditAccount);
+ // The switch stays usable during a save. Only the last press sets what it shows.
+ const change=pendingCreditChanges.get(creditAccount) ?? {live:shown,press:0};
+ const press=++change.press;
+ pendingCreditChanges.set(creditAccount,change);
+ for(const item of switches) item.setAttribute('aria-checked',String(on));
  showActionFailure(message);
  updates.abandon();
  let saved=false;
- let live=previous;
  try{
   const response=await heldFetch.setting(location.pathname,{method:'POST',
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
@@ -4890,18 +4891,19 @@ document.addEventListener('click',async event=>{
   let result;
   try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
   if(!response.ok){
-   if(typeof result.credit_use==='boolean') live=String(result.credit_use);
+   if(typeof result.credit_use==='boolean') change.live=String(result.credit_use);
    const reason=result.reason || 'Credit use could not be saved.';
    throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
   }
+  if(result.replaced) return;
+  change.live=String(on);
   saved=true;noteSaveSuccess('Accounts');
  }catch(error){
-  for(const item of switches) item.setAttribute('aria-checked',live);
+  if(press!==change.press) return;
+  for(const item of switches) item.setAttribute('aria-checked',change.live);
   showSaveFailure(message,'Accounts',error,creditAccount+': '+pageSaveLine(error));
  }finally{
-  pendingCreditChanges.delete(creditAccount);
-  for(const item of switches) item.disabled=false;
-  if(focused && document.activeElement===document.body) focused.focus({preventScroll:true});
+  if(press===change.press) pendingCreditChanges.delete(creditAccount);
   updates.changed();
   if(saved && !hold()) void updates.refresh(true);
  }
@@ -5204,7 +5206,7 @@ function closeQuota(restoreFocus){
 }
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-quota-account]') : null;
- if(!button || quotaSaving) return;
+ if(!button) return;
  const wasOpen=button===quotaButton;
  closeQuota(false);
  if(wasOpen) return;
@@ -5229,11 +5231,11 @@ document.addEventListener('keydown',event=>{
 });
 // The warning of the account leaves at the press. A failed clear brings it back.
 quotaClear.addEventListener('click',async()=>{
- if(!quotaButton || quotaSaving) return;
+ if(!quotaButton) return;
  const button=quotaButton, {quotaAccount,quotaLevel,quotaReset}=button.dataset;
  const cell=button.closest('td'), hadFocus=quotaPanel.contains(document.activeElement);
  const icons=[...view.querySelectorAll('[data-quota-account]')].filter(icon=>icon.dataset.quotaAccount===quotaAccount);
- quotaSaving=true;showActionFailure(message);updates.abandon();
+ quotaSaves.add(quotaAccount);showActionFailure(message);updates.abandon();
  closeQuota(false);
  for(const icon of icons) icon.hidden=true;
  if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
@@ -5250,7 +5252,7 @@ quotaClear.addEventListener('click',async()=>{
   for(const icon of icons) icon.hidden=false;
   showSaveFailure(message,'Accounts',error);
  }finally{
-  quotaSaving=false;updates.changed();
+  quotaSaves.delete(quotaAccount);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });

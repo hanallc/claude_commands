@@ -140,6 +140,8 @@ return visible ? 'visible' : 'clipped';
         page = """<!doctype html><body><div data-studio-view></div><div data-org-view>
 <div class="org-col"><div data-staff-id="unit"><span class="org-name">Studio</span>
 <button data-pause-member="unit" aria-checked="true">Run</button></div>
+<div data-staff-id="child"><span class="org-name">Child</span>
+<button data-pause-member="child" aria-checked="false">Run</button></div>
 <div data-pause-progress hidden><progress></progress><span role="status"></span></div></div></div>
 <script>""" + page_frame.HELD_SEND_SCRIPT + studio_page.org_script("Studio") + """
 (async()=>{""" + UNTIL_SCRIPT + """
@@ -155,14 +157,16 @@ return visible ? 'visible' : 'clipped';
  };
  try{
   const button=document.querySelector('[data-pause-member]');
+  const child=document.querySelector('[data-pause-member=child]');
   button.click();
   button.click();
+  child.click();
   const keys=()=>Object.keys(localStorage).filter(key=>key.startsWith('console-save:'));
-  if(keys().length!==2 || posts.join()!=='pause') throw Error('Resume must wait in the store.');
+  if(keys().length!==3 || posts.join()!=='pause') throw Error('Each Resume must wait in the store.');
   if(button.getAttribute('aria-checked')!=='true') throw Error('The second press did not show Resume.');
   release();
   await until(()=>!keys().length,'The commands did not finish.');
-  if(posts.join()!=='pause,resume' || button.getAttribute('aria-checked')!=='true')
+  if(posts.join()!=='pause,resume,resume' || button.getAttribute('aria-checked')!=='true')
    throw Error('The commands lost their order.');
  }catch(error){failures.push(String(error));}
  await send('/results',{method:'POST',body:JSON.stringify(failures)});

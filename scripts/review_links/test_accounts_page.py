@@ -3530,23 +3530,29 @@ window.fetch=(url,options)=>{
   const off=document.querySelector('[data-credit-account=codex1]');
   const on=document.querySelector('[data-credit-account=codex2]');
   const status=document.querySelector('[data-color-save-error]');
-  off.focus();off.click();off.click();
-  check(off.disabled && off.getAttribute('aria-checked')==='true','the switch shows on and waits');
-  check(requests.length===1,'a disabled switch sends one request');
+  off.click();
+  check(!off.disabled && off.getAttribute('aria-checked')==='true','the switch shows on and stays usable');
+  off.click();
+  check(off.getAttribute('aria-checked')==='false','a second press shows off during the first save');
+  off.click();
+  check(requests.length===1 && off.getAttribute('aria-checked')==='true','the later presses wait for the first save');
   check(JSON.stringify(requests[0].form)===JSON.stringify({credit_account:'codex1',credit_use:'on'}),
    'the request names the account and on');
   on.click();
-  check(on.disabled && on.getAttribute('aria-checked')==='false','another switch shows off and waits');
+  check(on.getAttribute('aria-checked')==='false','another switch shows off');
   check(JSON.stringify(requests[1].form)===JSON.stringify({credit_account:'codex2',credit_use:'off'}),
    'the second request names the account and off');
   requests[1].reply(Response.json({state:'saved'}));await paint();
-  check(!on.disabled && on.getAttribute('aria-checked')==='false','success keeps the requested state');
-  requests[0].reply(Response.json({reason:'fixture failure',credit_use:true},{status:400}));await paint();
-  check(!off.disabled && off.getAttribute('aria-checked')==='true','failure shows the live state');
+  check(on.getAttribute('aria-checked')==='false','success keeps the requested state');
+  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));await paint();
+  check(status.hidden && off.getAttribute('aria-checked')==='true','the result of an older press changes nothing');
+  check(requests.length===3 && requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
+  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));await paint();
+  check(off.getAttribute('aria-checked')==='false','failure shows the live state');
   check(!status.hidden && status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
   off.click();
-  requests[2].reply(Response.json({reason:'no live state'},{status:400}));await paint();
-  check(!off.disabled && off.getAttribute('aria-checked')==='true','the switch keeps the previous state without a live state');
+  requests[3].reply(Response.json({reason:'no live state'},{status:400}));await paint();
+  check(off.getAttribute('aria-checked')==='false','the switch keeps the previous state without a live state');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
