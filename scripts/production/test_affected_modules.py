@@ -2112,13 +2112,16 @@ def shadow(root):
         self.write("scripts/checks/load_test_support.py", command
                    + "from scripts.lib.module_budget import loaded_modules\nloaded_modules(command.__file__, [], {})\n")
         self.add_test("checks/test_fixture.py", "from scripts.checks import load_test_support\n")
+        self.add_test("checks/test_alias.py", command + "from scripts.lib import module_budget as budget\n"
+                      + "budget.loaded_modules(command.__file__, [], {})\n")
         self.add_test("checks/test_memory.py", budget + "module_budget.process_memory(1)\n")
         self.add_test("checks/test_command.py", command)
         self.certify()
         self.write(changed, "VALUE = 2\n")
         _ = self.commit()
         plain = self.selection()
-        self.assertCountEqual([module.name for module in plain.modules], ["test_loaded.py", "test_fixture.py"])
+        loading = ["test_loaded.py", "test_fixture.py", "test_alias.py"]
+        self.assertCountEqual([module.name for module in plain.modules], loading)
         explained = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
         assert isinstance(explained, affected.AffectedSelection)
         self.assertEqual(explained.modules, plain.modules)
@@ -2126,6 +2129,10 @@ def shadow(root):
         for row in explained.evidence:
             self.assertIn(affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, changed, script,
                                                   "scripts.component.subject"), row.matches)
+        self.certify()
+        self.write("scripts/component/__init__.py", "import json\n")
+        _ = self.commit()
+        self.assertCountEqual([module.name for module in self.selection().modules], loading)
 
     def test_complete_path_tokens_select_only_the_test_that_names_the_path(self) -> None:
         self.write("config/custom.json", "{}\n")

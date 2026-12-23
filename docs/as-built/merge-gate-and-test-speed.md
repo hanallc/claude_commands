@@ -477,8 +477,7 @@ The submitted command uses `--repo '{tree}'` for the prepared checkout.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, type checks, all tests, affected tests, or selected modules from the arguments.
-The gate selects tests by direct imports, file tokens, changed test modules, and folders of changed Python files.
-When a test or fixture uses `module_budget.loaded_modules`, the gate also checks directly imported scripts for the dotted names of changed modules.
+Targeted tests select modules by direct imports, file tokens, stated modules, changed test modules, and folders of changed Python source files.
 File tokens can occur in a test or its imported test-support modules.
 A changed shell script (a non-Python file under `scripts/` that ends in `.sh` or has an execute bit) also selects the tests that name any script that calls it, directly or through other scripts.
 A script calls another when it names its path by the test rule, by a token that ends in `/` and the full path, or by a token that ends in `/` and the name in the same folder (`"$SCRIPT_DIR/board.sh"`).
@@ -803,12 +802,14 @@ A tie keeps the certified base first, then the branch order in the config.
 The selector ignores missing refs and refs without a common ancestor.
 A landing candidate can replace a missing certified base.
 The changed set includes changes from the base to `HEAD`, plus dirty paths.
-A static Python graph selects a test module under four rules:
+A static Python graph selects a test module under five rules:
 
 1. The test module changed.
 2. The test module directly imports a changed Python file.
 3. The test or an imported `*_test_support.py` module names a changed file through tokens.
 4. The test module shares a folder with a changed non-test Python file and names its stem as a whole word.
+5. The test or its test-support module uses `module_budget.loaded_modules`, and a script that it directly imports names a changed Python module by its dotted name.
+   A changed package file counts when the script names a module of the package.
 
 The third rule follows imports only through `*_test_support.py` modules.
 A whole path token matches any changed file, including a repository-root file.

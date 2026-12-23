@@ -1764,11 +1764,13 @@ class AffectedEvidence:
             imported = self.graph.imports.get(source, set())
             tokens = self.graph.tokens.get(source, frozenset())
             if ("scripts/lib/module_budget.py" in imported
-                    and ("module_budget.loaded_modules" in tokens or "loaded_modules" in tokens)):
+                    and any(token.rpartition(".")[2] == "loaded_modules" for token in tokens)):
                 for script in imported:
                     stated = self.graph.tokens.get(script, frozenset())
                     for changed, name in self.changed_module_names.items():
-                        if name in stated:
+                        # A package file also runs when the script loads a module of the package.
+                        if name in stated or (changed.endswith("/__init__.py")
+                                              and any(token.startswith(name + ".") for token in stated)):
                             if evidence is SKIP_EVIDENCE:
                                 return True
                             evidence.append(SelectionMatch(EvidenceKind.NAMED_PATH, changed, script, name))
