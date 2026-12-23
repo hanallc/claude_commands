@@ -3602,7 +3602,6 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
 
 
 def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch = _NO_WORKER_DISPATCH) -> NextPhase:
-    style_config.require_rust_selection()
     original = plan.expanduser().read_text()
     if any("repair" in line.lower() and re.search(r"status:\s*todo", line)
            for line in original.splitlines() if line.startswith("### Phase ")):
@@ -4049,7 +4048,6 @@ def main(argv: list[str]) -> int:
             widen(args.repo, args.ticket, tuple(args.files), args.reason, args.by, session_dir=args.session_dir)
             return 0
         if args.command == "queue":
-            style_config.require_rust_selection()
             board = berth_board.read_board(args.repo)
             if isinstance(board, berth_board.BoardUnavailable):
                 print(f"board unavailable: {board.reason}")

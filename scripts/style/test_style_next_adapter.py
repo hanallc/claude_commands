@@ -16,7 +16,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Iterable
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -611,22 +611,6 @@ class RefusedAssignmentTests(StylePlanFixture):
         assert isinstance(revision, PresentLedgerRevision)
         return {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
                 "rule_pins": dict(observed.rule_pins), "ledger_revision": revision.value}
-
-    def test_refill_and_queue_refuse_python_before_opening_the_ledger(self) -> None:
-        original = self.plan.read_bytes()
-        with (mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "python"}),
-              mock.patch.object(berth_board, "read_board") as board,
-              mock.patch.object(style_ledger, "open_ledger") as ledger):
-            for arguments in (["queue"], ["next-phase", "--unit", "names", "--plan", str(self.plan)]):
-                with self.subTest(command=arguments[0]):
-                    errors = io.StringIO()
-                    with redirect_stderr(errors):
-                        code = style_plan.main([*arguments, "--repo", str(self.repo)])
-                    self.assertEqual(code, 2)
-                    self.assertIn("selection=python is no longer supported", errors.getvalue())
-        self.assertEqual(self.plan.read_bytes(), original)
-        board.assert_not_called()
-        ledger.assert_not_called()
 
     def test_resume_at_capacity_with_unread_decisions(self) -> None:
         rule = self.rule("read")
