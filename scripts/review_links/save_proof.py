@@ -17,7 +17,8 @@ from scripts.lib import atomic_file, conf
 from scripts.list_copy import manifest
 from scripts.list_copy.box import OUTBOX, REPORT, SEALED
 from scripts.list_copy.inside import PageServer, proof_roles
-from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, need, wait_for
+from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, need
+from scripts.list_copy.wait import wait_for
 from scripts.list_stop import admission
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (

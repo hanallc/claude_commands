@@ -2441,9 +2441,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             media = "text/html; charset=utf-8"
             filed: dict[str, object] | None = None
             try:
-                cache = review_page.ReviewSnapshotCache
-                snapshot = self.review_snapshot(cache.get if 'body' in fields or 'filed' in fields else cache.current,
-                                                body=bool(fields.keys() & {"body", "filed", "index", "version"}))
+                cache = self.ready_review_cache(body=bool(fields.keys() & {"body", "filed", "index", "version"}))
+                snapshot = cache.get() if 'body' in fields or 'filed' in fields else cache.current()
                 if 'filed' in fields:
                     item = fields['filed'][0]
                     url = moved_saves.link(item, snapshot)
@@ -4207,7 +4206,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
                     and self.may_open_document()
-                    and (url := self.review_snapshot(review_page.ReviewSnapshotCache.retained, body=True).saved_item_url(fields["key"][0]))):
+                    and (url := self.ready_review_cache(body=True).retained().saved_item_url(fields["key"][0]))):
                 if self.is_document_navigation():
                     self.redirect(url)
                 else:
@@ -4219,7 +4218,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid attachment query.")
             key = fields["key"][0]
-            snapshot = self.review_snapshot(review_page.ReviewSnapshotCache.retained, body=True)
+            snapshot = self.ready_review_cache(body=True).retained()
             if "list-copy" in fields:
                 copy = fields["list-copy"][0]
                 if not re.fullmatch(r"[0-9a-f]{20}", copy):
@@ -4257,13 +4256,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         return self.attachment_response(content, media)
 
-    def review_snapshot(self, read: Callable[[review_page.ReviewSnapshotCache], review_page.ReviewSnapshot]
-                        = review_page.ReviewSnapshotCache.get, *, body: bool) -> review_page.ReviewSnapshot:
+    def ready_review_cache(self, *, body: bool) -> review_page.ReviewSnapshotCache:
         """Let a page read repeat while the first Review build runs. A document waits for the build."""
         cache = cast(ReviewLinksServer, self.server).review_cache
         if body and not self.may_open_document() and self.headers.get("Sec-Fetch-Dest") != "iframe":
             cache.await_first_build()
-        return read(cache)
+        return cache
 
     def review_starting(self) -> None:
         self.json_response(503, {"code": "starting"})
@@ -4276,7 +4274,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             key = fields["stored-question"][0]
             started = time.monotonic()
             try:
-                snapshot = self.review_snapshot(body=True)
+                snapshot = self.ready_review_cache(body=True).get()
                 if moved_saves.stored_efficiency(key):
                     records = review_items.records_by_key(review_link.review_root(), key, snapshot.members)
                     question = next((item for item in records if item.state == review_items.ReviewState.DONE), None)
@@ -4317,7 +4315,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         media = "text/html; charset=utf-8"
         saved_link = ""
         try:
-            snapshot = self.review_snapshot(body=True)
+            snapshot = self.ready_review_cache(body=True).get()
             if item is None and list_copy is None and list_item is None and self.may_open_document():
                 saved_link = snapshot.saved_item_url(key)
                 if saved_link and self.is_document_navigation():
@@ -4434,8 +4432,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value]
                             else review_page.StudioReportView.PAGE)
                     try:
-                        report = self.review_snapshot(
-                            body=view is review_page.StudioReportView.LINKED_CARD).studio_report(
+                        report = self.ready_review_cache(
+                            body=view is review_page.StudioReportView.LINKED_CARD).get().studio_report(
                                 server.root, fields["report"][0], view=view)
                     except review_page.OpenStudioReport as target:
                         self.redirect(target.url)

@@ -1148,6 +1148,9 @@ window.reloadRetries=async row=>{
  check(!usable(first) && !usable(copy),'The saved approval stays unavailable.');
  row.querySelector('[data-wait-title]').click();await flush();
  check(recordDetails(row).querySelector('textarea[name=words]').value==='Keep this draft.','Keep the closed draft.');
+ // A row with unsent words stays in each filter.
+ const kept=recordDetails(row).querySelector('textarea[name=words]');
+ kept.value='';kept.dispatchEvent(new Event('input'));
  row.querySelector('[data-wait-title]').click();await flush();
  last.click();show('parked');
  finishPost({reason:'Choice expired.'});await flush();

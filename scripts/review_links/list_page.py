@@ -11648,8 +11648,9 @@ function bindFeedbackForm(form,view=tableView){
       bindActionWordsRetries(item,view);
      }
      // Some actions send no typed words. Those words stay in the form.
-     if(action!=='schedule' && !workAction && data.get('words').trim()) clearSavedDraft(stampAtSubmit,attempt.words);
-     else if(drafts.get(key)?.stamp===stampAtSubmit) scheduleEditor.clearWords();
+     if(action==='schedule'){
+      if(drafts.get(key)?.stamp===stampAtSubmit) scheduleEditor.clearWords();
+     }else if(!workAction && data.get('words').trim()) clearSavedDraft(stampAtSubmit,attempt.words);
      return result;
     }
     if(questionRead && response.ok && result?.words_saved!==true){

@@ -2032,8 +2032,8 @@ const studioFetch=window.fetch.bind(window),moves=[];
 window.fetch=async(path,options)=>{
  if(new URL(path,location.href).searchParams.has('org-chart')) return {ok:true,text:async()=>ORG_MARKUP};
  if(options?.method==='POST'){
-  moves.push(Object.fromEntries(options.body));
-  return {ok:true,json:async()=>({})};
+  if(!String(path).endsWith('/confirm')) moves.push(Object.fromEntries(new URLSearchParams(options.body)));
+  return Response.json({});
  }
  return studioFetch(path,options);
 };
@@ -2255,13 +2255,16 @@ addEventListener('load',async()=>{
             _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
             self.open_studio_review_fixture(origin, "?show=all")
             self.studio_review_check("""
- await until(()=>row(2)?.dataset.state==='Closed');
+ await until(()=>row(2)?.dataset.state==='Closed',new Promise(done=>setTimeout(done,10000)).then(()=>
+  'The closed item is not on the page. '+row(2)?.dataset.state));
  const count=document.querySelector('[data-list-count]').textContent;
  check(count.startsWith('1 of 1 items shown'),'Count the draft with Show Closed off. '+count);
  const field=(await openRow(row(2))).querySelector('textarea[name=words]');
  check(field.value==='Keep the delivery note.','The closed card restores the note.');
- field.form.querySelector('[value=tell]').click();
- await until(()=>!field.isConnected || !field.value);
+ const tell=field.form.querySelector('[value=tell]'),form=field.form;
+ tell.click();
+ await until(()=>!field.isConnected || !field.value,new Promise(done=>setTimeout(done,15000)).then(()=>
+  'The sent words stay. '+JSON.stringify([tell.disabled,form.dataset.sending,form.innerText])));
 """)
             saved = list_records.load(MORTY.id, item.id)
             self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()
