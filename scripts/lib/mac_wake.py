@@ -3,7 +3,8 @@
 
   mac_wake.py watch   probe the Mac until it answers, then run `zone.py drain`; exit when nothing waits
 
-start() runs the installed watcher (~/.claude) in its own session when a pull waits and no watcher holds the lock.
+start() runs the installed watcher (~/.claude) in its own user unit when a pull waits and no watcher holds the lock.
+The end of the calling service does not stop that unit.
 The notes timer calls it each quota pass, so a watcher comes back after a reboot.
 The watcher works in its lock folder, so it never holds the caller's folder (a worktree move needs it free).
 A fixture queue (ZONE_STATE, XDG_STATE_HOME or HOME moved) starts no watcher;
@@ -28,6 +29,8 @@ from typing import TextIO
 from scripts.lib import conf, main_publish
 
 ZONE_SCRIPT = Path(__file__).resolve().with_name("zone.py")
+# The watcher finds ssh, git and the caller's queue with these names; the user manager supplies the rest.
+_WATCHER_ENVIRONMENT = ("PATH", "ZONE_STATE", "XDG_STATE_HOME", "ZONE_SSH")
 
 
 def lock_path() -> Path:
@@ -56,7 +59,10 @@ def _try_lock(handle: TextIO) -> bool:
 
 
 def start() -> list[str]:
-    """Start the watcher when a pull waits and none runs; return the line to show, if any."""
+    """Start the watcher when a pull waits and none runs; return the line to show, if any.
+
+    systemd stops each process of a service when that service ends, so the watcher runs in its own user unit.
+    """
     program = os.environ.get("MAC_WAKE_PROGRAM") or ""
     if platform.system() == "Darwin" or not _waiting() or not (program or _live_queue()):
         return []
@@ -66,9 +72,16 @@ def start() -> list[str]:
         if not _try_lock(handle):
             return []
     program = program or str(_home() / ".claude/scripts/lib/mac_wake.py")
-    _ = subprocess.Popen([sys.executable, program, "watch"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         cwd=path.parent, start_new_session=True)
+    environment = [f"--setenv={name}={os.environ[name]}" for name in _WATCHER_ENVIRONMENT if name in os.environ]
+    command = ["systemd-run", "--user", "--collect", "--quiet", "--no-block",
+               "--description=Send the waiting Mac pull when the Mac answers",
+               f"--working-directory={path.parent}", *environment, "--", sys.executable, program, "watch"]
+    try:
+        started = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return [f"mac: the watcher for the waiting pull did not start: {error}"]
+    if started.returncode:
+        return [f"mac: the watcher for the waiting pull did not start: {' '.join(started.stderr.split())}"]
     return ["mac: a watcher sends the waiting pull as soon as the Mac answers"]
 
 

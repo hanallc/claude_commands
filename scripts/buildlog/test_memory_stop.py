@@ -18,7 +18,9 @@ from scripts.build_queue import admission_alerts
 from scripts.build_queue import head_stall
 from scripts.build_queue.loan_starts import last_kill
 from scripts.buildlog import ci, cli, machine_facts, machine_watch, memory, memory_stop, sample, store
+from scripts.herdr import herdr
 from scripts.lib.agent_scope import agents_slice
+from scripts.lib.python_startup import runtime_test_proof
 from scripts.production import duty_alert, staff
 from scripts.buildlog.test_index import use_test_log
 from scripts.lint.memory_test_support import config_environment
@@ -228,6 +230,42 @@ class MemoryStopTests(unittest.TestCase):
         duty.assert_called_once_with(staff.Duty.UNROUTED_ALERTS)
         self.assertEqual([recipient for recipient, _, _ in self.sent], [duty_alert.Recipient(staff.StaffId("fixture-holder")).address])
         self.assertIn("No agent session is left in the pane.", self.sent[0][2])
+
+    def direct_test_kill(self, agent: str, *, cursor: str = "stop", victim: str = ",task=python3,pid=12345") -> None:
+        unit = runtime_test_proof.direct_test_scope("0" * 32, agent)
+        scope = f"/user.slice/user-1000.slice/user@1000.service/app.slice/{agents_slice()}/{unit}"
+        self.add_journal(cursor, START + 10,
+                         f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg={scope},task_memcg={scope}{victim}", kernel=True)
+
+    def test_a_direct_test_stop_sends_its_agent_one_message(self) -> None:
+        _ = (self.root / "config/test_times.conf").write_text("# whole: 1..\ndirect_test.memory_limit_mib=2048\n")
+        self.start()
+        self.direct_test_kill(f"session:{HOLDER.current_session}")
+        self.direct_test_kill(f"session:{HOLDER.current_session}", cursor="second", victim=",task=chrome,pid=12346")
+        with mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (1,))):
+            self.check_sample()
+        self.assertEqual([(recipient, message) for recipient, _, message in self.sent], [
+            (f"session:{HOLDER.current_session}",
+             f"Memory stop on natedev at {store.utc_iso(START + 10)}.\n"
+             + f"The system stopped a direct test of {HOLDER.name}. The test used more memory than its limit of 2 GiB.\n"
+             + "Stopped program: python3 (pid 12345).\n"
+             + "Run this test through the build queue. It gets more memory there.")])
+        self.assertEqual(self.cursor.read_text().strip(), "second")
+
+    def test_a_direct_test_stop_without_a_running_agent_goes_to_the_unrouted_duty(self) -> None:
+        for agent, name in (("", "an unknown agent"), (f"session:{HOLDER.current_session}", HOLDER.name)):
+            with (self.subTest(agent=agent),
+                  mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  mock.patch.object(duty_alert, "recipient", return_value=duty_alert.Recipient(HOLDER.id)) as duty):
+                self.sent.clear()
+                self.journal[1:] = []
+                self.start()
+                self.direct_test_kill(agent, victim="")
+                self.check_sample()
+                duty.assert_called_once_with(staff.Duty.UNROUTED_ALERTS)
+                self.assertEqual([recipient for recipient, _, _ in self.sent], [ADDRESS])
+                self.assertIn(f"a direct test of {name}.", self.sent[0][2])
+                self.assertIn("Stopped program: not known.", self.sent[0][2])
 
     def write_pane_limits(self, maximum: str, swap: str) -> Path:
         scope = self.root / "run-p77.scope"
