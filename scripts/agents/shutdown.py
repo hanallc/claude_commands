@@ -8,6 +8,8 @@ except FileNotFoundError:
 
 import sys
 
+CAST_PRODUCER = "agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]"
+CAST_UNIT = "agents cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run]"
 SET_MODEL_EXAMPLE = "agents {command} producers fable high"
 
 
@@ -38,7 +40,10 @@ def _usage() -> str:
   agents remove-stray NAME SESSION
   agents transfer NAME
   agents add-producer NAME [--job TEXT]
-  agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]
+  {CAST_PRODUCER}
+  {CAST_UNIT}
+  agents promote UNIT [NEW_NAME] [--doc PATH] [--log PATH] [--dry-run]
+  agents demote SHOWRUNNER [--plan PATH] [--port N] [--unit-type direct|merge|style] [--dry-run]
   agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS]   (example: {example})
 """
 
@@ -92,6 +97,7 @@ if __name__ == "__main__" and _director_command(sys.argv[1:]):
     raise SystemExit(_run_director_command(sys.argv[1:]))
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -99,7 +105,7 @@ import shlex
 import signal
 import subprocess
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from threading import Thread
 from contextvars import copy_context
 from dataclasses import dataclass, replace
@@ -126,7 +132,7 @@ from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import (
-    process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
+    process_group, process_start, conf, berth_board, berth_release, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
 )
 from scripts.lib import names as display_names
@@ -166,6 +172,7 @@ from scripts.agents import (
     producer_transfer,
     restart,
     restart_support,
+    shutdown_failures,
     shutdown_record,
     stop_resume,
     status_entry,
@@ -185,6 +192,10 @@ from scripts.whoami.account import (
 
 class CommandLine(argparse.Namespace):
     role: str = ""
+    showrunner: str | None = None
+    plan: str | None = None
+    unit_type: staff.UnitType | None = None
+    cast_job: str | None = None
     command: str = ""
     session: str = ""
     batch: str = ""
@@ -486,6 +497,7 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
             sync_folder(transcript.parent)
         except FileNotFoundError:
             pass
+    _ = shutdown_failures.forget((cleanup.session,))
     cleanup = replace(cleanup, step=ProducerCleanupStep.COMPLETE)
     save_producer_cleanup(path, cleanup)
     path.unlink()
@@ -585,7 +597,8 @@ def remove_stray_producer(name: str, session: str) -> int:
             terminals.append(ProvedStrayTerminal(pane.pane, pane_reader.json_text(current.get("tab_id"), "stray tab"), pane.terminal))
         transcripts = tuple(sessions.transcript_locations(identity))
         if not processes and not panes and not transcripts and not admission_matches:
-            print(f"{identity}: unchanged")
+            forgotten = shutdown_failures.forget((identity,))
+            print(f"{identity}: {'removed the record of its failed start' if forgotten else 'unchanged'}")
             return 0
         cleanup = PendingProducerCleanup(name, identity, client.session, tuple(processes), tuple(terminals),
                                          admission_matches, saved, transcripts)
@@ -1090,11 +1103,15 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
-    command = commands.add_parser("cast", description="Make a live session a producer. Resume its conversation on the role account.")
+    command = cast_parser = commands.add_parser("cast", usage=f"{CAST_PRODUCER}\n       {CAST_UNIT}",
+        description="Make a live session a producer or a unit. Resume its conversation on the role account.")
     _ = command.add_argument("session", metavar="SESSION", help="Herdr tab name or native session ID")
-    _ = command.add_argument("role", choices=("producer",))
+    _ = command.add_argument("role", choices=("producer", "unit"))
     _ = command.add_argument("producer", metavar="NAME", nargs="?", default="", help="The tab name is the default. An ID needs NAME.")
-    _ = command.add_argument("--job", default="", help="Job for the producer README")
+    _ = command.add_argument("--job", dest="cast_job", metavar="TEXT", help="Job for the producer README")
+    _ = command.add_argument("--showrunner")
+    _ = command.add_argument("--plan", metavar="PATH")
+    _ = command.add_argument("--unit-type", choices=staff.UNIT_TYPES)
     _ = command.add_argument("--dry-run", action="store_true", help="Show the request without changes")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
@@ -1185,6 +1202,12 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
+    if options.command == "cast":
+        if options.role == "producer":
+            if any(value is not None for value in (options.showrunner, options.plan, options.unit_type)):
+                cast_parser.error("--showrunner, --plan and --unit-type require the unit role. Use " + CAST_PRODUCER)
+        elif options.cast_job is not None or not options.showrunner:
+            cast_parser.error("A unit needs --showrunner and cannot take --job. Use " + CAST_UNIT)
     if options.command == set_model.COMMAND:
         extended_account = False
         if options.account and options.member and (not options.model or not options.dry_run):
@@ -1471,6 +1494,18 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             print(error)
             return 2
+    if arguments[0] in ("promote", "demote"):
+        try:
+            if arguments[0] == "promote":
+                from scripts.production import promote_showrunner
+
+                return promote_showrunner.main(arguments[1:])
+            from scripts.production import demote_showrunner
+
+            return demote_showrunner.main(arguments[1:])
+        except herdr.RebootLockBusy as error:
+            print(error, file=sys.stderr)
+            return 1
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
@@ -1482,6 +1517,12 @@ def main(argv: list[str] | None = None) -> int:
             return set_model.report_error(error)
     locks = ExitStack()
     try:
+        if options.command == "cast" and options.role == "unit":
+            from scripts.agents import cast as cast_command
+
+            assert options.showrunner
+            return cast_command.unit(options.session, options.producer, options.showrunner, options.plan,
+                                     options.unit_type, dry_run=options.dry_run)
         if options.command in ("resume", "restart", "add-producer", "cast", "transfer", "move", "clone") and not options.dry_run:
             locks.enter_context(herdr.reboot_lock())
         if options.command == "clone":
@@ -1499,7 +1540,7 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "cast":
             from scripts.agents import cast as cast_command
 
-            return cast_command.run(options.session, options.producer, job=options.job, dry_run=options.dry_run)
+            return cast_command.run(options.session, options.producer, job=options.cast_job or "", dry_run=options.dry_run)
         if options.command == "add-producer":
             return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":
@@ -1891,6 +1932,69 @@ def retirement_session_owns_process(pid: int, roots: set[int]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class CheckoutTab:
+    client: herdr.Herdr
+    pane: str
+    terminal: str
+    title: str
+    refusal: str
+
+    def description(self) -> str:
+        return f'tab "{self.title}" ({self.client.session}:{self.pane})'
+
+    def retained(self, member: staff.StaffRow, reason: str = "") -> str:
+        reason = reason or self.refusal or "Herdr could not confirm closure"
+        return (f"{self.description()} stays open: {reason.rstrip('.')}."
+                + f" End its work or close the tab, then run agents retire {member.id}.")
+
+
+def retirement_checkout_tabs(processes: set[int], recorded: RetiringPane | pane_reader.NoPane
+                             ) -> tuple[dict[int, CheckoutTab], list[str]]:
+    """Match unexplained checkout processes to local shells without closing a pane."""
+    tabs: dict[int, CheckoutTab] = {}
+    unknown: list[str] = []
+    if not processes:
+        return tabs, unknown
+    try:
+        sessions_here = herdr.live_sessions()
+    except RETIREMENT_IO_ERRORS as error:
+        return tabs, [f"Cannot read Herdr sessions: {error}"]
+    for session in sessions_here:
+        name = session["name"]
+        try:
+            client = herdr.Herdr(name)
+            rows = client.panes()
+            titles = {item["tab_id"]: label for item in client.listed("tab")
+                      if "tab_id" in item and isinstance(label := item.get("label"), str)}
+        except RETIREMENT_IO_ERRORS as error:
+            unknown.append(f"Cannot read panes in {name}: {error}")
+            continue
+        for row in rows:
+            pane = row["pane_id"]
+            title = titles.get(row.get("tab_id", "")) or row.get("label") or pane
+            if isinstance(recorded, RetiringPane) and (name, pane) == (recorded.session, recorded.pane):
+                continue
+            try:
+                info = showrunner_pane_info(client, pane)
+                pid = info.get("shell_pid")
+                if type(pid) is not int or pid <= 0:
+                    raise ValueError("the shell PID is unknown")
+            except RETIREMENT_IO_ERRORS as error:
+                unknown.append(f'Cannot read tab "{title}" ({name}:{pane}): {error}')
+                continue
+            if pid not in processes:
+                continue
+            terminal = row.get("terminal_id", "")
+            refusal = ""
+            try:
+                client.check_empty_shell_pane(row, info, terminal=terminal)
+            except RETIREMENT_IO_ERRORS as error:
+                refusal = str(error) or "the pane state is unknown"
+            tabs[pid] = CheckoutTab(client, pane, terminal, title, refusal)
+    return tabs, unknown
+
+
 def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
                                pane: RetiringPane | pane_reader.NoPane, *, settings: conf.ConfigRead) -> None:
     inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
@@ -1924,10 +2028,14 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
                             owned.add(shell)
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                 pass
-    for pid in inside:
-        if pid == os.getpid():
-            raise RetirementBeforeRemoval(f"Run retirement from outside {unit.worktree}.")
-        if pid in owned or retirement_idle_shell(pane, pid) or retirement_session_owns_process(pid, session_roots):
+    if os.getpid() in inside:
+        raise RetirementBeforeRemoval(f"Run retirement from outside {unit.worktree}.")
+    unexplained = [pid for pid in inside if pid not in owned and not retirement_idle_shell(pane, pid)
+                   and not retirement_session_owns_process(pid, session_roots)]
+    tabs, unknown = retirement_checkout_tabs(set(unexplained), pane)
+    for pid in sorted(unexplained, key=lambda pid: pid not in tabs):
+        tab = tabs.get(pid)
+        if pid in owned or (tab is not None and not tab.refusal):
             continue
         try:
             if not director_stopped or retirement_process_session(pid) != director:
@@ -1938,8 +2046,12 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
         except ProcessLookupError:
             continue
         except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-            description = retirement_process_description(pid, settings=settings)
-            raise RetirementBeforeRemoval(f"{description} works inside {unit.worktree}; stop it first: {error}") from error
+            if tab is not None:
+                reason = tab.retained(unit.staff_member)
+            else:
+                description = retirement_process_description(pid, settings=settings)
+                reason = f"{description} works inside {unit.worktree}; stop it first: {error}"
+            raise RetirementBeforeRemoval(" ".join([reason, *unknown])) from error
 
 def retirement_live_claims(claims: tuple[MacClaim, ...]) -> tuple[MacClaim, ...]:
     live: list[MacClaim] = []
@@ -2422,7 +2534,8 @@ def retirement_checkout_head(unit: RetiringUnit) -> git_files.OnBranch | git_fil
 def retirement_members(unit: RetiringUnit, record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     return [unit.staff_member, *record.children(unit.staff_member.id, "worker")]
 
-def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings: conf.ConfigRead) -> list[str]:
+def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *,
+                      close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
     if checked.refusals:
         return checked.refusals
     if not unit.branch and not os.path.lexists(unit.worktree):
@@ -2469,6 +2582,8 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
                     head = retirement_checkout_head(unit)
                     if isinstance(head, git_files.DetachedHead) and head.commit != checked.detached_commit:
                         raise retirement_branch_race(unit, "local")
+                if reason := close_tabs():
+                    return [reason]
                 result = retirement_git(unit, "worktree", "remove", *force, str(unit.worktree), settings=settings)
                 if result.returncode:
                     return [retirement_failure(result)]
@@ -2551,7 +2666,8 @@ def require_retirement_branch_tips(unit: RetiringUnit, tips: merged_branch.Branc
 def retirement_release_reservations(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
     for key in retirement_reservations(unit.worktree):
         result = retirement_run(["cargo-berth", "release", key, "--json"], cwd=unit.worktree, settings=settings)
-        if result.returncode and not (result.returncode == 5 and "already has a final disposition" in result.stdout + result.stderr):
+        if (result.returncode not in (0, berth_release.RELEASE_OPEN, berth_release.RELEASE_BLOCKED)
+                and not berth_release.ended_before(result.returncode, result.stdout, result.stderr)):
             print(f"anomaly: {retirement_failure(result)}")
 
 class LocalUnitOutcome(TypedDict):
@@ -3436,6 +3552,19 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
         raise RetirementRefused(f"cannot check branch {branch} on {location.machine}: {reason}")
     raise RetirementRefused(f"unmerged commits on {branch} ({location.machine})")
 
+def retirement_empty_tabs(unit: RetiringUnit, pane: RetiringPane | pane_reader.NoPane) -> list[CheckoutTab] | str:
+    """Return the current empty tabs or the reason to keep the checkout."""
+    inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
+    processes = {pid for pid in inside if not retirement_idle_shell(pane, pid)}
+    tabs, unknown = retirement_checkout_tabs(processes, pane)
+    for tab in tabs.values():
+        if tab.refusal:
+            return " ".join([tab.retained(unit.staff_member), *unknown])
+    if processes.difference(tabs):
+        return " ".join([f"live processes remain in {unit.worktree}", *unknown])
+    return list(tabs.values())
+
+
 def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, record: staff.StaffSnapshot,
                              pane_workers: list[worker_panes.WorkerPane], pane: RetiringPane | pane_reader.NoPane,
                              cleanup_token: str) -> RetirementResult:
@@ -3454,14 +3583,16 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
     classified = retirement_run_processes(row, inside, record=record, settings=settings)
     for reason in retirement_terminate(list(classified), classified, settings=settings):
         print(f"anomaly: {reason}")
-    for pid in inside:
-        if pid != os.getpid() and pid not in classified and not retirement_idle_shell(pane, pid):
+    unexplained = {pid for pid in inside if pid != os.getpid() and pid not in classified
+                   and not retirement_idle_shell(pane, pid)}
+    tabs, unknown = retirement_checkout_tabs(unexplained, pane)
+    if not unknown:
+        for pid in unexplained.difference(tabs):
             for reason in retirement_stop_orphan(unit, pid, row.current_session, settings=settings):
                 print(f"anomaly: {reason}")
-    processes = unit.worktree.exists() and any(
-        not retirement_idle_shell(pane, pid) for pid in unit_move.processes_inside(unit.worktree))
-    if processes:
-        report_retirement_cleanup(row, "Checkout retained", f"live processes remain in {unit.worktree}")
+    current = retirement_empty_tabs(unit, pane)
+    if isinstance(current, str):
+        report_retirement_cleanup(row, "Checkout retained", current)
         return RetirementResult.PENDING
     if retirement_holds({member.id for member in owned}) or retirement_live_claims(retirement_mac_claims(unit.worktree)):
         report_retirement_cleanup(row, "Checkout retained", f"live holds or claims remain in {unit.worktree}")
@@ -3497,7 +3628,28 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
         except (staff.StaffRefused, staff.StaffUnreadable) as error:
             report_retirement_cleanup(row, "Session cleanup is incomplete", str(error))
             return RetirementResult.PENDING
-    failed = retirement_remove(unit, checked, settings=settings)
+
+    def close_tabs() -> str:
+        empty = retirement_empty_tabs(unit, pane)
+        if isinstance(empty, str):
+            return empty
+        for tab in empty:
+            try:
+                path = pane_launch.record_directory() / f"{tab.client.session}.json"
+                original = pane_launch.read_strict(path).get(tab.pane)
+                tab.client.require_empty_shell_close(tab.pane, terminal=tab.terminal)
+            except RETIREMENT_IO_ERRORS as error:
+                return tab.retained(row, str(error))
+            print(f"closed the empty {tab.description()}")
+            if original is not None:
+                try:
+                    pane_launch.retire_launch(path, tab.pane, original)
+                except RETIREMENT_IO_ERRORS as error:
+                    reason = " ".join(str(error).splitlines())
+                    print(f"anomaly: {tab.client.session}:{tab.pane}: {reason}")
+        return ""
+
+    failed = retirement_remove(unit, checked, close_tabs=close_tabs, settings=settings)
     if failed:
         report_retirement_cleanup(row, "Checkout cleanup is incomplete", ". ".join(failed))
         return RetirementResult.PENDING
@@ -4154,17 +4306,58 @@ def unit_workspace_use(folder: Path, names: tuple[build_folders.PublicationName,
     return ""
 
 
+def hold_retired_output_lock(output: Path, held: ExitStack) -> tuple[frozenset[str], Callable[[], None]]:
+    from scripts.lib import build_folder_lock, session_move
+
+    root = build_folders.build_root()
+    name = output.name + ".lock"
+    try:
+        directory = held.enter_context(build_folder_lock.open_folder_parent(output, root, create=False))
+        inode = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return frozenset(), lambda: None
+    if inode.st_nlink != 1 or not build_folder_lock.is_marked_lock(name, directory, inode):
+        return frozenset(), lambda: None
+
+    changed = session_move.UnexpectedEntry("the build folder lock changed")
+    descriptor = held.enter_context(build_folder_lock.hold_named_lock(
+        output, root, mode=fcntl.LOCK_EX, create=False,
+        busy=BlockingIOError("another process holds the build folder lock"), changed=changed))
+    if descriptor is None:
+        raise changed
+
+    def check_lock() -> None:
+        inode = os.fstat(descriptor)
+        if not (build_folder_lock.parent_current(output, directory)
+                and build_folder_lock.lock_current(output, directory, descriptor)
+                and inode.st_nlink == 1
+                and build_folder_lock.is_marked_lock(name, directory, inode)):
+            raise changed
+
+    return frozenset({name}), check_lock
+
+
 def remove_test_unit_folders(folders: tuple[Path, ...], *, kind: Literal["output", "workspace"]) -> None:
     from scripts.lib import session_move
 
     names = build_folders.publication_names(folders)
-    with build_folders.hold_publication_names(names):
+    with build_folders.hold_publication_names(names), ExitStack() as held:
+        allowed: frozenset[str] = frozenset()
+        before_remove: Callable[[], None] = lambda: None
+        if kind == "output":
+            try:
+                allowed, before_remove = hold_retired_output_lock(folders[0], held)
+            except (BlockingIOError, session_move.UnexpectedEntry) as error:
+                report_kept_folder(folders[0], error)
+                return
         for folder in folders:
             try:
                 reason = (build_folders.staff_home_output_use(folder, build_folders.build_root())
                           if kind == "output" else unit_workspace_use(folder, names))
                 if not reason:
-                    session_move.remove_retired_folder(folder.parent, folder.name, allowed=frozenset())
+                    session_move.remove_retired_folder(
+                        folder.parent, folder.name, allowed=allowed if folder == folders[0].parent else frozenset(),
+                        before_remove=before_remove)
                     continue
             except session_move.UnexpectedEntry as error:
                 reason = error
@@ -4584,6 +4777,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if not groups_delivered:
         return False
     cleanup_retired_test_state((row, *members.workers))
+    _ = shutdown_failures.forget([member.current_session for member in (row, *members.workers)])
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])

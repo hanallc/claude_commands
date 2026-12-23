@@ -43,6 +43,21 @@ class CastTests(unittest.TestCase):
             status = shutdown.main(["cast", *arguments])
         return status, output.getvalue()
 
+    def test_cast_options_require_the_matching_role(self) -> None:
+        for role, flags in (
+            ("producer", ["--showrunner", "studio"]),
+            ("producer", ["--plan", "unit.md"]),
+            ("producer", ["--unit-type", "style"]),
+            ("unit", ["--showrunner", "studio", "--job", ""]),
+            ("unit", []),
+        ):
+            with self.subTest(role=role, flags=flags):
+                output = io.StringIO()
+                with redirect_stderr(output), self.assertRaises(SystemExit) as raised:
+                    _ = shutdown.main(["cast", "desk", role, *flags])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(f"Use agents cast SESSION {role} [NAME]", output.getvalue())
+
     def test_duplicate_tab_and_id_without_name(self) -> None:
         first, second = fixture_runtime_id("first"), fixture_runtime_id("second")
         panes = [{"pane_id": "p1", "session_id": first, "label": "same"},
@@ -59,6 +74,9 @@ class CastTests(unittest.TestCase):
             self.assertEqual(status, 2)
             self.assertNotIn("Repeat the same command", text)
             self.assertIn("give NAME", text)
+            status, text = self.invoke(first, "unit", "--showrunner", "studio", "--dry-run")
+            self.assertEqual(status, 2, text)
+            self.assertIn(f"agents cast {first} unit NAME --showrunner studio", text)
 
     def test_name_and_role_conflicts(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -419,6 +437,11 @@ class CastTests(unittest.TestCase):
             self.assertIn("notice failed", text)
             saved = producer_creation.read_record(journal)
             self.assertEqual(saved["stage"], "resumed")
+            before = journal.read_bytes(), journal.stat().st_mtime_ns
+            status, text = self.invoke(*args, "--dry-run")
+            self.assertEqual(status, 0, text)
+            self.assertEqual(text, "Finish the saved cast for producer dwight and send the List notice.\n")
+            self.assertEqual((journal.read_bytes(), journal.stat().st_mtime_ns), before)
             row = staff.initial_snapshot().by_current_session(world.identity)
             assert row is not None
             replacement = staff.native_id(fixture_runtime_id("new producer conversation"))

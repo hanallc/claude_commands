@@ -6,6 +6,10 @@ import stat
 import sys
 from types import ModuleType
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    import re
+
 DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
 _GATE_ANCESTOR_LIMIT = 32
 _GATE_ENVIRONMENT_LIMIT = 64 * 1024
@@ -304,10 +308,26 @@ def process_cgroup(pid: int) -> str:
 
 
 def direct_test_unit(cgroup: str) -> str:
+    unit = os.path.basename(cgroup)
+    return unit if _direct_test_match(unit) else ""
+
+
+def direct_test_scope(token: str, agent: str) -> str:
+    """Name the scope of a direct test. The name keeps the agent after the scope is gone."""
+    unit = f"{DIRECT_TEST_UNIT_PREFIX}{token}-{agent.replace(':', '-', 1)}.scope"
+    return unit if _direct_test_match(unit) else f"{DIRECT_TEST_UNIT_PREFIX}{token}.scope"
+
+
+def direct_test_agent(unit: str) -> str:
+    """Read the agent address from a direct test scope name. An empty address means that no agent is known."""
+    match = _direct_test_match(unit)
+    return f"{match[1]}:{match[2]}" if match and match[1] else ""
+
+
+def _direct_test_match(unit: str) -> re.Match[str] | None:
     import re
 
-    unit = os.path.basename(cgroup)
-    return unit if re.fullmatch(DIRECT_TEST_UNIT_PREFIX + r"[0-9a-f]{32}\.scope", unit) else ""
+    return re.fullmatch(DIRECT_TEST_UNIT_PREFIX + r"[0-9a-f]{32}(?:-(codex|session)-([0-9a-f]+(?:-[0-9a-f]+)*))?\.scope", unit)
 
 
 def _direct_test_scope_enforces_deadline(unit: str) -> bool:

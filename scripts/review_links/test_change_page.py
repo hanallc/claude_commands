@@ -4156,6 +4156,18 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIn(delivery.message, cast(str, second.args[2]))
                 self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
 
+    def test_a_repeated_studio_failure_keeps_one_pending_alert(self) -> None:
+        owner = fixture_member("unit", name="offline-unit", parent=showrunners.owner_for("page-owner").id)
+        status = change_page.DeliveryStatus(self.root)
+        failures = [change_page.DeliveryFailure(owner.id, "Offline")]
+        with patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")):
+            for attempt in ("first", "second", "first"):
+                delivery = change_page.MessageDelivery(self.page, "C1/Studio/repeat", (owner.id,), "Saved words.", attempt)
+                self.assertEqual(status.alert_studio_failure(delivery, failures, 3), ())
+        pending = status.closeout_fields(self.page, "C1/Studio/repeat").get("pending_alerts", [])
+        self.assertEqual(len(pending), 2)
+        self.assertEqual(len({alert.get("key") for alert in pending}), 2)
+
     def test_studio_alert_without_a_route_records_the_case_in_the_service_journal(self) -> None:
         owner = fixture_member("producer", name="offline-producer")
         _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=backup-alerts\n")

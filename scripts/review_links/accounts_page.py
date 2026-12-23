@@ -1685,7 +1685,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
         for identity, state in members.items():
             key = (folder, identity)
             model: accounts.SessionModel = observed.models.get(key) or accounts.SessionModelUnknown()
-            if isinstance(model, accounts.ObservedSessionModel):
+            if not isinstance(model, accounts.SessionModelUnknown):
                 models[role][model] += 1
             name = observed.model_session_names.get(key)
             if not name and (job := observed.document_workers.get(identity)) is not None:

@@ -29,6 +29,7 @@ cargo_word_in() {
 
 subcommand=
 subcommand_index=0
+toolchain_word=0
 skip_value=0
 for arg in "$@"; do
     (( subcommand_index += 1 ))
@@ -37,7 +38,7 @@ for arg in "$@"; do
         continue
     fi
     case "$arg" in
-        +*) ;;
+        +*) toolchain_word=1 ;;
         -*) if cargo_word_in "$arg" "${value_options[@]}"; then skip_value=1; fi ;;
         *) subcommand=$arg; break ;;
     esac
@@ -57,6 +58,12 @@ if [[ "$subcommand" == clean ]]; then
         (( clean_status == 3 )) || exit "$clean_status"
     fi
     exec "$real_cargo" "$@"
+fi
+
+# A rustfmt.toml can hold settings that only the nightly rustfmt reads. The stable rustfmt gives a warning,
+# ignores them and writes a format that the lint check refuses (List 6103). The lint check uses nightly too.
+if [[ "$subcommand" == fmt && ! ${RUSTUP_TOOLCHAIN+x} ]] && (( ! toolchain_word )); then
+    exec "$real_cargo" +nightly "$@"
 fi
 
 cargo_word_in "$subcommand" "${build_subcommands[@]}" || exec "$real_cargo" "$@"
