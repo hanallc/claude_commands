@@ -25,7 +25,7 @@ from scripts.production.list_destination import InvestigationError, ListDestinat
 from scripts.console_text import check as console_text
 from scripts.notify import review
 
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, list_settings
 from scripts.production import change_routing, delivery_state, new_item_answer, new_records, record_store, staff
@@ -664,6 +664,17 @@ def _current(store: Investigations, identity: str, path: Path, *, sources: list[
     return item_record(item, destination, key)
 
 
+def _saves_on_item() -> bool:
+    """Tell if a save goes to the List item. Without a List producer, use the old file until the move."""
+    try:
+        return list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True)
+    except conf.Unusable:
+        plan = cast(Callable[[list_settings.Family], Path], import_module("scripts.production.family_move").plan_path)
+        if plan(list_settings.Family.INVESTIGATIONS).exists():
+            raise
+        return False
+
+
 def _save_on_item(record: Investigation) -> Investigation:
     destination = record.list_destination
     if not isinstance(destination, ListDestination):
@@ -695,8 +706,8 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
     store = _store(owner)
     items: list[Investigation] = []
     roots = record_store.known_folders(record_store.RecordKind.INVESTIGATION, owner)
-    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
-        paths = list_paths_by_owner(sources=sources).get(owner, [])
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources):
+        paths = list_paths_by_owner().get(owner, [])
     else:
         paths = record_store.stored_paths(roots, sources=sources)
     for path in paths:
@@ -721,7 +732,7 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
 def _save(store: Investigations, item: Investigation, path: Path,
           numbers: record_store.LockedRecordNumbers | None = None, *, new_record: bool = False,
           before_write: Callable[[], None] = lambda: None) -> Investigation:
-    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+    if _saves_on_item():
         return _save_on_item(item)
     fields = {"id": item.id, "owner": item.owner, "title": item.title, "state": item.state,
               "filed": item.filed, "answered": item.answered, "read": item.read,
@@ -766,7 +777,7 @@ def write_review_submission(path: Path, item: Investigation, details: new_item_d
         save_submission(path, investigation_record_key(item), details)
         return
     store = _store(item.owner)
-    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+    if _saves_on_item():
         current = _current(store, item.id, path)
         _ = _save_on_item(replace(current, submission=details))
         return
@@ -818,7 +829,7 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun) -> int:
             return 0
         details = new_item_dialog.read_submission(removal.submission)
         proof_id = details.proof_identity(identity)
-        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+        if _saves_on_item():
             if not run.dry_run and reply_proofs.read(proof_id) == reply_proofs.NoteProof():
                 with reply_proofs.publishing(proof_id, removal.proof, moving=True):
                     pass
@@ -1134,7 +1145,7 @@ def file_on_list(path: Path, write_list_item: Callable[[Investigation], ListDest
     store = _store(review_owner(path))
     with store.locked():
         item = read_review_record(path)
-        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+        if _saves_on_item():
             return _current(store, item.id, path)
         if not isinstance(item.list_destination, ListDestination):
             _require_review_entry(item)
@@ -1177,7 +1188,7 @@ def reserve_move_destination(item: Investigation, destination: ListDestination) 
     """Save the selected List destination under the caller's source lock."""
     pending = item.list_move
     if isinstance(pending, PendingListMove) and pending.destination is NoListDestination.ABSENT:
-        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+        if _saves_on_item():
             return
         store = _store(item.owner)
         _ = _save(store, replace(item, list_move=replace(pending, destination=destination)),
@@ -1251,7 +1262,7 @@ def repair_list_source_mockup(owner: staff.StaffId, identity: str, destination: 
         if words == item.question:
             return False
         if write:
-            if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+            if _saves_on_item():
                 _ = _save_on_item(replace(item, question=words))
                 return True
             with record_store.keep_file_on_error(path):

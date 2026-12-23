@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import TextIO, cast, override
 from unittest.mock import patch
 
-from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.lib import conf
+from scripts.production import family_move, list_destination, list_records, list_settings
 from scripts.console_text.test_support import accepting_console_text, real_review_question, rewriting_reader
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
@@ -88,6 +88,21 @@ class InvestigationTests(unittest.TestCase):
                          (1, "", f"investigation: {reports[0].id}: no investigation for owner {OWNER.id}\n"))
         self.assertEqual(self.command("remove", "--id", "I999"),
                          (1, "", f"investigation: I999: no investigation for owner {OWNER.id}\n"))
+
+    def test_save_without_a_list_producer_uses_the_old_file_only_before_the_move(self) -> None:
+        _ = write_config_fixture(self.root / "config" / "console.conf", "page.list.owner=missing\n")
+        saved = investigation.write_record(OWNER.id, "Check the build", "Why did the check fail?",
+                                           waiting_why="The owner checks the result.")
+        path = investigation.review_record_path(OWNER.id, saved.id)
+        before = path.read_bytes()
+        plan = family_move.plan_path(list_settings.Family.INVESTIGATIONS)
+        plan.parent.mkdir(parents=True)
+        _ = plan.write_text("{}")
+        with self.assertRaises(conf.Unusable):
+            _ = investigation.write_record(OWNER.id, "Check the page", "Why is the page empty?",
+                                           waiting_why="The owner checks the result.")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(investigation.records(OWNER.id), [saved])
 
     def linked_report(self, requester: list_records.ListRequester,
                       state: list_records.ItemState = list_records.ItemState.NEW) -> tuple[str, str]:
