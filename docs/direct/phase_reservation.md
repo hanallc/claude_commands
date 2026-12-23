@@ -227,7 +227,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn. An overlap is a notice here too.
    Codex ends the hook after 30 seconds. The hook ends its steps after 25 seconds and tells the worker.
-   The next shell command does the check again.
+   The next shell command does the check again. After a fault in its check, the hook does the same and names the fault.
+   The worker gets the answer of cargo-berth in each case, and a stop stays a stop.
    At this limit, cargo-berth can hold a claim that the run state does not record.
    That claim is valid. The next check that asks cargo-berth finds it under the work name, records it and makes no second claim.
    When no check asks, the checkpoint finds and records it the same way.
