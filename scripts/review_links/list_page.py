@@ -903,7 +903,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 body += f'<dt>{label}</dt><dd>{text}</dd>'
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if not content.can_deliver():
+        if content.assignment_notice or not content.can_deliver():
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -1382,6 +1382,8 @@ def feedback_recipient(item: list_records.ListItem) -> staff.StaffId:
 def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
     """Find each action request and its words that still need confirmation."""
     for notice in the_list.feedback_requests(item).values():
+        if notice.assignment_notice:
+            continue
         if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
         if notice.state == "sent" and not notice.action_words_unconfirmed:
@@ -2418,7 +2420,7 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, list_records.PageFeedback) and content.can_deliver():
+    elif isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice:
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words
@@ -5320,7 +5322,7 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
                      status: change_page.DeliveryStatus) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Send the notice that an item action saved, if it is still pending."""
     notice = the_list.feedback_requests(item).get(request)
-    if notice is None or not notice.can_deliver() or notice.state == "sent":
+    if notice is None or notice.assignment_notice or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
     if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
@@ -5492,7 +5494,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             outcome = change_page.DeliveryConfirmed()
             return replace(feedback, state="sent", action_words_unconfirmed=False, alerted_to="")
         repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
-        separate_words = feedback.action in ("action-words", "scheduled-assignee")
+        separate_words = feedback.action in ("action-words", "not-applied", "moved-form", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
                                          confirm=repair or separate_words or feedback.studio_save_notice
@@ -5546,7 +5548,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if feedback is not None and feedback.typed_words:
             return words_delivery_status(delivery)
         if feedback is not None and (
-                feedback.action in ("action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
+                feedback.action in ("action-words", "not-applied", "moved-form", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
                 or feedback.studio_save_notice
                 or feedback.carries_action_words):
             if feedback.state == "sent" and not feedback.action_words_unconfirmed:
@@ -5866,8 +5868,9 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
 
 
 def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
-    return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                       or feedback.state == "alerted" and feedback.retry_after_alert)
+    return (not feedback.assignment_notice and feedback.can_deliver()
+            and (feedback.state == "pending" or feedback.action_words_unconfirmed
+                 or feedback.state == "alerted" and feedback.retry_after_alert))
 
 
 def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
@@ -5917,6 +5920,8 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
+                if feedback.assignment_notice:
+                    continue
                 if feedback.action == "follower-start":
                     the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
                     continue
@@ -6240,7 +6245,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
     feedback = ("", "", "")
     notices = tuple(the_list.feedback_requests(item).values())
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        latest = next(notice for notice in reversed(notices) if notice.can_deliver())
+        latest = next(notice for notice in reversed(notices) if notice.can_deliver() and not notice.assignment_notice)
         if latest.state == "alerted" and not latest.studio_save_notice and not latest.typed_words:
             feedback = (sent.isoformat(), latest.recipient_id(keeper), latest.alerted_to)
     if not feedback[0]:

@@ -5802,8 +5802,17 @@ class StopResumeTests(unittest.TestCase):
 
             peer.foreground[selected] = (identity, "codex", launch.home.path)
             peer.started.append(member.id)
+            result = client.result
+
+            def pane_result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+                if arguments == ("agent", "get", selected):
+                    return {"agent": {"agent_status": "idle"}}
+                return result(*arguments, deadline=deadline)
+
             with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
                   patch.object(client, "foreground_launch", side_effect=foreground),
+                  patch.object(client, "result", side_effect=pane_result),
+                  patch.object(client, "_visible_screen", return_value="› Ask Codex to do anything"),
                   patch.object(client, "prompt_terminal", side_effect=prompt),
                   patch.object(client, "native_session", return_value=identity),
                   patch.object(client, "wait_turn_end"),
