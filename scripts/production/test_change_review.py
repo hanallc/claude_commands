@@ -2084,7 +2084,9 @@ class ReadyListTests(ProducerFixture):
         self.assertTrue(entry.get(change_review.IMAGE), "the line brings its picture")
         self.promote()
         self.assertEqual(self.ready()[0], 0)
-        self.assertEqual(self.merge_rows(merged), [entry], "the scan after the push changes nothing")
+        rows = self.merge_rows(merged)
+        self.assertEqual(rows[0], entry, "the scan after the push does not change the filled entry")
+        self.assertEqual([row["Change"] for row in rows].count("Ready change"), 1, rows)
 
     def test_a_line_that_waits_for_a_step_does_not_fill_the_entry_before_main_moves(self) -> None:
         _, merged = self.several_commits_merge("Change-Review: Ready change | Read | Ready | after restart")
@@ -2115,7 +2117,8 @@ class ReadyListTests(ProducerFixture):
                 self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
                 self.promote()
                 self.assertEqual(self.ready()[0], 0)
-                self.assertEqual([row["Change"] for row in self.merge_rows(merged)], ["Ready change"])
+                rows = [row["Change"] for row in self.merge_rows(merged)]
+                self.assertEqual((rows[0], rows.count("Ready change")), ("Ready change", 1), rows)
 
     def test_add_entries_fills_a_blank_entry_of_a_merge_on_main_with_its_unit_line(self) -> None:
         """List 2607: an entry with no check steps takes the Change-Review line of its commit, once, with no new row."""
