@@ -1731,6 +1731,26 @@ def require_ordinary_review_run(session_dir: Path) -> None:
             raise ValueError(f"{owner.name}: enrolled showrunners must use the assigned review launcher")
 
 
+def record_pass_step(run: Path, instance: str) -> None:
+    """Use the saved pass on the first launch and on a retry."""
+    try:
+        state = recorder_state.read_state(state_path(run))
+        passed = next((p for p in pass_slots(state).values() if p.get("instance_id") == instance), None)
+        if passed is None:
+            return
+        phases = recorder_state.open_phases(state)
+        phase_instance = pass_phase_instance(passed)
+        phase = next((p for p in phases if p["instance_id"] == phase_instance), None)
+        if phase is None:
+            return
+        worker = passed.get("worker_name") or passed.get("team_slot") or passed["kind"]
+        started = cast(Callable[[Path, list[dict[str, object]], dict[str, object], str, str, float, str], None],
+                       import_module("scripts.direct.item_steps").pass_started)
+        started(run, phases, phase, instance, str(passed["kind"]), number(passed["started_at"]), str(worker))
+    except Exception as error:
+        print(f"pass_record: {instance}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
     handler = cast(Callable[[argparse.Namespace], object], args.handler)
@@ -1748,8 +1768,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise SystemExit(str(error)) from error
 
     if handler is _start_pass_command and isinstance(result, str):
-        started = cast(Callable[[Path, str], None], import_module("scripts.direct.item_steps").pass_started)
-        started(session_dir, result)
+        record_pass_step(session_dir, result)
     if isinstance(result, CanceledWorkerPass):
         close = cast(Callable[[Path, staff.StaffId, str], None],
                      import_module("scripts.herdr.worker_panes").close_canceled_worker)

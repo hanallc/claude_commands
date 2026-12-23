@@ -2547,12 +2547,19 @@ def command_start(args: argparse.Namespace) -> int:
                       file=sys.stderr)
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
         if isinstance(target, DirectorCaller):
-            from scripts.direct import item_steps
+            from scripts.lib import build_steps
 
-            phase = str(getattr(args, "phase_id", "") or environment.get("UNIT_PHASE_ID", ""))
-            argv = command[_command_program_index(command):]
-            item_steps.gate_started(Path(session_dir), _scope_command_tail(argv) or argv, phase, run_id,
-                                    record["started_at"], name, item=item.item if item is not None else "")
+            try:
+                argv = command[_command_program_index(command):]
+                tail = _scope_command_tail(argv) or argv
+                if build_steps.runs_tests(tail):
+                    from scripts.direct import item_steps
+
+                    phase = str(getattr(args, "phase_id", "") or environment.get("UNIT_PHASE_ID", ""))
+                    item_steps.gate_started(Path(session_dir), tail, phase, run_id, record["started_at"], name,
+                                            item=item.item if item is not None else "")
+            except (Exception, SystemExit) as error:
+                print(f"detached_runs: {run_id}: {' '.join(str(error).splitlines())}", file=sys.stderr)
         destination = ("the result goes directly to the director" if record.get("after_stop")
                        else "its result arrives as your next message")
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); {destination}", flush=True)
