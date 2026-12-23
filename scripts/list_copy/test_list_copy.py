@@ -179,7 +179,7 @@ class SealTests(unittest.TestCase):
             ("/store", "upperdir=/copies/list-copy-1/layers/0/upper", True),
             ("/store", "upperdir=/other/list-copy-1/upper", False),
             ("/store", "lowerdir=/base", False),
-            ("/dev/shm/store", "upperdir=/other/upper", False),
+            ("/dev/store", "upperdir=/other/upper", False),
         ):
             with self.subTest(target=target, options=options):
                 line = f"20 10 0:5 / {target} rw - overlay overlay rw,{options},workdir=/work"
