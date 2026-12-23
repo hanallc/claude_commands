@@ -4741,7 +4741,8 @@ class ActionTest(unittest.TestCase):
     def test_second_line_of_a_moved_merge(self) -> None:
         """A merge from before the move can still get its next line, and a line that the item holds gets no second row."""
         work = self.moved_work()
-        merge = "ab17f51a" + "0" * 32
+        # No commit has this hash, so the words show which line the change covers.
+        merge = "b" * 40
         key = item_changes.row_key(self.path, "C4136")
         _ = item_changes.save(self.path, work.id, "Open the panel", {"request": "", "listing": self.path.name,
             "merge": merge[:8], "live": "2026-12-21 13:58", "check": "Open", "image": "", "production": DEMO_ID,

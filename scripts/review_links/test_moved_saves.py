@@ -30,6 +30,7 @@ from scripts.review_links import reply_proofs, review_actions, review_items, rev
 from scripts.review_links import review_submissions, save_log, save_receipts, send_hold, serve
 from scripts.lib.user_zone import user_zone
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, ReviewPageFixture
+from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.test_review_submissions import PNG
 
 
@@ -104,6 +105,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual([pair.question for pair in saved.filed_exchanges if pair.source_key == key], ["Keep the colors."])
         self.assertCountEqual(review_page.linked_change_actions(change), actions)
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send,
+              patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "feature_review_id", return_value=""),
               patch.object(change_review, "end_row_scratch", return_value=[])):
             for index, outcome in enumerate(("feedback", "validate", "question", "not works", "works"), 3):

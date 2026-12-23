@@ -284,7 +284,7 @@ class ItemWrites(ListPageFixture):
     def test_take_back_with_a_fault_on_the_item(self) -> None:
         native = self.native()
         # The words of nate are in the log. The change itself has no verdict, so it is still open.
-        review.record_review_log(self.path, native, "not works: No light.", self.root, "nate")
+        review.record_review_log(self.path, native, "Check found a problem: No light.", self.root, "nate")
         cells = item_changes.cells(self.saved(), native)
         self.assertFalse(cells.get("Verdict"))
         self.assertIs(review.current_verdict(cells).kind, review.ChangeVerdictKind.NOT_WORKS)
