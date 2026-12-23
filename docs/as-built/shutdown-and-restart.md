@@ -655,16 +655,19 @@ If it adds a name, the host records the current name, all other known names and 
 The record proves retirement even when the unit kept work. It cannot prove that a name remains free.
 Test units, showrunners, workers, pauses, exits, restarts and renames produce no record.
 
-Retirement removes build folders only for a test unit with a recorded output assignment.
-The journal saves the verified output path before checkout removal.
-If retirement cannot verify the assignment, it reports the reason and keeps the output.
-Retirement keeps any folder that another unit uses.
-If retirement keeps no work, it checks the path again and removes the empty output folder, then the empty unit folder.
-Retirement reports a nonempty folder and keeps it and its parent.
-Retirement clears the staff receipt before it removes the build folders.
-If folder removal fails, the journal stays.
+Retirement removes folders only for a test unit when it keeps no work.
+The journal saves the verified build output path before checkout removal.
+After retirement clears the staff receipt, it checks the path again.
+It removes the empty output folder and then its empty parent.
+If retirement cannot verify the output, it reports the reason and keeps the output.
+
+Retirement also checks the checkout parent, even without a verified output.
+It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
+If retirement cannot read the repository name, it reports the reason and keeps the folder.
+Retirement keeps and reports folders with files, active staff homes, or unresolved publications or unit moves.
+If removal fails, the journal stays.
 Run `agents retire STAFF_ID` again to finish the removal.
-A live unit keeps its build output.
+Live units keep their build and workspace folders.
 
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
