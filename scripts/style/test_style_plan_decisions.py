@@ -279,7 +279,8 @@ class StylePlanTests(StylePlanFixture):
         owner = proposal_issue.staff_reference("sample-style", "showrunner").id
         keeper = configured_keeper().id
         names = ("approved", "closed", "waiting", "another-production")
-        approved, closed, waiting, other = (self.approved_decision(rule, (source,), "type", name=name)
+        approved, closed, waiting, other = (self.approved_decision(rule, (source,), "type", name=name,
+                                                                                   store="rust/hanadocs/issues")
                                             for name, source in zip(names, self.sources, strict=False))
         for number, issue in enumerate((approved, closed, waiting, other), 51):
             holder = keeper if issue is other else owner
