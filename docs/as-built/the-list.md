@@ -913,6 +913,8 @@ The SHA-256 of the document text identifies the revision.
    An item with After entries also gets the Blocked mark and the After words in its next step.
 4. Write the After links. The same write removes the Blocked mark and the After words.
    The mark stays when the item also waits for a different condition.
+   When the next step is not the After words, the item stays Blocked and gets no link.
+   The producer of the Plan then gets one line to set the link on the item.
    A new press also writes a link that an earlier press left open.
 5. Apply the button in document order.
 6. Save each successful result after the item or queue change.

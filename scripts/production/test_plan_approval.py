@@ -614,23 +614,44 @@ class PlanApprovalTests(unittest.TestCase):
                 else:
                     self.assertIsInstance(review.result, Started)
 
-    def test_an_edit_of_the_next_step_keeps_the_after_link(self) -> None:
-        for other in (False, True):
-            with self.subTest(other_condition=other), private_plan() as plan:
+    def test_a_changed_next_step_stays_blocked_with_no_after_link(self) -> None:
+        reason = "The next step changed, so the After link was not written. Set the link on the item."
+        for case, words, other in (("replaced", "Read the notes", False), ("other condition", "Read the notes", True),
+                                   ("second wait", "After item 3\nAfter the reply of the vendor", False)):
+            with self.subTest(case=case), private_plan() as plan:
                 _ = the_list.reserve_numbers(KEEPER, 2)
-                text = line(2, "Review", after="item 3") + line(3, "Draft")
+                text = line(3, "Draft") + line(2, "Review", after="item 3")
                 with busy_item(3):
-                    self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST).approved)
-                changes: the_list.ItemChanges = {"next_step": "Read the notes"}
-                proof = list_records.ItemDependency(plan.number, "the proof is ready")
-                if other:
-                    changes["blocked_by"] = (proof,)
-                _ = the_list.update(KEEPER, "L2", changes, source="nate")
-                result = plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST)
+                    self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST).approved)
+                if case == "second wait":
+                    _ = the_list.wait_after(KEEPER, "L2", (), "After the reply of the vendor", source="nate")
+                else:
+                    changes: the_list.ItemChanges = {"next_step": words}
+                    if other:
+                        changes["blocked_by"] = (list_records.ItemDependency(plan.number, "the proof is ready"),)
+                    _ = the_list.update(KEEPER, "L2", changes, source="nate")
+                result = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
                 self.assertTrue(result.approved)
                 item = load(2)
-                self.assertEqual((item.next_step, the_list.after_numbers(item)), ("Read the notes", (3,)))
-                self.assertEqual(ItemMark.BLOCKED in item.marks, other)
+                self.assertEqual((item.next_step, the_list.after_numbers(item), item.state), (words, (), ItemState.QUEUED))
+                self.assertIn(ItemMark.BLOCKED, item.marks)
+                self.assertEqual([(issue.title, issue.reason) for issue in result.for_producer], [("Review", reason)])
+
+    def test_a_new_revision_keeps_a_wait_that_replaced_the_after_words(self) -> None:
+        with private_plan() as plan:
+            _ = the_list.reserve_numbers(KEEPER, 2)
+            first = line(2, "Review", after='"Proof"') + line(3, "Draft")
+            self.assertTrue(plan_approval.approve(KEEPER, plan.id, first, "Add to queue", REQUEST).approved)
+            self.assertEqual(load(2).next_step, 'After "Proof"')
+            _ = the_list.update(KEEPER, "L2", {"next_step": "Wait for the reply of the vendor"}, source="nate")
+            second = line(3, "Draft") + line(2, "Review", after="item 3")
+            result = plan_approval.approve(KEEPER, plan.id, second, "Work on now", "b" * 32)
+            self.assertTrue(result.approved)
+            item = load(2)
+            self.assertEqual((item.next_step, the_list.after_numbers(item), item.state),
+                             ("Wait for the reply of the vendor", (), ItemState.QUEUED))
+            self.assertIn(ItemMark.BLOCKED, item.marks)
+            self.assertEqual([issue.title for issue in result.for_producer], ["Review"])
 
     def test_an_item_after_a_finished_plan_starts(self) -> None:
         with private_plan() as plan:

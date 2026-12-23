@@ -80,15 +80,23 @@ def _after_words(line: plan_sequence.PlanLine) -> str:
     return "\n".join(f"After item {entry}" if isinstance(entry, int) else f'After "{entry.title}"' for entry in line.after)
 
 
+_LINK_NOT_WRITTEN = "The next step changed, so the After link was not written. Set the link on the item."
+
+
+def _blocked_from_plan(plan: ListItem, item: ListItem) -> bool:
+    return ItemMark.BLOCKED in item.marks and bool(item.log) and item.log[0].source.startswith(_maker(plan.number, ""))
+
+
 def _hold(plan: ListItem, item: ListItem) -> str:
-    """Give the After words that hold an item of this Plan until the press writes its links."""
-    if ItemMark.BLOCKED not in item.marks or not item.log or not item.log[0].source.startswith(_maker(plan.number, "")):
+    """Give the After words that hold an item of this Plan until the press writes its links.
+
+    A changed next step can name a different wait, so it gives no hold.
+    """
+    if not _blocked_from_plan(plan, item):
         return ""
     added = item.log[0].what
     words = added.fields.get("next_step", "") if isinstance(added, FieldChange) else ""
-    # The owner can change the words before the press writes the links.
-    waits = f"\n{words}\n" in f"\n{item.next_step}\n" or not the_list.after_numbers(item)
-    return words if waits else ""
+    return words if item.next_step == words else ""
 
 
 def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequence.PlanLine, source: str,
@@ -374,8 +382,11 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
             continue
         try:
             # An earlier press can leave a link open too. The item stays Blocked until this write.
-            if hold := _hold(plan, list_records.load(keeper, f"L{number}")):
-                _ = the_list.wait_after(keeper, f"L{number}", befores, "", source=PAGE_SOURCE, hold=hold)
+            item = list_records.load(keeper, f"L{number}")
+            if hold := _hold(plan, item):
+                item = the_list.wait_after(keeper, f"L{number}", befores, "", source=PAGE_SOURCE, hold=hold)
+            if _blocked_from_plan(plan, item) and not set(befores) <= set(the_list.after_numbers(item)):
+                problems.append(ProducerLine(line.title, _LINK_NOT_WRITTEN))
         except _LINE_FAULTS as error:
             # The next repeat can still make the item that the link needs.
             waits = any(isinstance(results.get(before), Failed) for before in befores)
