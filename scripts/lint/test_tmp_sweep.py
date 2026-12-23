@@ -3348,7 +3348,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
     def test_only_sources_outside_the_swept_folder_prove_publication(self) -> None:
-        for case in ("pair", "bare", "link", "metadata"):
+        for case in ("pair", "bare", "link", "metadata", "authority", "colon"):
             with self.subTest(case=case):
                 repo = self.clone(case)
                 folder = repo.parent
@@ -3367,7 +3367,15 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                         alias = self.tmp.parent / "outside-link"
                         alias.symlink_to(source)
                         source = alias
-                self.git(repo, "remote", "set-url", "origin", str(source))
+                url = str(source)
+                if case == "authority":
+                    url = f"file://otherhost{source}"
+                elif case == "colon":
+                    _ = source.rename(repo / "a:b.git")
+                    _ = write(repo / ".git/info/exclude", "/a:b.git\n")
+                    url = "./a:b.git"
+                self.git(repo, "remote", "set-url", "origin", url)
+                self.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 self.assertIs(tmp_sweep.git_work(folder), tmp_sweep.GitWork.UNSAVED)
                 self.assertIn(str(folder), self.sweep().kept[tmp_sweep.UNSAVED_WORK])
                 if case == "pair":
