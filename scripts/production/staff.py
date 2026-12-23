@@ -745,7 +745,7 @@ class LegacyOwnership:
 
 
 # These live rows hold a recorded owner only during a profile switch.
-LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit")
+LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit", "worker")
 
 
 OWNERSHIP_FIELDS = ("owner_generation", "family", "host", "owner_fence")
@@ -1139,7 +1139,7 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_kind(kind) or kind in LIVE_SWITCH_KINDS:
+        if is_test_kind(kind) or (kind in LIVE_SWITCH_KINDS and "job_binding" not in fields):
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
@@ -4739,7 +4739,7 @@ def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
 
 def _switch_ownership(row: StaffRow) -> RecordedOwnership:
     if (row.kind not in (*TEST_KINDS, *LIVE_SWITCH_KINDS)
-            or (row.kind == "test_worker" and isinstance(row.role, KnownWorkerRole)
+            or (base_kind(row.kind) == "worker" and isinstance(row.role, KnownWorkerRole)
                 and row.role.value in ("astra-designer", "astra-reviewer"))):
         raise StaffRefused(f"{row.id}: the member is outside the profile switch")
     if not isinstance(row.ownership, RecordedOwnership):
@@ -5069,7 +5069,7 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
     owner = row.ownership
     if isinstance(owner, LegacyOwnership):
         return replace(row, current_session=native_session)
-    if row.kind in LIVE_SWITCH_KINDS:
+    if row.kind in LIVE_SWITCH_KINDS and not row.is_document_worker:
         if native_session == row.current_session:
             return row
         if owner.fenced:

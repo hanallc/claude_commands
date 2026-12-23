@@ -1888,6 +1888,18 @@ class Herdr(pane_reader.HerdrReader):
         self.restore_placeholders: set[str] = set()
         self.created_workspaces: dict[str, str] = {}
 
+    def open_split(self, destination: SplitPane, directory: Path, environment: dict[str, str]) -> str:
+        """Open an empty shell beside another pane."""
+        if not 0 < destination.ratio < 1 or destination.direction not in {"right", "down"}:
+            print(f"herdr {self.session}: split direction or ratio adjusted to backend limits", file=sys.stderr)
+        options = ["pane", "split", destination.of_pane, "--direction",
+                   destination.direction if destination.direction in {"right", "down"} else "right",
+                   "--ratio", str(min(0.99, max(0.01, destination.ratio))), "--cwd", str(directory), "--no-focus"]
+        for key, value in _pane_environment(environment).items():
+            options.extend(["--env", f"{key}={value}"])
+        split = pane_reader.json_object(self.result(*options).get("pane"), "herdr split pane")
+        return pane_reader.json_text(split.get("pane_id"), "herdr split pane id")
+
     def label_pane(self, pane: str, text: str) -> None:
         """Keep the pane label independent of its agent lifecycle."""
         _ = self.run("pane", "rename", pane, text)
@@ -6537,15 +6549,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 open_tab(name, destination.space, destination.title, str(prepared.directory), prepared.env,
                          **member_argument))
     elif isinstance(destination, SplitPane):
-        if not 0 < destination.ratio < 1 or destination.direction not in {"right", "down"}:
-            print(f"herdr {name}: split direction or ratio adjusted to backend limits", file=sys.stderr)
-        options = ["pane", "split", destination.of_pane, "--direction",
-                   destination.direction if destination.direction in {"right", "down"} else "right",
-                   "--ratio", str(min(0.99, max(0.01, destination.ratio))), "--cwd", str(prepared.directory), "--no-focus"]
-        for key, value in _pane_environment(prepared.env).items():
-            options.extend(["--env", f"{key}={value}"])
-        result = client.result(*options)
-        pane = pane_reader.json_text(pane_reader.json_object(result.get("pane"), "herdr split pane").get("pane_id"), "herdr split pane id")
+        pane = client.open_split(destination, prepared.directory, prepared.env)
     elif isinstance(destination, (ProfileSwitchPaneLaunch, ScopedRestartPane)):
         pane, terminal = destination.pane, destination.terminal
     else:

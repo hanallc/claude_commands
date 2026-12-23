@@ -610,6 +610,16 @@ def _pass_done_path(run: Path, row: staff.StaffRow, stage: str) -> Path:
     return run / f".{digest}.pass-done.json"
 
 
+def _pending_answer_path(run: Path, row: staff.StaffRow, instance: str, completion_id: str) -> Path:
+    return run / f".{_answer_digest(json.dumps((row.id, instance, completion_id)))}.pending-answer.json"
+
+
+def forget_session_receipts(row: staff.StaffRow, run: Path, instance: str, completion_id: str) -> None:
+    """Remove the receipts that name a position in the transcript of an old session."""
+    _pass_done_path(run, row, completion_id).unlink(missing_ok=True)
+    _pending_answer_path(run, row, instance, completion_id).unlink(missing_ok=True)
+
+
 def _read_pass_done(path: Path, instance: object, stage: str) -> SavedPassDone | NoMatchingDone:
     saved = worker_lifecycle.read_json_object(path)
     if not saved or saved.get("instance") != instance:
@@ -3019,8 +3029,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
                 staff.StaffRefused, staff.StaffUnreadable) as error:
             return _refuse_answer(name, str(error))
     blocked_codex = state.status is herdr.AgentStatus.BLOCKED and isinstance(backend, staff.CodexBackend)
-    scope = _answer_digest(json.dumps((row.id, instance, completion_id)))
-    path = run / f".{scope}.pending-answer.json"
+    path = _pending_answer_path(run, row, instance, completion_id)
     request = _answer_request(path, row, backend, state.status, text)
     if isinstance(request, AnswerBlocked):
         code = ExitCode.BUSY if request is AnswerBlocked.PENDING else ExitCode.UNCERTAIN

@@ -967,9 +967,7 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     already_removed = False
     if remove_override:
         removal = _removal_target(request, owner, configuration, preview_id)
-        inherited_family = actual.kind if enrolled is not None and enrolled.kind == "worker" else "assigned"
-        edit = models_registry.prepare_profile_edit(profile_role, owner, "", configuration, removal,
-                                                    requested_family=inherited_family)
+        edit = models_registry.prepare_profile_edit(profile_role, owner, "", configuration, removal)
         target = edit.result.settings
         already_removed = isinstance(removal, models_registry.RemoveProfileOverride) and not any(
             row.section == "roles" and row.key == removal.key for row in configuration.rows)
@@ -987,8 +985,6 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     if enrolled is not None and not is_test_kind(enrolled.kind):
         if scheduled:
             raise ValueError("Only test members can schedule a move.")
-        if enrolled.kind == "worker" and native_family != target.kind:
-            raise ValueError(f"{enrolled.name} must stay in the {native_family} family.")
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
     pin = (_profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None
            and not is_test_kind(enrolled.kind) and native_family == target.kind else "")
@@ -1664,7 +1660,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                           save_idle_account_move: Callable[[staff.StaffId], None]
                           ) -> ProfileMemberResult | StagedProfileMember:
     from scripts.accounts import pane_moves
-    from scripts.agents import stop_results, stop_resume
+    from scripts.agents import stop_results, stop_resume, worker_switch
 
     result = expected.copy()
     result["operation_id"] = operation.id
@@ -1681,14 +1677,16 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         return result
     keep_worker_account = (row.kind == "worker" and bool(target.account)
                            and target.account == expected.get("actual_account"))
-    paused = isinstance(row.paused, staff.Paused)
     program_changes = before.kind != settings.kind
-    if paused and program_changes:
+    saves_only = isinstance(row.paused, staff.Paused) or (
+        program_changes and isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
+        and worker_switch.saves_setting_only(row, prepared.record))
+    if saves_only and program_changes:
         try:
-            paused = not stop_resume.profile_switch_is_terminal(row, operation.id)
+            saves_only = not stop_resume.profile_switch_is_terminal(row, operation.id)
         except (OSError, ValueError) as error:
             return _profile_switch_outcome(result, stop_resume.ProfileSwitchPending(str(error)))
-    if paused:
+    if saves_only:
         if program_changes and not legacy_group:
             claim = moves.read_member_move_claims(row.id).admitted
             if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
@@ -1979,7 +1977,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     if set(expected_members) != {item.row.id for item in prepared.members}:
         raise ValueError("the profile move members changed")
     if saved is None and not published:
-        from scripts.agents import restart
+        from scripts.agents import restart, worker_switch
 
         for member in prepared.members:
             expected = expected_members[member.row.id]
@@ -1987,6 +1985,8 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             if isinstance(member.row.paused, staff.Paused):
                 continue
             if expected["actual_profile"]["family"] != family:
+                if worker_switch.saves_setting_only(member.row, prepared.record):
+                    continue
                 configuration = models_registry.proposed_profile_configuration(member.edit.rows)
                 _ = restart.prepare_profile_switch(member.row, prepared.record, member.edit.result.settings,
                                                    expected["account"], preview_id, configuration=configuration)
