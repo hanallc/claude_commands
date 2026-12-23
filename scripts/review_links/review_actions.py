@@ -580,8 +580,8 @@ class UnappliedDelivery(ListFeedbackDelivery):
 
 def sent_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
                          scope: update_registration.QuestionScope, action: change_page.QuestionOutcome, words: str,
-                         status: change_page.DeliveryStatus, *,
-                         verify_revision: Callable[[], object] | None = None) -> tuple[change_page.MessageDelivery, str]:
+                         status: change_page.DeliveryStatus, *, verify_revision: Callable[[], object] | None = None,
+                         request: str = '') -> tuple[change_page.MessageDelivery, str]:
     from scripts.review_links.change_browser import question_message
 
     if action not in ('answer', 'feedback', 'question'):
@@ -599,6 +599,8 @@ def sent_question_action(item: review_items.ReviewItem, record: update_registrat
     saved: change_page.StoredUserAnswer = {'saved':False,'source':str(record.path),'production':str(document),
         'owner':record.owner,'question':item.title,'answer':words if action == 'answer' else '',
         'message':message,'kind':action}
+    if request:
+        saved['request'] = request
     if isinstance(scoped, ScopedWait):
         command = scoped.command()
         saved['question_id'] = change_page.scoped_reply_exchange(command)

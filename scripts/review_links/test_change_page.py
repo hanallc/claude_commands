@@ -3311,12 +3311,13 @@ class ChangePageTests(unittest.TestCase):
             self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS), "message delivery did not finish")
         return reply
 
-    def http_request(self, path: str, fields: dict[str, str]) -> Reply:
+    def http_request(self, path: str, fields: dict[str, str], request: str = "") -> Reply:
         connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
         try:
             if fields:
                 connection.request("POST", path, urlencode(fields),
-                                   {"Content-Type": "application/x-www-form-urlencoded"})
+                                   {"Content-Type": "application/x-www-form-urlencoded",
+                                    **({send_hold.REQUEST_HEADER: request} if request else {})})
             else:
                 connection.request("GET", path)
             response = connection.getresponse()
@@ -4659,9 +4660,9 @@ class ChangePageTests(unittest.TestCase):
         landed = self.legacy_browser_reply(path).body
         self.assert_no_delivery_controls(landed)
 
-    def finished_save(self, path: str, fields: dict[str, str]) -> Reply:
+    def finished_save(self, path: str, fields: dict[str, str], request: str = "") -> Reply:
         """Send a save. Wait for its result when an earlier save of the item still runs."""
-        reply = self.http_request(path, fields)
+        reply = self.http_request(path, fields, request)
         if reply.status != 202:
             return reply
         return self.kept_result(f"{send_hold.HOLD_PATH}/{cast(send_hold.HeldFields, json.loads(reply.body))['hold']}")
@@ -4744,6 +4745,23 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual((saved.status, json.loads(saved.body)), (200, {"answer": "Keep my typed answer"}))
         self.assertNotIn(key, self.browser("questions")[1].rows)
         self.assertEqual(sum("Keep my typed answer" in message for _, _, message in self.messages[before:]), 1)
+
+    def test_equal_words_of_a_new_request_get_no_earlier_receipt(self) -> None:
+        key = self.file_user_question("Choose a draft")
+        path, forms, _ = self.browser("questions")
+        before = len(self.messages)
+
+        def answer(words: str, request: str) -> tuple[int, dict[str, object]]:
+            reply = self.finished_save(path, self.browser_fields(forms, key, "answer", words), request)
+            return reply.status, cast(dict[str, object], json.loads(reply.body))
+
+        first, second, third = (send_hold.new_hold_id() for _ in range(3))
+        closed = (400, {"reason": "this question is no longer open; refresh the page"})
+        self.assertEqual(answer("Keep the draft.", first), (200, {"answer": "Keep the draft."}))
+        self.assertEqual(answer("Use the other draft.", second), closed)
+        self.assertEqual(answer("Keep the draft.", third), closed)
+        self.assertEqual(answer("Keep the draft.", first), (200, {"answer": "Keep the draft."}))
+        self.assertEqual(sum("Keep the draft." in message for _, _, message in self.messages[before:]), 1)
 
     def test_a_later_browser_delivery_failure_leaves_the_row_saved_without_controls(self) -> None:
         path, forms, body = self.browser()

@@ -319,7 +319,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(item.conversation.messages[-1].request, "review/" + "a" * 32)
         self.assertFalse(the_list.has_open_question_to_nate(item))
 
-    def test_an_equal_browser_answer_after_the_move_returns_the_saved_answer(self) -> None:
+    def test_only_a_repeated_browser_answer_after_the_move_returns_the_saved_answer(self) -> None:
         case = self.review_fixture()
         owner = case.ready_submission_recipient()
         members = staff.snapshot()
@@ -340,9 +340,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
         revision = urlencode({"question_revision": change_browser.question_route(record, members).signature})
         action = "/console/changes.html"
 
-        def answer(words: str) -> tuple[int, dict[str, object]]:
-            hold = send_hold.new_hold_id()
-            status, body = self.post(action, case.body(key, "answer", words) + "&" + revision,
+        def form(words: str) -> str:
+            return case.body(key, "answer", words) + "&" + revision
+
+        def answer(words: str, hold: str) -> tuple[int, dict[str, object]]:
+            status, body = self.post(action, form(words),
                                      headers={send_hold.REQUEST_HEADER: hold})
             if status == 202:
                 # The earlier save of this question still sends its message.
@@ -353,14 +355,40 @@ class MovedSaveTests(ReviewLinksServerFixture):
 
         with (patch.object(self.server, "root", case.root),
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            first, second, third = (send_hold.new_hold_id() for _ in range(3))
             for _ in range(2):
-                self.assertEqual(answer("Keep the draft."), (200, {"answer": "Keep the draft."}))
+                self.assertEqual(answer("Keep the draft.", first), (200, {"answer": "Keep the draft."}))
             self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
             self.assertEqual(the_list.feedback_requests(list_records.load(keeper.id, record.path.stem)), {})
-            self.assertEqual(answer("Use the other draft.")[0], 200)
+            self.assertEqual(answer("Use the other draft.", second)[0], 200)
             notice, = the_list.feedback_requests(list_records.load(keeper.id, record.path.stem)).values()
             self.assertIn("Use the other draft.", notice.words)
+
+            def receipt(request: str) -> send_hold.Receipt:
+                return save_receipts.check(action, {}, form("Keep the draft.").encode(), request)
+
+            # The saved record names its request, so the receipt does not need the hold.
+            with patch.object(review_link, "review_root", return_value=self.server.delivery_status.root):
+                self.assertEqual(receipt(first), send_hold.Done({"answer": "Keep the draft."}))
+                self.assertEqual(receipt(third), send_hold.NotDone())
             self.assertEqual(sum("Keep the draft." in cast(str, call.args[2]) for call in sent.call_args_list), 1)
+            status, reply = answer("Keep the draft.", third)
+            self.assertEqual((status, reply["outcome"]), (200, "saved"))
+            notices = the_list.feedback_requests(list_records.load(keeper.id, record.path.stem))
+            self.assertEqual(["Use the other draft." in notices[second].words, "Keep the draft." in notices[third].words],
+                             [True, True])
+            self.assertEqual(sum("Keep the draft." in cast(str, call.args[2]) for call in sent.call_args_list), 2)
+            self.assertEqual(answer("Keep the draft.", first), (200, {"answer": "Keep the draft."}))
+            self.assertEqual(len(the_list.feedback_requests(list_records.load(keeper.id, record.path.stem))), 2)
+
+            # A record of an earlier release names no request. Its equal words prove nothing.
+            status_file = self.server.delivery_status.path(
+                change_page.ReviewPage(record.path, record.path.parent, (record.path.stem,), ""), record.path.stem)
+            stored = cast(dict[str, dict[str, object]], json.loads(status_file.read_text()))
+            self.assertEqual(stored["user_answer"].pop("request"), send_hold.action_id(first))
+            _ = status_file.write_text(json.dumps(stored))
+            with patch.object(review_link, "review_root", return_value=self.server.delivery_status.root):
+                self.assertEqual(receipt(first), send_hold.NotDone())
 
     def test_close_registered_refusal_after_move(self) -> None:
         case, _, row = self.filed_studio_team_question()

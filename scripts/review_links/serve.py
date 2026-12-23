@@ -3123,7 +3123,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             try:
                 with change_page.file_change_actions(review_actions.file_change_work):
-                    delivery, answer = change_browser.submit(browser, body, server.delivery_status)
+                    delivery, answer = change_browser.submit(browser, body, server.delivery_status,
+                                                              request=self.answer_request())
             except (review_items.ReviewRecordChanged, change_page.QuestionAnswerRefused, question_record.AnswerRefused) as error:
                 if isinstance(error, change_page.QuestionClosed) and self.repeated_answer(fields):
                     return
@@ -3163,12 +3164,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links delivery status: {error}", file=sys.stderr)
 
     def repeated_answer(self, fields: dict[str, list[str]]) -> bool:
-        """Return the receipt when the closed question holds this same answer. The first save owns its message."""
+        """Return the receipt when this same request closed the question. The first save owns its message."""
         server = cast(ReviewLinksServer, self.server)
-        read = cast(Callable[[Path, dict[str, str], float], send_hold.Receipt],
+        read = cast(Callable[[Path, dict[str, str], float, str], send_hold.Receipt],
                     import_module("scripts.review_links.save_receipts").browser_receipt)
         with server.delivery_status.locked():
-            receipt = read(server.delivery_status.root, {name: values[0] for name, values in fields.items()}, 0.0)
+            receipt = read(server.delivery_status.root, {name: values[0] for name, values in fields.items()}, 0.0,
+                           self.answer_request())
         if not isinstance(receipt, send_hold.Done):
             return False
         self.json_response(receipt.status, receipt.response)
@@ -4846,6 +4848,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links Review save report: {error}", file=sys.stderr)
 
+    def answer_request(self) -> str:
+        """Name the send that a Changes page answer belongs to. A repeat of the send has the same name."""
+        hold = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
+        return self.review_save_attempt() or send_hold.action_id(hold)
+
+    def name_older_answer(self, body: bytes) -> None:
+        """Name an answer of a form that has no request ID. An identical form is the same send."""
+        if send_hold.valid_hold_id(self.hold_request_id()) or self.review_save_attempt():
+            return
+        if (re.fullmatch(change_browser.FOLDER + r"/changes\.html", urlsplit(self.path).path) and
+                parse_qs(body.decode(errors="replace")).get("row", [""])[0].startswith(("question/", "submission/question/"))):
+            del self.headers[review_page.SAVE_ATTEMPT_HEADER]
+            self.headers[review_page.SAVE_ATTEMPT_HEADER] = hashlib.sha256(body).hexdigest()[:32]
+
     def moved_request(self, body: str) -> str:
         if self.direct_save is not None:
             return self.direct_save.hold
@@ -4883,7 +4899,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             since = 0.0
         decision = decide(server.review_attempts.folder.parent, urlsplit(self.path).path,
                           {name: values[0] for name, values in fields.items()},
-                          key, request, attempt, since)
+                          key, request, attempt or self.answer_request(), since)
         if decision.action is moved_saves.Action.ORDINARY:
             return False
         receipt = decision.receipt
@@ -6573,6 +6589,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if moved_saves.is_moved(old_key):
                     # Older forms have no Undo ID. Keep their identity across a restart.
                     request = hashlib.sha256(self.review_save_attempt().encode() + body).hexdigest()[:24]
+            self.name_older_answer(body)
             holds = server.send_holds
             with ExitStack() as work:
                 try:
@@ -6663,6 +6680,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise PermissionError("The console token expired. Refresh the page.")
             if route.path == for_you_page.CLEAR_PATH:
                 _ = self.for_you_clear_form(body)
+            self.name_older_answer(body)
             with server.send_holds.answering(), server.send_holds.admission_lock:
                 request = self.hold_request_id()
                 if request and not send_hold.valid_hold_id(request):
@@ -6754,6 +6772,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
         original = body
+        self.name_older_answer(original)
         token = self.json_token(original)
         if route.path == kill_action.PATH:
             token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
