@@ -2299,6 +2299,8 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
 
     def recheck(tree: build_folders.CheckedRemovalTree) -> None:
         nonlocal current_size
+        if reason := scratch.borrower_reason(path):
+            raise ValueError(reason)
         if isinstance(entry, EndedScratch):
             entries = judge_entries(default_roots(), now, proc, scope=entry,
                                     ignored_self_fds=frozenset(tree.child_lease_fds))

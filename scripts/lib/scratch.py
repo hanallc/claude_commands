@@ -69,6 +69,7 @@ except FileNotFoundError:
 
 import argparse
 import fcntl
+import functools
 import json
 import os
 import re
@@ -80,6 +81,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -1616,11 +1618,127 @@ def _missing_alternate_change(paths: Collection[Path]) -> str:
 
 
 @dataclass(frozen=True)
+class TemporaryRepositories:
+    """The repositories in the session and scratch roots that can borrow, and each folder the scan did not read."""
+
+    paths: frozenset[Path]
+    unreadable: tuple[_Borrower, ...]
+    started: float
+
+
+_temporary_repositories: dict[tuple[Path, ...], TemporaryRepositories] = {}
+
+
+def _temporary_roots() -> tuple[Path, ...]:
+    """Give the existing roots where a session can make a repository without a copy record."""
+    roots = {folder.resolve() for folder in (
+        session_folder.configured_root(), session_folder.former_root(), copy_record.root())}
+    return tuple(sorted(root for root in roots if root.is_dir()
+                        and not any(root != other and root.is_relative_to(other) for other in roots)))
+
+
+def _can_borrow(git: Path) -> bool:
+    """Check whether Git can open this `.git` entry or bare repository and use objects from another folder."""
+    try:
+        mode = git.lstat().st_mode
+        if stat.S_ISREG(mode):
+            entry = git.read_text(errors="surrogateescape")
+            if not entry.startswith("gitdir:"):
+                return False
+            target = git_files.linked_registration_path(git.parent, entry)
+            return _entry_exists(target / "commondir") or _entry_exists(target / "objects")
+        if not stat.S_ISDIR(mode):
+            return os.path.lexists(git)
+        objects = git / "objects"
+        return (_entry_exists(git / "commondir") or _entry_exists(objects)
+                and (objects.is_symlink() or (objects / "info").is_symlink() or _entry_exists(objects / "info/alternates")))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        # The borrower check reads the entry again and reports the reason.
+        return True
+
+
+def _has_no_child_folder(folder: str) -> bool:
+    """Use the link count to prove that a folder without read permission holds no repository."""
+    try:
+        return os.lstat(folder).st_nlink == 2
+    except OSError:
+        return False
+
+
+def _walk_repositories(roots: tuple[Path, ...], deadline: float) -> TemporaryRepositories:
+    """Find each possible borrower at any depth. Threads share each level because the walk waits for the disk."""
+    started = time.monotonic()
+    paths: list[Path] = []
+    unreadable: list[_Borrower] = []
+
+    def children(folder: str) -> list[str]:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the search for Git borrowers passed its time limit")
+        with os.scandir(folder) as listing:
+            entries = list(listing)
+        names = {entry.name for entry in entries}
+        if ".git" in names and _can_borrow(Path(folder, ".git")) or "objects" in names and _can_borrow(Path(folder)):
+            paths.append(Path(folder))
+        if "objects" in names and "HEAD" in names:
+            return []
+        return [entry.path for entry in entries if entry.name != ".git" and entry.is_dir(follow_symlinks=False)]
+
+    def read(folders: list[str]) -> list[str]:
+        found: list[str] = []
+        for folder in folders:
+            try:
+                found.extend(children(folder))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as error:
+                if not (isinstance(error, PermissionError) and _has_no_child_folder(folder)):
+                    unreadable.append(_Borrower(Path(folder), frozenset(), frozenset(), f"{folder}: {error}"))
+        return found
+
+    level = [str(root) for root in roots]
+    shares = 4 * (os.cpu_count() or 1)
+    with ThreadPoolExecutor() as workers:
+        while level:
+            level = [folder for found in workers.map(read, [level[share::shares] for share in range(min(shares, len(level)))])
+                     for folder in found]
+    return TemporaryRepositories(frozenset(paths), tuple(unreadable), started)
+
+
+def temporary_repositories() -> TemporaryRepositories:
+    """List the possible borrowers in the temporary roots.
+
+    One command uses one walk for all its folders. The walk is repeated when it is older than the time limit of a walk.
+    """
+    roots = _temporary_roots()
+    limit = build_folders.repository_git_timeout()
+    known = _temporary_repositories.get(roots)
+    if known is None or time.monotonic() - known.started >= limit:
+        known = _temporary_repositories[roots] = _walk_repositories(roots, time.monotonic() + limit)
+    return known
+
+
+@dataclass(frozen=True)
 class BorrowerIndex:
-    """The object stores and unreadable evidence from one borrower scan."""
+    """The object stores and unreadable evidence from one borrower scan.
+
+    `temporary` reads the repositories of the temporary roots. It runs only for a folder that can hold Git objects
+    and has no borrower in the records.
+    """
 
     borrowers: tuple[_Borrower, ...]
     unreadable: str
+    temporary: Callable[[], Iterable[_Borrower]] = tuple
+
+    def _candidates(self, roots: tuple[Path, ...]) -> Iterator[_Borrower]:
+        yield from self.borrowers
+        try:
+            borrowable = _borrowable_objects(roots, check_descendants=True)
+        except OSError:
+            borrowable = True
+        if borrowable:
+            yield from self.temporary()
 
     def lifetime(
         self, path: Path, *, object_roots: tuple[Path, ...] = (),
@@ -1633,7 +1751,7 @@ class BorrowerIndex:
         unreadable = self.unreadable
         unreadable_numbered = ""
         missing_alternates: set[Path] = set()
-        for borrower in self.borrowers:
+        for borrower in self._candidates(roots):
             if any(borrower.path.is_relative_to(folder) for folder in roots):
                 continue
             if any(link.is_relative_to(folder) for link in borrower.git_links for folder in roots):
@@ -1693,7 +1811,7 @@ def borrower_index(*, scratch_settings: conf.ConfigRead,
     cache: dict[Path, git_files.AlternateEvidence] = {}
     deadline = time.monotonic() + build_folders.repository_git_timeout()
 
-    def inspect(child: Path) -> _Borrower:
+    def inspect(child: Path, intent: RemovalIntentAccess) -> _Borrower:
         unreadable = ""
         stores: set[Path] = set()
         files: frozenset[Path] = frozenset()
@@ -1738,28 +1856,47 @@ def borrower_index(*, scratch_settings: conf.ConfigRead,
                          git_links=frozenset(links), git_directory=git_directory,
                          missing_alternates=missing_alternates)
 
+    def inspect_all(paths: Iterable[Path], intent: RemovalIntentAccess) -> Iterator[_Borrower]:
+        for path in sorted(paths):
+            if any(path.is_relative_to(folder) for folder in exclude):
+                continue
+            evidence = inspect(path, intent)
+            if evidence.stores or evidence.git_links or evidence.git_directory is not None or evidence.unreadable:
+                yield evidence
+
+    @functools.cache
+    def temporary() -> tuple[_Borrower, ...]:
+        found = temporary_repositories()
+        return (*inspect_all(found.paths, RemovalIntentAccess.READ_ONLY), *found.unreadable)
+
     unreadable = ""
     try:
         paths = set(copy_paths(scan=LegacyPairScan.BORROWERS))
         paths.update(path for path in _legacy_copy_entries(copy_record.root().resolve())
                      if _legacy_pair_entry(path, LegacyPairScan.BORROWERS))
         paths.update(Path(held) for held in holds(scratch_settings=scratch_settings))
-        for path in sorted(paths):
-            if any(path.is_relative_to(folder) for folder in exclude):
-                continue
-            evidence = inspect(path)
-            if evidence.stores or evidence.git_links or evidence.git_directory is not None or evidence.unreadable:
-                borrowers.append(evidence)
+        borrowers.extend(inspect_all(paths, intent))
     except (OSError, ValueError, RuntimeError) as error:
         unreadable = f"repair copies registry {registry}: {error}"
     if include_numbered:
         borrowers.extend(_numbered_borrowers(cache, deadline))
-    return BorrowerIndex(tuple(borrowers), unreadable)
+    return BorrowerIndex(tuple(borrowers), unreadable, temporary)
 
 
 def build_folder_borrowers() -> BorrowerIndex:
-    """Read the scratch and numbered copies that can borrow from build folders."""
+    """Read the temporary, scratch and numbered copies that can borrow from build folders."""
     return borrower_index(scratch_settings=conf.read("scratch"), include_numbered=True)
+
+
+def borrower_reason(path: Path) -> str:
+    """Say which repository outside the folder uses its Git objects, or what the check cannot read."""
+    try:
+        state = build_folder_borrowers().lifetime(path, object_roots=(path,))
+    except (OSError, ValueError) as error:
+        state = Unknown(f"{path}: {error}")
+    if isinstance(state, Ended):
+        return ""
+    return " ".join((state.why if isinstance(state, Live) else state.reason).split())
 
 
 def build_folder_has_borrowers(path: Path) -> bool:
