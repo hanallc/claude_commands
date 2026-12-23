@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -24,7 +25,7 @@ from scripts.build_queue.queue_fixture import head_reading, queue_read_fixture
 from scripts.lib import build_copies, build_folders
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
-from scripts.production import land_runs, merge_checkpoint, staff
+from scripts.production import land_queue, land_runs, merge_checkpoint, staff
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.worktree import tips, worktree_records
 
@@ -161,11 +162,12 @@ class TipTests(unittest.TestCase):
                                              repository="sample", unit="example", number=1,
                                              copy_checkout=build_folders.CopyCheckout(self.checkout, self.first))
         with build_folders.copy_build_folder(spec) as path:
-            self.assertIn(f"numbered copy {path} holds the commit", tips.copy_use(self.checkout, tip))
+            self.assertIn(f"numbered copy {path} holds the commit",
+                          tips.copy_use(tips.copy_leases(self.checkout, tip.origin), tip.commit))
         fields = build_folders.folder_lease_fields(path)
         self.assertIs(fields["ready"], False)
         self.assertIs(fields["released"], True)
-        self.assertEqual(tips.copy_use(self.checkout, tip), "")
+        self.assertEqual(tips.copy_use(tips.copy_leases(self.checkout, tip.origin), tip.commit), "")
 
     def test_free_copy_sidecars_without_a_folder_do_not_keep_a_tip(self) -> None:
         copy = self.write_copy_sidecars("sample")
@@ -456,6 +458,124 @@ class TipTests(unittest.TestCase):
                          (0, "example-phase-name-r1\n", ""))
         row = self.rows()["example-phase-name-r1"]
         self.assertEqual((row["kind"], row["use_id"]), ("batch", "join-example"))
+
+    def stub_peer(self) -> Path:
+        """Run the SSH reader against a second private checkout."""
+        checkout = self.root / "rust/sample"
+        checkout.mkdir(parents=True)
+        _ = self.git(checkout, "init", "-qb", "main")
+        _ = self.git(checkout, "remote", "add", "origin", str(self.origin))
+        _ = commit_repository(checkout, "peer", allow_empty=True)
+        stub = self.root / "ssh"
+        _ = stub.write_text(f"#!{sys.executable}\n" + """
+import os, shlex, sys
+with open("ssh-calls", "a") as log:
+    print(sys.argv[3], file=log)
+if os.path.exists("offline"):
+    sys.exit(1)
+program = shlex.split(sys.argv[-1])
+os.execv(sys.executable, [sys.executable, *program[1:]])
+""")
+        stub.chmod(0o755)
+        os.environ["PATH"] = f"{self.root}{os.pathsep}{os.environ['PATH']}"
+        return checkout
+
+    def test_landed_list_includes_unrecorded_branches_without_changing_refs_or_records(self) -> None:
+        peer = self.stub_peer()
+        phase = self.root / "phase"
+        _ = self.git(peer, "worktree", "add", "-qb", "remote-phase", str(phase))
+        third = commit_repository(self.checkout, "later", allow_empty=True)
+        _ = self.push("late", third)
+        # Advance origin main without putting the new commit in the caller's object store.
+        new_main = self.git(self.origin, "commit-tree", "main^{tree}", "-p", "main", "-m", "remote change")
+        _ = self.git(self.origin, "update-ref", "refs/heads/main", new_main)
+        _ = self.git(self.origin, "update-ref", "refs/heads/topic", new_main)
+        _ = self.git(self.checkout, "push", "origin", f"{self.second}:refs/heads/remote-phase",
+                     f"{self.first}:refs/heads/release-example-0.1.0")
+        heads = self.branches()
+        refs = self.git(self.checkout, "show-ref")
+        ledger = self.ledger_path().read_bytes()
+        first = datetime.fromtimestamp(int(self.git(self.origin, "show", "-s", "--format=%ct", self.first)), UTC)
+        latest = datetime.fromtimestamp(int(self.git(self.origin, "show", "-s", "--format=%ct", new_main)), UTC)
+        second = datetime.fromtimestamp(int(self.git(self.checkout, "show", "-s", "--format=%ct", self.second)), UTC)
+
+        status, output, error = self.command("landed", "--list")
+
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(output.splitlines(), [
+            f"{self.origin}: 5 branches, 3 finished, 1 can go, 1 stay, 1 release",
+            f"can go\ttopic\t{new_main}\t{latest.date()}\t",
+            f"release\trelease-example-0.1.0\t{self.first}\t{first.date()}\t",
+            f"stays\tremote-phase\t{self.second}\t{second.date()}\tworktree {phase} uses this branch",
+        ])
+        self.assertEqual((self.checkout / "ssh-calls").read_text().splitlines(), [remote.other_machine()])
+        self.assertEqual(self.branches(), heads)
+        self.assertEqual(self.git(self.checkout, "show-ref"), refs)
+        self.assertEqual(self.ledger_path().read_bytes(), ledger)
+        (self.checkout / "offline").touch()
+        status, output, error = self.command("landed", "--list")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("0 can go, 2 stay, 1 release", output)
+        self.assertEqual(output.count(f"{remote.other_machine()}: cannot read worktrees"), 2)
+        self.assertEqual(self.command("landed"), (0, "", ""))
+        self.assertEqual(self.branches(), heads)
+
+    def test_landed_list_refuses_unreadable_history(self) -> None:
+        _ = self.stub_peer()
+        run = tips.git
+
+        def broken(path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            if args[0] == "rev-list":
+                return subprocess.CompletedProcess(args, 0, "bad history\n", "")
+            return run(path, *args)
+
+        with mock.patch.object(tips, "git", broken):
+            self.assertEqual(self.command("landed", "--list"), (1, "", "tips: invalid main history\n"))
+        self.assertFalse(self.ledger_root.exists())
+
+    def test_landed_list_protects_present_worktrees_and_production(self) -> None:
+        _ = self.stub_peer()
+        for branch in ("linked", "unit", "production"):
+            _ = self.git(self.checkout, "worktree", "add", "-qb", branch, str(self.root / branch), self.first)
+            _ = self.git(self.checkout, "push", "origin", branch)
+        self.register_production(self.root / "production")
+        members = staff.authority_snapshot()
+        tree = staff.PresentWorktree(remote.local_machine(), self.root / "unit")
+        rows = tuple(replace(row, worktree=tree) if row.name == "example" else row for row in members.rows)
+        with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(rows)) as read:
+            status, output, error = self.command("landed", "--list")
+        self.assertEqual((status, error), (0, ""))
+        read.assert_called_once_with()
+        self.assertIn("0 can go, 3 stay", output)
+        for name, reason in (("unit", "example has a present worktree on this branch"),
+                             ("production", "sample uses this production merge branch"),
+                             ("linked", f"worktree {self.root / 'linked'} uses this branch")):
+            with self.subTest(name=name):
+                self.assertTrue(any(line.startswith(f"stays\t{name}\t") and line.endswith(reason)
+                                    for line in output.splitlines()), output)
+
+    def test_landed_list_protects_copies_and_checkpoints(self) -> None:
+        _ = self.stub_peer()
+        _ = self.git(self.checkout, "push", "origin", f"{self.first}:refs/heads/topic")
+        with build_copies.take_copy(self.checkout, self.first, showrunner="tools", unit="example",
+                                    work="test", purpose="tip use") as copy:
+            status, output, error = self.command("landed", "--list")
+            self.assertEqual((status, error), (0, ""))
+            self.assertIn(f"numbered copy {copy.path} holds the commit", output)
+        with land_runs.landing([self.first[:12]]):
+            status, output, error = self.command("landed", "--list")
+            self.assertEqual((status, error), (0, ""))
+            self.assertIn("a running checkpoint names the commit", output)
+        line = land_queue.line_path()
+        line.parent.mkdir(parents=True, exist_ok=True)
+        for data, reason in ((json.dumps([{"commits": [self.first], "label": "test", "batch": ""}]),
+                              "queued checkpoint test names the commit"), ("{", "cannot check live use")):
+            with self.subTest(data=data):
+                _ = line.write_text(data)
+                status, output, error = self.command("landed", "--list")
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("stays\ttopic\t", output)
+                self.assertIn(reason, output)
 
     def test_landed_deletes_tips_on_main_and_keeps_a_held_copy_tip(self) -> None:
         third = commit_repository(self.checkout, "third", allow_empty=True)
