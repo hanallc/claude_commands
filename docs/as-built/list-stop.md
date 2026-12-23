@@ -107,9 +107,11 @@ If the server starts during a stop, it leaves the reply proofs for the next star
 
 ## The proof
 
+Use `--new-base` only for the last sealed proof before a live stop.
+
 This command runs the stop on the full data of a sealed copy. It ends the tool in each state, recovers, and gives the times.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py run -- \
+~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py run --new-base -- \
     ~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/proof.py
 ```

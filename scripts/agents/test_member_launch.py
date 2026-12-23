@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -1311,6 +1312,35 @@ gpt-test=medium,high
                     ])
                     self.assertIn("configured codex2, gpt-6.2-sol, medium", errors.getvalue())
 
+    def test_codex_start_beside_another_codex_home_keeps_the_status_line(self) -> None:
+        program = self.root / "codex"
+        _ = program.write_text("#!/bin/sh\nexit 86\n")
+        program.chmod(0o700)
+        table = ('[mcp_servers.local-statusline]\ncommand = "/bin/bash"\n'
+                 + 'args = ["-c", "exec \\"$HOME/x=y\\" \\u007f é"]\nenv_vars = ["CODEX_HOME"]\nstartup_timeout_sec = 5\n'
+                 + '[mcp_servers.local-statusline.tools.statusline]\napproval_mode = "approve"\n')
+        for name, text in ((".codex", table), (".codex2", table), (".codex3", 'model = "m"\n'),
+                           ("plain/.codex", 'model = "m"\n'), ("damaged/.codex", "not toml")):
+            (self.root / name).mkdir(parents=True)
+            _ = (self.root / name / "config.toml").write_text(text)
+        request = ["resume", self.conversation, "--model", "m", "-c", 'model_reasoning_effort="high"']
+        for folder, home, expected in ((".", ".codex2", True), (".", ".codex", False), (".", ".codex3", False),
+                                       ("unit", ".codex2", False), ("plain", ".codex2", False), ("damaged", ".codex2", False)):
+            account = accounts.SelectableCodexAccount(self.root / home, "fixture", "codex2")
+            with (self.subTest(folder=folder, home=home), chdir(self.root / folder),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                  patch.object(accounts, "check_codex_target", return_value=account),
+                  patch.dict(os.environ, {"CODEX_BIN": str(program)}),
+                  patch.object(os, "execvpe") as execute):
+                self.assertEqual(accounts.main(["exec", "codex2", *request]), 0)
+                argv = cast(list[str], execute.call_args.args[1])
+                setting = [value for option, value in zip(argv, argv[1:])
+                           if option == "-c" and value.startswith("mcp_servers.")]
+                self.assertEqual([tomllib.loads(value) for value in setting], [tomllib.loads(table)] if expected else [])
+                self.assertEqual(member_launch.session_reference("codex", argv[1:]), self.conversation)
+                entry = pane_record.launch("w1:p1", self.conversation, str(self.root / folder), {}, argv, kind="codex")
+                self.assertEqual(entry.get("codex_policy"), ["-c", 'model_reasoning_effort="high"'])
+
     def test_accounts_start_and_resume_execute_the_builders_argv_and_home(self) -> None:
         path = self.root / "codex"
         override = self.root / "custom-codex"
@@ -1436,7 +1466,7 @@ gpt-test=medium,high
         self.assertEqual(direct, [("accounts/accounts.py", "_exec_program")])
 
     def test_a_member_pin_expires_when_its_group_moves(self) -> None:
-        _ = moves.pin_member(self.row.id, "units", "claude3", test_pin=False)
+        _ = moves.pin_member(self.row.id, "units", "claude3", test_member=False)
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude3")
         document = cast(dict[str, object], json.loads(self.groups.read_text()))
         document["units"] = {"label": "claude2", "move_id": "next-move"}

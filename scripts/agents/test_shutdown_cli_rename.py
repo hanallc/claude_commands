@@ -1977,7 +1977,7 @@ class UnitRenameTests(UnitRenameFixture):
         renamed = staff.by_id(row.id)
         assert renamed is not None
         self.assertEqual(renamed.worktree, staff.PresentWorktree("natedev", destination))
-        self.assertEqual(list(source.parent.iterdir()), [])
+        self.assertFalse(os.path.lexists(source.parent))
         self.assertEqual((copy.path / "target/artifact").read_text(), "numbered copy")
         self.assertTrue(copy_lock.is_file())
         self.assertTrue((output / "1.lease.json").is_file())

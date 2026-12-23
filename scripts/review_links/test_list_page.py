@@ -54,6 +54,20 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_a_video_link_has_no_thumbnail(self) -> None:
+        root = self.root / "reviews"
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = image_store.register_file(video, image_store.images_root(root), "Movement", allow_video=True)
+        link = f"/console/images.html#image={record['id']}"
+        item = self.add("Check the video", evidence=link)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertIn(f'data-list-picture="{record["id"]}"', links)
+        self.assertIn(f'href="{link}"', links)
+        self.assertNotIn("<img", links)
+
     def test_item_log_shows_unit_values_as_owners(self) -> None:
         folder = list_records.folder(MORTY.id)
         other_unit = replace(OTHER, kind="unit")
@@ -725,12 +739,14 @@ class ListPageTests(ListPageFixture):
                 if words:
                     self.assertIn(words, cast(str, send.call_args_list[1].args[2]))
                 self.assertEqual(self.priority_number(item.producer), item.number)
-                log = list_records.load(MORTY.id, item.id).log
-                self.assertEqual(len(log), len(started.log) + int(bool(words)))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(len(saved.log), len(started.log))
                 if words:
-                    receipt = log[-1].what
-                    assert isinstance(receipt, list_records.PageFeedback)
-                    self.assertEqual((receipt.state, receipt.form_words), ("sent", words))
+                    # The words keep their place in the log. The sent start notice can come after them.
+                    prepared, = (notice for notice in the_list.feedback_requests(started).values() if notice.typed_words)
+                    receipt = the_list.feedback_requests(saved)[prepared.request]
+                    self.assertEqual((prepared.state, receipt.state, receipt.form_words), ("pending", "sent", words))
+                    self.assertIsInstance(receipt.delivered_at, datetime)
 
     def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
         root = self.root / "reviews"
@@ -1146,6 +1162,36 @@ class ListPageTests(ListPageFixture):
                 summary = list_page.review_summary(item, reviews, NOW)
                 self.assertIn(list_page.REVIEW_UNAVAILABLE, summary)
                 self.assertNotIn("Reviews done", summary)
+
+    def test_a_removed_proposal_counts_as_done(self) -> None:
+        removed = f"proposal/{self.root / 'removed proposal.md'}"
+        unknown = f"proposal/{self.root / 'no folder' / 'proposal.md'}"
+        item = self.add("Linked work")
+        closed = replace(item, state=list_records.ItemState.CLOSED)
+        for record, keys, expected in ((item, (removed,), "Reviews done — decide: close, keep or park"),
+                                       (closed, (removed,), "Reviews done"),
+                                       (closed, (removed, unknown), list_page.REVIEW_UNAVAILABLE)):
+            with self.subTest(expected=expected):
+                self.assertEqual(list_page.review_summary(replace(record, reviews=keys), {}, NOW), expected)
+
+    def test_closed_rows_wait_for_the_status_of_their_reviews(self) -> None:
+        root = self.root / "reviews"
+        expected: dict[str, tuple[str, str]] = {}
+        for key, status in ((f"proposal/{self.root / 'removed proposal.md'}", "Reviews done"),
+                            ("sdlc/C1", list_page.REVIEW_UNAVAILABLE)):
+            item = self.add("Closed work")
+            _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            expected[f"{MORTY.id}/{item.id}"] = (list_page.review_version(list_records.load(MORTY.id, item.id)), status)
+        rows = list_page.render_closed_rows(root).decode()
+        updates = list_page.render_closed_review_updates(root, staff.snapshot())
+        self.assertEqual(rows.count("Checking linked reviews…"), len(expected))
+        self.assertNotIn(f">{list_page.REVIEW_UNAVAILABLE}<", rows)
+        for key, (version, status) in expected.items():
+            with self.subTest(status=status):
+                self.assertIn(f'data-closed-review-version="{version}"', rows)
+                self.assertIn(f'<template data-list-review-key="{key}" data-list-review-version="{version}">'
+                              + f'<span data-list-review-summary>{status}</span></template>', updates)
 
     def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()

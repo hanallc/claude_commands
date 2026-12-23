@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import copy
@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
-from functools import cache
+from functools import cache, partial
 import gzip
 import json
 from math import ceil, nextafter
@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sqlite3
 import stat
 from statistics import median
@@ -31,7 +32,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import zlib
-from typing import Final, Literal, cast, final, get_args
+from typing import Final, Literal, TextIO, cast, final, get_args
 
 from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, launch_watch, ledger,
     machines, run_cost, s3_presign)
@@ -127,6 +128,7 @@ class RegionalLiveSpotRead:
 
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
+RESULT_READ_CHARACTERS = 256 * 1024
 GATE_SOURCE_UPLOAD_LOCK = 'cloud-gate-source-upload.lock'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
 NO_SCALER_RESULT = 'The scaler service has no final result'
@@ -267,7 +269,141 @@ def save(path: Path, row: dict[str, object]) -> None:
     write_text_atomic(path, json.dumps(row, sort_keys=True) + '\n')
 
 
-def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, object]:
+@final
+class _GateResultReader:
+    """Decode a gate result one row at a time. Leave out the test output and the module records.
+
+    The outputs and the records are most of the file. Each row is decoded, so a damaged row is an error.
+    """
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream: TextIO = stream
+        self._text: str = ''
+        self._at: int = 0
+        self._decoder: json.JSONDecoder = json.JSONDecoder()
+
+    def read(self) -> dict[str, object]:
+        gate = {'jobs': partial(self._rows, _job_without_output), 'executions': partial(self._rows, _job_without_output)}
+        record = {'modules': partial(self._rows, None)}
+        result = ledger.mapping(self._object({'gate': partial(self._object, gate), 'record': partial(self._object, record)}))
+        if self._next():
+            raise ValueError('The cloud gate result has data after its end')
+        return result
+
+    def _fill(self) -> bool:
+        # A longer read each time keeps the decode of one long row linear.
+        more = self._stream.read(max(RESULT_READ_CHARACTERS, len(self._text) - self._at))
+        self._text = self._text[self._at:] + more
+        self._at = 0
+        return bool(more)
+
+    def _next(self) -> str:
+        """Return the next character that is not a space. Return no text at the end."""
+        while True:
+            while self._at < len(self._text):
+                if (character := self._text[self._at]) not in ' \t\r\n':
+                    return character
+                self._at += 1
+            if not self._fill():
+                return ''
+
+    def _take(self, expected: str) -> str:
+        character = self._next()
+        if not character or character not in expected:
+            raise ValueError(f'The cloud gate result is damaged: expected {" or ".join(expected)}')
+        self._at += 1
+        return character
+
+    def _value(self) -> object:
+        _ = self._next()
+        while True:
+            damage: json.JSONDecodeError | None = None
+            try:
+                value, end = cast(tuple[object, int], self._decoder.raw_decode(self._text, self._at))
+            except json.JSONDecodeError as error:
+                damage = error
+            else:
+                # A number can continue in the next read, also after a point or an exponent mark.
+                if end < len(self._text) and self._text[end] in ' \t\r\n,:]}':
+                    self._at = end
+                    return value
+            if not self._fill():
+                raise ValueError('The cloud gate result is damaged or incomplete') from damage
+
+    def _object(self, readers: Mapping[str, Callable[[], object]]) -> object:
+        if self._next() != '{':
+            return self._value()
+        self._at += 1
+        fields: dict[str, object] = {}
+        if self._next() == '}':
+            self._at += 1
+            return fields
+        while True:
+            key = self._value()
+            if not isinstance(key, str):
+                raise ValueError('The cloud gate result is damaged: expected a field name')
+            _ = self._take(':')
+            fields[key] = readers.get(key, self._value)()
+            if self._take(',}') == '}':
+                return fields
+
+    def _rows(self, keep: Callable[[object], object] | None) -> object:
+        if self._next() != '[':
+            return self._value()
+        self._at += 1
+        kept: list[object] = []
+        if self._next() == ']':
+            self._at += 1
+            return kept
+        while True:
+            row = self._value()
+            if keep is not None:
+                kept.append(keep(row))
+            if self._take(',]') == ']':
+                return kept
+
+
+def _job_without_output(value: object) -> object:
+    """Keep the fields that prove one job. Leave out its output and its test times."""
+    if not isinstance(value, dict):
+        return value
+    row = cast(dict[str, object], value)
+    if 'output' in row:
+        row['output'] = ''
+    if isinstance(times := row.get('times'), dict):
+        row['times'] = {key: field for key, field in cast(dict[str, object], times).items() if key in ('tests_run', 'reason')}
+    return row
+
+
+def read_gate_result(path: Path) -> dict[str, object]:
+    """Read the fields that prove a gate result. The file keeps the outputs and the records."""
+    with path.open(encoding='utf-8') as stream:
+        return _GateResultReader(stream).read()
+
+
+def save_result_receipt(path: Path, received_at: float) -> None:
+    """Add the receipt time to a saved result without a decode of the result."""
+    with (path.open('rb') as source,
+          prepared_replacement(path, b'', mode=stat.S_IMODE(os.fstat(source.fileno()).st_mode)) as pending):
+        with pending.open('r+b') as target:
+            shutil.copyfileobj(source, target)
+            end = target.tell()
+            while end and (target.seek(end - 1), target.read(1))[1] in b' \t\r\n':
+                end -= 1
+            _ = target.seek(max(0, end - 1))
+            if target.read(1) != b'}':
+                raise ValueError('The saved cloud gate result has no end')
+            _ = target.seek(end - 1)
+            _ = target.write(f', "result_received_at": {json.dumps(received_at)}}}\n'.encode())
+            _ = target.truncate()
+            target.flush()
+            os.fsync(target.fileno())
+        _ = pending.replace(path)
+        sync_folder(path.parent)
+
+
+def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024, *,
+                      decode: Callable[[Path], dict[str, object]] = read) -> dict[str, object]:
     """Read legacy JSON or a gzip stream. Keep the local result in JSON for recovery.
 
     >>> with TemporaryDirectory() as directory:
@@ -285,18 +421,26 @@ def read_guest_result(path: Path, limit: int = 512 * 1024 * 1024) -> dict[str, o
     """
     with path.open('rb') as source:
         if source.peek(2)[:2] != b'\x1f\x8b':
-            return read(path)
-        try:
-            with gzip.GzipFile(fileobj=source, mode='rb') as stream:
-                data = stream.read(limit + 1)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as error:
-            raise ValueError('Invalid compressed cloud gate result') from error
-    if len(data) > limit:
-        raise ValueError('The cloud gate result exceeds the size limit')
-    text = data.decode('utf-8')
-    result = ledger.mapping(cast(object, json.loads(text)))
-    write_text_atomic(path, text)
-    return result
+            return decode(path)
+        mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode)
+        with prepared_replacement(path, b'', mode=0o600) as pending:
+            try:
+                with gzip.GzipFile(fileobj=source, mode='rb') as stream, pending.open('wb') as target:
+                    remaining = limit
+                    while block := stream.read(min(1 << 20, remaining + 1)):
+                        remaining -= len(block)
+                        if remaining < 0:
+                            raise ValueError('The cloud gate result exceeds the size limit')
+                        _ = target.write(block)
+                    target.flush()
+                    os.fchmod(target.fileno(), mode)
+                    os.fsync(target.fileno())
+            except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+                raise ValueError('Invalid compressed cloud gate result') from error
+            result = decode(pending)
+            _ = pending.replace(path)
+            sync_folder(path.parent)
+            return result
 
 
 def saved_spot_price_reads(launch: dict[str, object]) -> tuple[dict[str, object], ...]:
@@ -594,46 +738,91 @@ def log_progress(text: str) -> progress_profile.ProgressCounter | progress_profi
     return progress.counter()
 
 
-def log_cloud_progress(text: str, size_vcpus: int, updated_at: float) -> cloud_progress.CloudProgress:
-    """Read the current phase and each module's latest result."""
-    state: cloud_progress.CloudState = 'setup' if text.strip() else 'requesting'
-    stage = '' if text.strip() else 'launch'
-    modules_started = False
-    failed: set[str] = set()
-    for line in text.splitlines():
-        named_stage = re.fullmatch(r'(?:\S+ )?stage=(.+)', line)
-        if named_stage and not modules_started:
-            stage = named_stage[1]
-            if stage.startswith('round '):
-                state = 'running'
-        start = re.fullmatch(r'Runner: \d+ modules, whole machine, (\d+) CPUs', line)
-        if start:
-            state, size_vcpus = 'running', int(start[1])
-            stage, modules_started = '', True
-        result = re.fullmatch(r'(\S+) exit=(-?\d+) seconds=\d+\.\d+(?: stopped)?', line)
-        if result:
-            if int(result[2]):
-                failed.add(result[1])
-            else:
-                failed.discard(result[1])
+@dataclass
+class BoxLog:
+    """Keep the controller facts from one log download."""
+    modules: ModuleProgress = field(default_factory=ModuleProgress)
+    state: cloud_progress.CloudState = 'requesting'
+    stage: str = 'launch'
+    cpus: int = 0
+    modules_started: bool = False
+    failed: set[str] = field(default_factory=set)
+    used: int | remote_use.UnknownUse = field(default_factory=remote_use.UnknownUse)
+    pid: int | remote_use.PidNotReported = field(default_factory=remote_use.PidNotReported)
+    busy: list[float] = field(default_factory=list)
+    notice: str = ''
+    runner: bool = False
+    final: bool = False
+
+    def observe(self, lines: Iterable[str]) -> None:
+        previous = ''
+        before = ''
+        for number, raw in enumerate(lines):
+            line = raw.removesuffix('\n')
+            if number >= 3 and before == 'Cloud gate: uploading' and not previous and line.startswith('UTC: '):
+                self.final = True
+            before, previous = previous, line
+            if not self.notice and line.startswith(gate_box.SPOT_NOTICE_PREFIX):
+                self.notice = spot_notice_code(line)
+            if 'Runner: ' in line:
+                self.runner = True
+            if ' cpu_busy_percent=' in line:
+                use = re.search(r' cpu_busy_percent=(\S+) memory_used_bytes=(\d+)$', line)
+                if use:
+                    self.used = int(use[2])
+                    if re.fullmatch(r'\d+(?:\.\d+)?', use[1]):
+                        self.busy.append(float(use[1]))
+            if line.startswith('gate_pid=') and (pid := re.fullmatch(r'gate_pid=(\d+)', line)):
+                self.pid = int(pid[1])
+            for part in line.splitlines():
+                self.observe_progress(part)
+
+    def observe_progress(self, line: str) -> None:
+        if self.state == 'requesting' and line.strip():
+            self.state, self.stage = 'setup', ''
+        if not self.modules_started and 'stage=' in line:
+            named = re.fullmatch(r'(?:\S+ )?stage=(.+)', line)
+            if named:
+                self.stage = named[1]
+                if self.stage.startswith('round '):
+                    self.state = 'running'
+        if line.startswith('Runner:') or ' exit=' in line:
+            self.modules.observe(line)
+        if line.startswith('Runner:'):
+            start = re.fullmatch(r'Runner: \d+ modules, whole machine, (\d+) CPUs', line)
+            if start:
+                self.state, self.cpus = 'running', int(start[1])
+                self.stage, self.modules_started = '', True
+        if ' exit=' in line:
+            result = re.fullmatch(r'(\S+) exit=(-?\d+) seconds=\d+\.\d+(?: stopped)?', line)
+            if result:
+                if int(result[2]):
+                    self.failed.add(result[1])
+                else:
+                    self.failed.discard(result[1])
         if line == 'Cloud gate: uploading':
-            state, stage = 'uploading', 'uploading'
-    return cloud_progress.CloudProgress(state, size_vcpus, len(failed), updated_at, stage=stage)
+            self.state, self.stage = 'uploading', 'uploading'
+
+    def progress(self, updated_at: float) -> cloud_progress.CloudProgress:
+        return cloud_progress.CloudProgress(self.state, self.cpus, len(self.failed), updated_at, stage=self.stage)
+
+    def cpu(self) -> remote_use.BoxCpu | remote_use.CpuNotReported:
+        if not self.busy:
+            return remote_use.CpuNotReported()
+        return remote_use.BoxCpu(self.busy[-1], sum(self.busy) / len(self.busy))
+
+
+def log_cloud_progress(text: str, size_vcpus: int, updated_at: float) -> cloud_progress.CloudProgress:
+    log = BoxLog(cpus=size_vcpus)
+    log.observe(text.splitlines(keepends=True))
+    return log.progress(updated_at)
 
 
 def log_box_use(text: str) -> tuple[int | remote_use.UnknownUse, int | remote_use.PidNotReported,
                                      remote_use.BoxCpu | remote_use.CpuNotReported]:
-    """Read the newest box memory use in bytes, the gate pid and the box CPU busy percent from the pushed log.
-
-    The CPU gives the newest sample and the mean of all samples on this box.
-    """
-    used: list[str] = re.findall(r' cpu_busy_percent=\S+ memory_used_bytes=(\d+)$', text, re.MULTILINE)
-    pid: list[str] = re.findall(r'^gate_pid=(\d+)$', text, re.MULTILINE)
-    samples: list[str] = re.findall(r' cpu_busy_percent=(\d+(?:\.\d+)?) memory_used_bytes=\d+$', text, re.MULTILINE)
-    busy = [float(value) for value in samples]
-    cpu = remote_use.BoxCpu(busy[-1], sum(busy) / len(busy)) if busy else remote_use.CpuNotReported()
-    return (int(used[-1]) if used else remote_use.UnknownUse(),
-            int(pid[-1]) if pid else remote_use.PidNotReported(), cpu)
+    log = BoxLog()
+    log.observe(text.splitlines(keepends=True))
+    return log.used, log.pid, log.cpu()
 
 
 @dataclass(frozen=True)
@@ -844,18 +1033,26 @@ class GateStartupUnmeasured:
     """No saved run measures the time from a launch reply to the tests."""
 
 
+def _gate_history() -> sqlite3.Connection:
+    """Open the newest complete index with the gate tables.
+
+    A schema change starts a rebuild of about one hour. The older complete index keeps the times in that hour.
+    """
+    path = buildlog_index.complete_gate_index_in(store.root())
+    if not isinstance(path, Path):
+        raise sqlite3.OperationalError('No complete build log index has the gate tables')
+    return sqlite3.connect(buildlog_index.read_only_path_uri(path), uri=True)
+
+
 def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> float | GateStartupUnmeasured:
     """Measure the median time from a launch reply to the start of tests."""
-    from scripts.buildlog import index
-
     try:
         launched: dict[str, float] = {}
-        for at, row in ledger.GateSpendingReader(directory).startup_launches(now - window_seconds, now):
-            if row.get('result') == 'launched' and isinstance(attempt := row.get('attempt'), str) and attempt:
-                _ = launched.setdefault('gate-' + attempt, at)
+        for at, attempt in ledger.GateSpendingReader(directory).startup_launches(now - window_seconds, now):
+            _ = launched.setdefault('gate-' + attempt, at)
         if not launched:
             return GateStartupUnmeasured()
-        with closing(sqlite3.connect(index.read_only_path_uri(index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             starts = cast(list[tuple[str, object]], connection.execute(
                 'SELECT id, started_at FROM gate_runs WHERE id IN (SELECT value FROM json_each(?))',
                 (json.dumps(list(launched)),)).fetchall())
@@ -880,7 +1077,7 @@ def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
     No readable record gives an empty map, and the box then starts the modules in name order.
     """
     try:
-        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             return gate_record.module_seconds(connection, modules, store.CLOUD_GATE_PLACE)
     except (OSError, sqlite3.Error):
         return {}
@@ -906,7 +1103,7 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     keys = [module.removeprefix('scripts/').split('/', 1) for module in modules]
     try:
-        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             rows = cast(list[tuple[float | None]], connection.execute(_SLOW_MODULE_SECONDS_SQL,
                 {'keys': json.dumps(keys), 'vcpus': vcpus, 'count': count}).fetchall())
     except (OSError, sqlite3.Error):
@@ -919,7 +1116,7 @@ def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
     jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     try:
-        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             rows = cast(list[tuple[str, float]], connection.execute("""
                 SELECT r.id, r.wall_s FROM gate_runs AS r
                 WHERE r.vcpus = ? AND r.max_jobs = ? AND r.status = 0 AND r.aborted = 0
@@ -1062,26 +1259,30 @@ class GateWorker:
             self.apis[region] = self.api.in_region(region)
         return self.apis[region]
 
-    def publish_log(self, folder: Path) -> None:
-        text = (folder / 'gate.log').read_text()
-        counter = log_progress(text)
+    def publish_log(self, folder: Path) -> BoxLog:
+        log = BoxLog(cpus=self.size_vcpus)
+        with (folder / 'gate.log').open() as stream:
+            log.observe(stream)
+        counter = log.modules.counter()
         if isinstance(counter, progress_profile.ProgressCounter):
             # The modules that passed on a box that AWS ended stay counted, so the row does not go back to 0.
             progress_profile.publish_counter(self.sidecar, replace(counter, done=counter.done + self.kept_modules,
                                                                    total=counter.total + self.kept_modules))
-        cloud_progress.publish(self.sidecar, replace(log_cloud_progress(text, self.size_vcpus, self.clock()),
+        cloud_progress.publish(self.sidecar, replace(log.progress(self.clock()),
             region=self.box_region, zone=self.box_zone))
-        self.publish_use(text)
+        self.publish_use(log)
+        return log
 
-    def publish_use(self, log: str = '') -> None:
+    def publish_use(self, log: BoxLog | None = None) -> None:
         """Give the Builds page row the box vCPU count, memory use, gate pid, AWS region and CPU, as a natedev row has its own.
 
         The memory use, the pid and the CPU come from the pushed box log; before the first push they are unknown.
         """
+        if log is None:
+            log = BoxLog()
         vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
-        used, pid, cpu = log_box_use(log)
-        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region,
-                                                               spot=self.spot, cpu=cpu))
+        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, log.used, log.pid, self.clock(), region=self.box_region,
+                                                               spot=self.spot, cpu=log.cpu()))
 
     def charges(self) -> None:
         """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
@@ -2735,7 +2936,7 @@ class GateWorker:
                 if log_changed:
                     try:
                         if self.download(bucket, log_key, folder / 'gate.log'):
-                            self.publish_log(folder)
+                            _ = self.publish_log(folder)
                     except subprocess.TimeoutExpired:
                         pass
                 return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
@@ -2743,14 +2944,13 @@ class GateWorker:
             if (not expired and result_key not in etags and log_changed
                     and self.download(bucket, log_key, folder / 'gate.log')):
                 poll.downloaded_log_etag = log_etag
-                log = (folder / 'gate.log').read_text()
-                final_log = not paired and '\nCloud gate: uploading\n\nUTC: ' in log
-                self.publish_log(folder)
+                log = self.publish_log(folder)
+                final_log = not paired and log.final
                 if (not poll.interruption_code and not paired
-                        and (notice_code := spot_notice_code(log))):
+                        and (notice_code := log.notice)):
                     # AWS ends the box in two minutes, so the next box starts now.
                     stop_reason = f'The box received the AWS Spot interruption notice ({notice_code})'
-                if limit and poll.test_deadline is None and 'Runner: ' in log:
+                if limit and poll.test_deadline is None and log.runner:
                     poll.test_deadline = time.monotonic() + limit
                     # The guest needs time to stop its tests and upload the final log and result.
                     poll.result_deadline = poll.test_deadline + result_margin_s
@@ -2765,7 +2965,8 @@ class GateWorker:
                     if self.download(bucket, result_key, pending):
                         received_at = self.clock()
                         try:
-                            result = read_guest_result(pending)
+                            # A paired result is saved again, and a Cargo result is small: both keep the whole read.
+                            result = read_guest_result(pending, decode=read_gate_result if python_gate(request) else read)
                         except (ValueError, KeyError, TypeError) as error:
                             raise GateMachineLost(str(error)) from error
                         _ = pending.replace(folder / RESULT_FILE)
@@ -2799,8 +3000,8 @@ class GateWorker:
                 poll.result_seen_at = int(received_at)
                 if not paired and 'result_put_started_at' in result:
                     try:
-                        save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
-                    except OSError as error:
+                        save_result_receipt(folder / RESULT_FILE, received_at)
+                    except (OSError, ValueError) as error:
                         with suppress(OSError):
                             detail = ' '.join(str(error).split())
                             print(f'Cannot save the cloud gate result receipt. {detail}',
@@ -2808,11 +3009,14 @@ class GateWorker:
                 if not guest_error:
                     self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                        gate_s=float(str(result['gate_s'])))
-                    if not final_log and not cargo:
-                        self.publish_log(folder)
-                if limit > 0 and result.get('history_limit_stopped') is True:
+                history_stop = limit > 0 and result.get('history_limit_stopped') is True
+                lifetime_stop = not history_stop and python_gate(request) and bool(ledger.mapping(result['gate']).get('time_limit_report'))
+                del receipt, result
+                if not guest_error and not final_log and not cargo:
+                    _ = self.publish_log(folder)
+                if history_stop:
                     record_history_limit_stop(request, launch)
-                elif python_gate(request) and ledger.mapping(result['gate']).get('time_limit_report'):
+                elif lifetime_stop:
                     record_lifetime_stop(request, 'box stopped with a final result')
                 return poll.completed()
             poll.s3_outage.reset()

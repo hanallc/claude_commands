@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts.lib import transcripts
+from scripts.lib import operation_deadline, transcripts
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.transcripts import codex_transcript_homes, compressed_transcript_lines, open_transcript, transcript_paths
 
@@ -79,6 +79,24 @@ class TranscriptTests(unittest.TestCase):
             _ = archive.write_bytes(b"invalid compressed data")
             with self.assertRaises(subprocess.CalledProcessError):
                 _ = list(compressed_transcript_lines(archive))
+
+    def test_compressed_offset_skips_the_prefix_in_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.jsonl"
+            prefix = b"{}\n" * 1000
+            _ = path.write_bytes(prefix + b'{"message":"next"}\n')
+            archive = compressed_copy(path)
+            checks = 0
+
+            def check() -> None:
+                nonlocal checks
+                checks += 1
+                if checks > 10:
+                    raise TimeoutError("The scan used its time on the prefix.")
+
+            with mock.patch.object(operation_deadline, "check", check):
+                self.assertEqual(list(transcripts.transcript_lines(archive, offset=len(prefix))),
+                                 [b'{"message":"next"}\n'])
 
     def test_missing_transcript_raises_file_not_found_for_plain_and_compressed_names(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast, override
@@ -23,33 +23,12 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, workflow
 from scripts.review_links import console, page_frame
-
-
-def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
-                      ) -> tuple[ManagedProcess[bytes], ShortSocketDirectory]:
-    """Start Chrome with a private folder that stays until the process stops."""
-    # The browser can stay open after the current fixture removes its configuration and temporary folders.
-    settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
-    system_root = Path(settings.text("roots.system")).expanduser()
-    sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
-    socket_folder = Path(sockets.name)
-    try:
-        process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                         env={**environment, **browser_socket_variables(sockets.name),
-                              "XDG_CONFIG_HOME": str(socket_folder / "config"),
-                              # A stalled session bus can block Chrome before it replies to DevTools.
-                              "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket_folder / 'absent-bus'}"})
-    except BaseException:
-        sockets.cleanup()
-        raise
-    return process, sockets
+from scripts.review_links.page_chrome import Browser, PageChrome, shared_browser_environment, start_pipe_chrome
 
 
 def pressure_text() -> str:
@@ -75,44 +54,6 @@ def chrome_stall_text(process: ManagedProcess[bytes], method: str, started: floa
     returncode = process.poll()
     state = f"Chrome pid {process.pid} alive" if returncode is None else f"Chrome pid {process.pid} exited {returncode}"
     return browser_stall_text("Chrome did not answer", method, time.monotonic() - started, state)
-
-
-class Browser:
-    def __init__(self, process: ManagedProcess[bytes], sockets: ShortSocketDirectory | None = None) -> None:
-        self.process: ManagedProcess[bytes] = process
-        self.closed: bool = False
-        self.resources: ExitStack = ExitStack()
-        self._sockets: ShortSocketDirectory | None = sockets
-
-    def close(self) -> None:
-        if self.closed:
-            return
-        try:
-            self.resources.close()
-        finally:
-            try:
-                self.process.stop(STOP_WAIT_SECONDS)
-            except KeyboardInterrupt:
-                self.process.close()
-                self._finish_close()
-                raise
-            self._finish_close()
-
-    def _finish_close(self) -> None:
-        if self._sockets is not None:
-            self._sockets.cleanup()
-        self.closed = True
-
-    @contextmanager
-    def stop_on_error(self) -> Generator[None]:
-        try:
-            yield
-        except BaseException as error:
-            try:
-                self.close()
-            except BaseException as cleanup_error:
-                error.add_note(f"Browser cleanup failed: {cleanup_error}")
-            raise
 
 
 class _ChromeCommandError(RuntimeError):
@@ -368,9 +309,6 @@ def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float)
 
 
 NO_DATA_FILE: dict[str, object] = {}
-# A shared browser outlives the test that starts it. A test can patch these folders into os.environ and remove them
-# at its end, while the browser still writes there. So the browser takes the values that the process had at import.
-PROCESS_BROWSER_FOLDERS: Mapping[str, str | None] = {name: os.environ.get(name) for name in ("XDG_CACHE_HOME", "XDG_STATE_HOME")}
 # Headless Firefox cannot make a window narrower than this; a narrower page narrows its tab in the shared Firefox.
 FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
@@ -419,12 +357,6 @@ def private_firefox_command(profile: Path, width: int, height: int, *, dark: boo
     return command, {**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)}
 
 
-
-
-def shared_browser_environment() -> dict[str, str]:
-    """Return the current environment with the browser folders of the process, not of the running test."""
-    environment = {name: value for name, value in os.environ.items() if name not in PROCESS_BROWSER_FOLDERS}
-    return environment | {name: value for name, value in PROCESS_BROWSER_FOLDERS.items() if value is not None}
 
 
 def wait_for_firefox_load(command: Callable[..., object], destination: str, *, previous_origin_ms: float = 0) -> None:
@@ -665,95 +597,6 @@ def shared_firefox() -> MarionetteFirefox:
     _ = atexit.register(_close_shared_firefox, browser, root)
     _SharedFirefox.browser = browser
     return browser
-
-
-class PageChrome(Browser):
-    """Keep one headless Chrome and open each page in a new browser context.
-
-    A new Chrome for each page cost about 1 s of CPU to start.
-    A new browser context keeps no cookies, storage or cache from an earlier page, as a new profile does.
-    """
-
-    def __init__(self, chrome: str, arguments: tuple[str, ...]) -> None:
-        self.root: Path = Path(tempfile.mkdtemp(prefix="page-chrome-"))
-        self.log: Path = self.root / "chrome.log"
-        with self.log.open("wb") as log:
-            # Chrome reads commands on fd 3 and writes replies on fd 4.
-            process, sockets = start_pipe_chrome(
-                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
-                 "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
-                 f"--user-data-dir={self.root / 'profile'}", "about:blank"], log, shared_browser_environment())
-        super().__init__(process, sockets)
-        self.pending: bytearray = bytearray()
-        self.sequence: int = 0
-        self.loaded: set[tuple[str, str]] = set()
-
-    @override
-    def close(self) -> None:
-        super().close()
-        shutil.rmtree(self.root, ignore_errors=True)
-
-    def read(self, deadline: float) -> dict[str, object]:
-        reader = self.process.stdout
-        assert reader is not None
-        while (end := self.pending.find(b"\0")) < 0:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer:\n" + self.log.read_text(errors="replace"))
-            chunk = os.read(reader.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError("Chrome stopped:\n" + self.log.read_text(errors="replace"))
-            self.pending.extend(chunk)
-        message = cast(dict[str, object], json.loads(self.pending[:end]))
-        del self.pending[:end + 1]
-        if message.get("method") == "Page.lifecycleEvent":
-            event = cast(dict[str, str], message["params"])
-            if event["name"] == "load":
-                self.loaded.add((cast(str, message["sessionId"]), event["loaderId"]))
-        return message
-
-    def command(self, method: str, parameters: Mapping[str, object], deadline: float, session: str = "") -> dict[str, object]:
-        self.sequence += 1
-        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
-        if session:
-            request["sessionId"] = session
-        writer = self.process.stdin
-        assert writer is not None
-        data = memoryview(json.dumps(request).encode() + b"\0")
-        while data:
-            data = data[os.write(writer.fileno(), data):]
-        while (reply := self.read(deadline)).get("id") != self.sequence:
-            pass
-        if "error" in reply:
-            raise RuntimeError(f"{method}: {reply['error']}")
-        return cast(dict[str, object], reply["result"])
-
-    def dom(self, destination: str, window_size: tuple[int, int] | None) -> subprocess.CompletedProcess[str]:
-        """Load the page as `chrome --dump-dom` does and return the DOM after the load event."""
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
-        context = cast(str, self.command("Target.createBrowserContext", {}, deadline)["browserContextId"])
-        try:
-            target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": context}, deadline)
-            session = cast(str, self.command("Target.attachToTarget",
-                                             {"targetId": target["targetId"], "flatten": True}, deadline)["sessionId"])
-            for method, parameters in (("Page.enable", {}), ("Page.setLifecycleEventsEnabled", {"enabled": True}),
-                                       ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
-                _ = self.command(method, parameters, deadline, session)
-            if window_size is not None:
-                width, height = window_size
-                _ = self.command("Emulation.setDeviceMetricsOverride",
-                                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
-                                 deadline, session)
-            navigation = self.command("Page.navigate", {"url": destination}, deadline, session)
-            if "errorText" in navigation:
-                raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
-            while (session, cast(str, navigation["loaderId"])) not in self.loaded:
-                _ = self.read(deadline)
-            result = self.command("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
-                                                       "returnByValue": True}, deadline, session)
-        finally:
-            _ = self.command("Target.disposeBrowserContext", {"browserContextId": context}, deadline)
-        return subprocess.CompletedProcess(destination, 0, cast(str, cast(dict[str, object], result["result"])["value"]), "")
 
 
 class _SharedPageChrome:
@@ -1046,7 +889,10 @@ function response(status=200){
 window.fetch=async(url,options={})=>{
  if(options.method==='HEAD') return response();
  if(String(url).includes('report.json')) return {ok:false,status:404};
- // The Disks page also reads the Builds data; the status checks count only the page's own reads.
+ // Count only the main page reads.
+ if(String(url).includes('?view=move-data')) return {ok:true,status:200,json:async()=>({
+  members:[],accounts:[],profiles:[],receipts:[],roles:[],model_labels:{},capacity:{},capacity_error:'',queued_profiles:[]
+ })};
  if(original.includes('<title>Disks</title>') && String(url).includes('memory.json')) return {ok:false,status:404};
  if(options.method==='POST' && String(url)!=='measure')
   return saveFails ? {...response(502),json:async()=>({reason:'HTTP 502'})} : response();

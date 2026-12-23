@@ -1034,7 +1034,13 @@ To write a move test:
 ## Recovery and alert ownership
 
 The unit watchdog reads current names, parents, sessions, and folders from staff.
-It restarts a unit on the account selected for the units group and checks current process liveness.
+It checks whether the unit still runs.
+If the native claim and the pending request have the same ID, the watchdog uses the account in the claim.
+The watchdog can also restore a shared request unless a newer local request exists.
+If the watchdog cannot continue the move, a fresh claim keeps recovery pending.
+After the lease expires, the watchdog uses normal recovery or quota recovery.
+It keeps the claim for the next move or profile switch retry.
+Without a recovery request, the watchdog uses the configured account.
 A unit start that fails during a move starts its recovery at once, with no grace pass.
 It saves pending jobs before it starts detached recovery services.
 Each child resolves the current staff session before resume.
@@ -1091,8 +1097,9 @@ For Codex, a later record with a missing value keeps the last confirmed pair if 
 When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
 For Claude, the account folder, session ID, process ID and process start must match the saved pair.
 If a Codex footer shows multiple models, the reader reports `unknown`.
-If the footer shows no model, Codex producers and test directors use the pair from a verified rollout for that process.
-Workers, Codex producers and Codex test directors use the launch arguments if upkeep has no matching pair.
+Codex producers, showrunners and units use a verified rollout for the same process when the footer shows no model.
+This rule also applies to test directors.
+Workers and Codex directors use the launch arguments if upkeep has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
@@ -1102,9 +1109,11 @@ CLI status reads can still inspect the live sessions and footers.
 The Accounts page reads the saved observations at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
-A paused or exited session has no live screen and gives `unknown`.
+A session with a saved exit in its staff row and no process gives `exited`.
+A session with no process and no saved exit gives `unknown`. A paused session with no process also gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
-The Models table puts the remainder of each role count in the `unknown` row.
+The Models table counts these exits in the `exited` row. The row shows only when it has a count.
+It puts the remainder of each role count in the `unknown` row. These two rows stay after the models in a sort by model or effort.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
 If neither name is available, the tooltip uses the first eight characters of the session ID.
@@ -1473,26 +1482,48 @@ An active producer records a dated start from a native hook only when its staff 
 The Claude takeover checks the saved owner generation only for a test director.
 For a live director, confirmation updates the staff row only when the current session changes.
 
-A live member has one flat account pin in `groups.json` under `member_pins`.
-The pin uses the staff ID and the current group selection.
-A group move ends the pin when it changes that selection.
-The launch reads the pin before it reads the group account.
-A test role can store separate family pins under `test_member_pins`.
-A group move ends a current test pin that points to a different Claude account.
-The test pin cleanup uses the saved selection after the group move releases its lock.
-A separate process expires the test pins.
-Only test roles use the claim store at `member-move-claims/<native_row_key>` beside the role map store.
-Only a test role's latest request file contains the `generation` field.
-A hand move saves the test role's admitted group request for Retry before it replaces the current request.
-Retry clears the saved group request after the member resumes on its saved destination.
+All staff members use the same account move path.
+The move saves its claim in `member-move-claims/<native_row_key>` beside the role map.
+Each latest request includes a `generation`. The reader uses an empty string if the value is absent or is not text.
+The claim records `hand_move` for a native hand move.
+A later hand move ends an earlier hand request.
+A hand move starts at once. It saves an admitted group request for Retry before it replaces the current request.
+Clear keeps the request ID when the native claim matches the batch.
+Retry uses the saved destination and the current selection revision.
+It clears the saved request after the member resumes.
+A successful worker prompt confirms delivery at once.
+If the prompt returns an error, the claim stays at `SUBMITTED`.
+Retry checks the transcript before it sends that prompt again.
+
+In `groups.json`, each live member has one entry under `member_pins`, by staff ID.
+Its `families` map holds a pin for each family.
+The flat fields `group`, `selection` and `label` show the last pin or the remaining pin after a clear.
+An older reader uses those fields. If an entry has no `families`, the reader uses the label to identify the family.
+A write updates only that member. A clear removes the entry when no pins remain.
+A configured launch uses the family pin while its group selection matches. A change to that selection ends the pin.
+A live resume ignores the pin. A live worker uses its unit account on resume.
+A clear of the Codex pin also removes an older Codex profile pin for that member.
+Test members use the test account of each family and store pins under `test_member_pins`.
+A separate process expires test pins after a group move releases its lock.
+
+The Mac sends `member-pin-read` and `member-pin-write` to natedev over SSH.
+The wire word `test-role` selects the claim form for any staff member.
+The authority reads the staff kind. A test member must use the test account for its family.
+It also accepts the base commands. The peer uses `member-move-claim` to read, recover or finish a claim.
+An older authority can refuse a command with `accounts: invalid member pin request` or `accounts: invalid member move claim request`.
+For a live member, the peer then uses the base pin command without an authority claim.
+A test pin write cannot use the base command.
 
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.
-Claude and Codex producers count under `producers` with the same hold and activity rules.
-A live producer counts on the account from its process environment.
-Without a live Claude session, producers count on their launch account.
-Without a live Codex session, producers count on their recorded home or the selected workers account.
+The page checks the live Claude sessions first.
+For each remaining local producer, showrunner and unit, the page checks the current Codex thread.
+A live Codex member counts under its role on the account from its process environment.
+An unreadable Claude registry does not hide a live Codex member.
+The page omits a live Codex member if it cannot read the process environment.
+Exited units, showrunners and Claude producers count on the account of their group.
+Exited Codex producers count on their recorded home or the selected workers account.
 Claude producers use the producers move group.
 Codex producers retain their workers move group.
 The board uses local counts for each assigned role and for the total.
@@ -1746,9 +1777,39 @@ The default is 1 minute. A value of 0 shows only running moves.
 The browser updates **goes away in** each second without a server request.
 At zero, the browser removes the entry and removes the card if no entries remain.
 
+### Role profiles
+
+Accounts and `?view=move-form` show the same Role profiles table.
+Select **Move** beside a member to change its account, model or effort.
+A live member stays in its current family and moves immediately.
+The move does not wait for the running step.
+You can select any account in that family with capacity for the model.
+A live Codex worker can move only to the configured workers account.
+**Keep current account** allows a model change if the current account has capacity for that model.
+This also applies when the workers account has no capacity.
+Keep saves no account pin. A paused worker saves only the profile.
+Use `accounts.py move workers <label>` to move all live workers.
+The table shows each live worker as `parent/worker`.
+For a live member, Accounts uses the recorded family, then the account home, then the profile.
+For a test member, Accounts reads the assigned profile and shows the recorded family or, if absent, the profile family.
+The preview checks capacity for the current model on an account-only move.
+The machine that runs a unit moves it and checks its new account and model.
+A refused move keeps the previous account pin.
+If the group changes before resume, resume publishes the profile and discards the pending pin.
+The member then follows the group.
+For a worker with a closed pane, **Keep current account** leaves the launch selection unchanged.
+The scheduled result shows the account that the next launch would use.
+A test member must use the test account for its family.
+
+An account move keeps the profile. A later group move replaces the account pin.
+A model or effort change saves a named profile.
+A role default change leaves that profile in effect.
+**Remove** deletes the named profile and restores the role default for the current family.
+Retirement removes the selected member’s pins and unshared named profile.
+A document job keeps its saved profile and has no member row.
+
 ### Profile pilot
 
-Open Accounts with `?view=move-form` to use the pilot.
 Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to allow role default changes.
 The listener rejects the installed registry for pilot changes.
 
@@ -1759,7 +1820,7 @@ For groups outside the pilot, including groups with live members, **Next** opens
 **Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
 
-**Move to** lists the configured Claude and Codex destinations together.
+For test members, **Move to** lists the Claude and Codex destinations together.
 Search **Model** across both families and select an effort.
 The model determines the family. The dialog has no **Family** field.
 With the current profile selected, choosing an account in the other family selects a profile for that family.
@@ -1777,15 +1838,13 @@ A Codex group outside the aggregate workers group offers only **Now** for an acc
 A scoped account move includes test members in the destination family. Each member keeps its profile, including any override.
 Restoring the current profile restores the account and timing choices.
 
-A profile change can run **Now**, at the destination account's weekly reset, or at a quota percent.
+A test profile change can run **Now**, at the destination account's weekly reset, or at a quota percent.
 A percent trigger uses the group's current account or the selected member's current account.
 The **Fable** measure requires a Claude trigger account. The account-only workers queue uses **all models**.
 The profile queue can schedule either family for a pilot group.
 
-The preview lists live members of the selected role. Its count and profile request include only test members.
+The pilot role preview shows live members in muted text. Only test members count and move.
 A role default applies to test members that inherit it.
-Each test member has a **Move** control. Saving a member profile writes a named override in the active registry.
-**Remove** deletes the override and restores the inherited profile.
 The named designer and reviewer controls set the profile for the next job.
 
 The preview binds the member IDs, registry revision, and destination.

@@ -1,7 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
 from scripts.build_queue import kill_action, memory_files
-from scripts.review_links import go_ledger, review_link, review_save_bug, unapplied_saves
+from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, unapplied_saves
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
@@ -14,11 +14,13 @@ from scripts.review_links import (
     test_review_page,
 )
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_stop import admission
 import base64
 import hashlib
 import html
 import io
 import json
+import math
 import gzip
 import os
 import queue
@@ -38,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from http.server import SimpleHTTPRequestHandler
 from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -48,7 +51,7 @@ from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import FOR_YOU_QUERY, ActionStore
 from scripts.message import send_result
 from scripts.review_links.browser_test_support import MarionetteFirefox, firefox_probe_results, shared_chrome, shared_firefox
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
@@ -61,7 +64,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.review_links.review_links_test_support import (
     console_probe, retired_delivered_page, setUpModule as setUpModule, capture_sender, CONSOLE_EXIT_POLL_SECS,
-    ReviewLinksServerFixture,
+    ReviewLinksServerFixture, ReviewPageFixture,
 )
 
 
@@ -146,8 +149,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
                 self.assertIsNot(cache.read(""), page)
             page = cache.read("")
-            target = list_page.SequenceUnlinkTarget(folder, keeper, 1, 2, ())
-            held = list_page.HeldSequenceUnlink("hold", target, time.time())
+            target = sequence_unlinks.SequenceUnlinkTarget(folder, keeper, 1, 2, ())
+            held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time())
             with patch.object(self.server.send_holds, "sequence_unlinks", return_value={folder: (held,)}):
                 self.assertFalse(cache.current(page))
             with patch.object(settings_page, "theme", return_value=settings_page.Theme.DARK):
@@ -164,6 +167,180 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertIs(reviews.get(), fresh)
                 self.assertEqual(fresh.version, snapshot.version)
                 notify.assert_called()
+
+    def test_studio_worker_checks_kept_pages_after_review_checks_the_save(self) -> None:
+        class StudioWorker(studio_cache.StudioPageCache):
+            @override
+            def _warm_once(self, *, check_clock: bool = True) -> None:
+                super()._warm_once(check_clock=check_clock)
+                passed.set()
+
+        for row in ("unchanged", "changed", "refresh", "failure", "start", "stopped", "replay", "uninitialized"):
+            with self.subTest(row=row), ExitStack() as stack:
+                case = self.review_fixture()
+                key = case.question()
+                root = case.root if row != "uninitialized" else case.root / "unused"
+                reviews = serve.ConsoleReviewSnapshotCache(root, start_worker=False, interval=30)
+                _ = stack.callback(reviews.close)
+                _ = stack.enter_context(patch.object(self.server, "review_cache", reviews))
+                _ = stack.enter_context(patch.object(self.server, "root", root))
+                record = case.root / "studio.txt"
+                _ = record.write_bytes(b"before")
+                renders: list[bytes] = []
+
+                def render(_query: str) -> bytes:
+                    renders.append(record.read_bytes())
+                    return renders[-1]
+
+                compare = Mock(wraps=self.server.studio_inputs)
+                studio = StudioWorker(render, self.server.studio_inputs, interval=10, warm_inputs=compare,
+                                      defer_comparison=reviews.defer_studio_comparison)
+                _ = stack.callback(studio.close)
+                reviews.readers.studio = studio.readers.studio
+                studio.readers = reviews.readers
+                reviews.on_review_publication = studio.wake_worker
+                reader = studio.readers.studio
+                if row != "start":
+                    self.assertEqual(studio.read("").body, b"before")
+                    renders.clear()
+                if row == "replay":
+                    reader.last_read -= 600
+                    reader.last_build = -math.inf
+                    reviews.readers.review.last_read -= 600
+                with studio.record_save() if row == "replay" else studio.saving():
+                    if row != "uninitialized":
+                        form = case.card_body(reviews.retained(), key, "later") + "&later=2030-12-02T18%3A30"
+                        _ = reviews.save(form, case.status)
+                    if row != "unchanged":
+                        _ = record.write_bytes(b"saved")
+
+                held, release, passed = threading.Event(), threading.Event(), threading.Event()
+                moved = review_page.ReviewSourceWatch.moved
+
+                def check(watch: review_page.ReviewSourceWatch) -> dict[Path, record_store.FileStamp]:
+                    held.set()
+                    self.assertTrue(release.wait(1))
+                    if row == "failure":
+                        raise OSError("Review check failed.")
+                    return moved(watch)
+
+                _ = stack.enter_context(patch.object(review_page.ReviewSourceWatch, "moved", check))
+                _ = stack.callback(release.set)
+                if row != "stopped":
+                    reviews.start()
+                    reviews.wake_for_check()
+                if row not in ("stopped", "replay", "uninitialized"):
+                    self.assertTrue(held.wait(1))
+                if row == "replay":
+                    self.assertFalse(reviews.readers.review.active())
+                    self.assertFalse(reader.active())
+                    self.assertEqual(reader.idle_delay(), 0)
+                studio.start()
+                self.assertTrue(passed.wait(1))
+                if row in ("start", "stopped", "replay", "uninitialized"):
+                    self.assertEqual(renders, [b"saved"])
+                    continue
+                self.assertIs(reviews.linked_records(), list_page.LinkedReviewRead.FROM_DISK)
+                self.assertEqual(renders, [])
+                compare.assert_not_called()
+                if row == "refresh":
+                    now = time.monotonic()
+                    page = studio.refresh("", now, now + 1)
+                    assert isinstance(page, studio_cache.StudioPage)
+                    self.assertEqual(page.body, b"saved")
+                    continue
+                passed.clear()
+                release.set()
+                self.assertTrue(passed.wait(1))
+                if row == "failure":
+                    self.assertIs(reviews.linked_records(), list_page.LinkedReviewRead.FROM_DISK)
+                else:
+                    self.assertIs(reviews.linked_records(), reviews.retained().records)
+                compare.assert_called_once_with()
+                self.assertEqual(renders, [] if row == "unchanged" else [b"saved"])
+                self.assertEqual(studio.read("").body, record.read_bytes())
+
+    def test_sequence_undo_during_render_keeps_the_unheld_version(self) -> None:
+        cache = self.server.studio_cache
+        folder = self.root / "list"
+        target = sequence_unlinks.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
+        held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time() + 30)
+        sequence = list_page.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc))
+
+        def render(_root: Path, *, held_unlinks: sequence_unlinks.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
+            shown = replace(sequence, held_unlinks=held_unlinks.get(folder, ()))
+            return shown.version.encode()
+
+        def build(query: str) -> bytes:
+            # The hold starts after the cache reads its inputs. Undo ends it before the source check.
+            with patch.object(self.server.send_holds, "sequence_unlinks", return_value={folder: (held,)}):
+                return self.server.studio_build(query)
+
+        with patch.object(cache, "build", build), patch.object(list_page, "render", side_effect=render):
+            page = cache.read("")
+            self.assertTrue(cache.current(page))
+            self.assertIn(sequence.version.encode(), page.body)
+
+    def test_a_slow_studio_refresh_keeps_rendering_after_202(self) -> None:
+        cache = self.server.studio_cache
+        path = studio_page.PAGE_PATH
+        entered, release = threading.Event(), threading.Event()
+        renders: list[str] = []
+        source = self.root / "studio-source"
+        _ = source.write_bytes(b"kept page")
+
+        def build(query: str) -> bytes:
+            body = source.read_bytes()
+            if body == b"kept page":
+                return body
+            renders.append(query)
+            entered.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise ValueError("The test did not release the render.")
+            return body
+
+        limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        refresh = cache.refresh
+        budgets: list[float] = []
+
+        def expire(query: str, started: float, deadline: float, continuation: str) -> studio_cache.StudioPage | studio_cache.PendingRefresh:
+            budgets.append(deadline - started)
+            return refresh(query, started, started, continuation)
+
+        # The background worker must not render the writes of this test.
+        with (patch.object(cache, "build", build), patch.object(cache, "defer_comparison", return_value=True),
+              patch.object(self.server, "item_delivery_pending", return_value=True),
+              patch.object(serve.ReviewLinksHandler, "studio_delivered_seen", return_value='["seen"]')):
+            kept = self.request(path, headers=DOCUMENT_NAVIGATION)
+            self.assertEqual(kept.body, page_frame.complete_detail(b"kept page"))
+            for query in ("", "?delivery=receipt"):
+                with self.subTest(query=query):
+                    _ = source.write_bytes(b"new page")
+                    entered.clear()
+                    release.clear()
+                    previous = len(renders)
+                    try:
+                        with patch.object(cache, "refresh", expire):
+                            pending = self.request(path + query, headers={"X-Studio-Refresh": "new", "Accept-Encoding": "gzip"})
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        self.assertAlmostEqual(budgets.pop(), limit / 2)
+                        self.assertEqual((pending.status, pending.body), (202, b""))
+                        self.assertEqual(pending.headers["cache-control"], "no-store")
+                        if not query:
+                            load = self.request(path, headers=DOCUMENT_NAVIGATION)
+                            self.assertEqual((load.status, load.body), (200, kept.body))
+                        self.assertEqual(pending.headers["x-item-delivery-pending"], "true")
+                        self.assertEqual(pending.headers[list_page.DELIVERED_SEEN_HEADER.lower()], '["seen"]')
+                        _ = source.write_bytes(b"later write")
+                    finally:
+                        release.set()
+                    ready = self.request(path + query, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
+                    self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"new page")))
+                    self.assertEqual(len(renders), previous + 1)
+                    with patch.object(cache, "refresh", wraps=refresh) as read:
+                        plain = self.request(path + query)
+                    self.assertEqual((plain.status, plain.body), (200, page_frame.complete_detail(b"later write")))
+                    self.assertEqual(read.call_args.args[2], math.inf)
 
     def test_studio_refresh_uses_each_tabs_render_as_the_delta_base(self) -> None:
         keeper, first = self.list_keeper_item("Original first title")
@@ -771,7 +948,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(self.server.send_holds.undo(key), send_hold.UndoResult.UNDONE)
         original = cast(str, held["hold"])
         self.assertTrue(self.server.send_holds.send_now(original))
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{original}")[0], 200)
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{original}")[0], 200)
         self.assertTrue(image_store.is_removed(picture))
 
     def test_not_fixed_checks_the_signature_on_replay(self) -> None:
@@ -891,6 +1068,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         words = "Merge the changes."
         with capture_sender("send_to_staff") as sent:
             self.repeat_direct_save(go_ledger.GO_PATH, (body + "&" + urlencode({"words": words})).encode())
+            for recipient in (unit.id, keeper.id):
+                sent.wait_until_any_call_with(recipient, ANY, ANY)
+            # The server answers before it sends the Go messages.
+            self.assertTrue(self.go_posts.wait_until_none_run())
         saved = list_records.load(keeper.id, item.id)
         go_id = next(row.go_id for row in saved.asks if row.ask_id == ask.ask_id)
         self.assertEqual([path.stem for path in self.go_ledger_records()], [go_id])
@@ -1100,7 +1281,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
                 pending = cast(send_hold.PendingFile, json.loads(path.read_text()))
                 self.assertEqual(base64.b64decode(pending["body"]), data)
                 self.assertTrue(self.server.send_holds.send_now(hold))
-                status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                status, _, reply = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
                 self.assertEqual(status, 400, reply)
 
     def test_direct_not_fixed_keeps_both_action_ids(self) -> None:
@@ -1131,6 +1312,27 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
             self.assertFalse(go_ledger.read(self.root, entry.stem)["used"])
         self.assertEqual(self.request(path).status, 200)
         self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
+
+    def test_the_list_stop_fixture_waits_for_an_operation_in_flight(self) -> None:
+        started, seen = threading.Event(), threading.Event()
+        holders = admission.holders
+
+        def work() -> None:
+            with admission.operation():
+                started.set()
+                _ = seen.wait(TEST_HANG_GUARD_SECS)
+
+        def read_holders(root: Path) -> tuple[int, ...]:
+            found = holders(root)
+            seen.set()
+            return found
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+        with patch.object(admission, "holders", side_effect=read_holders), self.list_stop():
+            self.assertEqual(self.request(f"{go_ledger.GO_CHECK_PATH}?id=none&caller=none").status, 503)
+        thread.join(TEST_HANG_GUARD_SECS)
 
     def test_a_list_stop_defers_review_moves_until_before_delivery_recovery(self) -> None:
         order: list[str] = []
@@ -1202,7 +1404,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")[0], 202)
                 self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys), keys)
             _ = restarted.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
-            self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")[::2], (200, {}))
+            self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")[::2], (200, {}))
             save.assert_called_once()
         self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys), frozenset())
 
@@ -1214,11 +1416,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
 
         class HeldRepairServer(ReviewLinksTestServer):
             @override
-            def publish_list_projections(self) -> None:
+            def publish_list_projections(self) -> bool:
                 started.set()
-                if release.wait(TEST_HANG_GUARD_SECS):
-                    super().publish_list_projections()
-                    finished.set()
+                if not release.wait(TEST_HANG_GUARD_SECS):
+                    return False
+                ready = super().publish_list_projections()
+                finished.set()
+                return ready
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               HeldRepairServer(("127.0.0.1", 0), self.root, initialize_review=False) as server,
@@ -1246,7 +1450,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         keeper = self.configure_list_keeper()
         item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
-        self.server.publish_list_projections()
+        _ = self.server.publish_list_projections()
         headers = {"Accept": "*/*"}
         place = serve.LEGACY_DELIVERED_PATH
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -1376,6 +1580,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
  check(filter().getAttribute('aria-pressed')==='true','The producer filter stays active.');
  check(closed() && !closed().hidden && visible().length===52,'The Closed row stays visible after Tell saves.');
 """), undo_seconds=1, show_closed=True)
+            # The row can show the saved words before the server sends them.
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         item = list_records.load(keeper, "L504")
         self.assertEqual([entry.words for entry in the_list.feedback_requests(item).values()],
                          ["Tell from the filtered row."])
@@ -1653,7 +1859,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 if delivered_item:
                     _ = the_list.update(keeper.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="nate")
         if delivered_item:
-            self.server.publish_list_projections()
+            _ = self.server.publish_list_projections()
         if show_closed:
             _ = settings_page.save_studio_closed(case.root, "on")
             for number in range(600, 649):
@@ -1834,6 +2040,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertEqual(reply.content_type, "text/html; charset=utf-8")
                     self.assertEqual(gzip.decompress(reply.body), identity.body)
 
+        self.assertFalse(self.server.review_cache.readers.review.active())
+
     def test_review_attachment_post_returns_gzip_405(self) -> None:
         path = review_page.ATTACHMENT_PATH
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -1972,7 +2180,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         snapshot = review_page.build_snapshot(self.review_fixture().root)
         with patch.object(review_page.ReviewSnapshotCache, 'get', return_value=snapshot):
             for kind, show in (('', 'Closed'), ('', 'Waiting'), ('change', 'Validating'),
-                               ('investigations', 'Waiting'), ('response', 'Validating'), ('for-you', 'Validating')):
+                               ('investigations', 'Waiting'), ('response', 'Validating')):
                 with self.subTest(kind=kind, show=show):
                     query = urlencode({'state': show, 'type': kind})
                     reply = self.request(review_page.PAGE_PATH+'?'+query)
@@ -1980,6 +2188,86 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertIn(b'data-show="open"', reply.body)
                     self.assertIn(b'data-filter-value="open" aria-pressed="true"', reply.body)
                     self.assertNotIn(f'data-filter-value="{show}" aria-pressed="true"'.encode(), reply.body)
+
+    def test_review_opens_old_action_filters_without_a_missing_card(self) -> None:
+        snapshot = review_page.build_snapshot(self.review_fixture().root)
+        with patch.object(self.server.review_cache, "get", return_value=snapshot):
+            for show in ("", "open", "all"):
+                with self.subTest(show=show):
+                    reply = self.request(review_page.PAGE_PATH + "?type=for-you" + ("&show=" + show if show else ""))
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(b'data-review data-version=', reply.body)
+                    self.assertIn(b'id="filter-type-all" data-filter-value="all" aria-pressed="true"', reply.body)
+                    self.assertIn(f'data-show="{show or "open"}"'.encode(), reply.body)
+                    self.assertIn(b'<p data-review-notice role="status" hidden></p>', reply.body)
+            for field in ("item", "jump", "row", "key", "filter-key", "body"):
+                for prefix in ("type=for-you&show=open&", ""):
+                    with self.subTest(field=field, prefix=prefix):
+                        key = f"action/{uuid4()}" if field == "item" else "rebuild/mac"
+                        reply = self.request(review_page.PAGE_PATH + "?" + prefix + urlencode({field: key}))
+                        self.assertEqual((reply.status, reply.headers["location"]), (303, "/console/" + FOR_YOU_QUERY))
+            for key in ("action/C1", "rebuild/C1"):
+                link = self.request(review_page.PAGE_PATH + "?" + urlencode({"item": key}))
+                self.assertEqual((link.status, link.headers["location"]), (303, review_page.card_url(key)))
+
+    def assert_page_facts(self, browser: MarionetteFirefox, script: str, expected: list[object]) -> None:
+        """Wait for the expected facts. The load command returns before the page is ready."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (facts := browser.script(script, [])) != expected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(facts, expected)
+
+    def test_browser_old_action_filters_open_review(self) -> None:
+        case = self.review_fixture()
+        question = case.question()
+        origin = f"http://127.0.0.1:{self.port}"
+        review = origin + review_page.PAGE_PATH
+        saved = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + "?type=for-you"})
+        check = r"""
+const frame=document.querySelector('iframe[data-console-page="review"]');
+const doc=frame ? frame.contentDocument : document;
+return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribute('aria-pressed'),
+ doc.querySelector('[data-review]')?.dataset.show,doc.querySelector('[data-review-notice]')?.textContent,
+ !decodeURIComponent(location.href+doc.location.href).match(/for-you|rebuild\/mac|action\//),
+ !frame || !frame.hidden];
+"""
+        with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
+            with browser.page(review + "#type=for-you&show=all", 1440, 900, dark=True):
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});
+location.hash='type=for-you&show=open';""", "args": []})
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[1];addEventListener('hashchange',()=>done(true),{once:true});
+location.hash='type=for-you&show=all&filter-key='+encodeURIComponent(arguments[0]);""", "args": [question]})
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                _ = browser.script("window.consoleNavigate(arguments[0]);", ["?type=for-you&item=action%2F" + str(uuid4())])
+                browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
+                self.assertEqual(browser.script("return new URL(location.href).searchParams.get('page');", []), "studio")
+            for place in ("#item=action%2F" + str(uuid4()) + "&item-kind=key",
+                          "#item=U1&row=rebuild/mac", "#row=U1&row=rebuild/mac", "?key=U1#key=rebuild/mac",
+                          "#type=for-you&jump=rebuild%2Fmac", "?type=for-you&filter-key=rebuild%2Fmac"):
+                framed = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + place})
+                for url in (review + place, framed):
+                    with self.subTest(url=url), browser.page(url, 1440, 900):
+                        if url.startswith(review):
+                            browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
+                        self.assert_page_facts(browser, """
+const frame=document.querySelector('iframe[data-console-page=studio]:not([hidden])');
+return [new URL(location.href).searchParams.get('page'),
+ frame?.contentDocument.querySelector('#filter-show-needs-me')?.getAttribute('aria-pressed'),
+ [...document.querySelectorAll('iframe')].some(child=>child.contentDocument.querySelector('#console-shell'))];
+""", ["studio", "true", False])
+            with browser.page(saved, 1440, 900, dark=True):
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[0],frame=document.querySelector('iframe[data-console-page=review]');
+delete frame.openNeedsMe;
+delete frame.dataset.reviewPath;
+frame.contentWindow.addEventListener('hashchange',()=>done(true),{once:true});
+frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
 
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:
         case = self.review_fixture()
@@ -2001,14 +2289,14 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             index=self.request(review_page.PAGE_PATH+'?index=1')
             self.assertEqual(index.status,200)
             self.assertEqual(json.loads(index.body)['version'],snapshot.version)
-            legacy_rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-            self.assertIn(key, {entry['key'] for entry in legacy_rows})
-            self.assertTrue(all(entry['type'] != review_items.ReviewType.FOR_YOU for entry in legacy_rows))
-            current = self.request(review_page.PAGE_PATH+'?index=1&for-you=1')
-            self.assertEqual(current.status, 200)
-            current_rows = test_review_page.unpack_index(json.dumps(json.loads(current.body)['index']))
-            self.assertIn(action.key, {entry['key'] for entry in current_rows if entry['type'] == review_items.ReviewType.FOR_YOU})
-            self.assertEqual(legacy_rows, [entry for entry in current_rows if entry['type'] != review_items.ReviewType.FOR_YOU])
+            rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertIn(key, {entry['key'] for entry in rows})
+            self.assertNotIn(action.key, {entry['key'] for entry in rows})
+            for query in ('?' + urlencode({'item': action.key}),
+                          '?' + urlencode({'body': action.key, 'view': 'card'})):
+                with self.subTest(query=query):
+                    link = self.request(review_page.PAGE_PATH + query)
+                    self.assertEqual((link.status, link.headers['location']), (303, '/console/' + FOR_YOU_QUERY))
             card=self.request(review_page.PAGE_PATH+'?'+urlencode({'body':key}))
             self.assertEqual(card.status,200)
             self.assertIn(b'data-review-form',card.body)
@@ -2582,11 +2870,10 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertNotIn(b'data-filter-value="change"', shell.body)
             embedded = shell.body.split(b'data-review-index>', 1)[1].split(b'</script>', 1)[0]
             self.assertEqual({entry['key'] for entry in test_review_page.unpack_index(embedded.decode())}, {question})
-            for query in ('?index=1', '?index=1&for-you=1'):
-                index = self.request(review_page.PAGE_PATH + query)
-                self.assertEqual(index.status, 200)
-                entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-                self.assertEqual({entry['key'] for entry in entries}, {question})
+            index = self.request(review_page.PAGE_PATH + '?index=1')
+            self.assertEqual(index.status, 200)
+            entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertEqual({entry['key'] for entry in entries}, {question})
             link = self.request(review_page.PAGE_PATH + '?' + urlencode({'item': key}))
             self.assertEqual((link.status, link.headers['location']), (303, review_page.card_url(key)))
             lookup = self.request(review_page.PAGE_PATH + '?' + urlencode({'filed': key}))
@@ -2623,9 +2910,32 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         response = connection.getresponse()
                         wire = response.read()
                         self.assertEqual(response.getheader('Content-Encoding') == 'gzip', compressed)
-                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.legacy_index.body)
+                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.full_index.body)
                     finally:
                         connection.close()
+
+    def test_review_returns_the_kept_page_and_checks_again_after_a_quiet_period(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        path = case.question_path(key)
+        published = threading.Event()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False, interval=30,
+                                                on_review_publication=published.set)
+        self.addCleanup(cache.close)
+        old = cache.retained()
+        _ = path.write_text(path.read_text().replace(old.records[key].title, 'A different layout?'))
+        with patch.object(self.server, 'review_cache', cache):
+            page = self.request(review_page.PAGE_PATH)
+            self.assertIn(b' data-checking data-request-timeout-seconds=', page.body)
+            version = review_page.PAGE_PATH + '?version=1'
+            before = cast(dict[str, object], json.loads(self.request(version).body))
+            self.assertEqual((before['version'], before['checking']), (old.version, True))
+            cache.start()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+            after = cast(dict[str, object], json.loads(self.request(version).body))
+            self.assertFalse(after['checking'])
+            self.assertNotEqual(after['version'], old.version)
+            self.assertEqual(cache.retained().records[key].title, 'A different layout?')
 
     def test_review_later_decision_and_news_use_retained_records(self) -> None:
         self.server.review_cache.close()
@@ -2660,6 +2970,15 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         case = self.review_fixture()
         key = case.question()
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        readers = self.server.studio_cache.readers
+        prior = readers.saves
+        sent: list[int] = []
+        flush = SimpleHTTPRequestHandler.flush_headers
+
+        def send_headers(handler: SimpleHTTPRequestHandler) -> None:
+            sent.append(readers.saves)
+            flush(handler)
+
         events: list[str] = []
         complete = threading.Event()
         respond = serve.ReviewLinksHandler.json_response
@@ -2676,11 +2995,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         with patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'), patch.object(
                 self.server, 'review_cache', cache), patch.object(
                 cache, 'invalidate', side_effect=lambda: events.append('invalidate')), patch.object(
+                SimpleHTTPRequestHandler, 'flush_headers', send_headers), patch.object(
                 serve.ReviewLinksHandler, 'json_response', response), patch.object(
                 change_page, 'deliver', side_effect=deliver):
             self.assertEqual(self.post(review_page.PAGE_PATH, case.card_body(cache.get(), key, 'later')+'&later=2030-12-02T18%3A30')[0], 200)
             self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(events, ['invalidate', 'respond', 'deliver'])
+            self.assertGreater(sent[0], prior)
 
     def test_change_verdict_reply_does_not_wait_for_the_review_publication(self) -> None:
         # List 5921: the reply waited up to 46 s for the lock of a New item save.
@@ -3266,7 +3587,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
             status, hold, fields = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=marked)
             self.assertEqual((status, hold), (202, 'held'))
-            status, hold, reply = self.held_http('GET', f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            status, hold, reply = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, reply.get("applied")), (200, '', False), reply)
             note = unapplied_saves.find(case.root, str(fields["hold"]))
             assert isinstance(note, unapplied_saves.Note)
@@ -3275,7 +3596,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertIn(words, str(sent.call_args))
         self.assertTrue(self.review_posts.wait_until_none_run())
         with patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING):
-            status, hold, expired = self.held_http('GET', f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            status, hold, expired = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
         self.assertEqual((status, hold, expired), (404, '', {
             'reason': 'This send was undone or its result expired.', 'hold_state': 'missing'}))
         status, report = self.review_save_report(form, attempt, cast(str, expired['reason']))
@@ -3531,7 +3852,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     headers = {"Content-Type": "application/x-www-form-urlencoded", "Host": host,
                                "Origin": f"http://{host}", review_page.SAVE_ATTEMPT_HEADER: attempt}
                     hold = self.server.send_holds.hold(review_page.PAGE_PATH, headers, form.encode(), 0)["hold"]
-                    status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                    status, _, reply = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
                     self.assertEqual(status, 409 if state == "final" else 200, reply)
                     if state == "final":
                         self.assertEqual(reply["failure_attempt"], attempt)
@@ -3561,7 +3882,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         self.assertEqual(status, 200, (index, reply))
                 if seconds:
                     self.assertTrue(self.server.send_holds.send_now(hold))
-                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                    self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
                 self.assertTrue(self.review_posts.wait_until_none_run())
                 outcomes = [self.server.review_attempts.outcome(attempt, case.status) for attempt in attempts]
                 self.assertIsInstance(outcomes[0], serve.SavedReviewAttempt)
@@ -3586,13 +3907,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         reason = 'The connection dropped.'
         self.assertEqual(self.review_save_report(form, attempt, reason), (202, {'outcome': 'pending'}))
         self.assertTrue(self.server.send_holds.send_now(hold_id))
-        self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+        self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
         attempts = self.server.review_attempts
         old = time.time() - 8 * 86400
         for receipt in attempts.folder.glob("??/*.json"):
             os.utime(receipt, (old, old))
         self.server.expire_review_attempts(conf.read("review_links"))
-        status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
+        status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold_id}")
         self.assertEqual((status, result.get("words_saved")), (200, True))
         with patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING):
             self.assertEqual(self.review_save_report(form, attempt, reason),
@@ -3640,7 +3961,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(self.review_save_report(form, attempt, 'The admission reply was lost.'),
                              (202, {'outcome': 'pending'}))
             self.assertTrue(restarted.send_now(hold_id))
-            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
         rows = {row['#']: row for row in change_review.review_rows(case.fixture.review_list)}
         self.assertEqual(rows['C1']['Verdict'], 'works: Keep the held verdict.')
         self.assertEqual(self.save_alerts, [])
@@ -3763,13 +4084,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             if failure in ("write", "read only"):
                 self.assertTrue(restarted.send_now(hold_id))
             endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
             save.assert_called_once()
             self.assertEqual(self.review_save_report(form, attempt, "The held reply was lost."),
                              (200, {"outcome": "saved", "words_saved": True, "hold": hold_id}))
             self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[0], 404)
+            self.assertEqual(self.held_result(endpoint)[0], 404)
         self.assertEqual(self.save_alerts, [])
 
     def test_review_retry_after_release_write_failure(self) -> None:
@@ -3938,7 +4259,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             write.assert_called_once()
         with patch.object(change_page, 'send_to_staff'):
             self.assertTrue(self.server.send_holds.send_now(next_hold))
-            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{next_hold}')[0], 200)
+            self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{next_hold}')[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(self.review_save_report(form, next_attempt, 'The held reply was lost.'),
                          (200, {'outcome': 'saved', 'words_saved': True, 'hold': next_hold}))
@@ -4136,7 +4457,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             try:
                 with file_lock.exclusive(lock):
                     self.assertTrue(self.server.send_holds.send_now(hold_id))
-                    status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
+                    status, _, reply = self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')
                     self.assertEqual(self.save_alerts, [])
             finally:
                 self.assertTrue(self.review_posts.wait_until_none_run())
@@ -4260,7 +4581,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         with (patch.object(atomic_file, 'write_text_atomic', side_effect=fail_completion),
               patch.object(change_page, 'send_to_staff', side_effect=fail_delivery)):
             self.assertTrue(self.server.send_holds.send_now(hold_id))
-            status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
+            status, _, reply = self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')
             self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(status, 200)
         self.assertIs(reply['retry_delivery'], True)
@@ -4327,7 +4648,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(self.review_save_report(form, attempt, lost), (202, {'outcome': 'pending'}))
         with patch.object(change_page, 'send_to_staff'):
             self.assertTrue(self.server.send_holds.send_now(hold_id))
-            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
         restarted = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
         for attempts in (self.server.review_attempts, restarted):
@@ -4555,6 +4876,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(self.request(review_page.card_url(key)).status, 303)
             card = self.request(review_page.card_url(key, studio_question=True))
             self.assertEqual(card.status, 200, card.body)
+            self.assertTrue(self.server.studio_cache.readers.studio.active())
             self.assertIn(b'value="answer"', card.body)
             revision = re.search(rb'name="revision" value="([^"]+)"', card.body)
             self.assertIsNotNone(revision)
@@ -4906,6 +5228,157 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertIs(row.conversation.membership(), list_exchange.ConversationMembership.CLOSED)
         self.assertEqual(row.conversation.messages[-1].words, "Use the wide layout.")
 
+    def studio_answer(self, case: ReviewPageFixture, key: str, row: list_page.ListRecord, words: str) -> str:
+        """Give the form that answers the question in its Studio card."""
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        return case.body(key, "answer", words) + "&" + urlencode({"revision": shown[1].decode()})
+
+    def test_later_words_after_a_saved_answer_reach_the_asker(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        first = self.studio_answer(case, key, row, "Use the wide layout.")
+        with (capture_sender("send_to_staff") as send, patch.object(review_save_bug, "save_failed") as failed):
+            status, reply = self.post(review_page.PAGE_PATH, first)
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            for outcome, words in (("answer", "Use the wide layout."), ("feedback", " Use the wide layout. ")):
+                with self.subTest(outcome=outcome):
+                    status, reply = self.post(review_page.PAGE_PATH, case.body(key, outcome, words) + "&revision=old")
+                    self.assertEqual(status, 200, reply)
+                    send.assert_called_once()
+            later = case.body(key, "answer", "Use the compact layout.") + "&revision=old"
+            for _ in range(2):
+                status, reply = self.post(review_page.PAGE_PATH, later)
+                self.assertEqual(status, 200, reply)
+            failed.assert_not_called()
+        self.assertEqual(send.call_count, 2)
+        recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+        self.assertEqual(recipient, row.item.owner)
+        self.assertIn("Use the compact layout.", message)
+        self.assertIn("These words came after the saved answer: Use the wide layout.", message)
+        saved = list_records.load(row.keeper, row.item.id)
+        self.assertIs(saved.state, list_records.ItemState.CLOSED)
+        notices = [entry.what for entry in saved.log if isinstance(entry.what, list_records.PageFeedback)]
+        self.assertEqual([notice.words for notice in notices].count(message), 1)
+        self.assertEqual(len(notices), 2)
+
+    def test_later_words_keep_their_action_in_the_message(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        with capture_sender("send_to_staff") as send:
+            status, reply = self.post(review_page.PAGE_PATH, self.studio_answer(case, key, row, "Use the wide layout."))
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        leads = {"question": change_page.REVIEW_ASK_LEAD, "feedback": "From the user (via Review), feedback sent: "}
+        for action, lead in leads.items():
+            with self.subTest(action=action), capture_sender("send_to_staff") as send:
+                status, reply = self.post(review_page.PAGE_PATH, case.body(key, action, f"Later {action}.") + "&revision=old")
+                self.assertEqual(status, 200, reply)
+                send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+                self.assertEqual(recipient, row.item.owner)
+                self.assertTrue(message.startswith(lead), message)
+                self.assertIn(f"Later {action}.", message)
+                self.assertIn("These words came after the saved answer: Use the wide layout.", message)
+
+    def test_a_list_fault_keeps_later_words_unsaved_for_the_next_try(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        later = case.card_body(cache.get(), key, "answer", "Use the compact layout.")
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+              patch.object(review_save_bug, "save_failed"), capture_sender("send_to_staff") as send):
+            with patch.object(answer_sources, "file_saved_review", side_effect=OSError("The List is offline.")):
+                with self.assertLogs(level="WARNING"):
+                    self.assertEqual(cache.save(body, case.status).answer, "Use the wide layout.")
+                status, reply = self.post(review_page.PAGE_PATH, later)
+            # The page keeps the draft under Not saved for each reply that is not 200.
+            self.assertGreaterEqual(status, 400, reply)
+            self.assertNotIn(b"words_saved", reply)
+            self.assertNotIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+            status, reply = self.post(review_page.PAGE_PATH, later)
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        saved = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertTrue(any("Use the compact layout." in entry.what.words for entry in saved.log
+                            if isinstance(entry.what, list_records.PageFeedback)))
+
+    def test_an_answer_goes_to_the_list_after_the_save_lock_ends(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        lock = cast(threading.Lock, vars(cache)["_save_lock"])
+        file_review = answer_sources.file_saved_review
+        locked: list[bool] = []
+
+        def file_after_save(item: review_items.ReviewItem, members: staff.StaffSnapshot, root: Path) -> None:
+            locked.append(lock.locked())
+            file_review(item, members, root)
+
+        with patch.object(answer_sources, "file_saved_review", file_after_save):
+            _ = cache.save(body, case.status)
+        self.assertEqual(locked, [False])
+        self.assertIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+
+    def test_each_save_asks_for_a_source_check_or_a_new_page_build(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        removed = body.replace(urlencode({"row": key}), urlencode({"row": key.replace(".md", "-removed.md")}))
+        self.assertNotEqual(removed, body)
+        steps: list[str] = []
+
+        def fail_to_file() -> review_items.ReviewItem | review_page.ReviewRecordNotPublished:
+            steps.append("file")
+            raise OSError("The List is offline.")
+
+        def file_answer() -> review_items.ReviewItem | review_page.ReviewRecordNotPublished:
+            steps.append("file")
+            return cache.retained().records[key]
+
+        saved = review_page.ReviewActionSave(change_page.NoMessageDelivery(), "answer sent", words_saved=True)
+        # A delivery retry can succeed after its row went away.
+        for name, request, action, expected in (
+                ("nothing to file", body, saved, ["check"]), ("removed row", removed, saved, ["build"]),
+                ("filed answer", body, replace(saved, file_answer=file_answer), ["check", "file", "check"]),
+                ("failed filing", body, replace(saved, file_answer=fail_to_file), ["check", "file", "build"])):
+            steps.clear()
+            with (self.subTest(name), patch.object(review_page, "submit_snapshot", return_value=action),
+                  patch.object(cache, "wake_for_check", side_effect=lambda: steps.append("check")),
+                  patch.object(cache, "invalidate", side_effect=lambda: steps.append("build"))):
+                with suppress(OSError):
+                    _ = cache.save(request, case.status)
+                self.assertEqual(steps, expected)
+
+    def test_the_next_try_files_an_answer_that_the_list_missed(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        with (patch.object(answer_sources, "file_saved_review", side_effect=OSError("The List is offline.")),
+              self.assertLogs(level="WARNING") as logs):
+            self.assertEqual(cache.save(body, case.status).answer, "Use the wide layout.")
+        self.assertIn("The List is offline.", logs.output[0])
+        self.assertNotIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+        saved = cache.save(body, case.status)
+        self.assertIsInstance(saved.delivery, change_page.NoMessageDelivery)
+        self.assertEqual(saved.answer, "Use the wide layout.")
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        row = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        exchange, = the_list.displayed_exchanges(row)
+        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(exchange.answer.text, "Use the wide layout.")
+
     def test_review_ask_files_the_message_before_the_send(self) -> None:
         case = self.review_fixture()
         key = case.question()
@@ -5106,8 +5579,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             notice, = the_list.feedback_requests(saved).values()
             self.assertEqual(notice.state, "pending")
             self.assertFalse(case.status.has_deferred_alerts())
-            self.server.retry_studio_notices()
-            self.server.retry_studio_notices()
+            self.server.resend_list_words()
+            self.server.resend_list_words()
         self.assertEqual(send.call_count, 2)
         self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
         route.assert_not_called()
@@ -5157,7 +5630,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(parked.parked_until, until)
             self.assertEqual(the_list.feedback_requests(parked)[request].state, "pending")
             fail_result = False
-            self.server.retry_studio_notices()
+            self.server.resend_list_words()
         first, second = send.call_args_list
         self.assertEqual(cast(object, first.kwargs["key"]), cast(object, second.kwargs["key"]))
         saved = list_records.load(row.keeper, row.item.id)
@@ -5186,7 +5659,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             status, reply = self.post(review_page.PAGE_PATH, body, headers=headers)
             self.assertEqual(status, 200, reply)
             self.assertNotIn(b"send_failure", reply)
-            self.server.retry_studio_notices()
+            self.server.resend_list_words()
         self.assertEqual(send.call_count, 4)
         owner_sends = [entry for entry in send.call_args_list if entry.args[0] == row.item.owner]
         self.assertEqual(len(owner_sends), 3)
@@ -5259,12 +5732,12 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
             try:
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-                status, _, reply = self.held_http("GET", endpoint)
+                status, _, reply = self.held_result(endpoint)
                 self.assertEqual(status, 200, reply)
                 self.assertIs(reply.get("words_saved"), True)
                 self.assertEqual(reply.get("words_delivery"), "pending")
                 self.assertTrue(sending.wait(2))
-                self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+                self.assertEqual(self.held_result(endpoint)[2], reply)
             finally:
                 release.set()
         send.assert_called_once()

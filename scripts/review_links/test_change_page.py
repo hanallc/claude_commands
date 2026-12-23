@@ -2105,7 +2105,7 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "models", "nix_env", "notify", "the_list"):
+        for stem in ("change_review", "models", "nix_env", "notify", "send", "the_list"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
@@ -2870,12 +2870,23 @@ class ChangePageTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 2)
                     self.assertIn("Change review delivery needs attention", str(run.call_args))
 
+    def test_a_window_skip_with_a_failed_copy_keeps_the_words_unconfirmed(self) -> None:
+        output = "SKIPPED: key 'review:test' last sent to person inside its window\nSEND_NOT_ARRIVED: copy limit"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+            outcome, _ = change_page.console_words_outcome("session:fixture", "fixture", "Words", "review:test", "person")
+        self.assertIsInstance(outcome, change_page.UnprovedDelivery)
+
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         from scripts.review_links import delivery_stops
 
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         status = change_page.DeliveryStatus(self.root)
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                  ["send.py"], 0, "SENT: delivered\nSEND_NOT_ARRIVED: the first copy expired", ""))):
+            self.assertIsInstance(change_page.send_to_staff(
+                runner.id, "fixture", "Saved answer", key="review:replacement"), change_page.DeliveryConfirmed)
         for code, output in ((0, "KEPT: sender holds the message"), (1, "QUEUED: recipient absent"), (5, "PENDING: delivery unconfirmed")):
             with self.subTest(output=output):
                 result = subprocess.CompletedProcess([], code, output, "")
@@ -2901,6 +2912,14 @@ class ChangePageTests(unittest.TestCase):
                         self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
                         stop.assert_not_called()
                 self.assert_record_cleared()
+
+        ended = subprocess.CompletedProcess([], 6, "RETRY: waiting\nSEND_NOT_ARRIVED: No receipt.", "")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=ended) as run):
+            attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
+            delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt, (runner.id,))
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryUnconfirmed)
+            run.assert_called_once()
 
     def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
@@ -2937,16 +2956,29 @@ class ChangePageTests(unittest.TestCase):
         assert runner is not None
         refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = f"review:{uuid4().hex}"
+        path = state / limit_stops.RECORD_NAME
+        sent = subprocess.CompletedProcess([], 0, "SENT: accepted", "")
+        unproved = subprocess.CompletedProcess([], 0, "", "")
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
               patch.object(change_page, "send_message", wraps=SEND_MESSAGE) as send,
-              patch.object(subprocess, "run", return_value=refused)):
-            _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key="review:fixture")
-        send.assert_called_once()
-        # List 1124: the limit that stopped the send writes one line to the shared stop record.
-        line, = (state / limit_stops.RECORD_NAME).read_text(encoding="utf-8").splitlines()
-        stop = cast(dict[str, object], json.loads(line))
-        self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
-                         ("review_links.conf delivery_tries", 1, "Review delivery review:fixture", 1))
+              patch.object(subprocess, "run", return_value=refused) as transport):
+            _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key=key)
+            send.assert_called_once()
+            line, = path.read_text(encoding="utf-8").splitlines()
+            stop = cast(dict[str, object], json.loads(line))
+            self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
+                             ("review_links.conf delivery_tries", 1, f"Review delivery {key}", 1))
+            for delivery_key, recipient, result, count in (
+                    (key, runner.id, refused, 1), (key, runner.id, unproved, 1), (key, runner.id, refused, 1),
+                    (key, self.unit.id, refused, 2),
+                    (key, runner.id, sent, 2), (key, self.unit.id, refused, 2),
+                    (key, runner.id, refused, 3), (key + "-other", runner.id, refused, 4)):
+                with self.subTest(key=delivery_key, recipient=recipient, result=result.returncode, count=count):
+                    transport.return_value = result
+                    failures = change_page.send_once("fixture", (recipient,), "Saved answer", key=delivery_key)
+                    self.assertEqual(len(failures), int(result is refused))
+                    self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), count)
 
     def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
@@ -4123,6 +4155,18 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(first.kwargs, second.kwargs)
                 self.assertIn(delivery.message, cast(str, second.args[2]))
                 self.assertEqual(status.closeout_fields(self.page, delivery.row).get("pending_alerts"), [])
+
+    def test_a_repeated_studio_failure_keeps_one_pending_alert(self) -> None:
+        owner = fixture_member("unit", name="offline-unit", parent=showrunners.owner_for("page-owner").id)
+        status = change_page.DeliveryStatus(self.root)
+        failures = [change_page.DeliveryFailure(owner.id, "Offline")]
+        with patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")):
+            for attempt in ("first", "second", "first"):
+                delivery = change_page.MessageDelivery(self.page, "C1/Studio/repeat", (owner.id,), "Saved words.", attempt)
+                self.assertEqual(status.alert_studio_failure(delivery, failures, 3), ())
+        pending = status.closeout_fields(self.page, "C1/Studio/repeat").get("pending_alerts", [])
+        self.assertEqual(len(pending), 2)
+        self.assertEqual(len({alert.get("key") for alert in pending}), 2)
 
     def test_studio_alert_without_a_route_records_the_case_in_the_service_journal(self) -> None:
         owner = fixture_member("producer", name="offline-producer")
