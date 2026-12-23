@@ -4160,7 +4160,20 @@ function installCardTransport(view){
 
         _ = git('add', doc.name)
         _ = git('commit', '-m', 'Set the current proposals folder.')
-        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+        # The worker holds this lock for each scan. The test holds it to write.
+        scanning = threading.Lock()
+
+        class ScanTurn(threading.Event):
+            """Let the test write only while the worker waits for its next scan."""
+
+            @override
+            def wait(self, timeout: float | None = None) -> bool:
+                scanning.release()
+                ready = super().wait(timeout)
+                _ = scanning.acquire()
+                return ready
+
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02, start_worker=False)
         self.addCleanup(cache.close)
         before = cache.get()
         folder = doc.parent
@@ -4174,18 +4187,23 @@ function installCardTransport(view){
                 time.sleep(0.02)
             cache.synchronize()
 
-        with patch.object(review_page, 'build_snapshot', builds):
+        with (patch.object(review_page, 'build_snapshot', builds),
+              patch.object(cache.readers.review, 'ready', ScanTurn())):
+            _ = scanning.acquire()  # The first wait of the worker releases it.
+            cache.start()
             # A file made and removed leaves the folder entries the same.
             temporary = folder / 'probe.tmp'
-            _ = temporary.write_text('{}\n')
-            temporary.unlink()
+            with scanning:
+                _ = temporary.write_text('{}\n')
+                temporary.unlink()
             changes_seen([folder])
             # A new ref and a commit that does not change the document leave its history the same.
             heads = doc.parent / '.git/refs/heads'
-            _ = git('branch', 'side')
-            _ = git('switch', 'side')
-            _ = git('commit', '--allow-empty', '-m', 'Change no file.')
-            _ = git('switch', 'main')
+            with scanning:
+                _ = git('branch', 'side')
+                _ = git('switch', 'side')
+                _ = git('commit', '--allow-empty', '-m', 'Change no file.')
+                _ = git('switch', 'main')
             changes_seen([heads, doc.parent / '.git/HEAD'])
             builds.assert_not_called()
             self.assertEqual(cache.get().version, before.version)
