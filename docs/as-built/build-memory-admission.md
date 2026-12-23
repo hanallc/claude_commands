@@ -2259,7 +2259,7 @@ The run keeps its slot between local steps.
 When the waiting steps of the run can use only another machine, the queue releases the slot and the planned memory hold in its next pass (List 5996).
 Only a fixed exclusion of natedev counts: a Mac fact, a pin to another machine, or a closed lane.
 A busy Mac, a full or switched-off natedev, or a wait for memory releases neither.
-A Hana GPU mend or Clippy repair keeps both, because it runs on natedev after its AWS claim.
+While it waits, a Hana GPU mend or Clippy repair keeps both, because it runs on natedev after its AWS claim.
 A speculative copy releases neither, because it repeats a step of the run.
 A later natedev step of the run waits in the usual order for its slot and its full need.
 When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
