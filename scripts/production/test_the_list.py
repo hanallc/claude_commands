@@ -527,28 +527,70 @@ class TheListTests(unittest.TestCase):
             self.assertFalse(was_flushed(entry))
             self.assertFalse(was_flushed(entry.parent))
 
+    def test_saved_work_facts_follow_the_log(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        source = self.add("Improve the layout", changes={"item_type": ItemType.ENHANCEMENT})
+        member = self.add("First draft", changes={"item_type": ItemType.BUG, "state": ItemState.QUEUED})
+        plan = the_list.make_plan(MORTY.id, source.id, (member.number,), "convert")
+        _ = the_list.record_plan_approval(MORTY.id, plan.id, list_records.PlanApproved("v7", "Add to queue"))
+        _ = the_list.update(MORTY.id, member.id, {"state": ItemState.DELIVERED}, source="morty")
+        _ = the_list.close(MORTY.id, member.id, "The draft is ready.", source="nate")
+        bug = self.add("Fix the width", changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+        other = self.add("Other draft", changes={"item_type": ItemType.BUG, "state": ItemState.DELIVERED})
+        rows = {row.number: row.summary for row in the_list.list_projections().rows}
+        self.assertFalse(rows[other.number].delivered_in_plan)
+        self.assertTrue(rows[plan.number].plan_approved)
+        self.assertEqual(rows[member.number].part_of, plan.number)
+        self.assertTrue(rows[member.number].delivered_in_plan)
+        self.assertEqual(rows[member.number].state, ItemState.CLOSED)
+        self.assertEqual(shown_step(rows[bug.number]), WorkStep.WRITING)
+        review = StepStarted("review", 1, "tool", "worker", WorkStep.REVIEWING, START)
+        _ = the_list.record_step(MORTY.id, bug.id, review, source="runner")
+        updated, = (row.summary for row in the_list.list_projections().rows if row.number == bug.number)
+        self.assertEqual(shown_step(updated), WorkStep.REVIEWING)
+
     def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
         folder = list_records.folder(MORTY.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        for version, change, decodes in ((7, "copy", 0), (6, "copy", 0), (6, "same", 0),
-                                          (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
+        plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
+        for version, change, decodes in (
+            (8, "copy", 0), (6, "copy", 0), (6, "same", 0),
+            (6, "design", 1), (6, "later_reports", 1), (8, "title", 1),
+            (7, "same", 0), (7, "step", 1), (7, "approval", 1), (7, "part_of", 1), (7, "closed_plan", 1),
+            (8, "same", 0),
+        ):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
-                                    changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW},
+                                    changes={"item_type": ItemType.PLAN if change in ("approval", "closed_plan") else ItemType.BUG,
+                                             "state": ItemState.WORKING if change == "step" else ItemState.NEW},
                                     mockup=list_design.MockupChoice.FIRST if change == "design"
                                     else list_records.NoDesign.ABSENT)
+                if change == "approval":
+                    item = the_list.record_plan_approval(MORTY.id, item.id, list_records.PlanApproved("v7", "Add to queue"))
+                if change == "closed_plan":
+                    queued = list_records.ItemChange(START, list_records.FieldChange("Updated", {"state": ItemState.QUEUED}), "nate")
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, state=ItemState.CLOSED, closed=START, closed_by="nate",
+                                                          closing_words="Done.", log=(*item.log, queued)))
+                if change == "part_of":
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, part_of=plan.number))
                 if change == "later_reports":
                     for key in ("runner/C14", "runner/C13"):
                         _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
                     item = list_records.load(MORTY.id, item.id)
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version == 6:
+                if version in (6, 7):
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                    data["version"] = 6
-                    fields = cast(dict[str, str], data["studio_fields"])
-                    _ = fields.pop("design", None)
-                    _ = fields.pop("later_reports", None)
+                    data["version"] = version
+                    del data["work"]
+                    if version == 6:
+                        fields = cast(dict[str, str], data["studio_fields"])
+                        _ = fields.pop("design", None)
+                        _ = fields.pop("later_reports", None)
                     _ = entry.write_bytes(zlib.compress(json.dumps(data).encode()))
                 if change == "copy":
                     atomic_file.write_bytes_atomic(path, path.read_bytes())
@@ -560,6 +602,9 @@ class TheListTests(unittest.TestCase):
                         row, = (row for row in scan.rows if row.number == item.number)
                         self.assertEqual(row.summary.title, expected)
                         self.assertEqual(row.studio.display.design, item.design)
+                        self.assertEqual(shown_step(row.summary), WorkStep.WRITING if change == "step" else NoStep.ABSENT)
+                        self.assertEqual(row.summary.plan_approved, change in ("approval", "closed_plan"))
+                        self.assertEqual(row.summary.part_of, plan.number if change == "part_of" else list_records.NoPlan.ABSENT)
                         if change == "later_reports":
                             later, = row.studio.display.later_reports
                             self.assertEqual(later.evidence_key, "runner/C13")
@@ -568,7 +613,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 7)
+                self.assertEqual(repaired["version"], 8)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":

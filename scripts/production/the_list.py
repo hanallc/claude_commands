@@ -42,7 +42,9 @@ if __name__ == "__main__":
 
 from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
-from scripts.production import followers, list_design, list_questions, list_settings, list_workflows, step_events
+from scripts.production import (
+    followers, list_design, list_questions, list_settings, list_workflows, plan_state, step_events,
+)
 from scripts.production import list_destination, not_before
 from scripts.production.followers import FOLLOW_SOURCE as FOLLOW_SOURCE
 from scripts.production import list_records, new_records
@@ -1682,6 +1684,7 @@ class _SavedListProjection(TypedDict):
     version: int
     stamp: record_store.FileStamp
     fields: dict[str, str]
+    work: plan_state.SavedWorkFacts
     allowance_stamp: record_store.FileStamp
     zone: str
     has_unread_reply: bool
@@ -1693,7 +1696,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 7
+_LIST_PROJECTION_VERSION = 8
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1746,12 +1749,13 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
             allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
-            if not allowed or data["version"] == 6 or tuple(data["stamp"]) != stamp:
+            older = data["version"] != _LIST_PROJECTION_VERSION
+            if not allowed or older or tuple(data["stamp"]) != stamp:
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
@@ -1760,7 +1764,11 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 unread = data["fields"]["unread_since"]
                 if (allowed and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
-                        and (data["version"] != 6 or _compatible_version_six(content))):
+                        and (data["version"] != 6 or _compatible_version_six(content))
+                        and (not older or _no_work_facts(data["fields"]["kind"], content))):
+                    if older:
+                        data["work"] = plan_state.SavedWorkFacts(
+                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False)
                     data["version"] = _LIST_PROJECTION_VERSION
                     data["stamp"] = stamp
                 else:
@@ -1780,6 +1788,11 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         saved = replace(saved, publication=ProjectionPublication.CURRENT, pending=False)
         _cache_projection(path, written, saved, limit)
     return saved.row, saved.pending
+
+
+def _no_work_facts(kind: str, content: bytes) -> bool:
+    """A match in the item text can cause an extra decode. The log of a Plan can prove approval by a saved state."""
+    return kind != ItemType.PLAN.value and b"part_of:" not in content and b"Step started" not in content and b"Plan approved" not in content
 
 
 def _compatible_version_six(content: bytes) -> bool:
@@ -1830,6 +1843,7 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
 def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
     keeper = store.owner
     fields = data["fields"]
+    work = data["work"]
     owner = fields["owner"]
     summary = ListSummary(
         keeper, int(fields["number"]), fields["title"],
@@ -1841,7 +1855,10 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         read_review_keys(cast(object, json.loads(fields["reviews"]))),
         read_item_type(fields["kind"]) if fields["kind"] else NoItemType.ABSENT,
         fields["work_group"], data["has_unread_reply"], time_value(data["news_time"]),
-        read_dependencies(cast(object, json.loads(fields["blocked_by"]))), int(fields["start_delay_hours"]))
+        read_dependencies(cast(object, json.loads(fields["blocked_by"]))), int(fields["start_delay_hours"]),
+        list_records.WorkStep(work["step"]) if work["step"] is not None else list_records.NoStep.ABSENT,
+        work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
+        work["delivered_in_plan"], work["plan_approved"])
     sources = tuple((target, NewItemSource(
         number, question,
         list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
@@ -1951,6 +1968,7 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
         "allowance_stamp": allowance_stamp if allowance.read else record_store.MISSING_STAMP,
         "zone": zone,
         "fields": projection,
+        "work": plan_state.saved_work_facts(item),
         "has_unread_reply": bool(replies),
         "news_time": time_text(_projection_news(item, replies)),
         "sources": sources,
