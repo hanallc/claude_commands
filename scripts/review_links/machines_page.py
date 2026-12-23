@@ -16,13 +16,14 @@ from uuid import uuid4
 
 from scripts.aws_target import hana_placement_adapter, instance_catalog, ledger, machines as aws_machines
 from scripts.build_queue import limits_view
+from scripts.build_queue.limits_view import LocalRole
 from scripts.build_targets import target_config
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
-from scripts.production import list_exchange, list_records, the_list
+from scripts.production import list_exchange, list_records, record_store, staff, the_list
 from scripts.review_links import change_page, console_tune, for_you, latest_save, new_item, new_item_dialog, page_frame, setting_controls
 
 PAGE_PATH = '/machines'
@@ -132,17 +133,10 @@ def aws_switch_name(target: str) -> str:
     return 'merge' if target == 'claude-aws' else target
 
 
-class LocalRole(StrEnum):
-    HOME = 'home'
-    NATIVE = 'native'
-    GUEST = 'guest'
-
-
 def local_switches(registry: conf.ConfigRead) -> dict[LocalRole, SwitchSetting]:
     """Find the local columns and the settings for their switches."""
-    roles = {'natedev': LocalRole.HOME, 'mac': LocalRole.NATIVE, 'mac_linux': LocalRole.GUEST}
-    return {roles[column]: SwitchSetting(name.capitalize() if roles[column] is LocalRole.NATIVE else name, name)
-            for column, name in limits_view.local_lane_targets(registry).items()}
+    return {role: SwitchSetting(name.capitalize() if role is LocalRole.NATIVE else name, name)
+            for role, name in limits_view.local_targets(registry).items()}
 
 
 def local_lanes(registry: conf.ConfigRead, target: str) -> dict[str, target_config.LaneLimit]:
@@ -320,9 +314,10 @@ def ensure_deploy_task(directory: Path, name: str) -> int:
         return prior.number
     address = new_item.console_address()
     options = new_item.read_options(address)
-    producer = next((entry for entry in options.recipients if entry.name.casefold() == 'bob'), None)
-    if producer is None:
-        raise new_item.ServerUnavailable('Bob is unavailable as a New item recipient.')
+    keeper = record_store.list_keeper_row(conf.read_or_repository('console'), staff.snapshot())
+    producer = new_item.recipient_for(keeper, options)
+    if isinstance(producer, new_item.Refusal):
+        raise new_item.ServerUnavailable(producer.reason)
     if existing := _open_task(ProducerTask(producer, title)):
         saved = replace(prior, number=existing)
         if saved != prior:

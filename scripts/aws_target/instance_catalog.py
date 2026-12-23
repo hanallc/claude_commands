@@ -72,13 +72,15 @@ def scaler_api() -> AwsCli:
 
 
 def _fetch(api: AwsCli) -> tuple[InstanceType, ...]:
-    metadata = api.call('describe-instance-types', '--include-unsupported-in-region')
+    # AWS describes only the types of the region that it reads.
+    regions = dict.fromkeys((api.region, *conf.read_or_repository('cloud_gate').words('spot_candidate_regions')))
+    metadata = [api.in_region(region).call('describe-instance-types') for region in regions]
     offerings = api.call('describe-instance-type-offerings', '--location-type', 'region')
-    if metadata.get('NextToken') or offerings.get('NextToken'):
+    if any(reply.get('NextToken') for reply in (*metadata, offerings)):
         raise AwsUnavailable('The instance catalog response is incomplete.')
     available = {ledger.text(row, 'InstanceType') for row in ledger.rows(offerings, 'InstanceTypeOfferings')}
-    instances: list[InstanceType] = []
-    for row in ledger.rows(metadata, 'InstanceTypes'):
+    instances: dict[str, InstanceType] = {}
+    for row in (row for reply in metadata for row in ledger.rows(reply, 'InstanceTypes')):
         name = ledger.text(row, 'InstanceType')
         vcpus = ledger.instant(ledger.mapping(row.get('VCpuInfo')), 'DefaultVCpus')
         if not INSTANCE_TYPE.fullmatch(name) or not vcpus:
@@ -88,10 +90,10 @@ def _fetch(api: AwsCli) -> tuple[InstanceType, ...]:
             kind = Kind.GPU
         elif any(row.get(key) for key in ('FpgaInfo', 'InferenceAcceleratorInfo', 'NeuronInfo', 'MediaAcceleratorInfo')):
             kind = Kind.ACCELERATOR
-        instances.append(InstanceType(name, kind, vcpus, name in available))
+        instances[name] = InstanceType(name, kind, vcpus, name in available)
     if not instances or not available:
         raise AwsUnavailable('AWS returned an empty instance catalog.')
-    return tuple(sorted(instances, key=lambda item: item.name))
+    return tuple(sorted(instances.values(), key=lambda item: item.name))
 
 
 def refresh(directory: Path, *, make_api: Callable[[], AwsCli] = scaler_api,

@@ -144,6 +144,15 @@ CLOUD_GATE_REPOSITORY = records.CLOUD_GATE_REPOSITORY
 LANE_TARGETS = ("hana-gpu", "natedev", "mac", "mac-linux", "claude-aws")
 
 
+class LocalRole(StrEnum):
+    HOME = "home"
+    NATIVE = "native"
+    GUEST = "guest"
+
+
+LOCAL_COLUMNS = {LocalRole.HOME: "natedev", LocalRole.NATIVE: "mac", LocalRole.GUEST: "mac_linux"}
+
+
 @dataclass(frozen=True)
 class LaneSetting:
     key: str
@@ -214,18 +223,23 @@ def editable_lane_count(value: str) -> str:
     raise ValueError("Enter a nonnegative whole number for the lane limit.")
 
 
-def local_lane_targets(config: conf.ConfigRead) -> dict[str, str]:
-    """Resolve the local columns for Builds and Machines from the same registry."""
-    columns: dict[str, str] = {}
+def local_targets(config: conf.ConfigRead) -> dict[LocalRole, str]:
+    """Resolve the local targets for Builds and Machines from the same registry."""
+    names: dict[LocalRole, str] = {}
     for target in target_config.read_targets(configuration=config, purpose=target_config.RegistryRead.PLACEMENT):
         if isinstance(target, target_config.LocalTarget):
-            columns["natedev"] = target.name
+            names[LocalRole.HOME] = target.name
         elif target.platform == "macos" and (target.settings.stem == "mac_test" or any(
                 row.alias == target.name and row.platform == "darwin" for row in machines.workstations())):
-            columns["mac"] = target.name
+            names[LocalRole.NATIVE] = target.name
         elif target_config.is_gate_guest(target, inspect_settings=False):
-            columns["mac_linux"] = target.name
-    return columns
+            names[LocalRole.GUEST] = target.name
+    return names
+
+
+def local_lane_targets(config: conf.ConfigRead) -> dict[str, str]:
+    """Give each local target under its Builds column."""
+    return {LOCAL_COLUMNS[role]: name for role, name in local_targets(config).items()}
 
 
 def lane_settings(config: conf.ConfigRead, *, include_off: bool = False) -> dict[str, dict[str, LaneSetting]]:

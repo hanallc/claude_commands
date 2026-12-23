@@ -18,6 +18,8 @@ class InstanceCatalogTests(unittest.TestCase):
         directory = Path(self.enterContext(TemporaryDirectory()))
         now = 100000
         calls: list[tuple[str, ...]] = []
+        _ = (directory / 'cloud_gate.conf').write_text('spot_candidate_regions=us-east-1 us-west-2\n', encoding='utf-8')
+        self.enterContext(mock.patch.dict('os.environ', {'CONF_DIR': str(directory)}))
 
         def execute(arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
                     check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -27,9 +29,10 @@ class InstanceCatalogTests(unittest.TestCase):
             if now > 100000:
                 return subprocess.CompletedProcess(arguments, 255, '', 'AWS unavailable')
             if 'describe-instance-types' in arguments:
-                body = {'InstanceTypes': [
+                shared = {'InstanceType': 'c7a.4xlarge', 'VCpuInfo': {'DefaultVCpus': 16}}
+                body = {'InstanceTypes': [shared] if 'us-east-1' in arguments else [
                     {'InstanceType': 'g6.2xlarge', 'VCpuInfo': {'DefaultVCpus': 8}, 'GpuInfo': {'TotalGpuMemoryInMiB': 24000}},
-                    {'InstanceType': 'c7a.4xlarge', 'VCpuInfo': {'DefaultVCpus': 16}},
+                    shared,
                 ]}
             else:
                 body = {'InstanceTypeOfferings': [{'InstanceType': 'c7a.4xlarge'}]}
@@ -42,8 +45,8 @@ class InstanceCatalogTests(unittest.TestCase):
                                    clock=lambda: now)
 
         first = refresh()
-        self.assertIn('--include-unsupported-in-region', calls[0])
-        self.assertIn('describe-instance-type-offerings', calls[1])
+        self.assertEqual([call[call.index('--region') + 1] for call in calls], ['us-east-1', 'us-west-2', 'us-east-1'])
+        self.assertIn('describe-instance-type-offerings', calls[2])
         self.assertEqual([(item.name, item.kind, item.vcpus, item.offered_at_home) for item in first.types],
                          [('c7a.4xlarge', instance_catalog.Kind.CPU, 16, True),
                           ('g6.2xlarge', instance_catalog.Kind.GPU, 8, False)])
@@ -53,7 +56,7 @@ class InstanceCatalogTests(unittest.TestCase):
         self.assertEqual(failed.read_at, first.read_at)
         self.assertTrue(failed.refresh_failed)
         self.assertEqual(refresh(), failed)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
 
         now += instance_catalog.REFRESH_SECONDS
         entered, release = Event(), Event()

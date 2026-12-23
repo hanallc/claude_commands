@@ -88,6 +88,14 @@ class MachinesPageTests(unittest.TestCase):
         }))
         return folder
 
+    def list_producer(self, folder: Path, config: Path) -> staff.StaffRow:
+        """Record the fixture producer that owns the List."""
+        identity = staff.StaffId(str(uuid4()))
+        producer = staff.StaffRow(identity, 'producer', 'bob', staff.StaffRoot(), current_session=identity)
+        _ = (folder / 'staff.json').write_text(json.dumps({'schema': 2, 'rows': [producer.to_json()]}))
+        _ = (config / 'console.conf').write_text(f'page.list.owner={identity}\n')
+        return producer
+
     def test_page_shows_the_configured_limits_switches_and_deploy_task(self) -> None:
         folder = self.fixture()
         _ = (folder / 'spot-prices.json').write_text(json.dumps({'prices': [{
@@ -403,10 +411,7 @@ global.requestSettingSave = fields => {
         for command_name in ('TUNE', 'CONSOLE_TUNE'):
             _ = self.enterContext(mock.patch.object(console_tune, command_name, (sys.executable, '-c', shim)))
 
-        bob = staff.StaffId(str(uuid4()))
-        producer = staff.StaffRow(bob, 'producer', 'bob', staff.StaffRoot(), current_session=bob)
-        _ = (folder / 'staff.json').write_text(json.dumps({'schema': 2, 'rows': [producer.to_json()]}))
-        _ = (config / 'console.conf').write_text(f'page.list.owner={bob}\n')
+        bob = self.list_producer(folder, config).id
 
         def post_task(_address: for_you.ConsoleAddress, _options: new_item.Options,
                       kind: new_item.ItemType, draft: new_item.PendingListDraft,
@@ -852,7 +857,7 @@ global.requestSettingSave = fields => {
 
     def test_retries_a_deploy_task_with_the_saved_draft_and_keeps_the_open_number(self) -> None:
         folder = self.fixture()
-        producer = new_item.Recipient(staff.StaffId('bob-fixture'), 'bob')
+        producer = new_item.Recipient(self.list_producer(folder, folder).id, 'bob')
         reply = new_item.ServerReply(201, {'list_number': 170})
         with (mock.patch.object(new_item, 'console_address', return_value=for_you.ConsoleAddress('localhost', 8765)),
               mock.patch.object(new_item, 'read_options', return_value=new_item.Options('token', (producer,))),
