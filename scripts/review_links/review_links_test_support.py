@@ -1608,7 +1608,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 saved['hold'] = hold_id = cast(str, self.held_http(
                     'POST', review_page.PAGE_PATH, form.encode(), headers=headers)[2]['hold'])
                 self.assertTrue(self.server.send_holds.send_now(hold_id))
-                self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+                self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
             else:
                 self.assertEqual(self.post(review_page.PAGE_PATH, form,
                                            headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
@@ -1785,7 +1785,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                              (202, 'held'))
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')) as send:
             self.assertTrue(self.server.send_holds.send_now(hold_id))
-            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
             original_key = next(cast(str, call.kwargs['key']) for call in send.call_args_list if call.args[0] == owner.id)
         fields = review_page.review_fields(form)
