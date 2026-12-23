@@ -2833,6 +2833,35 @@ class PromptSubmissionTests(unittest.TestCase):
                                              owner_kind="test_unit")
         self.assertEqual(reads, 2)
 
+    def test_restart_proves_the_codex_profile_when_the_footer_shows_no_model(self) -> None:
+        home = self.root / ".codex"
+        identity = self.transcript.session_id
+        rollout = home / "sessions" / f"rollout-{identity}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        at = self.launched_at.isoformat()
+        pane, terminal = "destination:p1", "destination-terminal"
+        native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "codex-start", {"CODEX_HOME": str(home)})
+        launch = herdr.ForegroundLaunch(native, 23456, str(self.root), ["codex"])
+        settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "high", "")
+        for footer, model, proved in (
+            (("  Status line unavailable",), "gpt-6-astra", True),
+            (("  Status line timed out · /statusline",), "gpt-6-astra", True),
+            ((), "gpt-6-astra", True),
+            (("  Status line unavailable",), "gpt-6.2-sol", False),
+            (("  gpt-6.2-sol high",), "gpt-6-astra", False),
+        ):
+            rows = ({"type": "session_meta", "timestamp": at, "payload": {"id": identity}},
+                    {"type": "turn_context", "timestamp": at, "payload": {"model": model, "effort": "high"}})
+            _ = rollout.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with (self.subTest(footer=footer, model=model),
+                  patch.object(self.client, "command_footer", return_value=footer),
+                  patch.object(self.client, "native_pane_process", return_value=native),
+                  patch.object(self.client, "foreground_launch", return_value=launch),
+                  patch.object(accounts, "session_started_at", return_value=self.launched_at),
+                  nullcontext() if proved else self.assertRaisesRegex(ValueError, "the live profile does not match")):
+                restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
+                                                 owner_kind="test_producer")
+
     def test_restart_retries_a_codex_rollout_with_a_partial_record(self) -> None:
         home = self.root / ".codex"
         identity = self.transcript.session_id

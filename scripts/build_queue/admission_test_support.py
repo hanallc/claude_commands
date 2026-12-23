@@ -156,6 +156,8 @@ class ObservedAdmissionServer(service.AdmissionServer):
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
+        # A test that reads the state files sees the last pass. A test of the write interval turns this off.
+        self.writes_files_each_pass: bool = True
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
                          job_start_reader=job_start_reader, caller_role=caller_role,
                          member_row=member_row, member_producer=member_producer,
@@ -166,6 +168,10 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def close(self) -> None:
         with self.wake_lock:
             super().close()
+
+    @override
+    def _snapshot_interval(self) -> float:
+        return 0.0 if self.writes_files_each_pass else super()._snapshot_interval()
 
     @staticmethod
     def _fixture_pin(connection: service.Connection | service.NoConnection) -> wire.MachinePin | None:

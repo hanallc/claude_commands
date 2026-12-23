@@ -208,7 +208,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
         self.assertEqual(terminal.call_args_list, [call("w1:p1"), call("w1:p1")])
         start.assert_called_once()
 
-    def test_codex_switch_checks_the_rollout_when_the_footer_is_cut(self) -> None:
+    def test_codex_switch_checks_the_rollout_when_the_footer_shows_no_model(self) -> None:
         client = herdr.Herdr("fixture")
         identity = fixture_runtime_id("destination")
         started = session_records.process_start(os.getpid())
@@ -235,8 +235,9 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
             foreground.side_effect = None
             footer.return_value = ("  long assignment | long folder",)
+            restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
             with self.assertRaisesRegex(ValueError, "the live profile does not match"):
-                restart.verify_live_pane_profile(client, "w1:p1", identity, settings)
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings._replace(model="gpt-6-astra"))
 
             footer.return_value = ("  long assignment | long folder…",)
             _ = path.write_text(path.read_text() + '{"type":')
