@@ -197,6 +197,28 @@ class ItemWrites(ListPageFixture):
         self.assertEqual(record_store.item_writes() - before, 2)
         self.assertNotIn(KEY, self.saved().reviews)
 
+    def test_a_restore_after_a_failed_sequence_unlink_is_counted(self) -> None:
+        other = the_list.add(MORTY.id, "Check the other switch", owner=OWNER.id, source="nate", changes={
+            "blocked_by": (records.ItemDependency(self.saved().number, records.AFTER_CONDITION),)})
+        links, _ = the_list.folder_sequence_links(MORTY.id)
+        words = json.dumps([other.number, [link.fields() for link in links.group(other.number)]])
+        request = records.PageRequest("unlink", "sequence-unlink", words)
+        write = record_store.NumberedRecords.write
+        saved: list[str] = []
+
+        def fail_after_the_write(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str) -> None:
+            write(store, identity, fields, body)
+            saved.append(identity)
+            raise OSError("The write failed.")
+
+        before = record_store.item_writes()
+        with (patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=fail_after_the_write),
+              self.assertRaisesRegex(OSError, "The write failed")):
+            _ = the_list.save_sequence_unlink(MORTY.id, self.identity, request)
+        # The write counts one time, and its restore counts one time.
+        self.assertEqual((saved, record_store.item_writes() - before), ([other.id], 2))
+        self.assertEqual(records.load(MORTY.id, other.id), other)
+
     def test_a_removed_item_is_not_listed(self) -> None:
         """Another thread can remove the item between the two reads of a press."""
         records.item_store(MORTY.id).path(self.identity).unlink()
