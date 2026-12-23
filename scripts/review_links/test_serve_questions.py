@@ -69,6 +69,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn(f"{go_ledger.CHECK_COMMAND} {go_id}", message)
         saved = list_records.load(morty.id, item.id)
         closed, = saved.asks
+        self.assertIn("\nIf no part of the action ran, return the Go: ~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
+                      + f' go-result {item.id} A1 --state not-started --result "<reason>"', message)
+        approval = replace(closed, kind=list_records.AskKind.APPROVAL, details=list_records.NoGoDetails.APPROVAL)
+        approved = go_ledger.message(saved, approval, record, unit.name)
+        self.assertIn(f"{go_ledger.CHECK_COMMAND} {go_id}", approved)
+        self.assertNotIn("go-result", approved)
         self.assertEqual((closed.is_open, closed.go_id), (False, go_id))
         self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)

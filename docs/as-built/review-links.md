@@ -3865,6 +3865,7 @@ An accepted click does these steps in this order:
    The `go-copies` duty holder gets a copy when the holder differs from the target.
    If the duty has no holder, the console owner receives the copy.
    The message names What and includes the go id and the check command.
+   The message of a Go also gives the command that returns it. An approval and a choice do not get that line.
    The message includes any text from the box under `Nate's words:`.
    When the Go set Working, the producer gets one message.
    A producer that is a Go recipient gets the Go message with the next-step line at its end. The notice becomes sent with it.

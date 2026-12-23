@@ -24,6 +24,7 @@ GO_CHECK_PATH = f"/{change_page.CONSOLE_FOLDER}/go-check"
 GO_RETURN_PATH = f"/{change_page.CONSOLE_FOLDER}/go-return"
 LEDGER_FOLDER = "go-ledger"
 CHECK_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py"
+RESULT_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py go-result"
 GO_ID = re.compile(r"[0-9a-f]{32}")
 # The file lock orders the server processes. A file lock is not reentrant across opens, so the thread lock orders
 # the threads of one process and lets a holder take the ledger lock again.
@@ -325,7 +326,7 @@ def give_back(root: Path, keeper: staff.StaffId, identity: str, ask_id: str, *, 
 
 
 def message(item: list_records.ListItem, ask: list_records.Ask, entry: GoRecord, agent: str) -> str:
-    """Send the selected answer or the grant and its check command."""
+    """Send the selected answer or the grant and its check command. A Go also names the command that returns it."""
     if isinstance(ask.status, list_records.ChoiceAnswered):
         message = f"nate answered {ask.status.answer} on item {item.number}.\nQuestion: {ask.what}"
         return new_item_dialog.append_feedback(message, entry.get("feedback", ""))
@@ -337,4 +338,7 @@ def message(item: list_records.ListItem, ask: list_records.Ask, entry: GoRecord,
             + f"For: {agent}. Only {agent} can use it, once.\n"
             + f"Go id: {go_id}\n"
             + f"Run this check before you act: {CHECK_COMMAND} {go_id}")
+    if ask.kind is list_records.AskKind.GO:
+        message += (f"\nIf no part of the action ran, return the Go: {RESULT_COMMAND} {item.id} {ask.ask_id}"
+                    + f' --state {the_list.GO_NOT_STARTED} --result "<reason>"')
     return new_item_dialog.append_feedback(message, entry.get("feedback", ""))
