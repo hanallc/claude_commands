@@ -422,6 +422,10 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             exhausted = (accounts.quota_stop_account(family, member.home.path, now)
                          if recovery is None and isinstance(ownership, staff.StaffOwner)
                          and isinstance(member.home, staff.SessionHome) else "")
+            if recovery is None and not isinstance(ownership, staff.StaffOwner):
+                empty = accounts.exhausted_account(label, now)
+                if isinstance(empty, accounts.ExhaustedAccount):
+                    return RecoveryPending(empty.reason)
             if recovery is None and not exhausted:
                 resume = cast(ResumeUnit, native.resume)
                 result = resume(identity, why=RECOVERY_REASON, to=None if codex or generation else label)
@@ -668,7 +672,7 @@ def _run_pass(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = Non
 def _retain_exit(exited: ExitRecovery, outage: DownOutage, state: dict[str, DownOutage]) -> None:
     if exited.notice is not None:
         notice = shutdown_failures.prepare(exited.identity, exited.notice)
-        active = shutdown_failures.active(exited.identity, notice["account"])
+        active = shutdown_failures.active(exited.identity)
         if isinstance(active, shutdown_failures.ActiveRestartFailure) and active.id == notice.get("failure_id"):
             notices = outage.setdefault("restart_notices", {})
             if active.id not in notices:

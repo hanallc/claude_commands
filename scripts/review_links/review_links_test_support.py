@@ -98,6 +98,11 @@ ROLE_COLOR_CONFIG = (
 )
 
 
+def old_review_place(key: str) -> str:
+    """Return the address that older messages used for one Review record."""
+    return review_page.PAGE_PATH + "?" + urlencode({"type": "for-you", "show": "open", "item": key})
+
+
 def console_probe(actions: bytes) -> bytes:
     return br"""<script>
 (async()=>{
@@ -240,7 +245,7 @@ def setUpModule() -> None:
 @contextmanager
 def capture_sender(name: str) -> Generator[ThreadingMock]:
     """Capture the recipient, sender, and message of a keyed send."""
-    send = ThreadingMock()
+    send = ThreadingMock(timeout=TEST_HANG_GUARD_SECS)
 
     def capture(recipient: str, sender: str, message: str, **_options: str) -> None:
         _ = cast(object, send(recipient, sender, message))
@@ -282,7 +287,7 @@ print("SENT: recorded by the fixture")
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
                     recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
-                    ) -> Literal["skipped", "pending", "kept"] | None:
+                    ) -> change_page.DeliveryUnconfirmed | Literal["skipped", "pending", "kept"] | None:
         try:
             return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
@@ -453,6 +458,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
+            "REVIEW_LINKS_ROOT": str(self.root),
             "MODELS_CONFIG_FILE": str(configuration / "models.conf"),
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
@@ -2041,7 +2047,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return
         self.assertEqual(log, source[1])
         current = list_records.load(note.keeper, note.identity)
-        self.assertEqual(current.log[-1].what, replace(note.feedback(), state='sent'))
+        sent = note.feedback()
+        self.assertEqual(current.log[-1].what, replace(
+            sent, state='sent', confirmed_recipients=(sent.recipient_id(note.keeper),)))
         if isinstance(listed, list_records.ListItem):
             self.assertEqual(replace(current, updated=listed.updated, log=current.log[:-1]), listed)
 
@@ -2231,7 +2239,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
     @staticmethod
     def for_you_fixture_row(key: str = "action/fixture", reason: str = "The release is waiting.") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore access", "github-warmup", "mac", "/fixture", "release",
-                                 reason, "The release", "", "open", "manual", "")
+                                 reason, "The release", "", "open", "manual")
 
     def check_for_you_refusal_answer_reads(self, *, legacy: bool) -> None:
         case = self.review_fixture()
@@ -3023,8 +3031,6 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
             entry['waitingWhy'] = why
         if len(row) > 13 and row[13] is True:
             entry['type'] = review_items.ReviewType.RESPONSE
-        if len(row) > 14 and isinstance(action_status := row[14], str):
-            entry['actionStatus'] = action_status
         if len(row) > 15 and row[15] is True:
             entry['unreadAnswer'] = True
         if len(row) > 16 and row[16] is True:
@@ -3321,7 +3327,7 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
                 self._stop.set()
             return False
 
-        with patch.object(self._wake, 'wait', side_effect=wait):
+        with patch.object(self.readers.review.ready, 'wait', side_effect=wait):
             self._update()
         self._stop.clear()
 
@@ -3763,7 +3769,6 @@ class ReviewPageFixture(unittest.TestCase):
         with self.subTest(key=key, boundary='table'):
             self.assertNotIn(key, {entry['key'] for entry in snapshot.entries})
             self.assertNotIn(key.encode(), snapshot.full_index.body)
-            self.assertNotIn(key.encode(), snapshot.legacy_index.body)
         with self.subTest(key=key, boundary='body'):
             with self.assertRaises(review_page.OpenStudioReport) as body:
                 _ = snapshot.body(key)

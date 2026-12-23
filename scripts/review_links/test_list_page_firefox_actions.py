@@ -367,19 +367,20 @@ async function pressWithWords(number,words,count,press){
  await until(()=>detail(number)?.querySelector('textarea[name=words]'),'Load the words field.');
  draft(number,words);
  press(detail(number));
- await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]')]
+ await until(()=>[...frame.contentDocument.querySelectorAll('[role=status],[role=alert]')]
   .some(status=>status.textContent.includes('The sender has not confirmed delivery.')),'Wait for the delivery status.');
  await until(()=>{openIfClosed(number);return retries(number).length===count;},'Show the pending retries.');
 }
-async function reloadAndRetry(number,expected){
+const deliveryNotice=()=>[...frame.contentDocument.querySelectorAll('[role=status],[role=alert]')]
+ .some(status=>status.textContent.includes('The sender has not confirmed delivery.'));
+async function reloadAndRetry(number,expected,go=false){
  const previous=frame.contentDocument;
  await navigate(()=>frame.contentWindow.location.reload());
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
  await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
- if([...frame.contentDocument.querySelectorAll('[role=status]')]
-  .some(status=>status.textContent.includes('The sender has not confirmed delivery.')))
-  throw new Error('The reload showed a delivery error.');
+ // A Go keeps its delivery notice through a reload. The retry list alone shows the words of a Park.
+ if(deliveryNotice()!==go) throw new Error(go ? 'The reload removed the Go delivery notice.' : 'The reload showed a delivery error.');
  draft(number,'New draft.');
  for(const [words,recipient,label,what=''] of expected){
   const matches=row=>retryText(row)===words && (retryWhat(row)?.textContent ?? '')===what;
@@ -395,6 +396,7 @@ async function reloadAndRetry(number,expected){
    detail(number).querySelector('[data-send-status]')?.textContent==='Sent the saved words.',
    'Confirm the retry for '+(what || words));
  }
+ await until(()=>!deliveryNotice(),'Clear the delivery notice after each confirmed retry.');
  if(detail(number).querySelector('textarea[name=words]').value!=='New draft.') throw new Error('Keep the new draft.');
 }
 const park=preset=>card=>{
@@ -414,7 +416,7 @@ const park=preset=>card=>{
   await pressWithWords(2,'Proceed.',1,card=>card.querySelector('[data-ask="A1"] [data-go-form] button').click());
   await pressWithWords(2,'Proceed.',2,card=>card.querySelector('[data-ask="A2"] [data-go-form] button').click());
   await reloadAndRetry(2,[['Proceed.','sdlc','Retry Go delivery','What: Run the second check.'],
-                          ['Proceed.','sdlc','Retry Go delivery','What: Run the first check.']]);
+                          ['Proceed.','sdlc','Retry Go delivery','What: Run the first check.']],true);
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();</script>""".replace('KEEPER', MORTY.id).replace('STUDIO_PATH', studio_page.PAGE_PATH).encode()

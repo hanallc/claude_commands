@@ -52,7 +52,7 @@ from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_failures, shutdown_record, stop_resume, pane_record, worker_lifecycle
 from scripts.lib import conf, file_lock, limit_stops, models_registry, session_folder, unit_runs, resume_message
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory, short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -1404,7 +1404,7 @@ class MixedRestartTests(ShutdownTestCase):
         from scripts.herdr import worker_panes
         from scripts.herdr.test_worker_panes import PaneWorld
 
-        root = Path(fixture.enter_context(short_socket_directory("mixed-")))
+        root = Path(fixture.enter_context(shared_socket_directory()))
         # The fixture files are disposable; on a loaded disk each fsync waits for seconds.
         _ = cast(object, fixture.enter_context(patch.object(os, "fsync")))
         write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}\n')
@@ -6097,7 +6097,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(stop_resume, "monotonic", side_effect=lambda: elapsed)):
             self.assertTrue(stop_resume.send_restart_failure(identity, notice))
             self.assertEqual(restart.start_row(row, staff.StaffSnapshot(self.rows), herdr.Herdr("agents")), "w1:p0")
-            self.assertTrue(stop_resume.restart_failure_recorded(identity, "claude2"))
+            self.assertTrue(stop_resume.restart_failure_recorded(identity))
             detach.assert_called_once()
             args = cast(list[str], detach.call_args.args[0])
             with patch.object(time, "sleep", side_effect=advance):

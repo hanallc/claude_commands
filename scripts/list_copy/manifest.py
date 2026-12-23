@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from enum import Enum
 from fnmatch import translate
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -52,12 +53,24 @@ class EmptyCheckout:
     worktrees: tuple[tuple[str, Path], ...] = ()
 
 
+class PrivateStores(Enum):
+    ALL = "copy all stores for each run"
+
+
+@dataclass(frozen=True)
+class BaseSettings:
+    folder: Path
+    max_age_minutes: float
+    stores: tuple[Store, ...]
+
+
 @dataclass(frozen=True)
 class CopySettings:
     library_address: str
     library_timeout: float
     stores: tuple[Store, ...]
     checkouts: tuple[EmptyCheckout, ...] = ()
+    base: BaseSettings | PrivateStores = PrivateStores.ALL
 
 
 @dataclass(frozen=True)
@@ -134,8 +147,20 @@ def with_productions(settings: CopySettings, staff_file: Path) -> CopySettings:
 def read() -> CopySettings:
     """Read the settings of the copy."""
     settings = conf.read(CONFIG)
-    return CopySettings(settings.text("library_address"), settings.number("library_timeout_seconds"), read_stores(settings),
-                        tuple(_checkout(settings.words(key)) for key in settings.keys() if key.startswith(CHECKOUT_PREFIX)))
+    stores = read_stores(settings)
+    checkouts = tuple(_checkout(settings.words(key)) for key in settings.keys() if key.startswith(CHECKOUT_PREFIX))
+    names = set(settings.words("shared_copy.stores") if "shared_copy.stores" in settings.keys() else ())
+    base: BaseSettings | PrivateStores = PrivateStores.ALL
+    if names:
+        shared = tuple(store for store in stores if store.name in names)
+        if missing := names.difference(store.name for store in shared):
+            raise ValueError(f"shared_copy.stores: no store row for {', '.join(sorted(missing))}")
+        folder = Path(settings.text("shared_copy.folder")).expanduser()
+        if not folder.is_absolute() or ".." in folder.parts:
+            raise ValueError("shared_copy.folder: use an absolute path or a path with ~")
+        base = BaseSettings(folder, settings.number("shared_copy.max_age_minutes"), shared)
+    return CopySettings(settings.text("library_address"), settings.number("library_timeout_seconds"), stores,
+                        checkouts, base)
 
 
 def _checkout(words: tuple[str, ...]) -> EmptyCheckout:

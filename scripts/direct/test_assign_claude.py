@@ -23,7 +23,7 @@ from scripts.accounts import worker_names
 from scripts.direct import assign_claude_test_support as support
 from scripts.lib.test_models_registry import RegistryReadProbe
 from scripts.lib import models_registry, process_group, process_start, unit_runs
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.direct import phase_reservation, worker_state
 from scripts.direct.test_phase_reservation import make_fixture_worktree
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -93,7 +93,7 @@ def exit_watch(pid: int) -> Generator[Callable[[], None]]:
 
 def stop_assignment(command: list[str], environment: dict[str, str], number: int, *, private_worker: bool = False) -> tuple[subprocess.CompletedProcess[str], int]:
     """Stop a private assignment group from the external test controller."""
-    with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
+    with shared_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
         address = str(Path(directory) / "ready")
         listener.bind(address)
         listener.listen()
