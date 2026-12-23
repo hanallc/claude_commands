@@ -151,6 +151,34 @@ class FinishedFolderTests(unittest.TestCase):
             pass
         return source, path
 
+    def test_git_work_near_the_top_keeps_a_folder_before_its_locks_and_walks(self) -> None:
+        """List 2901: 18 folders with Git work took 240 s of a 592 s sweep, because only the last walk found it."""
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
+        plain = output(self.build, "plain")
+        guard = removal_guard.read(
+            build_top=self.build, names=removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"})),
+            mount_reader=lambda: (Path("/"), self.build))
+
+        def check(path: Path) -> int | removal_guard.Kept:
+            return finished_output.check_whole_folder(
+                guard, path, removal_guard.ListMode.PRINT_ONLY, "idle build folder", check_use=lambda path, guard: "")
+
+        for name, place, near in (("top", ".git", True), ("temporary", "tmp/templates/pair/repository/.git", True),
+                                  ("deep", "work/repository/.git", False)):
+            with self.subTest(name=name):
+                path = output(self.build, name)
+                (path / place).mkdir(parents=True)
+                with (mock.patch.object(finished_output, "form_folder_locks",
+                                        wraps=finished_output.form_folder_locks) as locks,
+                      self.assertRaisesRegex(removal_guard.ChangedEntry, "^the folder contains Git metadata$")):
+                    _ = check(path)
+                self.assertEqual(locks.called, not near)
+        (plain / "tmp/empty").mkdir(parents=True)
+        (plain / "tmp/link").symlink_to(self.build / "proof/unit/top", target_is_directory=True)
+        self.assertIsInstance(check(plain), int)
+
     def test_a_stop_signal_ends_a_folder_walk_and_the_later_steps(self) -> None:
         """List 2901: the sweep was killed 90 s after its stop signal, while it walked folders or sent notices."""
         _, path = self.old_output()
