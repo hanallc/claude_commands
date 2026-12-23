@@ -2959,13 +2959,35 @@ class FloorTests(SweepCase):
         proc = base / "proc"
         (proc / "4242").mkdir(parents=True)
         (proc / "4242" / "cwd").symlink_to(mapping.workspace_root, target_is_directory=True)
-        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (4242,))) as read,
-              redirect_stdout(io.StringIO()) as output):
-            held = sweep.build_hold_targets([str(mapping.target_directory), str(mapping.build_directory)], {},
-                                            proc=str(proc))
-        self.assertEqual(output.getvalue(), "")
-        self.assertEqual(set(held), {str(mapping.target_directory), str(mapping.build_directory)})
-        read.assert_called_once_with("holder-session", "codex")
+        roots = [str(mapping.target_directory), str(mapping.build_directory)]
+        holder = staff.StaffRow(staff.StaffId("holder-session"), "unit", "build-speed", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("thread-now"), home=staff.SessionHome(base / ".codex2"))
+        for observed in (herdr.LiveConversation("codex", (4242,)), herdr.UnknownConversation("not proved")):
+            with (self.subTest(observed=observed),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+                  mock.patch.object(herdr, "read_conversation", return_value=observed) as read,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(set(sweep.build_hold_targets(roots, {}, proc=str(proc))), set(roots))
+                read.assert_called_once_with("thread-now", "codex")
+
+    def test_a_claude_holder_is_found_by_its_current_session_without_a_codex_read(self) -> None:
+        base = self.base()
+        mapping, _, _ = self.paired_output(base)
+        self.write_build_hold(base, time.time() + 86400)
+        proc = base / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cwd").symlink_to(mapping.workspace_root, target_is_directory=True)
+        holder = staff.StaffRow(staff.StaffId("holder-session"), "unit", "build-speed", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("session-now"), home=staff.SessionHome(base / ".claude2"))
+        roots = [str(mapping.target_directory), str(mapping.build_directory)]
+        live = [{"pid": 4242, "sessionId": "session-now"}]
+        for records, expected in ((live, set(roots)), ([], set[str]())):
+            with (self.subTest(records=records),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+                  mock.patch.object(sessions, "live_sessions", return_value=records),
+                  mock.patch.object(herdr, "read_conversation") as read, redirect_stdout(io.StringIO())):
+                self.assertEqual(set(sweep.build_hold_targets(roots, {}, proc=str(proc))), expected)
+                read.assert_not_called()
 
     def test_pair_recovery_waits_for_a_process_and_keeps_the_artifact(self) -> None:
         process_uses = sweep.process_uses

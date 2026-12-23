@@ -51,7 +51,7 @@ from scripts.direct.findings_test_support import STANDARD_CONFIG, invoke_finding
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.history.rounds import load_phases
 from scripts.history import history as stage_history
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -2318,13 +2318,21 @@ print('two homes isolated; recorder lock retained; caller restored')
                                                   "UNIT_NOW_EPOCH": "1020", "UNIT_SYNC_WRITES": "0"}))
         showrunner = fixture_member("showrunner", name="reservation")
         _ = staff.set_home(showrunner.id, staff.SessionHome(self.root / ".codex2"))
-        with patch("scripts.message.sessions.live_sessions", return_value=[]):
+        aliases = ("showrunner:reservation", showrunner.id, f"session:{showrunner.current_session}")
+        named = progress_history.NamedSupplier(f"codex:{showrunner.current_session}")
+        with (patch("scripts.message.sessions.live_sessions", return_value=[]),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))) as read):
             self.assertTrue(progress_history.record_turn_wait(
                 session, "director", "Report sent.\n\n— blocked: waiting on the showrunner for the checkpoint"))
-            for alias in ("showrunner:reservation", showrunner.id, f"session:{showrunner.current_session}"):
-                with self.subTest(alias=alias):
-                    self.assertEqual(progress_history._supplier_address(alias),  # pyright: ignore[reportPrivateUsage]
-                                     progress_history.NamedSupplier(f"codex:{showrunner.current_session}"))
+            for alias in aliases:
+                for observed, expected in (
+                    (herdr.LiveConversation("codex", (200,)), named),
+                    (herdr.UnknownConversation("not proved"), named),
+                    (herdr.StoppedConversation(), progress_history.NoNamedSupplier("supplier's Codex thread does not run")),
+                ):
+                    with self.subTest(alias=alias, observed=observed):
+                        read.return_value = observed
+                        self.assertEqual(progress_history._supplier_address(alias), expected)  # pyright: ignore[reportPrivateUsage]
         marker = cast(dict[str, object], json.loads((session / "turn_wait.json").read_text()))
         self.assertEqual(marker["wait_kind"], "WaitingForSupplier")
 
