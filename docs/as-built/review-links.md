@@ -3629,7 +3629,14 @@ The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
 A refresh keeps the current counts until the next counts request succeeds.
 A failed or timed-out counts request keeps waiting rows on “Checking linked reviews…”, and the next refresh asks again.
+For each of these requests, the server runs one read at a time. The read continues after its request ends.
+A read can last longer than a browser request (List 6042). After half of `page_request_timeout_seconds`, the server answers `202` with `X-Studio-Refresh`.
+The browser returns this header and gets the same read. It stops when the page is hidden.
+A request gets only a read that began after the request and after the last save in the browser.
+Requests that arrive during a read share the next read.
 A refresh lets an active counts request finish.
+If a refresh shows a newer List during the read, the rows with the same version show the status from that read.
+These rows then wait for a second read. The counts strip and the rows with a new version wait for it too.
 The response updates linked Review status only when the row version matches the request and the response.
 If a row starts waiting for linked Review status during a request, the List starts a follow-up when that request ends.
 The counts strip shows only the waiting rebuilds (List 1096, nate 2026-12-01).
@@ -5748,7 +5755,7 @@ A repeat with the same body uses the same ID.
    Early release updates the due time on disk. If that write fails, the server still starts the send.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
-3. In `released`, the file holds the response. A failed result write leaves the request on disk. The page can read the result from memory.
+3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
 4. In `confirmed`, the file keeps only the request digest and the confirmation time. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
