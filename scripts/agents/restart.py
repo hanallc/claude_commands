@@ -270,11 +270,15 @@ def export_profile_work(launch: ProfileSwitchLaunch) -> ProfileWorkState:
 def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, published: staff.StaffRow,
                          state: ProfileWorkState) -> None:
     """Verify that the new owner has the saved role, run and accepted work."""
+    live = source.kind in staff.LIVE_SWITCH_KINDS
+    if live:
+        # A live member can pause or open a run during its switch.
+        source = replace(source, run=published.run, paused=published.paused)
     if (published.id, published.kind, published.parent, published.role, published.worktree, published.run, published.paused) != (
             source.id, source.kind, source.parent, source.role, source.worktree, source.run, source.paused):
         raise ValueError("the destination did not retain the source role state")
     run, dispatch = _PROFILE_RECOVERY_EXTENSIONS[base_kind(source.kind)](launch)
-    if run != state["run"] or state["dispatch_id"] and state["dispatch_id"] != dispatch.assignment_id:
+    if not live and run != state["run"] or state["dispatch_id"] and state["dispatch_id"] != dispatch.assignment_id:
         raise ValueError("the destination did not retain the saved dispatch")
     if not set(state["accepted_messages"]).issubset(published.delivery_receipts):
         raise ValueError("the destination did not retain the message receipts")
@@ -335,7 +339,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
                            resume_source: bool = False,
                            configuration: models_registry.LaunchModelConfiguration | None = None,
-                           code_mode: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode =
+                           mode: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode =
                            staff.UnchangedCodeMode.CURRENT) -> ProfileSwitchLaunch:
     """Check the enrolled role, launch host and account before changing its owner."""
     from scripts.agents import remote
@@ -382,8 +386,8 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                                                   settings=settings, codex_home=home, trust_folder=directory)
             environment, arguments = command.environment, command.arguments
         else:
-            mode = row.code_mode if isinstance(code_mode, staff.UnchangedCodeMode) else code_mode
-            environment, arguments = _claude_switch_launch(row, role, record, settings, configuration, home, mode)
+            selected = row.code_mode if isinstance(mode, staff.UnchangedCodeMode) else mode
+            environment, arguments = _claude_switch_launch(row, role, record, settings, configuration, home, selected)
             if resume_source:
                 arguments = ["--resume", identity, *arguments]
     operation_member = profile_session_id(operation, row.id, resume_source=resume_source)
@@ -617,7 +621,7 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
                         source_family: staff.NativeFamily, operation: str, since: datetime,
                         client: herdr.Herdr) -> herdr.PromptSubmitOutcome:
     """Give the destination the source reference and seek a work receipt."""
-    history = ""
+    history = timers = ""
     if published.current_session != source.current_session:
         root = Path(__file__).resolve().parents[2]
         prefix = "codex" if source_family == "codex" else "session"
@@ -628,11 +632,11 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
                                               published.current_session)
         output = str(folder / file) if folder is not None else f"{file} in your session folder"
         history = (f"Run `{read_history}` and save its output to {output}.\n"
-                   "Read the file in parts with offset and limit. Read one tool result at a time.\n"
-                   "If the source transcript is missing, continue with the saved work.\n"
-                   "Timers and background shell tasks of the old session did not move. "
-                   "Find them in the old conversation, and start again each one that you still need.\n")
-    work = export_profile_work(launch)
+                   "Read the file in parts with offset and limit. Read one tool result at a time.\n")
+        timers = ("If the source transcript is missing, continue with the saved work.\n"
+                  "Timers and background shell tasks of the old session did not move. "
+                  "Find them in the old conversation, and start again each one that you still need.\n")
+    work = export_profile_work(replace(launch, member=published))
     command = ""
     if base_kind(published.kind) == "unit":
         unit = command_for_family(staff.unit_command(published), launch.settings.kind)
@@ -647,9 +651,11 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         command = f"Continue the saved dispatch {work['dispatch_id']}."
     run = f"Use the saved run at {work['run']}.\n" if work["run"] else ""
     text = (
-        f"Profile move {operation}.\n{history}" +
+        f"Profile move {operation}.\n{history}{timers}" +
         f"{command}\n{run}Check build, push and acceptance receipts before issuing work.\n" +
         "Use the saved dispatch and message IDs. Continue the last unfinished authorized work.")
+    if isinstance(published.paused, staff.Paused):
+        text = f"Profile move {operation}.\n{history}{resume_message.paused_message(published.paused, launch.settings.kind)}"
     timeout = conf.read("shutdown").number("start_seconds")
     if isinstance(launch.start, UnreservedProfileStart) or launch.start.pane.pane != pane:
         raise ValueError("the continuation pane does not match the saved switch")

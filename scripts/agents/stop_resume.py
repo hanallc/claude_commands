@@ -59,7 +59,7 @@ from scripts.agents.profile_switch_journal import (
     NoProfileRollbackFence as NoProfileRollbackFence,
     ProfileSwitchJournal as ProfileSwitchJournal,
     ProfileSwitchStep as ProfileSwitchStep,
-    legacy_destination_owner, saved_switch_pane,
+    legacy_destination_owner, saved_switch_pane, settings_from_profile,
 )
 from scripts.herdr import pane_launch
 from scripts.production import staff
@@ -1685,6 +1685,7 @@ class ProfileSwitchPending:
 @dataclass(frozen=True)
 class ProfileSwitchConfirmed:
     member: StaffRow
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -1864,16 +1865,56 @@ def _left_live_switch(row: StaffRow) -> bool:
     return row.kind in staff.LIVE_SWITCH_KINDS and isinstance(row.ownership, staff.LegacyOwnership)
 
 
+def _switch_result(member: StaffRow, journal: ProfileSwitchJournal) -> ProfileSwitchConfirmed | ProfileSwitchRolledBack:
+    if journal.step is not ProfileSwitchStep.ROLLED_BACK:
+        return ProfileSwitchConfirmed(member, journal.note)
+    reason = f"{journal.reason.rstrip('.')}. {journal.note[0].upper()}{journal.note[1:]}." if journal.note else journal.reason
+    return ProfileSwitchRolledBack(member, reason)
+
+
 def _end_profile_switch(member: StaffRow, journal: ProfileSwitchJournal, path: Path, claim: moves.MemberMoveClaim, *,
-                        retain_claim: bool) -> StaffRow | ProfileSwitchPending:
+                        retain_claim: bool) -> ProfileSwitchResult:
     """Save the terminal journal before the live row and the claim leave the switch."""
-    _finish_profile_panes(journal)
+    if journal.pane or journal.rollback_pane:
+        _finish_profile_panes(journal)
     shutdown_record.forget_moved(member.id)
-    journal.save(path)
+    kept = _keep_source_queue(journal)
+    if isinstance(kept, ProfileSwitchPending):
+        return kept
+    kept.save(path)
     member = staff.end_live_switch(member)
     if not retain_claim and not moves.finish_member_move(member.id, claim):
         return ProfileSwitchPending("the profile move claim changed before completion")
-    return member
+    return _switch_result(member, kept)
+
+
+class SwitchStepsOpen(Enum):
+    CURRENT = "the switch has more steps than its end"
+
+
+def _end_finished_switch(row: StaffRow, journal: ProfileSwitchJournal, path: Path, request: moves.MemberMoveRequest, *,
+                         retain_claim: bool) -> ProfileSwitchResult | SwitchStepsOpen:
+    """End a switch that has only its end open."""
+    current = staff.authority_snapshot().by_id(row.id)
+    left = current is not None and _left_live_switch(current)
+    if journal.terminal:
+        if current is None or not (left or current.current_session == journal.destination):
+            return ProfileSwitchPending("the confirmed destination changed")
+        current = staff.end_live_switch(current)
+        if not retain_claim:
+            admitted = moves.read_member_move_claims(row.id).admitted
+            if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == request.operation:
+                if not moves.finish_member_move(row.id, admitted):
+                    return ProfileSwitchPending("the profile move claim changed before completion")
+        _finish_profile_panes(journal)
+        return _switch_result(current, journal)
+    if current is None or not left or journal.step is ProfileSwitchStep.ADMITTED:
+        return SwitchStepsOpen.CURRENT
+    # The member started a new conversation after the switch published its session.
+    source = journal.source
+    journal = (replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1, destination=source.current_session)
+               if current.home == source.home else replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED))
+    return _end_profile_switch(current, journal, path, _admit_profile_switch(current, request), retain_claim=retain_claim)
 
 
 def _read_source_queue(source: StaffRow, journal: ProfileSwitchJournal) -> ProfileSwitchJournal:
@@ -1887,8 +1928,9 @@ def _read_source_queue(source: StaffRow, journal: ProfileSwitchJournal) -> Profi
     except (OSError, ValueError) as error:
         entries = switch_queue.QueueUnreadable(str(error))
     if isinstance(entries, switch_queue.QueueUnreadable):
-        print(f"anomaly: {source.name}: cannot read the unread messages of {session}: {entries.reason}", file=sys.stderr)
-        return journal
+        note = f"cannot read the unread messages of {session}: {entries.reason}"
+        print(f"anomaly: {source.name}: {note}", file=sys.stderr)
+        return replace(journal, note=note)
     # A repeat after the stop finds an empty queue. Keep the messages of the first read.
     if journal.queued and isinstance(source.home, staff.SessionHome):
         try:
@@ -1896,22 +1938,24 @@ def _read_source_queue(source: StaffRow, journal: ProfileSwitchJournal) -> Profi
         except (OSError, ValueError) as error:
             print(f"anomaly: {source.name}: cannot check the unread messages of {session}: {error}", file=sys.stderr)
             entries += tuple(entry for entry in journal.queued if entry not in entries)
-    return replace(journal, queued=entries)
+    # An empty queue after the stop does not prove that the first read was complete.
+    return replace(journal, queued=entries, note="" if entries else journal.note)
 
 
-def _keep_source_queue(journal: ProfileSwitchJournal, *, source_received: bool) -> ProfileSwitchJournal:
+def _keep_source_queue(journal: ProfileSwitchJournal) -> ProfileSwitchJournal | ProfileSwitchPending:
     """Keep the saved messages for the member. After an error they stay in the journal for a repeat."""
     from scripts.message import switch_queue
 
     source, entries = journal.source, journal.queued
     try:
-        if entries and source_received and isinstance(source.home, staff.SessionHome):
+        if entries and journal.step is ProfileSwitchStep.ROLLED_BACK and isinstance(source.home, staff.SessionHome):
             entries = switch_queue.without_received(source.home.path, str(source.current_session), entries)
         if entries:
             switch_queue.keep_for_member(source.id, entries)
     except (OSError, ValueError, staff.StaffRefused) as error:
-        print(f"anomaly: {source.name}: cannot keep the unread messages of {source.current_session}: {error}", file=sys.stderr)
-        return journal
+        messages = ", ".join(entry.message_id for entry in entries)
+        return ProfileSwitchPending(f"{source.name}: the session runs, but the unread messages {messages} of "
+                                    + f"{source.current_session} are not saved: {error}")
     return replace(journal, queued=())
 
 
@@ -1937,23 +1981,9 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         if legacy_group:
             journal = replace(journal, exported=None)
         source = journal.source
-        if journal.terminal:
-            current = staff.authority_snapshot().by_id(row.id)
-            if current is not None and (current.current_session == journal.destination or _left_live_switch(current)):
-                if journal.queued:
-                    journal = _keep_source_queue(journal, source_received=journal.step is ProfileSwitchStep.ROLLED_BACK)
-                    journal.save(path)
-                current = staff.end_live_switch(current)
-                if not retain_claim:
-                    admitted = moves.read_member_move_claims(row.id).admitted
-                    if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
-                        if not moves.finish_member_move(row.id, admitted):
-                            return ProfileSwitchPending("the profile move claim changed before completion")
-                _finish_profile_panes(journal)
-                if journal.step is ProfileSwitchStep.ROLLED_BACK:
-                    return ProfileSwitchRolledBack(current, journal.reason)
-                return ProfileSwitchConfirmed(current)
-            return ProfileSwitchPending("the confirmed destination changed")
+        ended = _end_finished_switch(row, journal, path, request, retain_claim=retain_claim)
+        if not isinstance(ended, SwitchStepsOpen):
+            return ended
         work_path = path.with_suffix(".work.json")
         if journal.step is ProfileSwitchStep.ROLLBACK_RESERVED:
             claim = _admit_profile_switch(source, request)
@@ -1963,7 +1993,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         if is_test_kind(row.kind):
             _ = moves.test_member_account(group, requested=account)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration,
-                                                code_mode=journal.source_mode)
+                                                mode=journal.source_mode)
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
         if journal.step is ProfileSwitchStep.ADMITTED:
@@ -1978,13 +2008,15 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                                   and (isinstance(source.paused, staff.Paused) or source.kind == "producer"))
                 if not stopped_source and (not isinstance(observed, herdr.LiveConversation) or observed.kind != before):
                     return ProfileSwitchPending("the current owner has no native proof")
+        # A refused admission leaves the row in its old form.
+        claim = _admit_profile_switch(source, request)
+        if journal.step is ProfileSwitchStep.ADMITTED:
+            if not isinstance(source.ownership, staff.RecordedOwnership):
                 source = staff.record_switch_source(source, before, remote.local_machine(), started_at=journal.started)
             if base_kind(source.kind) in ("unit", "showrunner"):
                 journal = replace(journal, source_mode=restart.source_code_mode(source))
             journal = replace(journal, source=source, source_settings=original)
             journal.save(path)
-        claim = _admit_profile_switch(source, request)
-        if journal.step is ProfileSwitchStep.ADMITTED:
             try:
                 work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
             except FileNotFoundError:
@@ -2168,12 +2200,6 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
         current = staff.authority_snapshot().by_id(fenced.id)
         if current is None or not isinstance(fenced.ownership, staff.RecordedOwnership):
             return ProfileSwitchPending("the fenced source is unavailable")
-        if _left_live_switch(current) and current.home == launch.home:
-            # The member started a new conversation after the switch published its destination.
-            journal = _keep_source_queue(journal, source_received=False)
-            ended = _end_profile_switch(current, replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED), path, claim,
-                                        retain_claim=retain_claim)
-            return ended if isinstance(ended, ProfileSwitchPending) else ProfileSwitchConfirmed(ended)
         current_owner = current.ownership
         fenced_generation = current.current_session == fenced.current_session and current_owner == fenced.ownership
         proved_successor = (journal.destination and current.current_session == journal.destination
@@ -2251,17 +2277,17 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
         else:
             published = staff.publish_switch_owner(fenced, destination.identity, destination.proof, home=launch.home,
                                                    code_mode=journal.source_mode)
-        journal = _keep_source_queue(journal, source_received=False)
         _ = pane_launch.staff_admitted(published)
         restart.restore_profile_work(launch, fenced, published, work)
         moves.transfer_profile_move_request(fenced.current_session, published.current_session)
         outcome = restart.resume_profile_work(launch, published, journal.pane, source, before, operation,
                                               journal.started, client)
         if isinstance(outcome, herdr.PromptNotSubmitted):
+            # The new session gets its messages now. The repeat keeps each of them once.
+            _ = _keep_source_queue(journal)
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
-        ended = _end_profile_switch(published, replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED), path, claim,
-                                    retain_claim=retain_claim)
-        return ended if isinstance(ended, ProfileSwitchPending) else ProfileSwitchConfirmed(ended)
+        return _end_profile_switch(published, replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED), path, claim,
+                                   retain_claim=retain_claim)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure,
             worker_admission.AdmissionRefused, subprocess.SubprocessError) as error:
         return ProfileSwitchPending(str(error))
@@ -2270,7 +2296,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
 def _recover_profile_source(record: StaffSnapshot, original: models_registry.LaunchSettings, failed_family: staff.NativeFamily,
                             operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
                             restore_profile: Callable[[], None], *, retain_claim: bool,
-                            ) -> ProfileSwitchRolledBack | ProfileSwitchPending:
+                            ) -> ProfileSwitchResult:
     """Recover the original native session after a definite destination failure."""
     from scripts.agents import restart
     from scripts.direct import phase_reservation
@@ -2289,13 +2315,6 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
             account = accounts.check_profile_switch_account(original.kind, label)
             home = staff.SessionHome(account.dir if isinstance(account, accounts.NamedAccount) else account.home)
     current = staff.authority_snapshot().by_id(source.id)
-    if (current is not None and _left_live_switch(current) and current.home == source.home
-            and journal.step is ProfileSwitchStep.ROLLBACK_RESERVED):
-        # The old session already runs again, and it can have a new conversation.
-        journal = _keep_source_queue(journal, source_received=True)
-        ended = _end_profile_switch(current, replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1,
-                                                     destination=source.current_session), path, claim, retain_claim=retain_claim)
-        return ended if isinstance(ended, ProfileSwitchPending) else ProfileSwitchRolledBack(ended, journal.reason)
     if current is None or current.current_session not in (source.current_session, journal.destination):
         return ProfileSwitchPending("the original profile owner changed")
     if (not journal.version and current.current_session != source.current_session
@@ -2339,7 +2358,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
                 herdr.read_conversation(journal.destination, failed_family), herdr.StoppedConversation):
             return ProfileSwitchPending("the failed destination has no stop proof")
     launch = restart.prepare_profile_switch(replace(current, home=home), record, original, label, operation,
-                                            resume_source=True, code_mode=journal.source_mode)
+                                            resume_source=True, mode=journal.source_mode)
     work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
     handoff = work.get("berth")
     if isinstance(handoff, dict):
@@ -2378,7 +2397,6 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     # A published destination can hold a new Code Mode mark. The old row returns with its own mark.
     mode = (staff.UnchangedCodeMode.CURRENT if expected.current_session == source.current_session else source.code_mode)
     published = staff.publish_switch_owner(expected, recovered.identity, recovered.proof, home=launch.home, code_mode=mode)
-    journal = _keep_source_queue(journal, source_received=True)
     _ = pane_launch.staff_admitted(published)
     restart.restore_profile_work(launch, source, published, work)
     if journal.destination:
@@ -2393,9 +2411,54 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         print(f"anomaly: {source.name}: the first prompt is not confirmed: {outcome.reason}", file=sys.stderr)
         reason = f"{journal.reason.rstrip('.')}. The old session is back on {label}. Its first prompt is not confirmed."
         journal = replace(journal, reason=reason)
-    ended = _end_profile_switch(published, replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1,
-                                                   destination=recovered.identity), path, claim, retain_claim=retain_claim)
-    return ended if isinstance(ended, ProfileSwitchPending) else ProfileSwitchRolledBack(ended, journal.reason)
+    return _end_profile_switch(published, replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1,
+                                                  destination=recovered.identity), path, claim, retain_claim=retain_claim)
+
+
+def _bind_unsaved_destination(journal: ProfileSwitchJournal, family: staff.NativeFamily) -> ProfileSwitchJournal:
+    """Find the session of a start that ended before the journal saved its ID."""
+    from scripts.agents import restart
+
+    if journal.step is not ProfileSwitchStep.PANE_RESERVED or journal.destination or not journal.pane:
+        return journal
+    client = herdr.Herdr(herdr.shared_session())
+    try:
+        restart.verify_unstarted_profile_pane(client, journal.pane, journal.terminal_id)
+        return journal
+    except ValueError:
+        pane = restart.ProfileSwitchPane(journal.herdr_session, journal.pane, journal.terminal_id)
+        return replace(journal, destination=str(pane.observe(client, family).process.current_identity))
+
+
+def _return_to_source(row: StaffRow, record: StaffSnapshot, original: models_registry.LaunchSettings,
+                      request: moves.MemberMoveRequest, restore_profile: Callable[[], None]) -> ProfileSwitchResult:
+    """End an open switch whose model row names the program of the source again."""
+    failed_family: staff.NativeFamily = "claude" if original.kind == "codex" else "codex"
+    path = _profile_switch_path(request.operation, row.id)
+    try:
+        journal = ProfileSwitchJournal.read(path, row)
+        claim = _admit_profile_switch(row, request)
+        if journal.step is ProfileSwitchStep.ADMITTED:
+            journal = replace(journal, source=staff.fence_switch_owner(journal.source), step=ProfileSwitchStep.FENCED)
+        source = journal.source
+        if journal.step is not ProfileSwitchStep.ROLLBACK_RESERVED:
+            journal = replace(journal, reason=f"the model row names {original.kind} again")
+        if journal.step is ProfileSwitchStep.FENCED:
+            conversation = herdr.read_conversation(source.current_session, original.kind)
+            if isinstance(conversation, herdr.LiveConversation) and isinstance(source.home, staff.SessionHome):
+                # The source did not stop. It gets its ownership back and keeps its pane.
+                published = staff.publish_switch_owner(
+                    source, source.current_session, staff.NativeOwnerStart(original.kind, remote.local_machine(), journal.started),
+                    home=source.home)
+                return _end_profile_switch(published, replace(journal, step=ProfileSwitchStep.ROLLED_BACK,
+                                                              destination=source.current_session), path, claim, retain_claim=False)
+            if not isinstance(conversation, herdr.StoppedConversation):
+                return ProfileSwitchPending("source stop is unproved")
+        return _recover_profile_source(record, original, failed_family, request.operation, path,
+                                       _bind_unsaved_destination(journal, failed_family), claim, restore_profile,
+                                       retain_claim=False)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        return ProfileSwitchPending(str(error))
 
 
 class StopWithoutIdleCheck(Enum):
@@ -3824,13 +3887,17 @@ class NoProfileSubmission(Enum):
     NONE = "no saved Move"
 
 
+class SourceProgram(Enum):
+    RETURN = "the model row names the program of the source again"
+
+
 @dataclass(frozen=True)
 class OpenProfileMove:
     """A program change that a resume starts or continues."""
 
     request: moves.MemberMoveRequest
     original: models_registry.LaunchSettings
-    settings: models_registry.LaunchSettings
+    settings: models_registry.LaunchSettings | SourceProgram
     publish_profile: Callable[[], None]
     restore_profile: Callable[[], None]
     pin_account: bool = False
@@ -3846,6 +3913,11 @@ def _open_switch_request(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfi
     if isinstance(claim, moves.MemberMoveClaim) and claim.request.driver is moves.ProfileFamilyMove.SWITCH:
         return claim.request
     return NoOpenProfileMove.CURRENT
+
+
+def has_open_live_switch(row: StaffRow) -> bool:
+    """Check for a program change of a live member that only its resume can finish."""
+    return row.kind in staff.LIVE_SWITCH_KINDS and isinstance(_open_switch_request(row), moves.MemberMoveRequest)
 
 
 def replace_model_row(key: str, expected: str, line: str) -> None:
@@ -3867,11 +3939,6 @@ def replace_model_row(key: str, expected: str, line: str) -> None:
         raise ValueError(f"{key}: profile publication unconfirmed: {saved.detail}")
 
 
-def _profile_settings(profile: moves.PreviewProfile, tier: str = "") -> models_registry.LaunchSettings:
-    return models_registry.LaunchSettings("codex" if profile["family"] == "codex" else "claude",
-                                          profile["model"], profile["effort"], tier)
-
-
 def _move_member(saved: moves.ProfileSubmission, member: StaffId) -> moves.ProfileMemberResult | NoOpenProfileMove:
     report = cast(moves.ModelPreview, json.loads(saved.result or saved.preview))
     return next((item for item in report.get("members", []) if item["owner"] == member), NoOpenProfileMove.CURRENT)
@@ -3888,7 +3955,7 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
         if isinstance(claimed, moves.MemberMoveRequest) and claimed.operation != operation:
             continue
         configured = member_launch.configured_launch(row.id)
-        settings = _profile_settings(member["profile"], configured.service_tier)
+        settings = settings_from_profile(member["profile"], configured.service_tier)
         if isinstance(claimed, NoOpenProfileMove):
             if (member["status"] != "scheduled" or profile_switch_is_terminal(row, operation)
                     or configured.account.tool != settings.kind or _producer_current_kind(row, entry) == settings.kind):
@@ -3902,20 +3969,48 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
         change = pane_reader.json_object(rows.get(row.id), f"{row.name}: saved model row")
         key, previous, published = (pane_reader.json_text(change.get(name), f"model row {name}")
                                     for name in ("key", "previous", "published"))
-        return OpenProfileMove(request, _profile_settings(member["actual_profile"]), settings,
+        return OpenProfileMove(request, settings_from_profile(member["actual_profile"]), settings,
                                partial(replace_model_row, key, previous, published),
                                partial(replace_model_row, key, published, previous),
                                pin_account=bool(saved.request_target()[1].account), submission=saved)
     return NoOpenProfileMove.CURRENT
 
 
-def _producer_program_change(row: StaffRow, entry: pane_record.PaneLaunch | None, family: staff.NativeFamily
-                             ) -> OpenProfileMove | NoOpenProfileMove:
-    """Compare the model row of a producer with its session, or continue the switch of an earlier resume."""
+def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:
+    """Read the switch that an earlier resume of this producer started."""
     claimed = _open_switch_request(row)
     if isinstance(claimed, moves.MemberMoveRequest) and any(
             saved.operation_id == claimed.operation for saved in moves.profile_submissions()):
-        claimed = NoOpenProfileMove.CURRENT
+        return NoOpenProfileMove.CURRENT
+    return claimed
+
+
+def _settle_producer_switch(row: StaffRow, entry: pane_record.PaneLaunch | None, family: staff.NativeFamily
+                            ) -> StaffRow | ProfileSwitchPending:
+    """End a finished switch, or drop one that did not fence a source of the wanted program."""
+    request = _open_producer_switch(row)
+    if isinstance(request, NoOpenProfileMove):
+        return row
+    path = _profile_switch_path(request.operation, row.id)
+    journal = ProfileSwitchJournal.read(path, row)
+    ended = _end_finished_switch(row, journal, path, request, retain_claim=False)
+    if isinstance(ended, ProfileSwitchPending):
+        return ended
+    if not isinstance(ended, SwitchStepsOpen):
+        return ended.member
+    fenced = isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced
+    claim = moves.read_member_move_claims(row.id).admitted
+    if (journal.step is ProfileSwitchStep.ADMITTED and not fenced and _producer_current_kind(row, entry) == family
+            and isinstance(claim, moves.MemberMoveClaim)):
+        row = staff.end_live_switch(row)
+        _ = moves.finish_member_move(row.id, claim)
+    return row
+
+
+def _producer_program_change(row: StaffRow, entry: pane_record.PaneLaunch | None, family: staff.NativeFamily
+                             ) -> OpenProfileMove | NoOpenProfileMove:
+    """Compare the model row of a producer with its session, or continue the switch of an earlier resume."""
+    claimed = _open_producer_switch(row)
     journal = (ProfileSwitchJournal.read(_profile_switch_path(claimed.operation, row.id), row)
                if isinstance(claimed, moves.MemberMoveRequest) else NoOpenProfileMove.CURRENT)
     if isinstance(journal, ProfileSwitchJournal) and not isinstance(journal.source_settings, NoSourceSettings):
@@ -3927,27 +4022,27 @@ def _producer_program_change(row: StaffRow, entry: pane_record.PaneLaunch | None
         saved_settings = member_launch.saved_launch_settings(row, current)
         original = (models_registry.LaunchSettings(current, "", "", "")
                     if isinstance(saved_settings, member_launch.NoSavedSettings) else saved_settings)
-    if original.kind != family:
-        configured = member_launch.configured_launch(row.id)
-        settings = models_registry.LaunchSettings(configured.account.tool, configured.model, configured.effort,
-                                                  configured.service_tier)
-        account = configured.account.label
-    else:
-        # The way back already restored the model row. Only its end is open.
-        settings, account = models_registry.LaunchSettings("claude" if family == "codex" else "codex", "", "", ""), ""
+    configured = member_launch.configured_launch(row.id)
+    settings: models_registry.LaunchSettings | SourceProgram = models_registry.LaunchSettings(
+        configured.account.tool, configured.model, configured.effort, configured.service_tier)
+    if original.kind == settings.kind:
+        if isinstance(claimed, NoOpenProfileMove):
+            return NoOpenProfileMove.CURRENT
+        original, settings = settings, SourceProgram.RETURN
     request = claimed if isinstance(claimed, moves.MemberMoveRequest) else moves.MemberMoveRequest(
-        uuid4().hex, models_registry.current_launch_snapshot().revision, account, moves.ProfileFamilyMove.SWITCH)
+        uuid4().hex, models_registry.current_launch_snapshot().revision, configured.account.label,
+        moves.ProfileFamilyMove.SWITCH)
     return OpenProfileMove(request, original, settings, lambda: None, partial(_restore_producer_row, row, original))
 
 
 def _restore_producer_row(row: StaffRow, original: models_registry.LaunchSettings) -> None:
     """Give the producer the model row of the session that runs again."""
+    if not original.model:
+        raise ValueError(f"{row.name}: the saved launch of the old session names no model")
     configuration = models_registry.current_launch_snapshot()
     if models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind,
                                                 configuration=configuration).kind == original.kind:
         return
-    if not original.model:
-        raise ValueError(f"{row.name}: the saved launch of the old session names no model")
     owner = models_registry.resolve_profile_owner("producer", row.id, staff.authority_snapshot())
     edit = models_registry.prepare_profile_edit("producer", owner, "", configuration, models_registry.role_profile(
         original.kind, original.model, original.effort))
@@ -3963,7 +4058,7 @@ def _save_move_result(submission: moves.ProfileSubmission, member: StaffId, resu
     if isinstance(result, ProfileSwitchPending) or [item["owner"] for item in members] != [member]:
         return
     rolled_back = isinstance(result, ProfileSwitchRolledBack)
-    status, reason = ("rolled back", result.reason) if rolled_back else ("confirmed", "")
+    status, reason = ("rolled back", result.reason) if rolled_back else ("confirmed", result.note)
     observed = members[0]["actual_profile" if rolled_back else "profile"]
     members[0].update(operation_id=submission.operation_id, status=status, reason=reason, observed_profile=observed)
     report.update(operation_id=submission.operation_id, status=status, reason=reason, observed_profile=observed,
@@ -3971,11 +4066,29 @@ def _save_move_result(submission: moves.ProfileSubmission, member: StaffId, resu
     moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
 
 
+def _resume_source_program(row: StaffRow, record: StaffSnapshot, move: OpenProfileMove, *, began: float) -> ResumeResult:
+    """Give the producer its old session again, and report that session."""
+    result = _return_to_source(row, record, move.original, move.request, move.restore_profile)
+    if isinstance(result, ProfileSwitchPending):
+        return ResumeFailed(str(row.current_session), result.reason)
+    journal = ProfileSwitchJournal.read(_profile_switch_path(move.request.operation, row.id), row)
+    home = result.member.home
+    account = ("" if not isinstance(home, staff.SessionHome) else accounts.claude_config_label(home.path)
+               if move.original.kind == "claude" else accounts.codex_home_label(home.path))
+    source_pane = "" if isinstance(journal.source_pane, NoSourcePane) else journal.source_pane.pane
+    return ClaudeUp(str(result.member.current_session), journal.rollback_pane or source_pane, account, monotonic() - began,
+                    start_state=ClaudeStartState.STARTED if journal.rollback_pane else ClaudeStartState.ALREADY_RUNNING)
+
+
 def _resume_profile_switch(row: StaffRow, record: StaffSnapshot, move: OpenProfileMove, *, to: str,
                            began: float) -> ResumeResult:
     """Change the program of the member once, and report the session that runs."""
+    settings = move.settings
+    if isinstance(settings, SourceProgram):
+        return _resume_source_program(row, record, move, began=began)
+
     def verify() -> None:
-        if member_launch.configured_launch(row.id).account.tool != move.settings.kind:
+        if member_launch.configured_launch(row.id).account.tool != settings.kind:
             raise ValueError(f"{row.name}: the model row changed before the stop")
 
     continued = not isinstance(_open_switch_request(row), NoOpenProfileMove)
@@ -3983,7 +4096,7 @@ def _resume_profile_switch(row: StaffRow, record: StaffSnapshot, move: OpenProfi
     saved = move.submission
     with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview)
           if isinstance(saved, moves.ProfileSubmission) and not saved.result else nullcontext(saved)) as submission:
-        result = switch_profile(row, record, move.settings, account, move.request.operation, move.request.revision,
+        result = switch_profile(row, record, settings, account, move.request.operation, move.request.revision,
                                 move.original, publish_profile=move.publish_profile, verify_profile=verify,
                                 restore_profile=move.restore_profile, pin_account=move.pin_account or bool(to))
         if isinstance(submission, moves.ProfileSubmission) and not submission.result:
@@ -4272,6 +4385,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 configuration = models_registry.launch_snapshot()
                 kind = models_registry.producer_launch_settings(
                     name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration).kind
+            settled = _settle_producer_switch(row, entry, kind)
+            if isinstance(settled, ProfileSwitchPending):
+                return ResumeFailed(identity, settled.reason)
+            row = settled
             producer_move = _producer_program_change(row, entry, kind)
             if isinstance(producer_move, OpenProfileMove):
                 if isinstance(why, ProducerCastMessage):

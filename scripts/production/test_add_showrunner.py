@@ -96,6 +96,22 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertEqual(launch.call_args.args[2], "row-name")
         self.assertNotIn("STAFF_ID", cast(dict[str, str], launch.call_args.args[4]))
 
+    def test_a_resumed_showrunner_keeps_claude_when_the_role_names_codex(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "demo-production.md"
+        _ = document.write_text("# Demo production\n")
+        owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        models = write_registry(self.root / "models.conf", {"roles": {"showrunner": "codex:gpt-test:high"}})
+        saved = models_registry.LaunchSettings("claude", "saved-model", "low", "")
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
+              herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
+            _ = add_showrunner.launch(read_production("demo"), "", "", owner.current_session,
+                                      self.root, accounts.NamedAccount("claude1", self.root))
+        configured = cast(member_launch.ConfiguredLaunch, launch.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
+
     def test_fresh_showrunner_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"

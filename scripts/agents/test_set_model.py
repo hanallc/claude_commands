@@ -1920,6 +1920,49 @@ unit.director=flex
                     self.assertEqual((world.launches, world.stopped), ([], []))
                     self.assertEqual(world.row.current_session, world.member.current_session)
 
+    def test_a_repeat_for_a_paused_live_member_keeps_the_first_model_row(self) -> None:
+        for source in self.LIVE_PROFILES:
+            other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+            source_settings = models_registry.LaunchSettings(source, *self.LIVE_PROFILES[source], "")
+            with (self.subTest(source=source), self.live_move_world("unit", source) as (world, key),
+                  patch.object(member_launch, "saved_launch_settings", return_value=source_settings)):
+                before = self.model_row(key)
+                world.end_session()
+                _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+                with (patch.object(moves, "pin_member", side_effect=SystemExit("Fixture stop.")),
+                      self.assertRaisesRegex(SystemExit, "Fixture stop")):
+                    _ = self.live_command(world, other)
+                self.assertTrue(self.model_row(key).startswith(other + ":"))
+                for _attempt in range(2):
+                    code, report, _errors = self.live_command(world, other)
+                    self.assertEqual((code, report.get("status")), (0, "scheduled"), report)
+                world.refuse_start.add(other)
+                with redirect_stderr(io.StringIO()):
+                    _ = stop_resume.resume(str(world.member.id))
+                self.assertEqual(self.model_row(key), before)
+                world.assert_settled(world.member.current_session, source)
+
+    def test_a_pause_during_a_live_move_names_the_command_that_finishes_it(self) -> None:
+        with self.live_move_world("unit", "claude") as (world, _key):
+            with (patch.object(restart, "start_profile_destination", side_effect=ValueError("Fixture start is unknown.")),
+                  self.subTest(step="open")):
+                code, report, _errors = self.live_command(world, "codex")
+                self.assertEqual((code, report.get("status")), (1, "pending"), report)
+            _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+            code, report, _errors = self.live_command(world, "codex")
+            text = report.get("reason", "")
+            self.assertEqual((code, text), (1, "the member paused during the switch. To finish the move, "
+                                               + f"run `agents resume {world.member.name}`."))
+            options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(options.command, "resume")
+
+    def test_a_confirmed_live_move_reports_the_note_of_the_switch(self) -> None:
+        with self.live_move_world("unit", "claude") as (world, _key):
+            note = "cannot read the unread messages of the old session: Fixture refusal."
+            with patch.object(stop_resume, "switch_profile", return_value=stop_resume.ProfileSwitchConfirmed(world.member, note)):
+                code, report, _errors = self.live_command(world, "codex")
+            self.assertEqual((code, report.get("status"), report.get("reason")), (0, "confirmed", note))
+
     def test_a_live_move_uses_the_saved_launch_when_no_row_has_its_program(self) -> None:
         saved = models_registry.LaunchSettings("codex", "gpt-6.2-sol", "medium", "")
         with (self.live_move_world("unit", "codex") as (world, key),
@@ -2728,6 +2771,10 @@ unit.director=flex
                 self.assertEqual(claim.request.operation, pending.report.get("operation_id"))
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), workers[1].id), staff.OwnerFenced)
             refused = False
+            with redirect_stdout(io.StringIO()):
+                code = set_model.run(scope.role, target.model, target.effort, account=target.account, request_id=request,
+                                     preview_id=preview["preview_id"])
+            self.assertEqual(code, 0)
             confirmed = submit()
             self.assertEqual((confirmed.exit_code, confirmed.report.get("status")), (0, "confirmed"), confirmed.report)
             self.assertEqual(confirmed.report.get("operation_id"), pending.report.get("operation_id"))

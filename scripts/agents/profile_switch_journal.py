@@ -18,6 +18,7 @@ from scripts.production.staff import StaffRow
 
 
 if TYPE_CHECKING:
+    from scripts.accounts.moves import PreviewProfile
     from scripts.agents.restart import ProfileSwitchPane
     from scripts.message.switch_queue import QueuedInput
 
@@ -68,6 +69,7 @@ class ProfileSwitchJournal:
     source_mode: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode = staff.UnchangedCodeMode.CURRENT
     queued: tuple[QueuedInput, ...] = ()
     source_settings: models_registry.LaunchSettings | NoSourceSettings = NoSourceSettings.UNSAVED
+    note: str = ""
 
     @property
     def terminal(self) -> bool:
@@ -138,7 +140,8 @@ class ProfileSwitchJournal:
                    pane_reader.json_text(fields.get("launch_marker", ""), "profile switch launch marker"),
                    pane_reader.json_text(fields.get("rollback_herdr_session", ""), "profile switch rollback Herdr session"),
                    pane_reader.json_text(fields.get("rollback_terminal", ""), "profile switch rollback terminal"), source_pane,
-                   source_mode, queued, source_settings)
+                   source_mode, queued, source_settings,
+                   pane_reader.json_text(fields.get("note", ""), "profile switch note"))
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -152,6 +155,8 @@ class ProfileSwitchJournal:
             record["source_code_mode"] = isinstance(self.source_mode, staff.CodeMode)
         if self.source_settings is not NoSourceSettings.UNSAVED:
             record["source_settings"] = self.source_settings._asdict()
+        if self.note:
+            record["note"] = self.note
         if self.queued:
             record["queued_input"] = [entry.to_json() for entry in self.queued]
         if self.step in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK):
@@ -163,6 +168,11 @@ class ProfileSwitchJournal:
         if self.exported is not None:
             record["exported"] = self.exported
         write_text_atomic(path, json.dumps(record, sort_keys=True), new_file_mode=0o600)
+
+
+def settings_from_profile(profile: PreviewProfile, service_tier: str = "") -> models_registry.LaunchSettings:
+    family = "codex" if profile["family"] == "codex" else "claude"
+    return models_registry.LaunchSettings(family, profile["model"], profile["effort"], service_tier)
 
 
 def legacy_destination_owner(journal: ProfileSwitchJournal, current: StaffRow, family: staff.NativeFamily) -> bool:

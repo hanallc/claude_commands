@@ -1890,9 +1890,14 @@ def launch_session(
     else:
         environment.update(named_account_environment(selected.dir))
     if owner is None:
-        owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+        record = staff.initial_snapshot()
+        owner = record.by_id(staff.StaffId(request.unit_id))
+        if owner is None and isinstance(request.session, ResumedSession) and not test_role:
+            owner = record.by_current_session(request.session.session_id)
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
-                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "unit"
+                  member_launch.configured_launch(
+                      owner.id, resume_family="claude" if isinstance(request.session, ResumedSession) else "assigned")
+                  if owner is not None and development_roles.base_kind(owner.kind) == "unit"
                   else member_launch.director_launch("unit", test_role=test_role))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "

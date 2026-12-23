@@ -271,6 +271,33 @@ class NativeClaudeUnitTests(StaffTestCase):
             self.assertNotIn("STAFF_ID", environment)
             self.assertFalse(any(key.startswith("SHOWRUNNER_") for key in environment))
 
+    def test_a_resumed_unit_keeps_claude_when_the_role_names_codex(self) -> None:
+        document = self.production("demo")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
+        runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        owner = fixture_member("unit", name="kept", parent=runner.id)
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"roles": {"unit": "codex:gpt-test:high"}}, update=True)
+        saved = models_registry.LaunchSettings("claude", "saved-model", "low", "")
+        from scripts.accounts.accounts import NamedAccount
+
+        for session, program in ((add_unit.ResumedSession(owner.current_session, self.root), "claude"),
+                                 (add_unit.NewSession(), "codex")):
+            request = add_unit.UnitLaunch(
+                production=read_production(runner.name), branch="kept", worktree=self.root,
+                plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(), session=session, timeout=5,
+                identity=add_unit.UnitIdentity("kept", "kept"))
+            with (self.subTest(session=session), patch.object(herdr, "start_server"),
+                  patch.object(member_launch, "saved_launch_settings", return_value=saved),
+                  patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                      "w1:p1", herdr.PromptSubmitted(LAUNCHED_AT))) as launch):
+                _ = add_unit.launch_session(request, add_unit.DirectorAgent("", add_unit.DefaultEffort()),
+                                            "resume", NamedAccount("claude2", self.root / ".claude2"))
+            configured = cast(member_launch.ConfiguredLaunch, launch.call_args.kwargs["configured"])
+            self.assertEqual(configured.account.tool, program)
+            if program == "claude":
+                self.assertEqual((configured.model, configured.effort), ("saved-model", "low"))
+
     def test_fresh_unit_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")

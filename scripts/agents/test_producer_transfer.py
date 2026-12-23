@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from scripts.accounts import accounts
-from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
+from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folders, models_registry, folder_publication
@@ -293,6 +293,7 @@ class ProducerTransferTests(unittest.TestCase):
             ("family", "producers use codex; this conversation uses claude", []),
             ("profile", "missing-agent", []),
             ("account", "agents move", []),
+            ("pending", "producer admission is pending. Run agents resume dwight first", []),
             ("stop", "did not stop", ["panes", f"stop {OLD_SESSION}"]),
             ("close", "did not close", ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}"]),
         )
@@ -304,6 +305,10 @@ class ProducerTransferTests(unittest.TestCase):
                     _ = fixture.producer()
                 if case == "member":
                     _ = fixture_member("producer", name="brain", runtime_id=world.identity)
+                if case == "pending":
+                    admission = stop_resume.producer_admission_record("dwight")
+                    admission.parent.mkdir(parents=True, exist_ok=True)
+                    _ = admission.write_text("{}")
                 fixture.stops, fixture.closes = case != "stop", case != "close"
                 before = fixture.state()
                 with ExitStack() as scope:

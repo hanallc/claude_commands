@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -83,6 +84,40 @@ def old_pin_authority(arguments: tuple[str, ...]) -> Generator[None]:
 
     with patch.object(moves, "write_text_atomic", new=write_flat):
         yield
+
+
+class DirectorAccountMoveTests(unittest.TestCase):
+    def test_an_account_move_keeps_claude_when_the_role_names_codex(self) -> None:
+        from scripts.agents import member_launch
+        from scripts.agents.test_stop_resume import StopResumeTests
+        from scripts.lib.test_models_registry import write_registry
+
+        for kind in ("unit", "showrunner"):
+            with self.subTest(kind=kind), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, StopResumeTests())
+                native = case.entry["session_id"]
+                machine = remote.local_machine()
+                if kind == "unit":
+                    lead = fixture_member("showrunner", name="lead").id
+                    row = fixture_member(kind, name="alpha", parent=lead, runtime_id=native,
+                                         worktree=staff.PresentWorktree(machine, case.root))
+                else:
+                    document = case.root / "production.md"
+                    write_text_atomic(document, "# alpha\n")
+                    _ = subprocess.run(["git", "init", "-q", str(case.root)], check=True, capture_output=True)
+                    row = fixture_member(kind, name="alpha", runtime_id=native, doc=staff.LiveDoc(machine, document))
+                _ = write_registry(case.root / "configuration/models.conf", {"roles": {kind: "codex:gpt-test:high"}}, update=True)
+                pane_record.write("agents", case.entry)
+                self.assertEqual(stop_resume.move("alpha", "claude4", why="limit"),
+                                 stop_resume.ClaudeUp(native, "w1:p2", "claude4"))
+                command = shlex.split(cast(tuple[str, ...], case.start.call_args.args)[3])
+                self.assertEqual(command[command.index("exec"):][:4], ["exec", "claude4", "--resume", native])
+                # The command in the pane selects the model of the saved launch.
+                launch = member_launch.configured_launch(row.id, worker_family="claude", resume_family="claude")
+                self.assertEqual((launch.account.tool, launch.model), ("claude", "sonnet"))
+                moved = staff.by_id(row.id)
+                assert moved is not None
+                self.assertEqual(moved.current_session, native)
 
 
 class SingleSessionMoveNoticeTests(unittest.TestCase):
@@ -2842,7 +2877,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         forms = (
             (("--account", "claude2", "--request-id", "request"), "the following arguments are required: MODEL"),
             (("opus", "high", "--account", "claude2", "--preview-id", "preview"),
-             "--account requires --dry-run"),
+             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
         )
         for selector in (live.name, live.id):
             for args, message in forms:

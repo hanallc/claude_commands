@@ -667,7 +667,9 @@ The command uses `--group` when the legacy report names a group.
 `retry` starts a new move for each saved request that still needs a move.
 It uses the current selection for a saved group.
 A workers swap also selects active local Codex showrunners, unit directors and producers without a pause request.
-The selector uses the recorded family and host. For legacy rows, it uses the launch settings and local document and worktree locations.
+The selector uses the recorded family and host.
+For a legacy showrunner or unit, it uses the account home, then the launch settings. For a legacy producer, it uses the producer profile.
+It also checks the local document and worktree locations of legacy rows.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
@@ -1501,7 +1503,7 @@ The flat fields `group`, `selection` and `label` show the last pin or the remain
 An older reader uses those fields. If an entry has no `families`, the reader uses the label to identify the family.
 A write updates only that member. A clear removes the entry when no pins remain.
 A configured launch uses the family pin while its group selection matches. A change to that selection ends the pin.
-A live resume ignores the pin. A live worker uses its unit account on resume.
+A resume of a live producer, showrunner or unit uses the pin under the same rule. A live worker uses its unit account on resume.
 A clear of the Codex pin also removes an older Codex profile pin for that member.
 Test members use the test account of each family and store pins under `test_member_pins`.
 A separate process expires test pins after a group move releases its lock.
@@ -1804,7 +1806,7 @@ A test member must use the test account for its family.
 An account move keeps the profile. A later group move replaces the account pin.
 A model or effort change saves a named profile.
 A role default change leaves that profile in effect.
-**Remove** deletes the named profile and restores the role default for the current family.
+**Remove** deletes the named profile and restores the role default. A live worker keeps its current family.
 Retirement removes the selected member’s pins and unshared named profile.
 A document job keeps its saved profile and has no member row.
 

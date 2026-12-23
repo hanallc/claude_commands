@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from importlib import import_module
@@ -60,6 +60,13 @@ class NoSavedSettings:
 
 class SavedLaunchRead(Enum):
     CURRENT = "read the saved launch of the current conversation"
+
+
+@dataclass(frozen=True)
+class SavedLaunchOf:
+    """Read the saved launch of a session that the row does not have to name."""
+
+    session: staff.StaffId
 
 
 class SavedLaunchReader(Protocol):
@@ -388,7 +395,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
                       configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                       models_registry.FRESH_LAUNCH_CONFIGURATION,
                       resume_family: Family | Literal["assigned"] = "assigned",
-                      saved_settings: models_registry.LaunchSettings | NoSavedSettings | SavedLaunchRead = SavedLaunchRead.CURRENT,
+                      saved_settings: models_registry.LaunchSettings | NoSavedSettings | SavedLaunchOf | SavedLaunchRead = SavedLaunchRead.CURRENT,
                       intent: UnitLaunchIntent | NoUnitLaunchIntent = NO_UNIT_LAUNCH_INTENT) -> ConfiguredLaunch:
     """Read the member's launch settings. A resume keeps the program of its conversation."""
     name = str(staff_id)
@@ -424,7 +431,7 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           configuration: models_registry.LaunchModelConfiguration, *,
                           worker_family: Family | Literal["assigned"] = "assigned",
                           resume_family: Family | Literal["assigned"] = "assigned",
-                          saved_settings: models_registry.LaunchSettings | NoSavedSettings | SavedLaunchRead =
+                          saved_settings: models_registry.LaunchSettings | NoSavedSettings | SavedLaunchOf | SavedLaunchRead =
                           SavedLaunchRead.CURRENT) -> models_registry.LaunchSettings:
     """Use the saved launch when a unit or a showrunner has no model for the program of its conversation."""
     try:
@@ -432,6 +439,8 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
     except models_registry.MissingRoleModel:
         if resume_family == "assigned" or base_kind(row.kind) not in ("unit", "showrunner"):
             raise
+        if isinstance(saved_settings, SavedLaunchOf):
+            row, saved_settings = replace(row, current_session=saved_settings.session), SavedLaunchRead.CURRENT
         if isinstance(saved_settings, SavedLaunchRead):
             saved_settings = saved_launch_settings(row, resume_family)
         if isinstance(saved_settings, NoSavedSettings) or saved_settings.kind != resume_family:
@@ -446,8 +455,8 @@ def saved_launch_settings(row: staff.StaffRow, family: Family) -> models_registr
     session = str(row.current_session)
     publication = pane_record.publication_for_session(session, record=staff.StaffSnapshot((row,)))
     settings = models_registry.LaunchSettings(family, "", "", "")
-    if publication is not None:
-        entry = publication.entry
+    # The newest launch of the member can belong to its session on the other program. Only Codex keeps a policy.
+    if publication is not None and ("codex_policy" in (entry := publication.entry)) == (family == "codex"):
         flags = ["--model", entry["model"]] if entry["model"] else []
         settings = worker_panes.kept_settings(settings, [*flags, *entry.get("codex_policy", [])])
     if family == "claude":

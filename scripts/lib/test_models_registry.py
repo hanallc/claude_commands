@@ -644,11 +644,13 @@ mac.hosts=mac-fixture.local
         producer_id = staff.StaffId("i1716-registry-5-producer")
         showrunner_id = staff.StaffId("i1716-registry-5-showrunner")
         worker_id = staff.StaffId("i1716-registry-5-worker")
+        unit_id = staff.StaffId("i1716-registry-5-unit")
         record = staff.StaffSnapshot((
             staff.StaffRow(producer_id, "producer", "i1716-live-producer", staff.StaffRoot(),
                            current_session=producer_id),
             staff.StaffRow(showrunner_id, "showrunner", "fixture-i1716-showrunner", staff.StaffRoot(),
                            current_session=showrunner_id),
+            staff.StaffRow(unit_id, "unit", "live-registry-unit", staff.ReportsTo(showrunner_id), current_session=unit_id),
             staff.StaffRow(worker_id, "worker", "fixture-i1716-worker", staff.ReportsTo(showrunner_id),
                            current_session=worker_id, role=staff.KnownWorkerRole("impl"),
                            home=staff.SessionHome(self.root / ".claude2")),
@@ -660,6 +662,7 @@ mac.hosts=mac-fixture.local
                 self.assertEqual(models_registry.member_family(member), family)
         for key, role in (("unit.fixture-i1716-unit.model", "unit"),
                           ("unit.i1716-test-parent/fixture-i1716-unit.model", "unit"),
+                          ("unit.fixture-i1716-showrunner/live-registry-unit.model", "live unit"),
                           ("producer.i1716-live-producer.model", "producer"),
                           ("showrunner.fixture-i1716-showrunner.model", "showrunner"),
                           (f"worker.{worker_id}.model", "worker")):
@@ -667,7 +670,7 @@ mac.hosts=mac-fixture.local
                 result = invoke_cli(models_registry, models_registry.main,
                                     ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
                                     environment, self.repo)
-                if role in ("producer", "showrunner"):
+                if role in ("producer", "showrunner", "live unit"):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f"\n{key.removesuffix('.model')}=codex:gpt-test:high", path.read_text())
                     _ = path.write_bytes(before)

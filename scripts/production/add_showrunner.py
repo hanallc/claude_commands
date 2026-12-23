@@ -355,7 +355,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     configured = (member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
                     member_launch.ModelId(profile.settings.model), member_launch.Effort(profile.settings.effort), selected.dir)
                   if profile is not None else
-                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "showrunner"
+                  member_launch.configured_launch(owner.id, resume_family="claude" if resuming else "assigned")
+                  if owner is not None and development_roles.base_kind(owner.kind) == "showrunner"
                   else member_launch.director_launch("showrunner", test_role=test_role))
     if (model and model != configured.model) or (effort and effort != configured.effort):
         print(f"{child.name}: configured {configured.account.label}, {configured.model}, {configured.effort}. "

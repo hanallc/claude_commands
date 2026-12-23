@@ -12863,11 +12863,16 @@ class PickerTests(unittest.TestCase):
     def test_a_resumed_session_keeps_its_program_at_the_launch(self) -> None:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
         row = staff.StaffRow(identity, "unit", "director", staff.STAFF_ROOT, current_session=identity)
-        cases: tuple[tuple[Literal["claude", "codex"], list[str], dict[str, str]], ...] = (
-            ("claude", ["--resume", str(identity)], {"resume_family": "claude"}),
-            ("codex", ["resume", str(identity)], {"resume_family": "codex"}),
-            ("claude", [], {}), ("codex", [], {}))
-        for family, arguments, resumed in cases:
+        # The way back of a switch resumes a session that the row does not name yet.
+        other = "01a145de-ed00-7000-8000-000000000002"
+        cases: tuple[tuple[Literal["claude", "codex"], list[str], str], ...] = (
+            ("claude", ["--resume", str(identity)], str(identity)), ("claude", ["--resume", other], other),
+            ("codex", ["resume", str(identity)], str(identity)), ("codex", ["resume", other], other),
+            ("claude", ["--session-id", other], ""), ("claude", [], ""), ("codex", [], ""))
+        for family, arguments, session in cases:
+            resumed: dict[str, object] = {
+                "resume_family": family, "saved_settings": member_launch.SavedLaunchOf(staff.StaffId(session)),
+            } if session else {}
             with (self.subTest(family=family, arguments=arguments),
                   patch.object(accounts, "_launch_member", return_value=row),
                   patch.object(member_launch, "configured_launch",

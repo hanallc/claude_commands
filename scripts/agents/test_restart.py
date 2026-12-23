@@ -131,18 +131,54 @@ class ProfileSwitchPaneTests(unittest.TestCase):
         client = herdr.Herdr("fixture")
         pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
         at = datetime.now(timezone.utc)
-        for published in (moved, source):
+        # The run opened after the command read the row.
+        for published in (replace(moved, run=staff.OpenRun(Path("/new-run"))), source):
+            new = published is not source
             launch = restart.ProfileSwitchLaunch(source, models_registry.LaunchSettings("claude", "model", "high", ""),
                 accounts.NamedAccount("claude1", Path("/fixture")), Path("/fixture"), "workspace", "dwight", {}, (),
                 restart.DirectorSwitchAdmission(), restart.SavedProfileDestination(pane, published.current_session))
-            with (self.subTest(new=published is moved), patch.object(restart, "export_profile_work", return_value={"run": ""}),
+            with (self.subTest(new=new), patch.object(shutdown_record, "read", return_value={}),
                   patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((published,))),
                   patch.object(session_folder, "launch_folder", return_value=None),
                   patch.object(client, "command_terminal", return_value=pane.terminal),
                   patch.object(client, "submit_opening_prompt", return_value=herdr.PromptSubmitted(at)) as submit):
                 _ = restart.resume_profile_work(launch, published, pane.pane, source, "codex", "move", at, client)
             text = cast(herdr.OpeningPrompt, submit.call_args.args[1]).text
-            self.assertEqual(line in text, published is moved)
+            self.assertEqual((line in text, "Use the saved run at /new-run.\n" in text), (new, new))
+
+    def test_a_paused_member_gets_the_pause_and_the_old_conversation_only(self) -> None:
+        pause = staff.Paused("2026-12-01T00:00:00+00:00", "nate", "fixture")
+        client = herdr.Herdr("fixture")
+        pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
+        sent = herdr.PromptSubmitted(datetime.now(timezone.utc))
+        kinds: tuple[staff.Kind, ...] = staff.LIVE_SWITCH_KINDS
+        for kind in kinds:
+            source = staff.StaffRow(staff.StaffId(fixture_runtime_id("paused-" + kind)), kind, "dwight", staff.STAFF_ROOT,
+                                    current_session=staff.native_id(fixture_runtime_id("paused-source-" + kind)), paused=pause)
+            if kind == "unit":
+                source = replace(source, unit_type=staff.UnitDetails("direct"))
+            moved = replace(source, current_session=staff.native_id(fixture_runtime_id("paused-destination-" + kind)))
+            for family in ("claude", "codex"):
+                account = (accounts.CodexWorkersAccount("codex1", Path("/fixture")) if family == "codex"
+                           else accounts.NamedAccount("claude1", Path("/fixture")))
+                launch = restart.ProfileSwitchLaunch(source, models_registry.LaunchSettings(family, "model", "high", ""),
+                    account, Path("/fixture"), "workspace", "dwight", {}, (), restart.DirectorSwitchAdmission(),
+                    restart.SavedProfileDestination(pane, moved.current_session))
+                with (self.subTest(kind=kind, family=family),
+                      patch.object(restart, "export_profile_work", return_value={"run": "/run", "dispatch_id": ""}),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((moved,))),
+                      patch.object(session_folder, "launch_folder", return_value=None),
+                      patch.object(client, "command_terminal", return_value=pane.terminal),
+                      patch.object(restart, "_codex_profile_prompt", return_value=sent) as codex,
+                      patch.object(client, "submit_opening_prompt", return_value=sent) as claude):
+                    _ = restart.resume_profile_work(launch, moved, pane.pane, source, "codex", "move", sent.at, client)
+                    text = (cast(str, codex.call_args.args[4]) if family == "codex"
+                            else cast(herdr.OpeningPrompt, claude.call_args.args[1]).text)
+                    first, history, reading, last = text.split("\n")
+                    self.assertEqual(first, "Profile move move.")
+                    self.assertIn(f"codex:{source.current_session}", history)
+                    self.assertEqual(reading, "Read the file in parts with offset and limit. Read one tool result at a time.")
+                    self.assertEqual(last, resume_message.paused_message(pause, family))
 
     def test_profile_switch_opens_a_new_pane_when_the_label_matches(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -7687,7 +7723,7 @@ class LiveProfileSwitchTests(RestartTestCase):
                ) -> restart.ProfileSwitchLaunch:
         settings = models_registry.LaunchSettings(family, "gpt-test" if family == "codex" else "opus", "high", "")
         return restart.prepare_profile_switch(row, staff.authority_snapshot(), settings,
-                                              "codex1" if family == "codex" else "claude2", self.operation, code_mode=mode)
+                                              "codex1" if family == "codex" else "claude2", self.operation, mode=mode)
 
     def moved(self, row: staff.StaffRow, family: Literal["claude", "codex"], destination: Literal["claude", "codex"],
               mode: staff.CodeMode | staff.NoCodeMode) -> staff.StaffRow:

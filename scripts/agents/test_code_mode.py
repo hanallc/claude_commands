@@ -4,16 +4,23 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.agents import code_mode
+from scripts.accounts import accounts
+from scripts.agents import code_mode, member_launch, pane_record, remote, shutdown
+from scripts.herdr import herdr
+from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member
+from scripts.whoami import account, agent_accounts
 
 
 class CodeModeTests(unittest.TestCase):
@@ -41,6 +48,46 @@ class CodeModeTests(unittest.TestCase):
         self.assertEqual(code_mode.switch_for(replace(row, home=claude), claude), code_mode.CodeModeSwitch(self.transcript))
         codex = staff.SessionHome(self.home / ".codex2")
         self.assertEqual(code_mode.switch_for(replace(row, home=codex), codex), code_mode.ResumeConversation.CURRENT)
+
+    def test_agents_resume_keeps_the_codex_conversation_of_a_marked_showrunner(self) -> None:
+        from scripts.agents.test_stop_resume import StopResumeTests
+
+        with ExitStack() as scope:
+            case = set_up_fixture(scope.callback, StopResumeTests())
+            home = staff.SessionHome(case.root / ".codex1")
+            document = case.root / "production.md"
+            _ = document.write_text("# alpha\n")
+            _ = subprocess.run(["git", "init", "-q", str(case.root)], check=True, capture_output=True)
+            native = case.entry["session_id"]
+            row = fixture_member("showrunner", name="alpha", runtime_id=native,
+                                 doc=staff.LiveDoc(remote.local_machine(), document))
+            _ = staff.set_home(row.id, home)
+            row = staff.set_code_mode(row.id)
+            _ = write_registry(case.root / "configuration/models.conf",
+                               {"roles": {"showrunner": "claude:opus:high"}}, update=True)
+            entry = pane_record.launch("w1:p2", native, str(case.root), {"CODEX_HOME": str(home.path)},
+                                       ["codex", "--model", "gpt-test", "-c", 'model_reasoning_effort="high"'], kind="codex")
+            entry["name"] = "alpha"
+            pane_record.save("agents", {"w1:p2": entry})
+            live = herdr.LiveConversation("codex", (456,))
+            with (patch.object(herdr, "read_conversation", side_effect=[herdr.StoppedConversation(), live, live]),
+                  patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(home.path)),
+                  patch.object(accounts, "codex_home_label", return_value="codex1"),
+                  patch.object(agent_accounts, "codex_home_role_label", return_value="codex1"),
+                  patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                      "w1:p2", herdr.PromptSubmissionNotRequired())) as launch,
+                  patch.object(case.client, "prompt")):
+                with redirect_stderr(io.StringIO()) as errors:
+                    status = shutdown.main(["resume", "alpha"])
+                self.assertEqual(status, 0, errors.getvalue())
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[3], "codex")
+            arguments = cast(list[str], launch.call_args.args[4])
+            self.assertEqual(arguments[arguments.index("resume") + 1], native)
+            configured = cast(member_launch.ConfiguredLaunch, launch.call_args.kwargs["configured"])
+            self.assertEqual((configured.account.tool, configured.model), ("codex", "gpt-test"))
+            self.assertNotIn(code_mode.CODE_MODE_ENV, cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2]).env)
+            self.assertEqual(staff.by_id(row.id), row)
 
     def test_last_mode_entry_wins_over_the_last_tool(self) -> None:
         for enabled in (True, False):

@@ -53,7 +53,7 @@ from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, boot_identity, conf, file_lock, machines, models_registry, operation_deadline, process_start, registry_rows, session_folder, session_footer  # noqa: E402
+from scripts.lib import atomic_file, boot_identity, claude_flags, conf, file_lock, machines, models_registry, operation_deadline, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -2095,11 +2095,9 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             models_registry.FRESH_LAUNCH_CONFIGURATION)
         name = ""
         if isinstance(source, BackgroundClaudeWorker) and isinstance(source.role, staff.KnownWorkerRole):
-            from scripts.lib.claude_flags import parse_claude_flags
-
             worker_id = staff.StaffId(environment.get("STAFF_ID", ""))
             worker = worker_id if worker_id else member_launch.LAUNCH_WITHOUT_STAFF
-            name = parse_claude_flags(arguments).value(frozenset({"--name", "-n"})) if source.kind == "test_worker" else ""
+            name = claude_flags.parse_claude_flags(arguments).value(frozenset({"--name", "-n"})) if source.kind == "test_worker" else ""
             configuration = models_registry.current_launch_snapshot()
             configured = member_launch.worker_launch(source.role.value, "claude", member=worker, name=name,
                                                      kind=source.kind, configuration=configuration)
@@ -2138,8 +2136,12 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                     configuration = models_registry.launch_snapshot(environment)
                     configured = member_launch.configured_launch(row.id, worker_family=tool, configuration=configuration)
                 elif (session := member_launch.session_reference(tool, arguments)) and (
-                        tool == "codex" or session == row.current_session):
-                    configured = member_launch.configured_launch(row.id, worker_family=tool, resume_family=tool)
+                        tool == "codex" or session == row.current_session
+                        or claude_flags.parse_claude_flags(arguments).value(claude_flags.RESUME_FLAGS)):
+                    # A new --session-id uses the program of the role. A resume can name a session that the row does not.
+                    configured = member_launch.configured_launch(
+                        row.id, worker_family=tool, resume_family=tool,
+                        saved_settings=member_launch.SavedLaunchOf(staff.StaffId(session)))
                 else:
                     configured = member_launch.configured_launch(row.id, worker_family=tool)
                 name = row.name

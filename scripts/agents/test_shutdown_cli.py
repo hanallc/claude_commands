@@ -275,21 +275,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             (["units", "sol", "--member"], "argument --member: expected one argument"),
             (["units", "sol", "--member", "i1716-00e4a339-5-unit", "--remove-override"],
              "--remove-override needs --member and accepts no model, effort or account"),
-            (["producers", "fable", "high", "--account", "claude2"], "--account requires --dry-run"),
+            (["producers", "fable", "high", "--account", "claude2"], "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "high", "--account", "codex2", "--preview-id", "fixture-preview"],
-             "--account requires --dry-run"),
+             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "high", "--account", "codex2", "--request-id", "fixture-request"],
-             "--account requires --dry-run"),
+             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "--member", identity, "--account", "codex2", "--dry-run"],
              "the following arguments are required: MODEL"),
             (["units", "--member", test_id, "--account", "codex2", "--dry-run"],
              "the following arguments are required: MODEL"),
             (["units", "sol", "--member", identity, "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "--account requires --dry-run"),
+             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "--member", test_id, "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "--account requires --dry-run"),
+             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
             (["units", "sol", "--member", "live-option-unit", "--account", "codex2", "--request-id", "request", "--preview-id", "preview"],
-             "--account requires --dry-run"),
+             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
         ):
             with (self.subTest(arguments=arguments), staff.supplied_snapshot(staff.StaffSnapshot(())),
                   mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read the staff authority")),
@@ -322,6 +322,28 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(cast(set_model.ModelPreview, json.loads(output)).get("status"), "confirmed", output)
             world.assert_settled(world.row.current_session, "codex")
             self.assertEqual(world.launches[-1].home, staff.SessionHome(world.account("codex").home))
+
+    def test_set_model_accepts_the_open_move_command_of_a_group(self) -> None:
+        from scripts.accounts import moves
+        from scripts.agents.test_set_model import SetModelTests
+        from scripts.lib.fixture_test_support import set_up_fixture
+
+        fixture = set_up_fixture(self.addCleanup, SetModelTests())
+        with fixture.live_move_world("producer", "claude") as (world, _key):
+            scope, target = moves.ProfileMoveScope("workers"), moves.ProfileMoveTarget("sol", "high", "codex1")
+            operation = "a" * 32
+            request = moves.MemberMoveRequest(operation, "fixture revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+            with moves.claim_profile_submission("group-request", moves.profile_submission_inputs(scope, target), "group-preview",
+                                                "{}", operation_id=operation):
+                text = stop_resume.open_move_refusal(world.member, request)
+            command = text.split("`")[1]
+            self.assertEqual(command, "agents set-model workers sol high --account codex1 "
+                                      + "--request-id group-request --preview-id group-preview")
+            report = cast(set_model.ModelPreview, cast(object, {"status": "confirmed"}))
+            with mock.patch.object(set_model, "apply_move", return_value=moves.ProfileMoveResult(report, 0)) as apply:
+                code, output, errors = self.invoke(command.split()[1:])
+            self.assertEqual(code, 0, errors or output)
+            apply.assert_called_once_with("group-preview", "group-request", scope=scope, target=target, pilot=False)
 
     def check_producer_switch(self, name: str, *options: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES

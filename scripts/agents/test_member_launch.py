@@ -1027,6 +1027,24 @@ class ConfiguredLaunchTests(unittest.TestCase):
                     self.assertEqual(read, models_registry.LaunchSettings(family, *(
                         ("opus", "xhigh") if family == "claude" else ("gpt-test", "high")), ""))
 
+    def test_a_resume_reads_the_saved_launch_of_the_session_that_it_names(self) -> None:
+        _ = self.registry.write_text("[roles]\nunit=codex:gpt-test:high\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
+        resumed = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
+        turns = {str(resumed): pane_record.ClaudeTurnSettings("opus", "xhigh")}
+
+        def turn(session: str, *_homes: Path) -> pane_record.ClaudeTurnSettings | pane_record.NoClaudeTurn:
+            return turns.get(session, pane_record.NoClaudeTurn())
+
+        # The row and its newest launch belong to the Codex session.
+        entry = pane_record.launch("w1:p2", self.conversation, str(self.unit), {}, ["codex", "--model", "gpt-test"], kind="codex")
+        publication = pane_launch.LaunchPublication(self.root / "panes.json", entry)
+        with (patch.object(pane_record, "publication_for_session", return_value=publication),
+              patch.object(pane_record, "claude_turn_settings", side_effect=turn)):
+            settings = member_launch.staff_launch_settings(
+                self.row, staff.StaffSnapshot((self.row,)), models_registry.launch_snapshot(), resume_family="claude",
+                saved_settings=member_launch.SavedLaunchOf(resumed))
+        self.assertEqual(settings, models_registry.LaunchSettings("claude", "opus", "xhigh", ""))
+
     def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
         row = replace(self.row, kind="test_unit")
         record = staff.StaffSnapshot((row,))

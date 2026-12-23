@@ -30,8 +30,8 @@ from scripts.production import add_unit, demote_showrunner as demote, production
 from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
-from scripts.agents import pane_record, remote, shutdown, stop_resume
-from scripts.lib.test_models_registry import unchanged_profile
+from scripts.agents import member_launch, pane_record, remote, shutdown, stop_resume
+from scripts.lib.test_models_registry import unchanged_profile, write_registry
 
 
 class DemoteShowrunnerTests(StaffTestCase):
@@ -1084,6 +1084,25 @@ class DemoteShowrunnerTests(StaffTestCase):
                     self.assertEqual(self.timer.call_count, 1)
                 else:
                     self.assertFalse(self.journal().exists())
+
+    def test_restore_keeps_the_program_of_the_conversation_when_the_role_names_codex(self) -> None:
+        models = self.root / "restore-models.conf"
+        _ = write_registry(models, {"roles": {"showrunner": "codex:gpt-test:high"}})
+        _ = self.enterContext(cast(AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
+        self.start.side_effect = None
+        self.start.return_value = 2
+        self.assertEqual(self.run_command()[0], 1)
+        saved = models_registry.LaunchSettings("claude", "saved-model", "low", "")
+        with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(self.child.current_session)),
+              mock.patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              mock.patch.object(herdr, "shared_session", return_value="fixture"),
+              mock.patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                  "w1:p2", herdr.PromptSubmissionNotRequired())) as start):
+            self.assertEqual(demote.restore(self.journal()), 0)
+        configured = cast(member_launch.ConfiguredLaunch, start.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
+        self.assertIn("CLAUDE_CONFIG_DIR", cast(dict[str, str], start.call_args.args[4]))
 
 
 @final

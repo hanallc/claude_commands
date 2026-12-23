@@ -167,12 +167,13 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 
     def test_isolated_commands_keep_the_parent_guard(self) -> None:
         _ = self.outside.write_text("original")
-        for flags, queued in ((["-I"], False), (["-S"], False), (["-I", "-S"], False), (["-I", "-S"], True)):
-            with self.subTest(flags=flags, queued=queued):
-                command = [sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()", str(self.outside)]
+        for flags, container in ((["-I"], list[str]), (["-S"], list[str]), (["-I", "-S"], list[str]), (["-I", "-S"], deque[str])):
+            with self.subTest(flags=flags, container=container):
+                command = container([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
+                                     str(self.outside)])
                 results: list[subprocess.CompletedProcess[str]] = []
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
-                    results.append(subprocess.run(deque(command) if queued else command, cwd=self.private if queued else None,
+                    results.append(subprocess.run(command, cwd=self.private if isinstance(command, deque) else None,
                                                   capture_output=True, text=True))
                 result, = results
                 self.assertNotEqual(result.returncode, 0, result.stderr)

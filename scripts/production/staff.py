@@ -4728,6 +4728,9 @@ def _remote_owner_write(action: str, row: StaffRow, fields: dict[str, object]) -
 
 def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
     _check_owner_version(row, expected)
+    if row.kind in LIVE_SWITCH_KINDS:
+        # A live member can pause or open a run during its switch. Its row keeps both.
+        expected = replace(expected, paused=row.paused, run=row.run)
     if ((row.kind, row.name, row.role, row.paused, row.home, row.worktree, row.run)
             != (expected.kind, expected.name, expected.role, expected.paused,
                 expected.home, expected.worktree, expected.run)):
