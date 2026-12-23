@@ -1251,13 +1251,21 @@ MOVE_DIALOG_PROBE = '''<script>
 })();</script>'''
 
 class ReadyProgramTests(unittest.TestCase):
+    def page_environment(self, home: Path) -> dict[str, str]:
+        config = home / "config"
+        settings = write_accounts_console_config(config)
+        # Use the private settings as the template so the helper skips the checkout.
+        overrides = (LOGIN_CARD_SETTINGS + "# whole: 1..\nfault_bug.after_minutes=5\n"
+                     + "# whole: 1..\ngithub_unlock_remote_read_minutes=5\n# whole: 1..\ngithub_unlock_days=7\n")
+        _ = write_config_fixture(config / "accounts.conf", overrides, template=str(config / "accounts"))
+        return {**settings, "HOME": str(home), "PATH": os.environ["PATH"], "PYTHONPATH": str(home),
+                "REVIEW_LINKS_ROOT": str(home / "review-links")}
+
     def test_page_child_finishes_after_the_full_write_and_keeps_errors(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         root = Path(__file__).resolve().parents[2]
-        registry = home / "models.conf"
-        _ = registry.write_bytes((root / "config/models.conf").read_bytes())
-        environment = {"HOME": str(home), "PATH": os.environ["PATH"], "CONF_DIR": str(root / "config"),
-                       "MODELS_CONFIG_FILE": str(registry), "PYTHONPATH": str(home)}
+        environment = self.page_environment(home)
+        registry = Path(environment["MODELS_CONFIG_FILE"])
         _ = (home / "sitecustomize.py").write_text("""
 import atexit, sys
 atexit.register(lambda: print('normal exit', file=sys.stderr))
@@ -1295,7 +1303,7 @@ if child.accounts_ready.accept_request(child.LOAD_STARTED_NS):
     print(sorted(name for name in sys.modules.keys() - loaded if name.startswith('scripts.')))
 """
         result = subprocess.run((sys.executable, "-c", probe), cwd=root, input=b"page\n", capture_output=True,
-                                env={"HOME": str(home), "PATH": os.environ["PATH"], "CONF_DIR": str(root / "config")})
+                                env=self.page_environment(home))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, accounts_ready.READY + b"True\n[]\n")
 
