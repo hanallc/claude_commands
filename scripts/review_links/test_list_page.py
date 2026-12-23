@@ -5630,7 +5630,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.check_studio_linked_changes(r"""
  itemRead().click();
  const detail=()=>recordDetails(row(1));
- await ready(()=>detail().querySelector('[data-send-status]')?.textContent.includes('A new answer arrived'),
+ await ready(()=>detail().querySelector('.unapplied-save')?.textContent.includes('A new answer arrived'),
              'the stale read message');
  check(state()==='Answered','The stale read keeps the Question open.');
 """)

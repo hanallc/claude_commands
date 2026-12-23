@@ -2236,6 +2236,8 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         journal = replace(journal, rollback_herdr_session=rollback_pane.session, rollback_terminal=rollback_pane.terminal)
         journal.save(path)
     launch = replace(launch, start=restart.ProfileSourceRecovery(rollback_pane, source.current_session))
+    # The start of a Claude source refuses a model row of the other family.
+    restore_profile()
     recovered = restart.start_profile_destination(launch, journal.rollback_pane, client, started_at=journal.started)
     if (recovered.pane, recovered.identity) != (journal.rollback_pane, source.current_session):
         return ProfileSwitchPending("the rollback did not resume the original native ID")
@@ -2245,7 +2247,6 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         phase_reservation.bind_phase_handoff(expected, recovered.identity, operation, handoff)
     published = staff.publish_switch_owner(expected, recovered.identity, recovered.proof, home=launch.home)
     _ = pane_launch.staff_admitted(published)
-    restore_profile()
     restart.restore_profile_work(launch, source, published, work)
     if journal.destination:
         moves.transfer_profile_move_request(journal.destination, published.current_session)

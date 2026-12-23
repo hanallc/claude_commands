@@ -12,6 +12,53 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+## The cull report and the New list
+
+Run these commands from the repository root. Keep the reports outside the List store.
+
+1. Create the cull report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py cull --next ~/.claude/docs/plans --asked asked.txt --words words.txt --out cull.md
+   ```
+
+2. Read each item or plan line.
+3. Enter `keep as a Proposal` or `close` in each Answer cell.
+4. Enter the reason in the same row.
+5. Check the report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py check cull.md
+   ```
+
+6. Create the New list.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py new --out new.md
+   ```
+
+The cull counts each item outside Closed. It compares the totals with the counts from Dec 5.
+A Proposal with the `efficiency` tag counts in both totals. It has one row under Proposals.
+The report counts Proposals that nate requested but gives them no rows.
+Two moves saved nate as the requester of each Proposal that they made: `moved from Review` and `efficiency ledger`.
+These saved requesters prove nothing, thus each of these Proposals has a row with `requester not known`.
+When the original record shows that nate asked, put the item number and the words of the record on one line of the `--asked` file.
+The report then gives the item no row. It shows the words above the tables.
+When nate only answered questions about the Proposal, put the line in the `--words` file.
+The item keeps its row, and the Requester cell shows the words.
+
+Supply `--next` once for each folder. The tool reads lines that start with `- [ ]` in each `*-next.md` file.
+Git blame supplies the author time for each line. Outside Git, the tool uses the file modification time.
+The reports show the time in nate's zone. Age counts full days since the item opened or the line changed.
+An item without an opening time shows `Unknown`.
+
+Keep the counts and source comments when you edit the report.
+The check names missing rows and incomplete decisions. It returns 1 for errors and 0 for a complete report.
+The New list groups New items by owner and excludes Questions.
+Neither command changes the List. A failed read leaves the previous report intact.
+
+## List pages
+
 Each List page calls `workflow.read()` once per build.
 It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
 Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
@@ -374,12 +421,59 @@ A refresh clears a failed action notice when the saved row changes or leaves the
 ## Words of the List
 
 `config/workflow.conf` defines the words for states, marks and types.
-No page or tool uses the reader yet.
+Each List page reads the shown words once per build.
 `scripts/production/workflow.py` uses the common config reader once per pass.
 For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
 If the live file is missing, the reader uses the repository file.
 If a word is missing or blank, the reader uses the repository word.
 It keeps the other live words.
+
+## Workflow scan
+
+No command or page uses the scan.
+`scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
+`scan(keeper)` takes no List lock and writes no files.
+It continues after a damaged record.
+It skips readable Closed records and records that disappear before the read.
+
+`workflow.read_rules()` reads the workflow for each type from `config/workflow.conf`.
+It reads each workflow, even if no type selects it.
+It applies local host overrides to marks and workflow rules.
+The start states, steps and end states form separate sets.
+`none` gives an empty set. A missing or blank end for Plan also gives an empty set.
+`findings(items, rules)` uses these rules without reading a file or the clock.
+It accepts Answered and Feature.
+
+Each finding gives the item number, kind and cause.
+The cause groups records with the same fault.
+It uses fixed keys and contains no title or item number.
+A change to a shown word leaves the cause unchanged.
+
+| Kind | Condition | Cause |
+| --- | --- | --- |
+| `UNREADABLE` | `list_records.load` cannot read the record, even if its state is Closed. | `unreadable/<error class>` |
+| `NO_TYPE` | `recorded_item_type` returns `NoItemType`. It ignores the title. | `no_type/none/none` |
+| `STATE` | The item is New or Scheduled and the workflow omits that start state. | `state/<workflow>/<state>` |
+| `STEP` | The workflow omits the step that `shown_step` returns. A Task also permits each code step. | `step/<workflow>/<step>` |
+| `STEP_MISSING` | A Working item has no current step and its workflow has steps. | `step_missing/<workflow>/none` |
+| `MARK` | The file omits the mark. An item without a type uses `none` for the workflow. | `mark/<workflow>/<mark>` |
+
+### Clean days
+
+`scripts/production/scan_days.py` uses dates in nate's time zone.
+`with_result` adds the findings from all scans on each date.
+A day counts once as clean if every scan that day finds zero faults.
+`clean_days` counts clean days after the last day with a finding.
+A day without a scan leaves the count unchanged.
+
+The caller supplies the dates and the limits from `config/the_list.conf`.
+`decide` applies the first rule that matches.
+
+1. Return `REMOVE` when the count reaches `workflow_scan.clean_days` (14).
+2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
+3. Return `CONTINUE` otherwise.
+
+After the question, the scan continues until the count reaches the clean day limit.
 
 ## Owner report
 
@@ -415,6 +509,7 @@ The header omits empty fields.
 - `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
 - `working_count` defaults to zero. `not_before` holds an ISO time.
 - `report` holds the first report. Each entry in `later_reports` uses the same format.
+- The optional `record_details` header holds a JSON object by record key. Each update keeps it.
 - A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
 - The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
 - The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
@@ -504,11 +599,17 @@ The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
 
+When `/unit:queue` creates an item, the unit requests the work.
+The title determines the type. A Proposal title gives an Enhancement because only nate can request a Proposal.
+For `--after`, the queue ignores work on main and items in Delivered or Closed.
+If all referenced items have finished, the queue adds no link, mark or next step.
+If the queue finds no item for unfinished work, it records the reference as words.
+
 `reserve_numbers` reserves consecutive List numbers without creating items.
 `add` accepts a `ReservedNumber` once. Unused numbers stay empty.
 `wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
 It rejects circles. A repeat adds no log entry.
-A Queued item with only After links stays Queued when the last linked item finishes.
+A Queued item with only After links stays Queued when the last linked item finishes. In the new model, a Task starts then.
 For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
 
 `end_queue_row` saves the Queue done entry and the item change together.
@@ -581,7 +682,9 @@ It keeps the report, proofs, text and log.
 A Task needs an owner. The List refuses New for a Task.
 A Task and a Scheduled item have no mockup or work buttons.
 
-- A Task starts in Working with No ETA yet if no open After item or start time delays it.
+- A unit queue adds a Task without dependencies at the end of the owner's queue.
+  The Task stays Queued until the owner reaches its row with `done`.
+- Outside a unit queue, a Task without open dependencies or a start time starts in Working with No ETA yet.
 - A Task with any open dependency enters the end of the owner's queue.
   The List refuses a start time with an open dependency.
 - When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
@@ -673,6 +776,50 @@ A Task starts in Working with the selected assignee. Other targets start in New.
 A Plan belongs to the producer and needs a plan document first.
 A Bug or Enhancement needs a mockup first.
 An owner change sends a message to the former owner. A Queued item leaves its queue.
+
+The menu changes only the selected item. The owner move calls `make_plan` with the item numbers in sequence order.
+An empty sequence leaves the Plan **New**.
+For each item, including Delivered and Closed items, `make_plan` sets `part_of`.
+In the same save, it removes any After link to the Plan and records the reason in the item log.
+It keeps all other links. It clears the start delay if it removes the last After link.
+It clears the Blocked mark only if the item waited for the Plan and all remaining links are After links to Delivered or Closed items.
+The item keeps its state. The conversion starts no work and sends no message to the item owner.
+The final save sets the Plan to **Queued** and records the request and time in the log.
+A Queued Plan takes no place in the owner's queue. `plan_state.counted` calculates the state that the List shows.
+After a stop, repeat the same request with the same sequence.
+The operation skips items that already name the Plan and have no After link to it.
+It stops if the log shows completion for that request or the item is Closed or no longer a Plan.
+Closing the Plan leaves its items unchanged.
+
+## Plan approval
+
+The caller holds List admission while `plan_approval.approve` applies one button to a revision.
+The SHA-256 of the document text identifies the revision.
+
+1. Save the text on each attempt at `<state root>/<keeper>/approved-plans/<revision>.md`.
+2. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
+3. Write the After links for the items that this revision created.
+4. Apply the button in line order.
+5. Record the revision and button in the Plan log if no line failed.
+
+**Work on now** starts each ready Queued item that supports the button.
+The start checks readiness again under the List write lock.
+Items that must wait go first in each owner's queue, in line order.
+**Add to queue** places only the items that this revision created.
+A retry inserts each missing item before the first later line that already has a queue position.
+If no later line has a position, the item goes last.
+Both buttons keep existing marks and leave items without an owner or outside **Queued** in place.
+
+The result lists each item and its outcome.
+It reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
+The first line with a repeated number controls its item.
+If any After title has no unique match, the approval saves all After entries as text without links.
+The item stays Blocked until the producer corrects the dependency.
+
+After a failure, repeat the request to finish the approval.
+The first log entry identifies items that this revision created.
+A retry keeps the saved start notice and repairs the queue order.
+After approval, a retry leaves the After links as they are.
 
 ## Work queue
 
