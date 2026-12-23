@@ -100,7 +100,8 @@ class AnswerDeliveryProgress(TypedDict):
 
 class ImageAnswer(AnswerDeliveryProgress):
     message: str
-    joined_pictures: NotRequired[list[str]]
+    # The recipients that got the message before the picture line joined it.
+    picture_recipients: NotRequired[dict[str, list[str]]]
     words: NotRequired[str]
     pending: NotRequired[bool]
     redirected: NotRequired[dict[str, str]]
@@ -287,8 +288,8 @@ def _answer_fields(fields: dict[str, object], identity: str) -> ImageAnswers:
         if not isinstance(message := attempt.get("message"), str):
             raise ValueError(f"{identity}: missing image answer message")
         saved: ImageAnswer = {**_delivery_progress(attempt, identity), "message": message}
-        if "joined_pictures" in attempt:
-            saved["joined_pictures"] = cast(list[str], attempt["joined_pictures"])
+        if "picture_recipients" in attempt:
+            saved["picture_recipients"] = cast(dict[str, list[str]], attempt["picture_recipients"])
         if "words" in attempt:
             if not isinstance(words := attempt["words"], str):
                 raise ValueError(f"{identity}: invalid image answer words")

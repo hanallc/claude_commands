@@ -81,7 +81,9 @@ const outage = (() => {
   const retry = Number(shell.dataset.frameRetrySeconds)*1000;
   const reads = new Set();
   let current;
+  let answeredAt = 0;
   async function clear() {
+    answeredAt = Date.now();
     if (!current) return;
     clearTimeout(current.next);
     clearInterval(current.repeat);
@@ -107,7 +109,8 @@ const outage = (() => {
   function failed(check, silent) {
     if (current !== check || dialog.open) return;
     const now = Date.now();
-    check.since ??= now;
+    // A silent read started when the wait began.
+    check.since ??= silent ? now-NO_ANSWER_MS : now;
     if (silent) {
       check.countFrom = now;
       clearTimeout(check.show);
@@ -160,7 +163,8 @@ const outage = (() => {
   }
   addEventListener('console-save-failed', ({detail}) => {
     check();
-    if (detail?.failedAt && (!current.since || detail.failedAt < current.since)) {
+    // A save can fail before the last answer of the console. That time is not in this outage.
+    if (detail?.failedAt > answeredAt && (!current.since || detail.failedAt < current.since)) {
       current.since = detail.failedAt;
       if (dialog.open) updateTimes(current.since);
     }

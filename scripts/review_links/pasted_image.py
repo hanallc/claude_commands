@@ -1,6 +1,7 @@
 """Paste an image into a console words box.
 
-The box shows local thumbnails. The outbox sends pictures after the words.
+The box shows local thumbnails. The server stores each picture after the paste, so a draft keeps its path.
+The outbox sends a picture that has no path yet after the words.
 """
 from __future__ import annotations
 
@@ -84,17 +85,18 @@ function unsaved(box) {
 }
 document.hasUnresolvedImagePaste = box => box ? unsaved(box).length > 0 :
  [...document.querySelectorAll(BOX)].some(field => unsaved(field).length);
-// Keep the selection across a scope dialog. Cancel leaves the tiles in the box.
+// The selection holds the files, so an upload that ends before the send does not lose one.
 window.selectPastedPictures = box => {
- const tiles = unsaved(box);
- if (!tiles.length) return;
+ const selected = unsaved(box).map(tile => uploads.get(tile));
+ if (!selected.length) return;
  return () => {
-  if (!nativeValue.get.call(box).trim() && box.value === pictureOnly) sentPictureOnly.add(box);
-  const pictures = tiles.map(tile => uploads.get(tile)?.take()).filter(Boolean);
+  const onlyPicture = !nativeValue.get.call(box).trim() && box.value.startsWith(pictureOnly);
+  const pictures = selected.map(upload => upload.take()).filter(Boolean);
+  if (onlyPicture && !images.get(box)?.length) sentPictureOnly.add(box);
   if (!pictures.length) return;
   const restore = () => {
    sentPictureOnly.delete(box);
-   for (const file of pictures) addPreview(partsOf(box), file);
+   addPreviews(partsOf(box), pictures);
   };
   return {rows: saveOutbox.describe(pictures, LIMIT), pictures, restore};
  };
@@ -219,10 +221,35 @@ function imageTile(url, discard, readOnly = false) {
  preview.append(remove);
  return preview;
 }
-function deleteImage(box, name) {
- images.set(box, (images.get(box) || []).filter(path => NAME.exec(path)?.[1] !== name));
+function setImages(box, paths) {
+ images.set(box, paths);
  box.dispatchEvent(new Event('input', {bubbles: true}));
+}
+function deleteImage(box, name) {
+ setImages(box, (images.get(box) || []).filter(path => NAME.exec(path)?.[1] !== name));
  box.focus();
+}
+function readImage(file) {
+ return new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.addEventListener('load', () => resolve(reader.result.split(',', 2)[1]));
+  reader.addEventListener('error', () => reject(reader.error));
+  reader.readAsDataURL(file);
+ });
+}
+// Return the saved path. A refused picture stays in the box, and Send gives it to the outbox.
+async function uploadImage(file, signal) {
+ let body;
+ try { body = JSON.stringify({media_type: file.type, base64_data: await readImage(file)}); } catch { return ''; }
+ while (!signal.aborted) {
+  try {
+   const response = await fetch(PATH, {method: 'POST', signal, headers: {'Content-Type': 'application/json'}, body});
+   if (response.ok) return (await response.json()).path;
+   if (response.status < 500) return '';
+  } catch {}
+  if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 5000));
+ }
+ return '';
 }
 // A page can clear a box without an input event after a send, so the previews follow the box while they show.
 setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
@@ -236,13 +263,21 @@ function imageRefusal(file) {
  if (!file.size || file.size > LIMIT) return `Paste an image of at most ${LIMIT} bytes.`;
  return '';
 }
-function addPreview(found, file) {
+// Upload in the paste order, so the saved lines keep that order.
+function addPreviews(found, files) {
+ let before;
+ for (const file of files) before = addPreview(found, file, before);
+}
+function addPreview(found, file, before) {
  const {previews, status, errors} = found;
  const refusal = imageRefusal(file);
  const url = refusal ? '' : URL.createObjectURL(file);
  const tile = refusal ? document.createElement('div') : imageTile(url, discard);
+ const controller = new AbortController();
+ let path = '';
  function discard(event) {
   if (!uploads.delete(tile)) return;
+  controller.abort();
   if (url) URL.revokeObjectURL(url);
   tile.remove();
   previews.hidden = !previews.childElementCount;
@@ -264,7 +299,23 @@ function addPreview(found, file) {
   previews.append(tile);
   previews.hidden = false;
  }
- uploads.set(tile, {discard, take() { discard(); return file; }});
+ function take() {
+  if (uploads.has(tile)) { discard(); return file; }
+  const paths = images.get(found.box) || [];
+  if (!path || !paths.includes(path)) return;
+  setImages(found.box, paths.filter(other => other !== path));
+  return file;
+ }
+ async function save() {
+  await before;
+  const saved = await uploadImage(file, controller.signal);
+  if (!saved || !uploads.has(tile)) return;
+  path = saved;
+  discard();
+  setImages(found.box, [...(images.get(found.box) || []), path]);
+ }
+ uploads.set(tile, {discard, take});
+ return refusal ? before : save();
 }
 document.addEventListener('paste', event => {
  const box = event.target.closest?.(BOX);
@@ -273,7 +324,7 @@ document.addEventListener('paste', event => {
  if (!files.length) return;
  event.preventDefault();
  const found = partsOf(box);
- for (const file of files) addPreview(found, file);
+ addPreviews(found, files);
  box.dispatchEvent(new Event('input', {bubbles: true}));
 });
 })();</script>"""

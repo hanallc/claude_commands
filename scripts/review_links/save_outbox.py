@@ -110,7 +110,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    for(const key of Object.keys(localStorage)){
     if(!key.startsWith(prefix)) continue;
     const entry=read(key);
-    if(!entry?.stored || !entry.pressedAt) continue;
+    if(!entry?.stored || entry.final || !entry.pressedAt) continue;
     if(!last || entry.pressedAt>last.pressedAt ||
        entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
    }

@@ -275,6 +275,15 @@ body.append(script);
         self.until("dialog.open")
         self.responses = ["old"]
         self.until("!dialog.open")
+        # The same save failed before the console answered, so its time is not the start of the new outage.
+        self.responses = ["refused"] * 12
+        self.start_read_after_failure()
+        self.until("dialog.open")
+        self.assertFalse(self.browser.script("""
+return document.querySelector('#down-since span').textContent===document.body.dataset.expected+' +07';
+""", []))
+        self.responses = ["old"]
+        self.until("!dialog.open")
 
     def start_read_after_failure(self) -> None:
         _ = self.browser.script("""
@@ -300,6 +309,10 @@ top.Storage.prototype.setItem=()=>{throw new Error('Full');};
 document.querySelector('button').click();
 top.Storage.prototype.setItem=original;`;
 doc.body.append(script);
+""", [])
+        # The server applied this press. Only its confirmation remains.
+        _ = self.browser.script("""
+localStorage.setItem('console-save:applied',JSON.stringify({id:'applied',stored:true,final:{},button:'Applied',pressedAt:Date.now()+3600000}));
 """, [])
         self.start_read_after_failure()
         self.until("dialog.open")
@@ -342,6 +355,7 @@ doc.body.append(script);
         self.until("dialog.querySelector('#down-press').innerText.includes('Pause on “builds”')")
         self.release.set()
         self.until("dialog.querySelector('#down-press b').textContent==='Delete picture'")
+        _ = self.browser.script("localStorage.removeItem('console-save:applied');", [])
         self.disk_down = False
         self.until("!dialog.open")
 

@@ -2453,12 +2453,30 @@ class ImageQuestionTests(ImagesFixture):
         key, = image_store.read_answers(directory, record["id"])["attempts"]
         line = "Picture 1 (gate.png) The browser could not read the picture."
         for _ in range(2):
-            self.assertEqual(images.attach_answer_picture(self.root, record["id"], key, line), self.owner_id())
+            self.assertEqual(images.attach_answer_picture(self.root, record["id"], key, line), (self.owner_id(),))
         self.submit(body)
         answer, = image_store.read_answers(directory, record["id"])["attempts"].values()
         self.assertEqual(answer["message"].splitlines().count(line), 1)
         self.assertIn("Keep the gate.", answer["message"])
         self.assertEqual(len(self.sent), 1)
+
+    def test_late_picture_goes_to_each_recipient_that_has_the_words(self) -> None:
+        _keeper, producer, item = self.list_item()
+        record = images.register(self.shot, "Picture for the item", self.owner_id(), "Phase console-images", list_item=item.id)
+        self.submit(self.feedback_body(record, "Keep the gate."))
+        directory = images.images_root(self.root)
+        answers = image_store.read_answers(directory, record["id"])
+        (key, attempt), = answers["attempts"].items()
+        self.assertEqual(attempt["recipients"], [self.owner_id(), producer.id])
+        for confirmed in ([self.owner_id(), producer.id], [self.owner_id()], []):
+            with self.subTest(confirmed=confirmed):
+                attempt["confirmed"] = list(confirmed)
+                image_store.write_answers(directory, answers)
+                line = f"Picture {len(confirmed) + 1} (gate.png) /gate.png"
+                for _ in range(2):
+                    self.assertEqual(images.attach_answer_picture(self.root, record["id"], key, line), tuple(confirmed))
+                message = image_store.read_answers(directory, record["id"])["attempts"][key]["message"]
+                self.assertEqual(message.splitlines().count(line), 1)
 
     def test_repeated_feedback_preserves_a_new_answer_without_resending(self) -> None:
         record = self.register()
@@ -4488,6 +4506,8 @@ class ImagesServerTests(ImagesFixture):
  });
  const {path}=await response.json();
  if(!response.ok) throw new Error('The fixture image did not save.');
+ const original=window.fetch;
+ window.fetch=(url,options)=>url==='/console/pasted-image' ? Response.json({}, {status:400}) : original(url,options);
  const field=document.querySelector('[data-image-form] textarea');
  field.value='Keep these unsent words.\nImage: '+path;
  field.dispatchEvent(new Event('input',{bubbles:true}));
@@ -4599,6 +4619,8 @@ async function pasteImage(id, png, scenario) {
  window.fetch = async (path, options) => {
   if (path === location.pathname && options?.method === 'POST')
    actions.push(new URLSearchParams(options.body).get('action'));
+  // The picture has no saved path, so the outbox sends it after the words.
+  if (path === '/console/pasted-image') return Response.json({}, {status:400});
   if (!String(path).startsWith('/console/save-picture?')) return originalFetch(path, options);
   uploads.push(path);
   if (fail && uploads.length === 1) return Response.json({}, {status:503});

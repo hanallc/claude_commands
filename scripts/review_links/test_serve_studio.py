@@ -1497,14 +1497,15 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
  box.setSelectionRange(box.value.length,box.value.length);
  box.dispatchEvent(paste);
  check(paste.defaultPrevented,'Studio did not handle the image paste.');
- // The page keeps the picture until the words are sent. Studio shows it at once.
+ // Studio shows the picture at once.
  const preview=box.nextElementSibling?.querySelector('[data-upload="pending"] img');
  check(preview,'Studio did not show the pasted image preview.');
- const pasted=await fetch(preview.src);
+ const pasted=await fetch(preview.src); // The blob request starts before the upload replaces the preview.
  check(pasted.ok,'The pasted image could not be read.');
  const image=await createImageBitmap(await pasted.blob());
- check(page.hasUnresolvedImagePaste(box) && image.width===4,'Studio did not keep the pasted image.');
+ check(image.width===4,'Studio did not keep the pasted image.');
  image.close();
+ await until(()=>/^Image: .+\.png\n$/.test(box.value),'The draft did not get the saved picture.');
 """))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
