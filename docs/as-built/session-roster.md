@@ -824,9 +824,10 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   A retry also handles a message that Send saves after the hook or that another delivery holds during the hook.
   Send retries ordinary messages after 60 seconds, then 120 seconds, then every 240 seconds.
   Send schedules each detached result retry within 60 seconds of the previous start.
-  The source also uses the limit in `director_batch_retry_seconds`.
-  Send does not interrupt a worker. The worker receives the result at turn end or at the next hook.
-  Each interval also has a limit of `session_batch_minutes` minutes.
+  Send retries the source within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
+  A result retry does not advance the ordinary retry schedule.
+  Send submits a prompt immediately to a worker with status `WORKING`. The prompt does not interrupt the turn.
+  The ordinary intervals also have a limit of `session_batch_minutes` minutes.
   Send issues a late notice after 15 minutes by default.
   A group retries every 30 seconds by default.
   If Send cannot save a sender notice after acceptance, it retries only the notice.

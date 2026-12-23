@@ -4430,7 +4430,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     start = retries[worker.id]
                     clock.return_value = datetime.fromtimestamp(start, timezone.utc)
                     send.release_kept(worker.id, retries)
-                    self.assertLessEqual(retries[worker.id] - start, 60)
+                    self.assertLessEqual(retries[worker.id] - start, 30)
                     self.assertEqual([item["text"] for item in send.read_queue(send.queue_path(owner))], [body])
             world.locations[pane]["agent_status"] = "idle"
             clock.return_value = datetime.fromtimestamp(retries[worker.id], timezone.utc)
