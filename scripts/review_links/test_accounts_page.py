@@ -6936,7 +6936,9 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                 replace(status_row("codex3"), tool="codex", weekly_left_percent=0))
         if empty_units:
             rows = tuple(replace(row, role_counts=()) if "units" in row.roles else row for row in rows)
-        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(*entries), role_accounts={
+            "units": {"claude": "claude1", "codex": "codex1"}, "showrunners": {"claude": "claude3", "codex": "codex1"},
+            "producers": {"claude": "claude3", "codex": "codex1"}, "workers": {"claude": "claude3", "codex": "codex1"}})
         unit = staff.StaffRow(staff.StaffId("test-unit-0"), "test_unit", "i1716-fixture-unit", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
         roster = () if empty_units else (unit,)
@@ -7306,7 +7308,6 @@ window.fetch=async(path,options)=>{
   check(!dialog.open && mark()?.textContent==='Moving','The row shows the move at the press.');
   await flush();await flush();
   check(!mark() && submits.at(-1).target.account==='claude1' && !submits.at(-1).when,'The move ends in the row.');
-  check(submits.at(-1).members.join()==='producer-1' && !timed.members,'Save now sends the sessions that the window named.');
   await open('showrunner');await pick('fable');
   field('[name=target][value=claude2]').click();await flush();
   check(field('[data-move-preview]').hidden && !field('[data-move-submit]').disabled &&
@@ -7327,11 +7328,6 @@ window.fetch=async(path,options)=>{
   mark().click();await flush();
   check(dialog.open && field('[name=target][value=claude2]').checked,'The pending text opens the same choices.');
   field('[data-move-cancel]').click();
-  runs=[{...runs[0],state:'ended',reason:'',note:'Not restarted: bob. It changes at its next start.'}];
-  await refreshMoves();
-  check(mark()?.textContent==='Not restarted: bob. It changes at its next start.' && mark().tagName==='P' &&
-   roleRow('producer').querySelector('[data-move-profile-entry=role]'),'The role row names a session that did not restart.');
-  check(getComputedStyle(mark()).whiteSpace==='normal','A long note uses more lines and does not make the table wider.');
   runs=[];
   receipts.push({member_id:'bob',name:'bob',scope:{role:'producer'},target:{profile:'claude:sonnet:high',account:'claude2'},
    request_id:'open-role',preview_id:'open-preview',state:'pending',desired_profile:'claude:sonnet:high'});
@@ -7355,6 +7351,11 @@ window.fetch=async(path,options)=>{
    'Worker names come from the preview.');
   check(hint()==='Save sets workers · implement to gpt-6.2-sol · high and restarts 1 session on codex2 now. The account changes for all four worker rows. gomez/fix and kim/impl change at their next task.',
    'Say that the account of all workers changes, and which workers change later.');
+  field('[data-move-cancel]').click();
+  roles.find(role=>role.role==='fix').profile='claude:opus:high';
+  await refreshMoves();await open('fix');
+  check(field('[data-move-current]').textContent==='Current · claude3 · opus · high' && field('[name=target][value=claude3]').checked,
+   'Claude workers without their own account show the account of the showrunners.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();

@@ -2677,10 +2677,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     resets = {row.label: (reset.isoformat(), _reset_text(reset, reading.zone))
               for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
     workers = next((row.label for row in reading.rows if accounts.CODEX_ROLE in row.selected_roles), "")
-    role_accounts = {group: [row.label for row in reading.rows if group in row.selected_roles]
-                     for _, group, _, _ in moves.PROFILE_ROLES if group}
     body += (f'<div hidden data-profile-resets="{html.escape(json.dumps(resets), quote=True)}"'
-             + f' data-role-accounts="{html.escape(json.dumps(role_accounts), quote=True)}"'
+             + f' data-role-accounts="{html.escape(json.dumps(reading.role_accounts), quote=True)}"'
              + f' data-workers-account="{html.escape(workers, quote=True)}"></div>')
     if pilot_record is not None:
         body += _pilot_live_members(pilot_record)
@@ -3047,7 +3045,6 @@ button.move-failed[data-workers-move]{width:9rem}
 [data-accounts] button.move-failed,.role-profiles button.move-failed,.role-profiles [data-pilot-profiles] button.move-failed{display:block;margin:4px 0 0;
 border:0;padding:0;background:none;color:var(--error);font:inherit;font-size:.82rem;text-align:left;
 white-space:normal;overflow-wrap:anywhere;cursor:pointer}
-.role-profiles .move-note{margin:4px 0 0;color:var(--ink-2);font-size:.82rem;white-space:normal;overflow-wrap:anywhere}
 .move-preview-status{display:flex;justify-content:space-between;gap:8px;margin:0 0 8px}
 .move-preview-status span+span{color:var(--ink-2)}
 .move-preview-rows{min-height:0;max-height:20rem;overflow:auto;scrollbar-gutter:stable;
@@ -4169,7 +4166,7 @@ function memberMoves(){
 // The running, pending or failed move of a row. A saved failure keeps its row state after the server starts again.
 function memberMove(scope,receipts=[]){
  const key=moveScopeKey(scope), move=memberMoves().find(move=>moveScopeKey(move.scope)===key);
- if(move && (move.state!=='ended' || move.note)) return move;
+ if(move && move.state!=='ended') return move;
  const latest=receipts.at(-1);
  if(latest?.target && receiptState(latest)==='failed') return latest;
 }
@@ -4179,18 +4176,12 @@ function memberMoveState(id,move,again){
   mark.tabIndex=-1;mark.dataset.moveRunning=moveScopeKey(move.scope);mark.moveEntry={...again.dataset};
   return mark;
  }
- if(move.state==='ended'){
-  const note=document.createElement('p');
-  note.dataset.moveMemberMark=id;note.className='move-note';note.textContent=move.note;
-  return note;
- }
  again.dataset.moveMemberMark=id;again.className='move-failed '+moveStateTone(move.state);
  again.textContent=moveFailureText(move);
  return again;
 }
 function moveFailureText(move){
- return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.')+
-  (move.note ? ' '+move.note : '');
+ return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
 }
 function moveRowValues({role,member,profile_key}){
  const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
@@ -4226,10 +4217,9 @@ function memberMoveMark(id,state){
 function pilotAccountFamily(account){
  return account?.match(/^(claude|codex)[1-9][0-9]*$/)?.[1];
 }
-// The selected account of a group, with or without sessions. The server reads the same one for a timed move.
+// The account that a group uses for a program. The server reads the same one for a timed move.
 function roleAccount(group,family){
- const labels=JSON.parse(view.querySelector('[data-role-accounts]').dataset.roleAccounts)[group] ?? [];
- return labels.length===1 ? labels[0] : labels.find(label=>pilotAccountFamily(label)===family);
+ return JSON.parse(view.querySelector('[data-role-accounts]').dataset.roleAccounts)[group]?.[family];
 }
 // The families that the window offers. An empty value offers all families.
 function pilotOnlyFamily(){
@@ -4244,7 +4234,7 @@ function configurePilotMove(button,accountRole){
  const role=accountRole ?? moveEndpoint.roles.find(role=>role.role===(member?.role ?? group));
  const profile=member?.profile ?? role.profile;
  const family=member?.live ? member.family : profile.split(':')[0];
- // A role on the installed registry. The preview names its sessions, and Save sends its profile and its account.
+ // A role on the installed registry. Save sends its profile and its account.
  const liveRole=!member && Boolean(role.live);
  const profileMembers=member ? [member] : liveRole ? [] : moveEndpoint.members.filter(member=>
   !member.live && (role.role==='worker' ? member.group==='workers' : member.role===role.role && !member.override));
@@ -5238,15 +5228,13 @@ function showMoveFailure(now,busy,focus,reason){
 // The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
 async function startMove(draft,when){
  const {scope,target,preview_id,request_id}=draft;
- // Save restarts only the sessions that this window names.
- const members=pilotEntry.liveRole && !when && draft.members.map(member=>member.member_id).filter(id=>!id.startsWith('role:'));
  const move={scope,target,when,request_id,state:'moving',reason:''};
  pressedMoves.set(moveScopeKey(scope),move);
  moveDataReading=null;moveDataVersion++;
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
  try{
-  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when}),...(members && {members})});
+  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
   if(when && result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
  }catch(error){
   if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}

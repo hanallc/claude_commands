@@ -2258,14 +2258,30 @@ def profile_preview_account(routes: RoleMap, family: member_launch.Family, group
     return account
 
 
+def role_accounts(routes: RoleMap) -> dict[str, dict[str, str]]:
+    """Give the account that each group uses for each program.
+
+    Claude workers without their own account use the account of the showrunners.
+    """
+    selected: dict[str, dict[str, str]] = {}
+    for group in (*CLAUDE_GROUPS, "workers"):
+        labels = selected[group] = {}
+        for family in ("claude", "codex"):
+            try:
+                labels[family] = profile_preview_account(routes, family, "showrunners" if group == "workers" else group,
+                                                         claude_worker=group == "workers").label
+            except AccountsError:
+                continue
+    return selected
+
+
 class ProfileMoveController(Protocol):
     def preview_move(self, scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
                      request_id: str, *, pilot: bool = False, scheduled: bool = False) -> moves.ModelPreview: ...
 
     def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
                    target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
-                   pilot: bool = False, admission: AbstractContextManager[None] | None = None,
-                   named: frozenset[str] | None = None) -> moves.ProfileMoveResult: ...
+                   pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult: ...
 
 
 def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
@@ -2277,15 +2293,11 @@ def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
 
 def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
                target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
-               pilot: bool = False, admission: AbstractContextManager[None] | None = None,
-               named: frozenset[str] | None = None) -> moves.ProfileMoveResult:
-    """Submit the same bound request as the operator interface.
-
-    A role move restarts only the sessions in named. Without named, it restarts each live session of the role.
-    """
+               pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult:
+    """Submit the same bound request as the operator interface."""
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
     return controller.apply_move(preview_id, request_id, scope=scope, target=target, digest=digest,
-                                 family=family, pilot=pilot, admission=admission, named=named)
+                                 family=family, pilot=pilot, admission=admission)
 
 
 def replay_paused_profile(member: staff.StaffId, group: role_map.Role,
@@ -3898,6 +3910,7 @@ class LiveGroupMember:
     name: str
     group: ClaudeGroup
     config_dir: Path
+    staff_id: str = ""
 
 
 def live_group_members() -> dict[ClaudeGroup, list[LiveGroupMember]]:
@@ -7680,6 +7693,8 @@ class StatusReading:
     local_sessions: LocalRoleSessions | LocalSessionsNotObserved = field(default_factory=LocalSessionsNotObserved)
     legacy_workers_target: str | None = None
     test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = field(default_factory=role_map.TestAccounts)
+    # The account that each group uses for each program.
+    role_accounts: Mapping[str, Mapping[str, str]] = field(default_factory=dict[str, Mapping[str, str]])
 
 
 @dataclass(frozen=True)
@@ -9342,9 +9357,11 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             _observe_status_problem(_usage_problem_identity(problem, row, status))
     workers_claude_label = ""
     test_routes: role_map.TestAccounts | role_map.MalformedTestAccounts = role_map.TestAccounts()
+    accounts_by_role: dict[str, dict[str, str]] = {}
     try:
         groups = group_accounts()
         routes = read_role_map()
+        accounts_by_role = role_accounts(routes)
         test_routes = routes.test
         workers_claude = routes.workers_claude
         if (isinstance(workers_claude, role_map.NamedWorkersClaudeAccount) and now < workers_claude.until
@@ -9436,7 +9453,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=local_sessions.claude_registry_unreadable,
                          live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
-                         local_sessions=local_sessions, test_routes=test_routes,
+                         local_sessions=local_sessions, test_routes=test_routes, role_accounts=accounts_by_role,
                          legacy_workers_target=(saved.legacy_workers_target(source.legacy_claude_home, group_directories)
                              if isinstance(source, AccountsPageUsage) and saved is not None else None))
 
@@ -11255,10 +11272,11 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         label = claude_config_label(directory) if directory is not None else "account unreadable"
         suffix = _moving_role_suffix(role, label, groups)
         session_lines.append(f"session {identity} ({session['name']}): {label}{suffix}")
+        member_row = member.row if isinstance(member, session_staff.MemberFound) else owner
         if role in CLAUDE_GROUPS and directory is not None:
-            members[role].append(LiveGroupMember(identity, session["name"], role, directory))
+            members[role].append(LiveGroupMember(identity, session["name"], role, directory,
+                                                 member_row.id if member_row is not None else ""))
         if include_activity and role and directory is not None:
-            member_row = member.row if isinstance(member, session_staff.MemberFound) else owner
             if role == "workers":
                 state = session_state.classify(owner if owner is not None else session_state.UnrecordedStaff(),
                     session_state.LiveActivity(session.get("status", "")), detached=detached)

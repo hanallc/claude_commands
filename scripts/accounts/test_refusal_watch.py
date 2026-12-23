@@ -1715,6 +1715,20 @@ class RefusalWatchTests(unittest.TestCase):
             MoveCall("late", "claude2", "complete showrunners move to claude2"),
         ])
 
+    def test_completion_keeps_a_pinned_member_until_the_group_selects_again(self) -> None:
+        _ = accounts.set_group_account("showrunners", "claude3", why="role default", now=NOW)
+        for identity in ("pinned", "follows"):
+            _ = self.owner(identity, host="herdr")
+        with patch.object(staff, "initial_snapshot", side_effect=self.membership):
+            self.assertTrue(moves.pin_member(staff.StaffId("pinned"), "showrunners", "claude1", test_member=False))
+        _ = refusal_watch.run(NOW + timedelta(minutes=1), recover_units=False)
+        self.assertEqual(self.moves.calls, [MoveCall("follows", "claude3", "complete showrunners move to claude3")])
+
+        _ = accounts.set_group_account("showrunners", "claude2", why="new selection", now=NOW + timedelta(minutes=2))
+        _ = refusal_watch.run(NOW + timedelta(minutes=2), recover_units=False)
+        self.assertCountEqual(self.moves.calls[1:], [
+            MoveCall(identity, "claude2", "complete showrunners move to claude2") for identity in ("pinned", "follows")])
+
     def test_completion_retries_a_group_move_that_records_after_the_next_selection(self) -> None:
         self.assertEqual(accounts.setup("claude4"), [])
         _ = (accounts.account_dir("claude4") / ".claude.json").write_text(json.dumps({
@@ -1934,13 +1948,16 @@ class RefusalWatchTests(unittest.TestCase):
     def test_mac_usage_job_completes_only_its_own_off_target_member_once_per_refusal_interval(self) -> None:
         mac_runner = self.owner("mac-runner", host="herdr")
         natedev_runner = self.owner("natedev-runner", host="herdr")
+        _ = self.owner("mac-pinned", host="herdr")
         # natedev runs this member, so the Mac registry does not list it.
         self.live = [record for record in self.live if record["sessionId"] != "natedev-runner"]
         reads: list[tuple[str, ...]] = []
 
         def natedev(arguments: tuple[str, ...], *, machine: str = role_map.ROLE_MAP_HOST) -> str:
-            reads.append(arguments)
             self.assertEqual(machine, "natedev")
+            if arguments[0] == "member-pin-read":
+                return "claude1" if arguments[1] == "mac-pinned" else ""
+            reads.append(arguments)
             return self.plan()
 
         self.moves.failures["mac-runner"] = "fixture stop failed"

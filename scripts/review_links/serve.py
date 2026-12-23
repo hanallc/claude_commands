@@ -166,9 +166,7 @@ def _queue_accounts_profile(request: console.AccountsMoveSubmission,
         else:
             group = ("workers" if request.scope.role == "worker" else
                      next((group for role, group, _, _ in moves.PROFILE_ROLES if role == request.scope.role), ""))
-            selected = [row for row in reading.rows if group in row.selected_roles]
-            source = (selected[0].label if len(selected) == 1 else
-                      next((row.label for row in selected if row.tool == report["actual_profile"]["family"]), ""))
+            source = reading.role_accounts.get(group, {}).get(report["actual_profile"]["family"], "")
         if trigger.source != source:
             raise ValueError("Select a source account for this move.")
     next_moves.add_profile_next_move(entry)
@@ -5734,8 +5732,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            # A role move names each session that restarts.
-            if query or not 0 < length <= 65536:
+            if query or not 0 < length <= 4096:
                 raise ValueError("Use the Accounts move form without a query.")
             fields = cast(object, json.loads(self.rfile.read(length).decode("utf-8"), object_pairs_hook=unique_fields))
             trigger: next_moves.ProfilePercent | next_moves.TargetReset | None = None
