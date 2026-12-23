@@ -28,7 +28,8 @@ def main() -> int:
     _ = parser.add_argument("expected")
     args = parser.parse_args(namespace=Arguments())
     try:
-        saved = worktrees.save_tips_off_main(args.repository, args.ref.removeprefix("refs/heads/"), (args.expected,), "")
+        url = worktrees.git(args.repository, "remote", "get-url", "--push", args.destination).stdout.removesuffix("\n")
+        saved = worktrees.save_tips_off_main(args.repository, args.ref.removeprefix("refs/heads/"), (args.expected,), url)
     except (OSError, worktree_records.Refused) as error:
         print(f"Kept origin ref {args.ref}: its commit is not saved: {error}", file=sys.stderr)
         return 1

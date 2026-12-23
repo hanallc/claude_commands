@@ -2746,9 +2746,9 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
                 self.assertFalse(self.log.exists())
 
     def test_delete_origin_branch_saves_a_commit_that_main_does_not_contain(self) -> None:
-        only_here = self.commit(self.repository, "later", "work off main")
+        only_here = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Only on origin")
         blocked = f"refs/rescue/discarded/old/{only_here[:12]}"
-        _ = self.git(self.repository, "push", "origin", f"HEAD:{self.ref}")
+        _ = self.git(self.origin, "update-ref", self.ref, only_here)
         command = [sys.executable, str(Path(worktrees.__file__).with_name("delete_origin_branch.py")),
                    str(self.repository), "origin", self.ref, only_here]
 
