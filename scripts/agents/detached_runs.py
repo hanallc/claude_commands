@@ -1376,17 +1376,40 @@ def _restore_owner_access(directory: int) -> None:
     from scripts.lib import removal_guard
 
     device = os.fstat(directory).st_dev
+
+    def needs_access(name: str, info: os.stat_result, child_mount: str) -> bool:
+        if info.st_dev != device or child_mount != mount:
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), name)
+        return info.st_uid == os.geteuid() and info.st_mode & 0o700 != 0o700
+
+    def restore(parent: int, name: str) -> None:
+        cancellation.check()
+        if sys.platform == "linux":
+            # O_PATH opens even a mode 000 folder. Keep its identity through chmod.
+            try:
+                child = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            try:
+                info = os.fstat(child)
+                if needs_access(name, info, removal_guard.mount_id(child)):
+                    os.chmod(f"/proc/self/fd/{child}", stat.S_IMODE(info.st_mode) | 0o700)
+            finally:
+                os.close(child)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and needs_access(name, info, ""):
+                    os.chmod(name, stat.S_IMODE(info.st_mode) | 0o700, dir_fd=parent, follow_symlinks=False)
+
     try:
         mount = removal_guard.mount_id(directory)
         with cancellation.deferred_stops():
-            for path, _, _, folder in os.fwalk(".", dir_fd=directory, follow_symlinks=False):
+            restore(directory, ".")
+            for _, children, _, folder in os.fwalk(".", dir_fd=directory, follow_symlinks=False):
                 cancellation.check()
-                info = os.fstat(folder)
-                if info.st_dev != device or removal_guard.mount_id(folder) != mount:
-                    raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), path)
-                mode = stat.S_IMODE(info.st_mode)
-                if info.st_uid == os.geteuid() and mode & 0o700 != 0o700:
-                    os.fchmod(folder, mode | 0o700)
+                for name in children:
+                    restore(folder, name)
     except removal_guard.Refused as error:
         raise OSError(str(error)) from error
 

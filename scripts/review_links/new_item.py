@@ -781,6 +781,7 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
     """Give the model the title once and keep the original words for filing.
 
     A title limit or fixed-rule refusal is the one refusal of the draft, and it also gives the model findings (List 2474).
+    Each refusal names the title limit and the fixed rules, so the corrected draft can keep them.
     """
     title, _, body = words.lstrip().partition("\n")
     original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
@@ -790,9 +791,13 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
         console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError,
                              one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(title_findings))
     except record_store.SubmissionError as error:
-        raise record_store.SubmissionError("\n".join(filter(None, (title_findings, str(error))))) from None
-    if title_findings:
-        raise record_store.SubmissionError(title_findings)
+        findings = "\n".join(filter(None, (title_findings, str(error))))
+    else:
+        findings = title_findings
+    if findings:
+        rules = "" if console_text.FIXED_RULES in findings else console_text.FIXED_RULES
+        limits = the_list.text_limit_words("title")
+        raise record_store.SubmissionError("\n".join(filter(None, (findings, " ".join(filter(None, (limits, rules)))))))
 
 
 def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:

@@ -1974,7 +1974,7 @@ class PromptSubmissionTests(unittest.TestCase):
                     self.assertEqual(errors.getvalue(), "")
                 else:
                     self.assertEqual(outcome, herdr.PromptNotSubmitted("native session is unavailable; pane retained",
-                                                                     state="not_sent"))
+                                                                     agent_started=True, state="not_sent"))
                     target.assert_not_called()
                     self.assertEqual(self.typed, [])
                     self.assertIn("native session is unavailable", errors.getvalue())
@@ -8764,6 +8764,18 @@ class HerdrTests(unittest.TestCase):
             ["--session", "fixture", "agent", "rename", pane, "worker"],
             ["--session", "fixture", "agent", "prompt", pane, script_prompt("continue")],
         ])
+
+        with self.subTest(rename="failed"):
+            self.log.unlink()
+            self.configure_herdr(["agent", "rename", pane, "worker"], code=1,
+                                 stderr=json.dumps({"error": {"code": "rename_failed", "message": "rename refused"}}))
+            with redirect_stderr(io.StringIO()):
+                outcome = herdr.start_agent("fixture", pane, "claude", ["--resume", "conversation"],
+                                            herdr.OpeningPrompt("continue"), 10_000, agent="worker")
+            assert isinstance(outcome, herdr.ClaudeStartupUnconfirmed), outcome
+            self.assertIn("rename refused", outcome.reason)
+            self.assertEqual(outcome.state, "not_sent")
+            self.assertFalse(any(command[2:4] == ["agent", "prompt"] for command in self.commands()))
 
     def test_agent_names_are_valid_for_method_and_module_launches(self) -> None:
         pane = "7pane-1"
