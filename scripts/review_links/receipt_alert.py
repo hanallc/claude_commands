@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import json
 import os
@@ -19,13 +18,14 @@ from urllib.parse import parse_qsl, urlsplit
 
 from scripts.lib import atomic_file, conf
 from scripts.production import change_review, duty_alert, list_destination, list_records, producer_map, record_store, staff, the_list
-from scripts.review_links import change_page, go_ledger, save_log, send_hold
+from scripts.review_links import change_page, go_ledger, new_item_dialog, review_submissions, save_log, send_hold
 from scripts.review_links.change_page import send_to_staff as send_to_staff
 from scripts.review_links.review_keys import review_delivery_key
 from scripts.review_links.send_hold import AlertRoute as AlertRoute
 
 LIST_WAIT = ".review-link-receipt-"
 MESSAGE_WAIT = ".review-link-message-receipt-"
+NEW_ITEM_PATHS = frozenset((new_item_dialog.NEW_ITEM_PATH, new_item_dialog.STUDIO_NEW_ITEM_PATH))
 _pending: set[Path] = set()
 _watch_lock = threading.RLock()
 _checks = threading.Lock()
@@ -59,12 +59,21 @@ def _route(owner: _AlertOwner, key: str) -> AlertRoute | None:
 
 
 def _notify(route: AlertRoute, text: str) -> bool:
-    """Send the alert. A FinalSendFailure tells the caller to drop the stored route, so the next pass finds it again."""
+    """Send the alert. A FinalSendFailure tells the caller to store the next route."""
     target = staff.snapshot().by_id(staff.StaffId(route["recipient"]))
     if target is None or target.name.casefold() == "nate" or target.id.casefold() == "nate":
         raise change_page.FinalSendFailure(f"The alert recipient {route['recipient']} has no staff row for alerts.")
     result = send_to_staff(target.id, change_page.SENDER, text, key=route["key"], purpose="alert")
     return isinstance(result, change_page.DeliveryConfirmed)
+
+
+def _next_route(failed: AlertRoute) -> AlertRoute | None:
+    """The duty holder gets an alert that its first recipient can never get. With no other recipient, wait for the next limit."""
+    try:
+        holder = _route(producer_map.NO_ROW, failed["key"])
+    except conf.Unusable:
+        return None
+    return None if holder is None or holder["recipient"] == failed["recipient"] else holder
 
 
 def _message(title: str, source: Path, row: str, recipients: list[staff.StaffId], *, change: bool = False) -> str:
@@ -112,19 +121,22 @@ def _open_save(saved: send_hold.PendingFile) -> _OpenSave:
 
 
 def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
-    """Give one alert for each save that stays open. Start a new hour when the List stop ends."""
+    """Give one alert for the oldest open save of each order group. The time limit starts again when a List stop ends."""
     with _checks:
-        for key, saved in holds.open_saves().items():
+        if stopped:
+            holds.list_stopped = True
+            return
+        if holds.list_stopped:
+            for key, saved in holds.open_saves().items():
+                saved["approval_since"] = time.time()
+                try:
+                    _ = holds.update_approval(key, saved)
+                except OSError as error:
+                    print(f"review-links open save {key}: {error}", file=sys.stderr)
+            holds.list_stopped = False
+        for key, (start, saved) in holds.first_saves().items():
             try:
-                if "approval_alert" in saved:
-                    continue
-                start = saved.get("approval_since")
-                if stopped or start is None or start == "stopped":
-                    if not stopped or start != "stopped":
-                        saved["approval_since"] = "stopped" if stopped else time.time()
-                        _ = holds.update_approval(key, saved)
-                    continue
-                if not _late(start):
+                if "approval_alert" in saved or not _late(start) or _has_first_message(saved):
                     continue
                 late = _open_save(saved)
                 route = saved.get("approval_route")
@@ -140,12 +152,28 @@ def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
                         continue
                     saved["approval_alert"] = route["key"]
                 except change_page.FinalSendFailure:
-                    del saved["approval_route"]
+                    if following := _next_route(route):
+                        saved["approval_route"] = following
+                    else:
+                        del saved["approval_route"]
+                        saved["approval_since"] = time.time()
                     raise
                 finally:
                     _ = holds.update_approval(key, saved)
             except Exception as error:
                 print(f"review-links open save {key}: {error}", file=sys.stderr)
+
+
+def _has_first_message(saved: send_hold.PendingFile) -> bool:
+    """The marker of a saved New item gives the alert for its first message, so the save gives none."""
+    if urlsplit(saved["path"]).path not in NEW_ITEM_PATHS:
+        return False
+    try:
+        fields = cast(object, json.loads(base64.b64decode(saved["body"])))
+        request = cast(dict[str, object], fields).get("request_id") if isinstance(fields, dict) else None
+        return review_submissions.first_message_marker(str(request)).exists()
+    except (ValueError, review_submissions.SubmissionError):
+        return False
 
 
 class _FirstMessage(TypedDict):
@@ -190,14 +218,19 @@ def check_first_message(status: change_page.DeliveryStatus, path: Path, owner: s
         if _notify(route, text):
             _ = change(lambda fields: fields.update(receipt_alert=route["key"]))
     except change_page.FinalSendFailure:
-        _ = change(lambda fields: _drop_route(fields, route))
+        _ = change(lambda fields: _change_route(fields, route))
         raise
 
 
-def _drop_route(fields: _FirstMessage | _HeldMessage | HeldListSend | change_page.StoredReviewDispatch,
-                route: AlertRoute) -> None:
-    if fields.get("alert_route") == route:
+def _change_route(fields: _FirstMessage | _HeldMessage | HeldListSend | change_page.StoredReviewDispatch,
+                  failed: AlertRoute) -> None:
+    if fields.get("alert_route") != failed:
+        return
+    if following := _next_route(failed):
+        fields["alert_route"] = following
+    else:
         _ = fields.pop("alert_route")
+        fields["held_at"] = time.time()
 
 
 class _MissingItem(Exception):
@@ -341,7 +374,7 @@ def _alert_watch(path: Path, held: _HeldMessage | HeldListSend, owner: _AlertOwn
             if failure is None:
                 current["receipt_alert"] = route["key"]
             else:
-                _drop_route(current, route)
+                _change_route(current, route)
             _save_watch(path, current)
     if failure is not None:
         raise failure
@@ -398,17 +431,22 @@ def _check_dispatch(status: change_page.DeliveryStatus, path: Path) -> None:
             if failure is None:
                 current["receipt_alert"] = route["key"]
             else:
-                _drop_route(current, route)
+                _change_route(current, route)
             status.write_closeout(path, fields)
     if failure is not None:
         raise failure
 
 
-def _add_watch_files(root: Path) -> None:
-    """Add the files that another process wrote, such as a List command."""
-    with contextlib.suppress(FileNotFoundError), os.scandir(root) as entries:
-        _pending.update(root / entry.name for entry in entries
-                        if entry.name.startswith((LIST_WAIT, MESSAGE_WAIT)) and entry.name.endswith(".json"))
+def _add_watch_files(status: change_page.DeliveryStatus) -> None:
+    """Add the files that another process wrote, such as a List command. A failed read must not end the server."""
+    try:
+        with os.scandir(status.root) as entries:
+            _pending.update(status.root / entry.name for entry in entries
+                            if entry.name.startswith((LIST_WAIT, MESSAGE_WAIT)) and entry.name.endswith(".json"))
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        status.report_delivery_error(status.root, error)
 
 
 def check_messages(status: change_page.DeliveryStatus) -> None:
@@ -418,7 +456,7 @@ def check_messages(status: change_page.DeliveryStatus) -> None:
             if not status.receipts_scanned:
                 _pending.update(status.root.glob(change_page.CLOSEOUT_PREFIX + "*.json"))
                 status.receipts_scanned = True
-            _add_watch_files(status.root)
+            _add_watch_files(status)
             paths = [path for path in _pending if path.parent == status.root]
         for path in paths:
             try:
@@ -563,5 +601,5 @@ def _remove(path: Path, snapshot: HeldListSend | _HeldMessage) -> None:
 
 def has_pending(status: change_page.DeliveryStatus) -> bool:
     with _watch_lock:
-        _add_watch_files(status.root)
+        _add_watch_files(status)
         return not status.receipts_scanned or any(path.parent == status.root for path in _pending)

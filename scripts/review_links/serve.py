@@ -6588,6 +6588,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server.largest_save_bytes = max(server.largest_save_bytes, limits.body_read_bytes + limits.capture_read_chars)
         return limits.body_read_bytes + (limits.capture_read_chars if capture else 0)
 
+    @staticmethod
+    def is_preview_request(path: str, body: bytes) -> bool:
+        """Find a New item request that takes or removes a page picture. It saves no item, so the server does not repeat it."""
+        if path not in NEW_ITEM_PATHS or not (b'"page_capture"' in body or b'"discard_capture"' in body):
+            return False
+        try:
+            fields = cast(object, json.loads(body))
+        except (ValueError, RecursionError):
+            return False
+        return isinstance(fields, dict) and ("page_capture" in fields or "discard_capture" in fields)
+
     def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
         """Keep the original HTTP response and delivery timing for saves without Undo."""
         server = cast(ReviewLinksServer, self.server)
@@ -6614,7 +6625,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         original = self.rfile
         try:
             self.rfile = BytesIO(body)
-            if len(body) != size:
+            if len(body) != size or self.is_preview_request(route.path, body):
                 apply()
                 return
             token = self.console_token(route.path, body)

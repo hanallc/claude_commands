@@ -257,7 +257,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.new_item_http(encoded(payload)).status, 409)
             _ = case.fixture.production.write_text(original)
             with patch.object(review_submissions, 'submit', side_effect=OSError('The native store is unavailable.')):
-                self.assertEqual(self.new_item_http(encoded(payload)).status, 503)
+                self.assertEqual(self.failed_new_item(encoded(payload)).status, 503)
+            self.assertEqual(cache.get().records, {})
+            with patch.object(change_page, "send_to_staff") as send:
+                repeated = self.repeat_new_item(encoded(payload))
+                self.assertEqual((repeated.status, json.loads(repeated.body)), (400, {"error": "Pick a producer."}))
+                send.assert_not_called()
             self.assertEqual(cache.get().records, {})
             with self.subTest(limit="new_item.max_bug_page_state_bytes"):
                 configuration = conf.path("review_links")
@@ -712,7 +717,7 @@ addEventListener('DOMContentLoaded', async () => {
         body = self.new_item_body(request)
         _ = write_config_fixture(configuration, "# whole: 1..4\nnew_item.max_images=0\n")
         with patch.object(change_page, "send_to_staff") as deliver, redirect_stderr(StringIO()) as errors:
-            response = self.new_item_http(body, finished=True)
+            response = self.failed_new_item(body)
             self.assertEqual(response.status, 503, response.body)
             problem = cast(dict[str, str], json.loads(response.body))
             self.assertIn("Try Send again", problem["error"])
@@ -720,7 +725,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(cache.get().records, {})
             deliver.assert_not_called()
             _ = write_config_fixture(configuration, "new_item.max_images=4\n")
-            self.assertEqual(self.new_item_http(body, finished=True).status, 200)
+            self.assertEqual(self.repeat_new_item(body).status, 200)
+            self.assertEqual(len(cache.get().records), 1)
             deliver.assert_called_once()
 
     def test_new_item_options_accept_the_bound_and_published_hosts_on_the_serving_port(self) -> None:
@@ -1041,7 +1047,10 @@ addEventListener('DOMContentLoaded', async () => {
                       capture_sender("send_message") as send):
                     with patch.object(review_actions, "prepare_submission_deliveries",
                                       side_effect=OSError("Delivery setup stopped.")):
-                        self.assertEqual(self.new_item_http(body, finished=True).status, 200 if page == "list" else 503)
+                        if page == "list":
+                            self.assertEqual(self.new_item_http(body, finished=True).status, 200)
+                        else:
+                            self.assertEqual(self.failed_new_item(body).status, 503)
                     filed, = (record for record in investigation.records(owner.id) if record.question == draft.words)
                     if old_receipt:
                         folder = self.submission_draft_folder(draft.request_id)
@@ -1071,7 +1080,7 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertNotIn("key", fields)
                         send.assert_not_called()
                         if page == "review":
-                            self.assertEqual(self.new_item_http(body, finished=True).status, 200)
+                            self.assertEqual(self.repeat_new_item(body).status, 200)
                             send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
@@ -3140,7 +3149,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status),
               new_item_notice_log(self.root, keeper.id) as log, redirect_stderr(StringIO())):
             with patch.object(the_list, "_save", side_effect=OSError("The List write stopped.")):
-                self.assertEqual(self.new_item_http(body, finished=True).status, 503)
+                self.assertEqual(self.failed_new_item(body).status, 503)
             self.assertEqual(the_list.records(keeper.id), [])
             self.assertEqual(read_new_item_notices(log), [])
             pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -3156,7 +3165,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(read_new_item_notices(log), [])
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
             with patch.object(self.server, "delivery_status", restarted):
-                self.assertEqual(self.new_item_http(body, finished=True).status, 200)
+                self.assertEqual(self.repeat_new_item(body).status, 200)
         self.assertEqual(the_list.records(keeper.id), [item])
         notice, = read_new_item_notices(log)
         self.assertEqual(notice["rows"], [item.id])
@@ -3182,7 +3191,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status),
               new_item_notice_log(self.root, keeper.id) as log, redirect_stderr(StringIO())):
             with patch.object(the_list, "_save", side_effect=remove_question_after_save):
-                response = self.new_item_http(self.new_item_body(request), finished=True)
+                response = self.failed_new_item(self.new_item_body(request))
             self.assertEqual(response.status, 503, response.body)
             item, = the_list.records(keeper.id)
             self.assertIs(item.native_question, list_records.NoQuestionItem.ORDINARY)
@@ -3196,6 +3205,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(read_new_item_notices(log), [])
             _ = backup.rename(saved.path)
             review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
+            repeated = self.repeat_new_item(self.new_item_body(request))
+            self.assertEqual(repeated.status, 200, repeated.body)
         typed, = the_list.records(keeper.id)
         self.assertEqual(typed.id, item.id)
         self.assertEqual(typed.native_question, list_records.NativeQuestionItem(
@@ -3271,8 +3282,9 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status),
               new_item_notice_log(self.root, keeper.id) as log, redirect_stderr(StringIO()) as errors,
               patch.object(case.status, "write_slots", wraps=case.status.write_slots) as claim):
-            response = self.new_item_http(self.new_item_body(request), finished=True)
+            response = self.failed_new_item(self.new_item_body(request))
             self.assertEqual(response.status, 503, response.body)
+            self.assertEqual(self.repeat_new_item(self.new_item_body(request)), response)
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
             claim.assert_not_called()
         self.assertIn(f"Cannot confirm the question source for L{destination.number}.", errors.getvalue())
@@ -3737,7 +3749,8 @@ addEventListener('DOMContentLoaded', async () => {
                       patch.object(image_store, "register_file", wraps=image_store.register_file) as register):
                     with patch.object(review_actions, "prepare_submission_deliveries",
                                       side_effect=OSError("Delivery setup stopped.")):
-                        self.assertEqual(self.new_item_http(body, finished=True).status, 503)
+                        self.assertEqual(self.failed_new_item(body).status, 503)
+                        failed_body = body
                     original, = update_registration.question_records_for_owner(owner.id, strict=True)
                     send.assert_not_called()
                     self.assertEqual(register.call_count, 1 + len(original_images))
@@ -3756,7 +3769,7 @@ addEventListener('DOMContentLoaded', async () => {
                             nonlocal delivered_id
                             if active.path == review_page.NEW_ITEM_PATH and status == 200:
                                 delivered_id = str(fields["id"])
-                                active.close_connection = True
+                                self.lose_reply(active, status, fields)
                             else:
                                 respond(active, status, fields)
 
@@ -3898,7 +3911,7 @@ addEventListener('DOMContentLoaded', async () => {
                         other_body = self.new_item_body(replace(request, recipient_id=later_owner.id))
 
                         def check_retry() -> None:
-                            refused = self.new_item_http(other_body, finished=True)
+                            refused = self.failed_new_item(other_body)
                             self.assertEqual(refused.status, 503, refused.body)
                             replay = self.new_item_http(body, finished=True)
                             self.assertEqual(replay.status, 200, replay.body)
@@ -3920,6 +3933,12 @@ addEventListener('DOMContentLoaded', async () => {
                                 check_retry()
                             finally:
                                 _ = hidden.rename(other_record.path)
+                        self.assertIn(self.repeat_new_item(other_body).status, (200, 409))
+                        self.assertIn(self.repeat_new_item(failed_body).status, (200, 409))
+                        self.assertEqual(update_registration.question_records_for_owner(later_owner.id, strict=True),
+                                         [other_record])
+                        self.assertEqual(len(update_registration.question_records_for_owner(target.id, strict=True)), 1)
+                        self.assertEqual(send.call_count, 2)
                         continue
                     sent_to = later_owner if later_owner is not None else target
                     delivery, = deliveries
@@ -3929,6 +3948,17 @@ addEventListener('DOMContentLoaded', async () => {
                         recipient_key=sent_to.id)
                     captures = 2 if later_owner is not None or scenario == "config-reopen" else 1
                     self.assertEqual(register.call_count, captures + len(original_images))
+
+                    # The first save is still open. Its repeat adds no second copy of an item.
+                    repeated_first = self.repeat_new_item(failed_body)
+                    self.assertIn(repeated_first.status, (200, 409), repeated_first.body)
+                    self.assertEqual(update_registration.question_records_for_owner(target.id, strict=True), records)
+                    if scenario == "config-reopen":
+                        # It went to the first owner, so it is its own item.
+                        kept, = update_registration.question_records_for_owner(owner.id, strict=True)
+                        self.assertEqual(kept.item["text"], original.item["text"])
+                    # A save for another first owner is another item, so it has its own message.
+                    self.assertEqual(send.call_count, 2 if scenario in ("config-reopen", "transfer-two-reopen") else 1)
 
     def test_migrated_list_feedback_retry_recovers_the_filing_without_a_notice(self) -> None:
         case = self.review_fixture()
@@ -4218,12 +4248,13 @@ addEventListener('DOMContentLoaded', async () => {
             actual_deliveries.append(delivery)
             return deliver_result(delivery, status)
 
-        def lose_response(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        def lose_response(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                          hold: send_hold.HoldHeader | None = None) -> None:
             if active.path == review_page.NEW_ITEM_PATH and status == 200 and not lost:
                 lost.append(str(fields["key"]))
-                active.close_connection = True
+                self.lose_reply(active, status, fields)
                 return
-            respond(active, status, fields)
+            respond(active, status, fields, hold=hold)
             if active.path == review_page.NEW_ITEM_PATH and status == 200:
                 order.append("receipt")
 
@@ -4234,7 +4265,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(change_page, "deliver_with_outcome", side_effect=record_delivery)):
             state = self.root / "state"
             with patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}):
-                overlap = self.new_item_http(body, finished=True)
+                overlap = self.failed_new_item(body)
                 self.assertEqual((overlap.status, json.loads(overlap.body)),
                                  (503, {"error": "The reply key must be outside the served Review Links root. Try Send again."}))
                 self.assertFalse(state.exists())
@@ -4264,13 +4295,13 @@ addEventListener('DOMContentLoaded', async () => {
             token = outbound.token
             key_file.unlink()
             failure = {"error": "The local reply key is missing. Try Send again."}
-            unavailable = self.new_item_http(body, finished=True)
+            unavailable = self.repeat_new_item(body)
             self.assertEqual((unavailable.status, json.loads(unavailable.body)), (503, failure))
             for invalid, reason in ((b"short", "The local reply key must contain 32 bytes."),
                                     (bytes(byte ^ 1 for byte in original), "The local reply key does not match the saved proof.")):
                 _ = key_file.write_bytes(invalid)
                 key_file.chmod(0o600)
-                unavailable = self.new_item_http(body, finished=True)
+                unavailable = self.repeat_new_item(body)
                 self.assertEqual((unavailable.status, json.loads(unavailable.body)),
                                  (503, {"error": f"{reason} Try Send again."}))
                 self.assertEqual(key_file.read_bytes(), invalid)
@@ -5675,22 +5706,27 @@ addEventListener('DOMContentLoaded', async () => {
                           page="list", request_id="r2-" + uuid4().hex)
         server = self.server
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        stored: list[bytes] = []
         first_image = base64.b64decode(PNG)
         second_image = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4WQAAAAASUVORK5CYII=")
 
-        def send(image: bytes) -> HttpReply:
+        def send(image: bytes, *, fails: bool = False) -> HttpReply:
             key = server.page_captures.start(live_capture(), limit=FIXTURE_CAPTURE_LIMIT)
             viewport = new_item_dialog.PageViewport(876, 640, True)
             _ = server.page_captures.complete(key, new_item_dialog.PageScreenshot(image, viewport))
             fields = {**asdict(request), "token": server.new_item_token, "capture_key": key}
-            return self.new_item_http(json.dumps(fields).encode(), finished=True)
+            body = json.dumps(fields).encode()
+            if not fails:
+                return self.new_item_http(body, finished=True)
+            stored.append(body)
+            return self.failed_new_item(body)
 
         with (patch.object(server, "review_cache", cache),
               patch.object(server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as deliver):
             with patch.object(investigation, "write_record", side_effect=OSError("The native write stopped.")):
-                first = send(first_image)
+                first = send(first_image, fails=True)
                 self.assertEqual(first.status, 503, first.body)
             self.assertEqual(investigation.records(owner.id), [])
             self.assertEqual(the_list.records(owner.id), [])
@@ -5703,6 +5739,8 @@ addEventListener('DOMContentLoaded', async () => {
                 retry = send(first_image)
                 self.assertEqual(retry.status, 200, retry.body)
                 self.assertEqual(json.loads(retry.body)["key"], fields["key"])
+                repeated = self.repeat_new_item(stored[0])
+                self.assertEqual((repeated.status, json.loads(repeated.body)["key"]), (200, fields["key"]))
             deliver.assert_called_once()
         self.assertEqual(len(investigation.records(owner.id)), 1)
         self.assertEqual(the_list.records(owner.id), [])
@@ -5762,7 +5800,7 @@ addEventListener('DOMContentLoaded', async () => {
         request = replace(request, request_id="r6-" + uuid4().hex)
         with patch.object(change_page, "send_to_staff") as send:
             with patch.object(cache, "publish_item", side_effect=OSError("Publication interrupted.")):
-                failed = self.new_item_http(self.new_item_body(request), finished=True)
+                failed = self.failed_new_item(self.new_item_body(request))
             self.assertEqual(failed.status, 503)
             first, = investigation.records(request.recipient_id)
             send.assert_not_called()
@@ -5776,6 +5814,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(recipient, request.recipient_id)
             self.assertIn(request.words, message)
             self.assertNotIn(edited.words, message)
+            self.assertEqual(investigation.records(request.recipient_id), [first])
+            repeated = self.repeat_new_item(self.new_item_body(request))
+            self.assertEqual((repeated.status, json.loads(repeated.body)["id"]), (200, first.id))
+            send.assert_called_once()
             self.assertEqual(investigation.records(request.recipient_id), [first])
             report, = folder.glob("*.json")
             self.assertEqual(json.loads(report.read_text())["words"], f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}")
@@ -5814,12 +5856,12 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(server, "resume_page_capture"), patch.object(server, "finish_bug_evidence"),
               patch.object(change_page, "send_to_staff") as send):
             with patch.object(server.page_captures, "file", side_effect=fail_save) as save:
-                failed = self.new_item_http(body, finished=True)
+                failed = self.failed_new_item(body)
             self.assertEqual(failed.status, 503, failed.body)
             save.assert_called_once()
             self.assertEqual(status.request_attempts, {})
             send.assert_not_called()
-            retry = self.new_item_http(body, finished=True)
+            retry = self.repeat_new_item(body)
             self.assertEqual(retry.status, 200, retry.body)
             send.assert_called_once()
         self.assertEqual(len(investigation.records(request.recipient_id)), 1)
@@ -5842,12 +5884,12 @@ addEventListener('DOMContentLoaded', async () => {
 
         with patch.object(change_page, "send_to_staff") as send:
             with patch.object(status, "locked", side_effect=fail_claim_unlock):
-                failed = self.new_item_http(body, finished=True)
+                failed = self.failed_new_item(body)
             self.assertEqual(failed.status, 503, failed.body)
             self.assertEqual(status.request_attempts, {})
             send.assert_not_called()
             first, = investigation.records(request.recipient_id)
-            retry = self.new_item_http(body, finished=True)
+            retry = self.repeat_new_item(body)
             self.assertEqual(retry.status, 200, retry.body)
             self.assertEqual(json.loads(retry.body)["id"], first.id)
             send.assert_called_once()
@@ -5935,7 +5977,7 @@ addEventListener('DOMContentLoaded', async () => {
                         _ = latest.write_text(bad_body)
                         before = set(latest.parent.glob("I*.md"))
                         try:
-                            retry = self.new_item_http(json.dumps(fields).encode(), finished=True)
+                            retry = self.failed_new_item(json.dumps(fields).encode())
                             self.assertEqual(retry.status, 503, retry.body)
                             self.assertEqual(set(latest.parent.glob("I*.md")), before)
                         finally:
@@ -5949,6 +5991,9 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertIn("first Send", result["attachment_warning"])
                         if missing_screenshot:
                             self.assertIn("saved screenshot", result["attachment_warning"])
+                    if damage == "unreadable claimed record":
+                        repeated = self.repeat_new_item(json.dumps(fields).encode())
+                        self.assertEqual((repeated.status, json.loads(repeated.body)["id"]), (200, saved["id"]))
                     retry = self.new_item_http(json.dumps(fields).encode(), finished=True)
                     result = cast(dict[str, str], json.loads(retry.body))
                     self.assertEqual(result["id"], saved["id"])
@@ -6346,13 +6391,13 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(preview, HttpReply(200, "image/png", image))
             fields = {**asdict(request), "token": self.server.new_item_token, "capture_key": capture_key}
             body = json.dumps(fields).encode()
-            failed = self.new_item_http(body, finished=True)
+            failed = self.failed_new_item(body)
             self.assertEqual(failed.status, 503, failed.body)
             self.assertEqual(investigation.records(request.recipient_id), [])
             self.assertEqual(list(folder.glob("*.json")), [])
             deliver.assert_not_called()
             self.assertEqual(self.page_capture_preview(capture_key), preview)
-            response = self.new_item_http(body, finished=True)
+            response = self.repeat_new_item(body)
             self.assertEqual(response.status, 200, response.body)
             key = cast(dict[str, str], json.loads(response.body))["key"]
             origin = review_items.submission_origin(cache.get().records[key])
@@ -6381,7 +6426,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.page_capture_preview(capture).body, image)
             fields = {**asdict(request), "token": self.server.new_item_token, "capture_key": capture}
             with patch.object(record_store, "create_record_text", side_effect=OSError("Native write failed.")):
-                failed = self.new_item_http(json.dumps(fields).encode(), finished=True)
+                failed = self.failed_new_item(json.dumps(fields).encode())
             self.assertEqual(failed.status, 503, failed.body)
             self.assertEqual(self.page_capture_preview(capture).body, image)
             self.assertEqual(investigation.records(request.recipient_id), [])
@@ -6399,6 +6444,8 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(origin, new_item_dialog.ReviewSubmission)
             self.assertEqual(origin.images, ())
             self.assertEqual(origin.evidence, new_item_dialog.NoEvidence())
+            repeated = self.repeat_new_item(json.dumps(fields).encode())
+            self.assertEqual((repeated.status, json.loads(repeated.body)["key"]), (200, key), repeated.body)
             self.assertEqual(len(investigation.records(request.recipient_id)), 1)
             deliver.assert_called_once()
 
@@ -6424,7 +6471,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.page_capture_preview(key).body, image)
             token = self.server.new_item_token
             fields = {**asdict(request), "token": token, "capture_key": key}
-            send = worker.submit(self.new_item_http, json.dumps(fields).encode())
+            body = json.dumps(fields).encode()
+            send = worker.submit(self.failed_new_item, body)
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 discarded = self.new_item_http(json.dumps({"token": token, "discard_capture": key}).encode())
@@ -6438,6 +6486,12 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(cache.get().records, {})
             self.assertEqual(list(folder.glob("*.json")), [])
             deliver.assert_not_called()
+        with patch.object(change_page, "send_to_staff") as deliver:
+            repeated = self.repeat_new_item(body)
+            self.assertEqual(repeated.status, 200, repeated.body)
+            saved, = investigation.records(request.recipient_id)
+            self.assertEqual(saved.question.partition("\n\n")[0], request.words)
+            deliver.assert_called_once()
 
     def test_closing_without_send_discards_the_page_capture(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -7348,14 +7402,15 @@ addEventListener('DOMContentLoaded', async () => {
 
                             _ = faults.enter_context(patch.object(atomic_file, "write_text_atomic", fail_claim_write))
                         if failure:
-                            interrupted = self.new_item_http(native_body, finished=True)
+                            interrupted = self.failed_new_item(native_body)
                             self.assertEqual(interrupted.status, 503, interrupted.body)
                             if failure == "index claim write and local claim loss":
                                 (folder / "pending.json").unlink()
                             assert_wrong_scheduled_draft(draft)
                     if recovery == "base draft key" and not failure:
                         assert_wrong_scheduled_draft(draft)
-                    recovered = self.new_item_http(native_body, finished=True)
+                    recovered = (self.repeat_new_item(native_body) if failure
+                                 else self.new_item_http(native_body, finished=True))
                     self.assertEqual((recovered.status, json.loads(recovered.body)["id"]), (409, saved.id))
                     if failure == "attachment write" or recovery == "base draft key" and failure == "local claim write":
                         restored, = review_submissions.image_folder(saved).glob("*/image.png")
@@ -7461,7 +7516,7 @@ addEventListener('DOMContentLoaded', async () => {
                     notices.clear()
                     with (patch.object(record_store.NumberedRecords, "write", side_effect=OSError("The List write failed."))
                           if failure == "List write" else patch.object(review_submissions, "_publish_receipt", fail_receipt)):
-                        reply = self.new_item_http(body, finished=True)
+                        reply = self.failed_new_item(body)
                     self.assertEqual(reply.status, 503, reply.body)
                     self.assertEqual(notices, [])
                     saved_before_retry = {item.id for item in the_list.records(morty.id)} - before
@@ -7476,7 +7531,7 @@ addEventListener('DOMContentLoaded', async () => {
                     else:
                         self.assertEqual((denied.status, conflict["code"], conflict["id"]),
                                          (409, "already_filed", next(iter(saved_before_retry))))
-                    reply = self.new_item_http(body, finished=True)
+                    reply = self.repeat_new_item(body)
                     self.assertEqual(reply.status, 200, reply.body)
                     receipt = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({item.id for item in the_list.records(morty.id)} - before, {receipt["id"]})
@@ -7498,7 +7553,8 @@ addEventListener('DOMContentLoaded', async () => {
                     submitted = {**scheduled, "request_id": draft}
                     before = {item.id for item in the_list.records(morty.id)}
                     with patch.object(review_submissions, "_publish_receipt", fail_receipt):
-                        failed = self.new_item_http(json.dumps(submitted).encode(), finished=True)
+                        stored = json.dumps(submitted).encode()
+                        failed = self.failed_new_item(stored)
                     self.assertEqual(failed.status, 503, failed.body)
                     existing, = {item.id for item in the_list.records(morty.id)} - before
                     draft_folder = self.submission_draft_folder(draft)
@@ -7526,7 +7582,8 @@ addEventListener('DOMContentLoaded', async () => {
                         else:
                             words = "Try different words." if retry_kind == "edited" else scheduled["words"]
                             retry_body = json.dumps({**submitted, "words": words}).encode()
-                        retry = self.new_item_http(retry_body, finished=True)
+                        retry = (self.repeat_new_item(stored) if retry_body == stored
+                                 else self.new_item_http(retry_body, finished=True))
                     if retry_kind in ("record without draft field", "damaged body"):
                         self.assertEqual(retry.status, 503, retry.body)
                         self.assertEqual(attempts, attempts_before_retry)
@@ -7541,6 +7598,8 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertIn("Producer: producer", str(response["receipt"]))
                     else:
                         self.assertEqual((retry.status, response["code"]), (409, "already_filed"))
+                        repeated = self.repeat_new_item(stored)
+                        self.assertEqual((repeated.status, json.loads(repeated.body)["id"]), (200, existing))
                     self.assertEqual({item.id for item in the_list.records(morty.id)}, before | {existing})
                     if lose_index_receipt:
                         recovered_item = list_records.load(morty.id, existing)
@@ -7567,11 +7626,11 @@ addEventListener('DOMContentLoaded', async () => {
                         sync(directory)
 
                     with patch.object(atomic_file, "sync_folder", fail_parent):
-                        for _attempt in range(2):
-                            failed = self.new_item_http(body, finished=True)
+                        for send in (self.failed_new_item, self.repeat_new_item):
+                            failed = send(body)
                             self.assertEqual(failed.status, 503, failed.body)
                             self.assertEqual({item.id for item in the_list.records(morty.id)}, before)
-                    retry = self.new_item_http(body, finished=True)
+                    retry = self.repeat_new_item(body)
                     self.assertEqual(retry.status, 200, retry.body)
                     receipt = cast(dict[str, object], json.loads(retry.body))
                     self.assertEqual({item.id for item in the_list.records(morty.id)} - before, {receipt["id"]})
@@ -7877,7 +7936,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as send):
             with patch.object(case.status, "write_slots", side_effect=OSError("The claim write failed.")):
-                reply = self.new_item_http(self.new_item_body(request), finished=True)
+                reply = self.failed_new_item(self.new_item_body(request))
             self.assertEqual(reply.status, 503, reply.body)
             self.assertEqual(len(cache.get().records), 1)
             send.assert_not_called()
@@ -7888,6 +7947,9 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], owner.id)
             self.assertIn(request.words, cast(str, send.call_args.args[2]))
+            repeated = self.repeat_new_item(self.new_item_body(request))
+            self.assertEqual(repeated.status, 200, repeated.body)
+            send.assert_called_once()
             self.assertEqual(len(investigation.records(owner.id, include_read=True)), 1)
 
     def test_sent_proposal_key_survives_a_rebuild_with_a_symlinked_folder(self) -> None:

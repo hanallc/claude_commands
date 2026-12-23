@@ -473,8 +473,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
               patch.object(list_records, "load", side_effect=load_fails_after_the_click_read)):
             self.check_held_go_failure(body, "The Go could not be saved. Try again.")
-        # The server stops before it repeats the failed Go, so only the next start reads the record.
-        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        # An older server stored no save beside this record, so the next start has only the record.
+        shutil.rmtree(self.root / send_hold.HOLD_FOLDER)
         kept, = self.go_ledger_records()
         self.assertTrue(load(morty.id, item.id).asks[0].is_open)
         self.assertEqual(go_ledger.check(self.root, kept.stem, unit.id),
@@ -485,6 +485,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.restart_and_recover_goes(), [])
         self.assertEqual(self.go_ledger_records(), [])
         self.assertEqual(load(morty.id, item.id).asks, (ask,))
+
+    def test_server_start_finishes_a_stored_go_one_time(self) -> None:
+        morty, unit, item, _ask, body = self.go_fixture()
+        with patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")):
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+        self.assertTrue(list_records.load(morty.id, item.id).asks[0].is_open)
+        self.assertEqual(sorted(self.restart_and_recover_goes()), sorted([unit.id, morty.id]))
+        entry, = self.go_ledger_records()
+        given = list_records.load(morty.id, item.id).asks[0]
+        self.assertEqual((given.is_open, given.go_id), (False, entry.stem))
+        self.assertEqual(self.restart_and_recover_goes(), [])
 
     def test_list_go_logs_a_failed_send_once_and_server_start_sends_only_unsent(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()

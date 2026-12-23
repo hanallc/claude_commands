@@ -5766,6 +5766,7 @@ The server supplies an ID when the browser omits it.
 The page follows the hold until it gets the result.
 The server checks the receipt before each retry and completes only the missing steps.
 Review cards keep their direct replies.
+A request that starts or discards a page picture is not a save, so the page gets its error at once.
 A queue refusal returns HTTP 400. A stale move returns HTTP 409.
 Kill checks the original handle against the current run before it stops the process.
 
@@ -5781,6 +5782,8 @@ A tracked Review stores its held recipients and time in `review_dispatch`.
 Each other held Review or change message has a separate file for its attempt.
 The watch checks staff receipts without sending the message again.
 A hold leaves the page result and the immediate alerts for failed recipients unchanged.
+If the write of a watch file fails for a Studio message, its held recipient gets no immediate alert.
+The server reports the failed write and keeps the message for a retry.
 Each List send records its successful recipients across retries.
 One Go alert covers all recipients and the next step.
 Recovery saves the next step receipt before it marks the Go as sent.
@@ -5791,16 +5794,19 @@ If the producer has no route, the server uses the holder of `unrouted_alert_reci
 The server never sends this alert to nate.
 Before the first try, the server saves the alert key and recipient.
 It uses both for each retry until the sender confirms the alert or the staff receipt arrives.
-If the recipient has no staff row or the send fails finally, the server removes the route.
-The next pass finds the route again.
+If the recipient has no staff row, the server removes the route. The next pass finds the route again.
+If the send fails finally, the next route is the holder of `unrouted_alert_recipient`.
+If that holder is the failed recipient or is absent, the time limit starts again.
 
-Each open save uses the same time limit and gives one alert.
+Each open save uses the same time limit, which starts when the server stores the save.
+Saves that must keep their order give one alert, for the oldest open save.
+A save that waited behind another starts its time limit when it becomes the oldest.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Queue moves, Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
-The timer of an open save starts at the first check while the List accepts work.
-After a List stop, the first such check starts a new hour.
+If the first message of a New item fails, that message gives the alert and its save gives none.
+An open save gets no added write before its alert. The end of a List stop starts a new hour for it.
 The hold keeps the alert key across a restart. The server continues to retry the save.
 
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.

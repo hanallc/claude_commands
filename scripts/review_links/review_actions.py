@@ -1457,9 +1457,10 @@ def retry_submission_deliveries(status: change_page.DeliveryStatus, review_path:
     if not scan and not paths:
         return
 
-    def keep_error(path: Path, error: Exception) -> None:
+    def keep_error(path: Path, error: Exception, request_id: str = "") -> None:
         status.keep_first_message(path)
-        status.report_delivery_error(path, error)
+        # Each marker has the same file name, so the line names the item.
+        status.report_delivery_error(path, error, label=f"Review first message {request_id or path}")
 
     try:
         messages = tuple(review_submissions.pending_initial_deliveries(
@@ -1483,7 +1484,7 @@ def retry_submission_deliveries(status: change_page.DeliveryStatus, review_path:
                     change_page.deliver(copy, status)
         except Exception as error:
             marker = review_submissions.initial_marker(pending.address)
-            keep_error(marker, error)
+            keep_error(marker, error, pending.address.request_id)
             try:
                 receipt_alert.check_first_message(status, marker, pending.address.recipient_id)
             except Exception as failure:

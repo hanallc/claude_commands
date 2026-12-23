@@ -1406,13 +1406,13 @@ class DeliveryStatus:
         self.sending_alerts: set[Path] = set()
         self.deferred_delivery_lock: threading.Lock = threading.Lock()
 
-    def report_delivery_error(self, path: Path, error: Exception) -> None:
+    def report_delivery_error(self, path: Path, error: Exception, *, label: str = "") -> None:
         with self.deferred_delivery_lock:
             key = path, str(error)
             if key in self.delivery_errors:
                 return
             self.delivery_errors.add(key)
-        print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
+        print(f"{label or 'review-links recovery ' + path.name}: {error}", file=sys.stderr)
 
     def keep_first_message(self, path: Path) -> None:
         with self.deferred_delivery_lock:
