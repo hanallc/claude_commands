@@ -1981,7 +1981,9 @@ AbortSignal.timeout=milliseconds=>{
 window.fetch=(url,options)=>{
  if(!String(url).includes('?counts=')) return Promise.resolve(new Response(page));
  return new Promise((resolve,reject)=>{
-  const request={url,signal:options.signal,finish:markup=>resolve({headers:new Headers(),ok:true,text:()=>Promise.resolve(markup)})};
+  const request={url,signal:options.signal,continuation:options.headers['X-Studio-Refresh'],
+   wait:header=>resolve(new Response(null,{status:202,headers:{'X-Studio-Refresh':header}})),
+   finish:markup=>resolve({headers:new Headers(),ok:true,text:()=>Promise.resolve(markup)})};
   requests.push(request);
   request.signal.addEventListener('abort',()=>reject(request.signal.reason));
  });
@@ -2009,10 +2011,12 @@ window.fetch=(url,options)=>{
  check(requests.length===1 && !first.signal.aborted,'Refreshes keep the active request until it completes.');
  first.finish('<aside>First counts</aside>'+FIRST_UPDATES);
  await new Promise(resolve=>setTimeout(resolve,0));
- check(footer().textContent==='' && summary(2).textContent==='Checking linked reviews…',
-  'The old response changes neither the footer nor an unchanged linked row.');
+ check(footer().textContent==='' && summary(2).textContent==='Unchanged review status',
+  'The old response fills an unchanged linked row and leaves the footer.');
+ check(document.querySelector('[data-number="2"]').hasAttribute('data-list-review-version'),
+  'The row still waits for the status of the newer snapshot.');
  check(summary(1).textContent==='Checking linked reviews…',
-  'The old response also skips the changed row.');
+  'The old response skips the changed row.');
  check(requests.length===2,'The latest snapshot starts one follow-up without another refresh.');
  deadlines.get(requests[1].signal).timer.abort();
  for(let turn=0;turn<10;turn++) await new Promise(resolve=>setTimeout(resolve,0));
@@ -2043,7 +2047,12 @@ window.fetch=(url,options)=>{
  await new Promise(resolve=>setTimeout(resolve,0));
  check(footer().textContent==='New counts' && requests.length===6 &&
   requests[5].url.endsWith('?counts=1&linked-reviews=1'),'The latest snapshot requests counts and linked status.');
- const links=requests[5];
+ requests[5].wait('server:7');
+ for(let turn=0;turn<10;turn++) await new Promise(resolve=>setTimeout(resolve,0));
+ check(requests.length===7 && requests[5].continuation==='new' && requests[6].continuation==='server:7' &&
+  requests[6].url===requests[5].url && summary(2).textContent==='Checking linked reviews…',
+  'A slow read continues with the header of the server.');
+ const links=requests[6];
  if(links){
   const statusLoaded=changed(summary(2));
   links.finish('<aside>Final counts</aside>'+CURRENT_UPDATES);
@@ -2051,7 +2060,9 @@ window.fetch=(url,options)=>{
   check(summary(2).textContent==='Unchanged review status' && footer().textContent==='Final counts',
    'The follow-up fills the new row and the footer.');
  }
- check(requests.length===6 && [...deadlines.values()].every(deadline=>deadline.milliseconds===4000),
+ check(!document.querySelector('[data-number="2"]').hasAttribute('data-list-review-version'),
+  'The latest status completes the row.');
+ check(requests.length===7 && [...deadlines.values()].every(deadline=>deadline.milliseconds===4000),
   'Each request uses the configured time limit.');
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
