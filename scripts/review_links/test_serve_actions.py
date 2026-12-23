@@ -21,7 +21,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
@@ -46,7 +46,7 @@ from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.rebuild import need
 from scripts.review_links import (
-    go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
+    accounts_page, go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
     record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
@@ -474,13 +474,68 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.hold_states(), [])
         self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
 
+    def test_first_load_after_a_quiet_period_keeps_answers_from_either_page(self) -> None:
+        now = time.monotonic()
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        for route in (review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH):
+            with self.subTest(route=route), patch.object(time, "monotonic", side_effect=lambda: now):
+                case = self.review_fixture()
+                question = case.file_refusal(case.fixture.unit)
+                key = review_items.question_record_key(question)
+                target = the_list.exchange_reservation(key)
+                assert isinstance(target, the_list.ExchangeDestination)
+                keeper = target.destination.keeper
+                item = the_list.add(keeper, "Follow the question", owner=case.fixture.unit.id, source="test", changes={})
+                _ = the_list.link(keeper, item.id, (key,), source="test")
+                fragment = list_page.STUDIO_CARD_PATH + "?" + urlencode({
+                    "body": key, "item": f"{keeper}/L{target.destination.number}"})
+                cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+                self.addCleanup(cache.close)
+                studio = studio_cache.StudioPageCache(self.server.studio_build, self.server.studio_inputs)
+                self.addCleanup(studio.close)
+                cache.readers.studio = studio.readers.studio
+                studio.readers = cache.readers
+                with (patch.object(self.server, "root", case.root), patch.object(self.server, "studio_cache", studio),
+                      patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+                      patch.object(serve, "tailscale_ip", return_value="127.0.0.1"), capture_sender("send_to_staff")):
+                    old = cache.get()
+                    first = self.request(studio_page.PAGE_PATH, headers=navigation)
+                    self.assertEqual(first.status, 200)
+                    self.assertIn(b"1 review for you", first.body)
+                    if route == list_page.STUDIO_CARD_PATH:
+                        card = self.request(fragment)
+                        revision = re.search(rb'name="revision" value="([^"]+)"', card.body)
+                        assert revision is not None
+                        body = case.body(key, "answer", "Use the wide layout.") + "&" + urlencode({"revision": revision[1].decode()})
+                    else:
+                        body = case.refusal_answer(old, key, "Keep the draft.")
+                    now += 1
+                    # Keep the previous publication until the worker can read the saved answer.
+                    with patch.object(cache, "publish_item", side_effect=OSError("Publication failed.")):
+                        status, reply = self.post(route, body)
+                    self.assertEqual(status, 200, reply)
+                    self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, "closed")
+                    now += 600
+                    other = case.question(f"Another question for {route}?")
+                    page = self.request(studio_page.PAGE_PATH, headers=navigation)
+                    self.assertEqual(page.status, 200)
+                    self.assertNotIn(b"data-page-facts data-studio-old", page.body)
+                    self.assertNotIn(b"1 review for you", page.body)
+                    links = self.request(studio_page.PAGE_PATH + "?" + list_page.LINKS_QUERY)
+                    self.assertIn(b"Reviews done", links.body)
+                    cache.start()
+                    current = cache.current()
+                    self.assertNotIn(key, current.records)
+                    self.assertIn(other, current.records)
+                    cache.close()
+
     def test_studio_load_gets_an_old_page_at_once_but_never_without_a_save(self) -> None:
         navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
         keeper, item = self.list_keeper_item("First title")
         first = self.request(studio_page.PAGE_PATH, headers=navigation)
-        _ = the_list.update(keeper.id, item.id, {"title": "Second title"}, source="morty")
         item_link = studio_page.PAGE_PATH + "?" + urlencode({"item": f"{keeper.id}/{item.id}"})
         with patch.object(self.server.studio_cache, "build", side_effect=OSError("A load must not render.")):
+            _ = the_list.update(keeper.id, item.id, {"title": "Second title"}, source="morty")
             for path in (studio_page.PAGE_PATH, item_link):
                 old = self.request(path, headers=navigation)
                 self.assertEqual((old.status, old.headers["etag"]), (200, first.headers["etag"]))
@@ -3110,6 +3165,153 @@ const until=async(test,message)=>{
         self.assertIn("staff", cast(list[str], payload["unavailable"]))
         self.assertIn("Fixture staff failure.", [failure.reason for failure in snapshot.unavailable])
 
+    def accounts_news_cache(self, root: Path) -> review_page.ReviewSnapshotCache:
+        cache = serve.ConsoleReviewSnapshotCache(root, interval=0.02, start_worker=False)
+        self.addCleanup(cache.close)
+        cache.readers.review.last_read = time.monotonic() - 600
+        pages = (
+            console.ConsolePage("accounts", "Accounts", "users", "Accounts", console.AvailablePage(accounts_page.PAGE_PATH)),
+            console.ConsolePage("review", "Review", "inbox", "Review", console.AvailablePage(review_page.PAGE_PATH),
+                                review_page.waiting_items),
+        )
+        _ = self.enterContext(patch.object(self.server, "console_pages", return_value=pages))
+        _ = self.enterContext(patch.object(self.server, "review_cache", cache))
+        _ = self.enterContext(patch.object(self.server, "news_items", console.NewsItemCache(root)))
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        _ = self.enterContext(patch.object(console, "menu_version", return_value="menu"))
+        return cache
+
+    def accounts_news(self) -> list[str]:
+        status, body = self.post("/console/news", "open=accounts")
+        self.assertEqual(status, 200, body)
+        return cast(list[str], json.loads(body)["new"])
+
+    def test_accounts_news_keeps_review_active_and_counts_a_new_list_item(self) -> None:
+        case = self.review_fixture()
+        keeper = case.prepare_list_handoff()
+        cache = self.accounts_news_cache(case.root)
+        published = threading.Event()
+        cache.on_review_publication = published.set
+        now = 100.0
+        with (patch.object(console, "monotonic", side_effect=lambda: now),
+              patch.object(self.server.accounts_cache, "get", return_value=b"<html>Accounts</html>"),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=()))):
+            cache.start()
+            self.assertEqual(self.request(accounts_page.PAGE_PATH).status, 200)
+            self.assertEqual(self.accounts_news(), [])
+            self.assertEqual(json.loads(self.request("/console/for-you.json").body)["count"], 0)
+            published.clear()
+            key = case.question()
+            self.assertTrue(published.wait(1))
+            self.assertIn(key, cache.retained().records)
+            _ = the_list.add(keeper, "Choose a layout", owner=case.fixture.unit.id, source="test",
+                             changes={"marks": frozenset({list_records.ItemMark.NEEDS_ME})})
+            now += conf.read("review_links").number("page_refresh_seconds")
+            self.assertEqual(self.accounts_news(), ["review"])
+            self.assertEqual(json.loads(self.request("/console/for-you.json").body)["count"], 1)
+            self.assertTrue(cache.readers.review.active())
+            self.assertFalse(cache.readers.studio.active())
+
+    @contextmanager
+    def hold_review_check(self) -> Generator[threading.Event]:
+        held, release = threading.Event(), threading.Event()
+        moved = review_page.ReviewSourceWatch.moved
+
+        def hold(watch: review_page.ReviewSourceWatch) -> dict[Path, record_store.FileStamp]:
+            held.set()
+            self.assertTrue(release.wait(1))
+            return moved(watch)
+
+        with patch.object(review_page.ReviewSourceWatch, "moved", hold):
+            try:
+                yield held
+            finally:
+                release.set()
+
+    def test_first_accounts_news_after_a_pause_waits_for_success_or_failure(self) -> None:
+        case = self.review_fixture()
+        cache = self.accounts_news_cache(case.root)
+        now = 100.0
+        with patch.object(console, "monotonic", side_effect=lambda: now):
+            self.assertEqual(self.accounts_news(), [])
+            cache.readers.review.last_read -= 600
+            key = case.question()
+            now += 600
+            cache.start()
+            self.assertEqual(self.accounts_news(), ["review"])
+            self.assertIn(key, cache.retained().records)
+
+            self.assertEqual(self.post("/console/news", "open=review")[0], 200)
+            cache.readers.review.last_read -= 600
+            now += 600
+            _ = case.question("Which font?")
+            second = threading.Event()
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                with self.hold_review_check() as held:
+                    first = workers.submit(self.accounts_news)
+                    self.assertTrue(held.wait(1))
+                    reader = cache.readers.review
+                    read = reader.read
+
+                    def mark_second() -> None:
+                        read()
+                        second.set()
+
+                    with patch.object(reader, "read", mark_second):
+                        other = workers.submit(self.accounts_news)
+                        self.assertTrue(second.wait(1))
+                        with self.assertRaises(TimeoutError):
+                            _ = other.result(timeout=0.1)
+                self.assertEqual(first.result(timeout=1), ["review"])
+                self.assertEqual(other.result(timeout=1), ["review"])
+
+            cache.readers.review.last_read -= 600
+            now += 600
+            _ = case.question("Which color?")
+            with (patch.object(cache, "_build_from_stores", side_effect=OSError("No access")) as build,
+                  ThreadPoolExecutor(max_workers=1) as worker):
+                self.assertEqual(worker.submit(self.accounts_news).result(timeout=1), ["review"])
+                build.assert_called()
+                cache.close()
+
+    def test_cards_use_the_kept_snapshot_while_the_review_list_waits_after_a_save(self) -> None:
+        case = self.review_fixture()
+        stored = case.question("Old question")
+        question = update_registration.read_question_record(case.question_path(stored))
+        update_registration.write_question_record(replace(question, status="closed"))
+        key = case.question()
+        saved = case.question("Defer this question?")
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        cache.readers = self.server.studio_cache.readers
+        waiting = threading.Event()
+        review = review_page.PAGE_PATH
+        studio = list_page.STUDIO_CARD_PATH
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              ThreadPoolExecutor(max_workers=3) as workers):
+            form = case.card_body(cache.get(), saved, "later") + "&later=2030-12-02T18%3A30"
+            status, body = self.post(review, form)
+            self.assertEqual(status, 200, body)
+            with self.hold_review_check() as held:
+                cache.start()
+                self.assertTrue(held.wait(1))
+                for route, field, item in ((studio, "body", key), (studio, "stored-question", stored),
+                                           (review, "body", key), (review, "filed", stored)):
+                    with self.subTest(route=route, field=field):
+                        reply = workers.submit(self.request, route + "?" + urlencode({field: item})).result(timeout=1)
+                        self.assertEqual(reply.status, 200, reply.body[-500:])
+                requests: list[Future[HttpReply]] = []
+                with patch.object(cache, "wake_for_check", side_effect=waiting.set):
+                    for query in ("", "?version=1", "?index=1"):
+                        waiting.clear()
+                        request = workers.submit(self.request, review + query)
+                        self.assertTrue(waiting.wait(1), query)
+                        self.assertFalse(request.done())
+                        requests.append(request)
+            for request in requests:
+                self.assertEqual(request.result(timeout=1).status, 200)
+
     def test_console_news_records_the_open_page_and_names_pages_with_new_items(self) -> None:
         configuration = conf.path("console")
         _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
@@ -3142,6 +3344,9 @@ const until=async(test,message)=>{
         self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": [], "menu": "menu-1"}'))
         self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": [], "menu": "menu-1"}'))
         self.assertEqual((questions.call_count, studio.call_count), (2, 2))
+        readers = self.server.review_cache.readers
+        self.assertTrue(readers.review.active())
+        self.assertFalse(readers.studio.active())
         decoded = cast(dict[str, list[str]], json.loads(seen.read_bytes()))
         self.assertEqual(decoded["review"], ["q1", "q2"])
 
@@ -3343,7 +3548,8 @@ const until=async(test,message)=>{
         self.assertNotIn(b'<div data-page-top-controls>', review.body)
         with (patch.object(list_page, "render", side_effect=OSError("fixture read failed")),
               redirect_stderr(StringIO()) as log):
-            failed = self.request(studio_page.PAGE_PATH, headers=encoding)
+            # A Review publication can refresh the start query before this request.
+            failed = self.request(studio_page.PAGE_PATH + "?q=uncached", headers=encoding)
         self.assertEqual(failed.status, 503)
         self.assertEqual(failed.headers.get("vary"), "Accept-Encoding")
         self.assertEqual(failed.headers.get("content-encoding"), "gzip")

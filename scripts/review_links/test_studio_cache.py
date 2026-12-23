@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import replace
 import os
@@ -111,6 +111,54 @@ class StudioPageCacheTests(unittest.TestCase):
                 self.assertNotIn(path, sources)
                 self.assertEqual(path.read_bytes(), b"first")
                 self.assertEqual(sources[path], record_store.file_stamp(path))
+
+    def test_read_crossing_the_reader_deadline_wakes_the_worker(self) -> None:
+        reader = studio_cache.PageReader()
+        now = 0.0
+        number = conf.ConfigRead.number
+
+        def read_number(settings: conf.ConfigRead, key: str) -> float:
+            nonlocal now
+            now = 301
+            return number(settings, key)
+
+        with patch.object(time, "monotonic", side_effect=lambda: now):
+            reader.read()
+            reader.ready.clear()
+            now = 299
+            with patch.object(conf.ConfigRead, "number", read_number):
+                reader.read()
+            self.assertTrue(reader.ready.is_set())
+
+    def test_idle_studio_checks_changes_only_at_the_deadline_or_on_return(self) -> None:
+        case = self.fixture()
+        lines: list[str] = []
+        case.cache.report = lines.append
+        now = 0.0
+        with periods(60), patch.object(time, "monotonic", side_effect=lambda: now):
+            _ = case.cache.read("")
+            for now, count in ((299, 2), (300, 2), (600, 2), (1198, 2), (1199, 3)):
+                with self.subTest(second=now):
+                    write(case.record, str(now))
+                    case.cache.check_once()
+                    self.assertEqual(case.renderer.renders, count)
+            self.assertIn("no reader, 15 minutes", lines[-1])
+            now += 450
+            write(case.record, "new")
+            case.renderer.rendered.clear()
+            case.cache.readers.studio.ready.clear()
+            case.renderer.go.clear()
+            self.addCleanup(case.renderer.go.set)
+            case.cache.start()
+            self.assertEqual(self.loaded(case.cache.load("")), (":1199:3", "old"))
+            case.renderer.go.set()
+            self.assertTrue(case.renderer.rendered.wait(1))
+            _ = case.cache.refresh("", now, now + 1)
+            self.assertEqual(self.loaded(case.cache.load("")), (":new:4", "current"))
+            now += 900
+            case.cache.check_once()
+            self.assertEqual(case.renderer.renders, 4)
+            case.cache.close()
 
     def test_a_second_read_serves_the_kept_page_and_its_gzip_copy(self) -> None:
         case = self.fixture()
@@ -591,6 +639,7 @@ class StudioPageCacheTests(unittest.TestCase):
             pause(fallback, limit)
 
         with periods(120), patch.object(watch, "pause", side_effect=wait_for_write):
+            _ = cache.read("")
             cache.start()
             self.assertTrue(waiting.wait(5))
             self.assertEqual(outputs, ["missing"])
@@ -769,6 +818,9 @@ class StudioPageCacheTests(unittest.TestCase):
             # The worker holds its clock age render of the first query until the test lets it go.
             self.assertTrue(case.renderer.started.wait(10))
             self.assertIs(case.cache.read("show=answered"), kept)
+            now = time.monotonic()
+            pending = case.cache.refresh("show=answered", now, now + 0.05)
+            self.assertIsInstance(pending, studio_cache.PendingRefresh)
             case.renderer.go.set()
             self.assertTrue(case.renderer.rendered.wait(10))
             case.cache.close()
@@ -820,6 +872,47 @@ class StudioPageCacheTests(unittest.TestCase):
                 page = case.cache.refresh("", now, now + 10, header)
                 assert isinstance(page, studio_cache.StudioPage)
                 self.assertIn(header.encode(), page.body)
+
+    def test_idle_studio_builds_only_after_a_browser_save_ends(self) -> None:
+        for fails in (False, True):
+            with self.subTest(fails=fails), periods(60):
+                case = self.fixture()
+                cache = case.cache
+                self.assertEqual(cache.read("").body, b":first:1")
+                reader = cache.readers.studio
+                reader.last_read -= 600
+                reader.ready.clear()
+                case.renderer.started.clear()
+                waiting = threading.Event()
+                wait_for_signal = reader.ready.wait
+
+                def worker_wait(delay: float) -> bool:
+                    waiting.set()
+                    return wait_for_signal(min(delay, 1))
+
+                with patch.object(reader.ready, "wait", worker_wait):
+                    cache.start()
+                    try:
+                        self.assertTrue(waiting.wait(1))
+                        waiting.clear()
+                        with self.assertRaises(OSError) if fails else nullcontext():
+                            with cache.saving():
+                                write(case.record, "saved")
+                                cache.before_save_reply()
+                                cache.wake_worker()  # Review publishes a snapshot.
+                                self.assertTrue(waiting.wait(1))
+                                self.assertFalse(case.renderer.started.is_set())
+                                self.assertFalse(reader.active())
+                                waiting.clear()
+                                if fails:
+                                    raise OSError("Delivery failed after the write.")
+                        self.assertTrue(waiting.wait(1))
+                        self.assertTrue(reader.active())
+                        self.assertEqual(case.renderer.renders, 2)
+                        self.assertEqual(cache.read("").body, b":saved:2")
+                        self.assertEqual(case.renderer.renders, 2)
+                    finally:
+                        cache.close()
 
     def test_refresh_includes_a_save_during_the_first_request(self) -> None:
         case = self.fixture()

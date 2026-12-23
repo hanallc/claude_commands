@@ -554,9 +554,26 @@ Before the first data, a held answer shows Paused with its reason.
 The browser keeps the scroll place across the reload. The address keeps the open row, the shown card and the filters.
 Accounts and List read their rendered page at `page_refresh_seconds` intervals.
 Review checks the snapshot version at that interval.
+After a quiet period, the first read gets the kept snapshot and wakes the worker even without a file event.
+The page uses `data-checking` and the version response uses `checking` while the worker checks the sources.
+Review checks the version each second until the worker finishes.
 It requests the compact index only when the version changes.
 The server starts the Review worker at startup. The worker prepares Question history before it builds a snapshot.
-Review requests use the published snapshot. They do not start the full Question scan.
+Review requests use the published snapshot.
+A browser save wakes the Review worker.
+The server records the save before it sends the first response byte.
+It records the end of the request again to include changes from delivery.
+Only the full Review page, `?index` and `?version` wait for a source check that starts after the save.
+Cards, reports, links and `?filed` use the kept snapshot immediately.
+A read that waits for the first snapshot also checks for saves that occurred during that build.
+If the reads stay the same, the worker keeps the snapshot.
+Otherwise the read waits for publication of the changed records, including a short List handoff update when possible.
+If the check or build fails, Review returns the kept snapshot immediately.
+Later reads use that snapshot while the worker retries.
+After 5 seconds, a waiting read also returns the kept snapshot.
+The first snapshot has a separate 15-second limit.
+The page and version response indicate a pending check until the worker succeeds.
+This rule includes saves from Studio, Mockups and other console pages.
 Studio reads only the requested Question keys when links are missing from the snapshot.
 Review rejects a snapshot with a read time earlier than the newest one it has seen.
 On machines that read staff over SSH, GET, HEAD, News polls, and background Review builds share a staff snapshot.
@@ -1418,13 +1435,32 @@ The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
 The worker records file timestamps and timestamps for directories it scans before each read.
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
 On Linux, one inotify reader watches directories for both the Review and Studio workers.
-A source event wakes its worker to check stamps. A queue overflow wakes both workers.
+Each worker tracks its own readers for `page_reader_minutes` (5 minutes) after the last read.
+Review pages, cards, indexes, versions and links count as Review reads.
+Attachment and image requests use the retained snapshot without recording a reader or waiting for a source check.
+This includes image requests from page captures.
+Studio loads, refreshes, reads and cards count for both workers because Studio shows Review records.
+This includes a Studio Question card on the Review route.
+A browser save marks a reader for both workers when it ends, even if it fails.
+News requests count for Review only.
+Startup, menu counts, scheduled log reads, automatic replays and server work count for neither worker.
+
+With no reader, a worker waits until `page_idle_build_minutes` (15 minutes) after its last build started.
+It keeps source events without checking source stamps or scanning sources during the wait.
+At the deadline it checks for changes and retries failed builds.
+A change can cause one build, including a List handoff update.
+The worker still files a Bug for an unreadable record.
+Without a change or failure, the worker keeps the current result.
+Startup builds, explicit invalidations and builds that a read needs start at once.
+Both workers check the configuration stamp before they reuse the settings.
+
+With a reader, a source event wakes the worker to check stamps. A queue overflow signals both workers.
 The reader watches each symbolic link on a source path, including paths to missing targets.
 The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
 If a directory exceeds the limit, the workers check each source individually.
-Both workers check stamps every 30 seconds when all their directory watches work.
-When a watch is unavailable, Review checks stamps every half second.
-The Review worker also retries a failed build on the half-second timer.
+Active workers check stamps every 30 seconds when all their directory watches work.
+With a reader and no watch, Review checks stamps every half second.
+With a reader, the Review worker retries a failed build on the half-second timer.
 An explicit request for a full build stays pending until the worker publishes the full snapshot.
 One missing ancestor confirms that its missing descendants still have no stamp.
 If the ancestor appears or its check fails, the worker checks those descendants in the same pass.
@@ -1437,7 +1473,9 @@ When only List handoff inputs change, the worker reads the handoff index and its
 The worker compares those links with the last read and applies the shared handoff rules to affected Review cards.
 It keeps the other Review records and their assets. It prepares the same index and version as a full build.
 The timing line includes `list handoffs` for this update.
-A change to another source or a failed handoff read starts a full build.
+A change to another source requires a full build.
+If a List handoff read fails with a reader, the worker starts a full build immediately.
+Without a reader, it runs the full build at the next idle deadline.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
@@ -1448,10 +1486,13 @@ A notice names each skipped source or record.
 An invalid efficiency mark or Later time leaves the other entries available.
 The snapshot converts offset-free times to the user's time zone before it sorts records.
 A card with invalid display data opens with an error.
-A change to a tracked path starts a new build.
+The worker checks a changed path on its next pass.
 If a shared read fails, the worker keeps the current snapshot.
 The worker logs the failure once until a build succeeds.
-Review GET and Review news read the retained snapshot.
+After a quiet period, each news request waits up to 10 seconds for the same Review check.
+The wait ends when the check succeeds or fails.
+The server waits before it takes the List, staff or news locks.
+After that check, news requests use the kept snapshot immediately, even after a save.
 Each card form carries the record revision.
 The revision includes the complete retained record and the card assets.
 A Question prerequisite resolves to a Review key during sorting.
@@ -1466,6 +1507,11 @@ The browser refreshes the index and shows a conflict reason above the table.
 The refresh keeps the selected filters.
 The reason stays visible if the refresh removes the card.
 After a save, the server reads and publishes the saved record if it can.
+The server updates the matching numbered Question when it publishes an answer.
+The saved link can then open the closed Question without a full build.
+For a Question answer, the source check accounts for the files that the server read during publication.
+This includes the Question, List handoff index and exchange receipt.
+A change to another entry in the same folder still triggers a check.
 If publication fails, the server retains the current snapshot and requests a full rebuild.
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
 Closing a List item records Works for each active linked change without a verdict. Withdrawing a question leaves change verdicts unchanged.
@@ -1481,7 +1527,8 @@ The server retries a delivery claim that fails before sending.
 A rebuild that started before the save must retry.
 The live console writes one journal line for each worker rebuild (List 1104).
 The line gives the rebuild count, the seconds, the CPU seconds of the rebuild thread and the cause.
-The cause is `asked`, or the count of moved sources and the first moved path.
+The cause gives `asked` or the count of moved sources and the first moved path.
+An idle build adds `no reader` and the configured period to the same line.
 
 The browser filters, sorts and counts the index without a request.
 It mounts at most ninety viewport and margin summaries, plus one distant row with focus.
@@ -2281,7 +2328,8 @@ A Python audit hook records the file stamps on the render thread.
 Studio starts no source check at or after the refresh deadline.
 A check that starts before the deadline can still accept the page after the deadline.
 Studio can skip the source checks if the render started at or after both the read start and the last completed save.
-If the page also shows the saved inputs, Studio accepts it and wakes the worker to check for later changes.
+If the page also shows the saved inputs, Studio accepts it and signals the file watch.
+Without file watches, the worker checks later writes at the next poll.
 In all other cases, Studio accepts the page if its inputs and sources are current.
 A save that leaves them unchanged requires no new render.
 
@@ -2315,29 +2363,41 @@ A page load does not wait for a render that only brings news from the files.
 A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.
 The page has no age limit for a read.
-A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
+The worker keeps the start query without filters.
+It keeps filter queries for `studio_cache_warm_minutes` after the last read of each query.
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
 - A pass with no query reads no settings.
 - Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
 - Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
 - The Studio worker reuses the last local staff read while the staff file stamp matches.
 - When the server closes, the cache blocks new renders and waits up to 5 seconds for active renders.
-- After a write, it renders the query again before the next read.
-- The shared inotify reader wakes the Studio worker for a source event.
+- With a reader, the worker renders changed queries after a write.
+- With no reader, Studio defers source checks until the idle deadline or the next read.
 - The Studio worker checks stamps as soon as its watch registration changes.
-- Each full or partial Review publication wakes the Studio worker.
+- Each full or partial Review publication signals the Studio worker.
+  After a save, `ConsoleReviewSnapshotCache.linked_records()` tells Studio to read from disk until a Review check that started after the save succeeds.
+  While Review checks the save for an active reader, the Studio worker skips comparisons and clock renders for kept pages.
+  This prevents a temporary switch to disk reads from causing an extra worker render.
+  Review signals Studio when the check succeeds or fails.
+  Studio resumes comparisons if the Review reader expires or the Review worker stops.
+  The first render, browser loads and browser refreshes do not wait for this check.
   The worker checks the linked copies and inline targets even when the Review version stays the same.
-- When a watch is unavailable, Studio checks its sources every second.
-- At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
-  A read during this render gets the kept page.
+- With a reader and no watch, Studio checks its sources every second.
+- With a reader, Studio updates time text at `studio_cache_clock_seconds` of page age.
+  With no reader, the clock alone never starts a render.
+  A direct read during this render gets the kept page.
+  A browser refresh waits for the current render up to its request limit if the kept page predates the request.
+  A retry can use a render that started after the original request, even if another render has started.
+  At the limit, the server sends HTTP 202 so the browser can continue the refresh.
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
 A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render leaves the last successful page intact.
-A failed start render tries again at the clock age.
+The worker retries a failed start render at the clock age with a reader or at the idle deadline without one.
 The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
-The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
+The line gives the render count, query, seconds, CPU seconds and cause.
+The cause gives `read`, `start`, `change`, `clock` or `no reader` with the configured period.
 Each process keeps the List items it decodes with `list_records.load`, by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
