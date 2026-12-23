@@ -73,10 +73,10 @@ class NoticeAlerts(ListPageFixture):
                     members = staff.StaffSnapshot((replace(OWNER, current_session=staff.StaffId("new")),))
                 if event == "retry":
                     with change_page.retry_saved_words():
-                        self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept))
-                self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept))
-                self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept))
+                        self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept)[0])
+                self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept)[0])
+                self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept)[0])
         self.assertEqual(len(calls), 4)
         self.assertEqual(len(set(calls)), 4)
-        self.assertFalse(notice_alerts.apply("key", OWNER.id, members, None, accept))
+        self.assertFalse(notice_alerts.apply("key", OWNER.id, members, None, accept)[0])
         self.assertFalse(path.exists())

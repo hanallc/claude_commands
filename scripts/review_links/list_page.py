@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
 from scripts.message import send as message_send
+from scripts.message.send_result import HandoffWait
 from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, unrouted_alert, workflow
 from scripts.review_links import console_paths
@@ -5413,12 +5414,12 @@ def deliver(submission: ListActionSubmission) -> None:
 
 
 def missing_recipients(recipients: tuple[staff.StaffId, ...], previous: tuple[staff.StaffId, ...],
-                       failures: list[change_page.DeliveryFailure], held: set[staff.StaffId]) -> tuple[staff.StaffId, ...]:
+                       failures: list[change_page.DeliveryFailure], no_new_name: set[staff.StaffId]) -> tuple[staff.StaffId, ...]:
     """Only arrival clears a failure, even when the sender holds a new copy."""
     missing = {failure.recipient for failure in failures
                if not isinstance(failure, change_page.UnconfirmedDelivery)
                or failure.not_arrived or failure.recipient in previous
-               or failure.stopped and failure.recipient not in held}
+               or failure.stopped and failure.recipient not in no_new_name}
     return tuple(person for person in recipients if person in missing)
 
 
@@ -5452,30 +5453,45 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
             recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
 
     reached = ""
-    held: set[staff.StaffId] = set()
+    no_new_name: set[staff.StaffId] = set()
     stopped = {failure.recipient for failure in failures
                if isinstance(failure, change_page.UnconfirmedDelivery) and failure.stopped}
-    try:
-        states: message_send.KeyStates | None = message_send.read_key_states(require_readable=True) if stopped else {}
-    except (OSError, ValueError) as error:
-        print(f"List notice {key}: {error}", file=sys.stderr)
-        states = None
+    states: message_send.KeyStates | None = {}
+    rows: list[message_send.QueuedMessage] | None = []
+    if stopped:
+        try:
+            with message_send.locked():
+                states = message_send.read_key_states(require_readable=True)
+                rows = notice_alerts.active_rows()
+        except (OSError, ValueError) as error:
+            print(f"List notice {key}: {error}", file=sys.stderr)
+            states = None
     for person in recipients:
         try:
-            has_words = False
+            wait = None
+            reserved = False
             if person in stopped:
                 if states is None:
                     continue
+                if rows is None:
+                    no_new_name.add(person)
+                    continue
                 row = members.by_id(person)
                 session = str(row.current_session) if row else ""
-                has_words = notice_alerts.sender_has_words(key, person, session, states)
-                if has_words and row and isinstance(row.paused, staff.Active):
-                    held.add(person)
-            if notice_alerts.apply(key, person, members, missed.get(person), alert, held=has_words):
+                wait = notice_alerts.sender_has_words(key, person, session, states, rows)
+                if wait is None:
+                    reserved = any(message_send.review_copies(key, slot, states=states)
+                                   for slot in (person, f"staff:{person}"))
+                elif wait is not HandoffWait.RESUME:
+                    no_new_name.add(person)
+            accepted, stops = notice_alerts.apply(key, person, members, missed.get(person), alert, held=wait is not None)
+            if reserved and stops < message_send.delivery_copy_limit():
+                no_new_name.add(person)
+            if accepted:
                 reached = missing_names(targets, members)
         except (OSError, ValueError) as error:
             print(f"List notice {key} for {person}: {error}", file=sys.stderr)
-    return reached, held
+    return reached, no_new_name
 
 
 def send_start_notice(owner: staff.StaffId, words: str, key: str
@@ -5497,8 +5513,8 @@ def start_notice_result(keeper: staff.StaffId, item: list_records.ListItem, save
                                                          held=not result.stopped))
     elif isinstance(result, the_list.AssignmentFailure):
         failures.append(change_page.DeliveryFailure(owner, result.reason))
-    _, held = apply_notices(keeper, item, members, saved.request, (owner,), failures, saved.words)
-    missing = missing_recipients((owner,), saved.failed_recipients, failures, held)
+    _, no_new_name = apply_notices(keeper, item, members, saved.request, (owner,), failures, saved.words)
+    missing = missing_recipients((owner,), saved.failed_recipients, failures, no_new_name)
     saved = saved.with_failures(missing, members)
     return saved if failures else replace(saved, state="sent", failed_recipients=())
 
@@ -5572,9 +5588,9 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         confirmed_now = tuple(person for person in recipients if person not in unresolved)
         no = feedback.action == "go-no"
         studio = delivery if isinstance(delivery, review_actions.StudioNoticeDelivery) and not feedback.typed_words else None
-        reached, held = apply_notices(delivery.keeper, item, members, key, recipients, failures, message, no=no,
+        reached, no_new_name = apply_notices(delivery.keeper, item, members, key, recipients, failures, message, no=no,
                                 title="List No needs attention" if no else "List feedback needs attention", studio=studio)
-        missing = missing_recipients(recipients, previous, failures, held)
+        missing = missing_recipients(recipients, previous, failures, no_new_name)
         feedback = replace(feedback.with_failures(missing, members),
                            confirmed_recipients=feedback.confirmed_recipients + confirmed_now)
         failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
@@ -5835,10 +5851,11 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
                                           pending=pending_words)
         title = "List answer needs attention" if ask.kind is list_records.AskKind.CHOICE else "List Go needs attention"
         pending_results = [change_page.UnconfirmedDelivery(person, "", held=True) for person in targets if person in pending_words]
-        _, held = apply_notices(keeper, item, members, key, targets, failures + pending_results, text, title=title)
+        _, no_new_name = apply_notices(keeper, item, members, key, targets, failures + pending_results, text, title=title)
         unconfirmed.update(failure.recipient for failure in failures
                            if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str)
-                           and not failure.not_arrived and (not failure.stopped or failure.recipient in held and failure.recipient not in reported))
+                           and not failure.not_arrived and failure.recipient not in reported
+                           and (not failure.stopped or failure.recipient in no_new_name))
         return [failure for failure in failures if failure.recipient not in unconfirmed]
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)

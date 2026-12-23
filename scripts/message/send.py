@@ -2276,8 +2276,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                         if (isinstance(old, ReadableQueueRow) and old.message.get("review_notice") == entry["review_notice"]
                                 and "kept_notice_at" in old.message):
                             entry["kept_notice_at"] = old.message["kept_notice_at"]
-                attempt = states.setdefault(kept_attempt_key(entry), {"last": {}})
                 if "kept_notice_at" in entry:
+                    attempt = states.setdefault(kept_attempt_key(entry), {"last": {}})
                     entry["kept_notice_at"] = attempt.setdefault("kept_notice_at", entry["kept_notice_at"])
                 write_key_states(states)
         # An identical keyed retry keeps its place in the queue.
@@ -3337,20 +3337,26 @@ class UnreadableReviewQueue:
     copies: int
 
 
+def review_queue_entries(path: Path) -> Iterable[QueuedMessage]:
+    for row in _read_queue_rows(path, claims_needed=False):
+        if not isinstance(row, ReadableQueueRow):
+            raise ValueError(f"Unreadable queue row in {path}")
+        yield row.message
+
+
+def review_row_matches(entry: QueuedMessage, key: str, person: str, mailbox: str, notice: str) -> bool:
+    return entry.get("review_notice") == notice or (entry["key"] == key and (
+        entry.get("review_recipient") == person or _saved_mailbox_key(entry) in (person, mailbox)
+        or entry["to"] in (person, mailbox)))
+
+
 def review_row_exists(key: str, person: str, mailbox: str, notice: str) -> bool:
     """The caller holds the key lock. Inactive rows still own the notice."""
     folder = STATE / "queue"
     for path in folder.iterdir() if folder.exists() else ():
-        if path.suffix != ".jsonl":
-            continue
-        for row in _read_queue_rows(path, claims_needed=False):
-            if not isinstance(row, ReadableQueueRow):
-                raise ValueError(f"Unreadable queue row in {path}")
-            entry = row.message
-            if entry.get("review_notice") == notice or (entry["key"] == key and (
-                    entry.get("review_recipient") == person or _saved_mailbox_key(entry) in (person, mailbox)
-                    or entry["to"] in (person, mailbox))):
-                return True
+        if path.suffix == ".jsonl" and any(review_row_matches(entry, key, person, mailbox, notice)
+                                          for entry in review_queue_entries(path)):
+            return True
     return False
 
 

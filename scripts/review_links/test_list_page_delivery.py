@@ -2143,14 +2143,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                       subprocess.CompletedProcess([], 0, "SENT: ok", "")])
         with (patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch("scripts.message.send.read_key_states", return_value={}) as reads,
-              patch("scripts.message.send.review_copies", side_effect=[1, 0, 2, 3] + [0] * 10) as copies,
+              patch("scripts.message.send.review_copies", side_effect=[1, 2, 3] + [0] * 10) as copies,
               patch.object(change_page, "alert_delivery_failures", side_effect=[False, True]) as alert,
               unrouted_alert.list_timer_sends()):
-            for turn, (count, alerts) in enumerate(((0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (2, 0), (3, 1), (4, 2), (5, 2))):
+            for turn, (count, alerts) in enumerate(((1, 0), (2, 0), (3, 1), (0, 1), (1, 1), (2, 1), (3, 2), (4, 2), (5, 2))):
                 reads.reset_mock()
                 the_list.deliver_start_notice(MORTY.id, item.id, notice)
                 saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[key]
-                self.assertEqual((saved.state, saved.failed_recipients), ("pending", () if turn < 3 else (MORTY.id,)))
+                self.assertEqual((saved.state, saved.failed_recipients), ("pending", () if turn < 2 else (MORTY.id,)))
                 self.assertEqual(reads.call_count, int(turn != 3))
                 path = self.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(key, MORTY.id)
                 self.assertEqual(notice_alerts.read(path).stops, count)
@@ -2226,9 +2226,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                             if case in ("refused after stop", "owner left"):
                                 self.assertEqual(alert.call_count, turn - 1 if case == "refused after stop" else int(turn >= 2))
                             elif case == "saved copy":
-                                self.assertEqual(alert.call_count, 0)
-                                self.assertEqual(notice_alerts.read(path).stops,
-                                                 (1, 0, 1, 2)[turn - 1])
+                                self.assertEqual(alert.call_count, int(turn >= 3))
+                                self.assertEqual(notice_alerts.read(path).stops, turn)
                             else:
                                 self.assertEqual(alert.call_count, int(stopped and turn >= 3))
                             self.assertEqual(sum(call.args[0] == OWNER.id for call in wire.call_args_list), 1 if left else turn)
@@ -2309,6 +2308,46 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.assertEqual((notice.state, alerts), (state, alerted))
                 self.assertEqual(keys[1], keys[2])
                 self.assertNotEqual(keys[0], keys[1])
+
+    def test_stopped_recipients_share_one_queue_read(self) -> None:
+        from scripts.message import send
+
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable), patch.object(send, "STATE", self.root / uuid4().hex):
+                paths = (send.queue_path("one"), send.queue_path("two"))
+                paths[0].parent.mkdir(parents=True)
+                for path in paths:
+                    _ = path.write_text("")
+                if unreadable:
+                    _ = paths[0].write_text("broken row\n")
+                item = self.add("Check two recipients")
+                request = uuid4().hex
+                note = list_records.PageFeedback(request, "Check both.", recipient=MORTY.id,
+                    additional_recipients=(DWIGHT.id,), failed_recipients=(MORTY.id,), typed_words=True)
+                _ = the_list.save_feedback(MORTY.id, item.id, note)
+                key = change_page.review_delivery_key(list_records.folder(MORTY.id) / f"{item.id}.md", item.id, request)
+                folder = self.root / "reviews" / notice_alerts.FOLDER
+                records = [folder / notice_alerts.filename(key, person.id) for person in (MORTY, DWIGHT)]
+                for record, person in zip(records, (MORTY, DWIGHT), strict=True):
+                    notice_alerts.Group(uuid4().hex, person.current_session, 1).save(record)
+                reads: list[Path] = []
+                read = Path.read_text
+
+                def track(path: Path, encoding: str | None = None, errors: str | None = None, newline: str | None = None) -> str:
+                    if path in paths:
+                        reads.append(path)
+                    return read(path, encoding=encoding, errors=errors, newline=newline)
+
+                with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(stopped=True)),
+                      patch.object(Path, "read_text", track), redirect_stderr(io.StringIO()) as errors):
+                    list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, request))
+                saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request]
+                if unreadable:
+                    self.assertEqual(saved.failed_recipients, (MORTY.id,))
+                    self.assertEqual(errors.getvalue().splitlines(), [f"List receipt check could not use {paths[0]}"])
+                self.assertCountEqual(reads, paths)
+                self.assertEqual([notice_alerts.read(record).stops for record in records], [1 if unreadable else 2] * 2)
 
     def test_alert_faults_keep_the_name_and_retry_the_same_alert(self) -> None:
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")

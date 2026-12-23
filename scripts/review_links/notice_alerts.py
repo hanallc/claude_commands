@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -63,26 +64,53 @@ def former_owner_received(key: str, person: staff.StaffId) -> bool:
         return False
 
 
-def sender_has_words(key: str, person: staff.StaffId, session: str, states: send.KeyStates) -> bool:
-    if send.review_copies(key, person, states=states) or send.review_copies(key, f"staff:{person}", states=states):
-        return True
+_reported: set[Path] = set()
+
+
+def active_rows() -> list[send.QueuedMessage] | None:
+    """Read each queue once while the caller holds the message lock."""
+    folder = send.STATE / "queue"
+    rows: list[send.QueuedMessage] = []
+    damaged = False
+    for path in folder.iterdir() if folder.exists() else ():
+        if path.suffix != ".jsonl":
+            continue
+        try:
+            rows.extend(entry for entry in send.review_queue_entries(path) if send.active_kept(entry))
+        except (OSError, ValueError):
+            damaged = True
+            if path not in _reported:
+                _reported.add(path)
+                print(f"List receipt check could not use {path}", file=sys.stderr)
+    return None if damaged else rows
+
+
+def sender_has_words(key: str, person: staff.StaffId, session: str, states: send.KeyStates,
+                     rows: list[send.QueuedMessage]) -> HandoffWait | None:
     state = states.get(key, {"last": {}})
-    for slot in (person, f"staff:{person}", f"session:{session}"):
+    slots = (person, f"staff:{person}", f"session:{session}")
+    for slot in slots:
         stamp = state["last"].get(slot)
-        if stamp and send.accepted_wait(state, slot, stamp) in (HandoffWait.QUEUED, HandoffWait.RESUME, HandoffWait.BATCH):
-            return True
+        if stamp and send.accepted_wait(state, slot, stamp) is HandoffWait.RESUME:
+            return HandoffWait.RESUME
+    notices = state.get("review_notices", {})
+    if any(send.review_row_matches(entry, key, slot, slots[2], notices.get(slot, ""))
+           for entry in rows for slot in slots):
+        return HandoffWait.QUEUED
     batches = (review_hold.BatchRecipientKey(person), review_hold.BatchRecipientKey.director(session))
-    return any(review_hold.producer_key_is_saved(batch, key) for batch in batches)
+    if any(review_hold.producer_key_is_saved(batch, key) for batch in batches):
+        return HandoffWait.BATCH
+    return None
 
 
 def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
           failure: change_page.DeliveryFailure | None,
-          alert: Callable[[change_page.DeliveryFailure, int, str], bool], *, held: bool = False) -> bool:
+          alert: Callable[[change_page.DeliveryFailure, int, str], bool], *, held: bool = False) -> tuple[bool, int]:
     """Save the group before the send. A retry uses the same alert key."""
     path = review_link.review_root() / FOLDER / filename(key, person)
     if failure is None:
         path.unlink(missing_ok=True)
-        return False
+        return False, 0
     current = read(path)
     row = members.by_id(person)
     session = str(row.current_session) if row else current.session
@@ -100,15 +128,15 @@ def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
         if not stops or stops < send.delivery_copy_limit() or group.accepted != Accepted.NONE:
             if group != current and (path.exists() or stops):
                 group.save(path)
-            return False
+            return False, stops
         fact = Accepted.STOP
         failure = change_page.DeliveryFailure(person, "The List timer stopped the send.")
     elif group.accepted == Accepted.FAILURE:
-        return True
+        return True, 0
     else:
         group = replace(group, stops=0)
     group.save(path)
     if alert(failure, group.stops or 1, f"{group.group}:{person}:{fact}"):
         replace(group, accepted=fact).save(path)
-        return True
-    return False
+        return True, group.stops
+    return False, group.stops

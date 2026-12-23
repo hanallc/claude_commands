@@ -14,11 +14,11 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from scripts.lib import conf
-from scripts.message import review_hold, send, test_send_batches
+from scripts.message import review_hold, send, send_result, test_send_batches
 from scripts.message.send_test_support import write_send_config
 from scripts.production import list_records, staff, the_list, unrouted_alert
 from scripts.production.staff_test_support import duty_holder_fixture
-from scripts.review_links import change_page, list_page, serve
+from scripts.review_links import change_page, list_page, notice_alerts, serve
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
 
 
@@ -29,6 +29,15 @@ class NoticeStates(ReviewLinksServerFixture):
         E has no open notice, send, drain, failure, stop, deadline or retry button.
         """
         self.places(("A",))
+
+    def test_reserved_copy_stops(self) -> None:
+        self.places(("reserved-4",))
+
+    def test_early_receipt_after_reservation(self) -> None:
+        self.places(("reserved-1", "reserved-2"))
+
+    def test_stop_after_queue_loss(self) -> None:
+        self.places(("lost-stop", "lost-reserved"))
 
     def test_queue_deadline(self) -> None:
         self.places(("B",))
@@ -248,6 +257,38 @@ class NoticeStates(ReviewLinksServerFixture):
         with (patch.object(unrouted_alert, "subprocess", Mock(run=bridge, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(send, "now", return_value=at) as clock,
               patch.object(review_hold, "time", side_effect=lambda: send.now().timestamp())):
+            if kind == "reserved" or kind == "lost" and action:
+                proof = uuid4().hex
+                if kind == "lost":
+                    self.server.resend_list_words()
+                    path = send.queue_for(address)
+                    self.assertTrue(send.read_queue(path))
+                    state = send.read_key_states()[key]
+                    self.assertEqual(send.accepted_wait(state, owner.id, state["last"][owner.id]), send_result.HandoffWait.QUEUED)
+                    path.unlink()
+                reserved = kind == "reserved" or action == "reserved"
+                if reserved:
+                    send.ReviewCopy(key, owner.id, address, send.RelayTranscriptReceipt(
+                        session=owner.current_session, text=words, delivery_id=proof)).reserve()
+                stop = True
+                record = self.root / notice_alerts.FOLDER / notice_alerts.filename(key, owner.id)
+                rounds = int(action) if kind == "reserved" else 4
+                for count in range(1, rounds + 1):
+                    clock.return_value = at + timedelta(minutes=count)
+                    self.server.resend_list_words()
+                    saved = the_list.feedback_requests(list_records.load(keeper.id, item.id))[request]
+                    self.assertEqual(saved.failed_recipients, () if reserved and count < 3 else (owner.id,))
+                    self.assertEqual(notice_alerts.read(record).stops, count)
+                    self.assertEqual(len(fixture.relayed), int(count >= 3))
+                if reserved:
+                    stop = False
+                    self.receipt(proof, owner.current_session)
+                    self.server.resend_list_words()
+                    self.assertFalse(record.exists())
+                    saved = the_list.feedback_requests(list_records.load(keeper.id, item.id))[request]
+                    self.assertEqual((saved.state, saved.failed_recipients), ("sent", ()))
+                    check(False, 0, int(rounds >= 3))
+                return
             if kind == "B3":
                 with fixture.unconfirmed_review(owner.current_session) as (_, tick):
                     fixture.staff_rows[owner.current_session] = owner
@@ -340,7 +381,7 @@ class NoticeStates(ReviewLinksServerFixture):
                 path = send.queue_for(address)
                 original, = send.read_queue(path)
                 path.unlink()
-                clock.return_value = at + timedelta(minutes=2)
+                clock.return_value = at + timedelta(minutes=1)
                 self.server.resend_list_words()
                 replacement, = send.read_queue(path)
                 self.assertEqual(replacement.get("review_notice"), original.get("review_notice"))
@@ -355,8 +396,12 @@ class NoticeStates(ReviewLinksServerFixture):
                     self.server.resend_list_words()
                 check(True, 0, 1)
             if place in ("B", "C", "lost"):
-                for minute in range(3 if place == "lost" else 1, 32):
+                for minute in range(1, 32):
                     clock.return_value = at + timedelta(minutes=minute)
+                    if minute != 1 or place != "lost":
+                        self.server.resend_list_words()
+                    _ = send.deliver_kept(staff.StaffId(address))
+                    self.assertEqual(send.review_copies(key, owner.id), 0, minute)
                     if place == "C":
                         send.report_overdue_messages(group)
                         alerts = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))

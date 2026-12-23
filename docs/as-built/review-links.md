@@ -3283,7 +3283,7 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | List timer, fewer than three stops | Try / 0 / – / sent, queued or kept | No row | Only an older copy can arrive / 0 / – / – | Name / 0 / Showrunner once / failed | Name / 0 / Showrunner at stop three / – | Start a new group and try | Same / 0 / – / – | Three stops come first |
 | List timer, three or more stops | Try / 0 / retry an unaccepted alert / result | No row | Clear on an older receipt / 0 / – / – | Name / 0 / Showrunner once more after a stop alert / failed | Name / 0 / – / – | Start a new group and try | Same / 0 / – / – | Stop three triggers the alert |
-| Missing queue row | Send or queue again with the same ID and count | No row | Clear without another copy | Keep the name | Check the row again | Keep the copy limit | Keep the first deadline | Name and one parent alert if the queue stays unreadable |
+| Missing queue row | Send or queue again with the same ID and count | No row | Clear without another copy | Keep the name | Count the stop. Name now without a reservation, otherwise at the stop limit | Keep the copy limit | Keep the first deadline | Name and one parent alert if the queue stays unreadable |
 | Queue, zero to two copies | Same / n / – / – | Same / n or n+1 / – / kept | Clear / 0 / – / sent | Name / n / Showrunner once / failed | Same / n / – / – | Keep waiting copies | Same / n / – / – | Check receipts, then Name / n / Parent once / – |
 | Queue, three copies | Name / 3 / – / – | End row / 3 / Parent unless already accepted / kept | Clear / 0 / – / sent | Name / 3 / Showrunner once / failed | Same / 3 / – / – | Start at zero and keep old receipts valid | Same / 3 / – / – | The copy limit uses the same alert key |
 | Producer group | Same / 0 / – / – | Release moves words to the queue | Clear / 0 / – / sent | No send before release | Same / 0 / – / – | Keep the words in the group | Same / 0 / – / – | Name / 0 / Parent once / – |
@@ -3300,9 +3300,18 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 The user or a showrunner sets a pause. A pause gives no alert because the resume delivers the words.
 The producer group alerts 15 minutes after its release time, at most about 30 minutes after the send.
 The sender reports a missing recipient with `SEND_NOT_ARRIVED`.
-A stop counts only while the sender has no queue row, copy, producer group or pause for the words.
-After a stop, the List reads the keys once for the names and stop counts.
-If the List cannot read the keys, it shows the name and leaves the stop count unchanged.
+After a copy limit, each new copy has a new limit each `session_batch_minutes`. A live reader that gives no receipt can get copies without end.
+For a paused recipient, the page can say "arrived" while the words are still in the durable pause file.
+Only test roles have the `StaffOwner` kind. For them, the sender saves "accepted" when a group or a pause file stores the words.
+If that group is archived later, the page reads it as arrived.
+An active queue row, a saved producer group or a saved pause resets the stop count.
+A saved pause shows the name. A queue mark or a group mark alone does not reset the count.
+Without a delivery path, the List counts each stop. It shows the name immediately if the sender reserved no copy.
+A reserved copy can still arrive. The List shows a new name at `delivery_copy_limit` stops, even if the alert fails.
+A receipt clears the name and the count.
+After a stop, the List reads the keys and each queue file once for all stopped recipients.
+If the List cannot read the keys, it shows the name and keeps the count.
+If it cannot read a queue file, it keeps the previous names and counts. It reports each unreadable path once.
 A fault in one alert file keeps the notice open. The timer continues with the other recipients.
 The timer reports the fault on stderr and tries again with the same saved alert key.
 For each review notice that a peer keeps or queues, the log says `kept` until a receipt arrives.
