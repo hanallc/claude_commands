@@ -252,7 +252,9 @@ FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 # These sends change no List record, so a List stop does not hold them.
 OTHER_POST_PATHS = ATTACHMENT_PATHS | frozenset((
     kill_action.PATH, page_frame.PAGE_SAVE_REPORT_PATH, console_tune.PAGE_PATH, settings_page.PAGE_PATH, accounts_page.PAGE_PATH,
-    alerts_page.PAGE_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH))
+    alerts_page.PAGE_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH, go_ledger.GO_WORDS_PATH))
+# One request holds the Go words of all items that a browser keeps.
+GO_WORDS_MAX_BYTES = 2_000_000
 LIST_STOP_WAIT = "The server saved your action. It applies when the List is released."
 LEGACY_DELIVERED_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered.html"
 LEGACY_DELIVERED_ITEM_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered-item/"
@@ -2875,8 +2877,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 request_id = request_ids[0]
         if request_id:
             cast(ReviewLinksServer, self.server).start_image_request(request_id)
-        # News and scheduled logs use POST for reads.
-        read = route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH)
+        # News, scheduled logs and the state of kept Go words use POST for reads.
+        read = route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH, go_ledger.GO_WORDS_PATH)
         cache = cast(ReviewLinksServer, self.server).studio_cache
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         save = nullcontext() if read else cache.record_save() if replay else cache.saving()
@@ -3045,6 +3047,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == go_ledger.GO_NO_PATH:
             self._write_post(self.go_no_post)
+            return
+        if route.path == go_ledger.GO_WORDS_PATH:
+            self.go_words_post()
             return
         if route.path == CONSOLE_NEWS_PATH:
             self.news_post()
@@ -5935,11 +5940,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if fields.get("words-status") == ["1"]:
                 self.list_words_result(server, fields, retry=False)
                 return
-            if "go-words" in fields:
-                with server.list_store_access():
-                    states = list_page.go_words_states(server.root, server.store_folder, fields["go-words"])
-                self.json_response(200, {"go_words": states})
-                return
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
                     retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
@@ -6352,6 +6352,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     _ = list_page.deliver_go(server.store_folder, go_id)
                 except (OSError, ValueError) as error:
                     print(f"review-links List Go delivery: {error}", file=sys.stderr)
+
+    def go_words_post(self) -> None:
+        """Say which of the Go words that a browser keeps are on the server."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= GO_WORDS_MAX_BYTES:
+                raise ValueError("invalid List Go words size")
+            goes = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True).get("go-words", [])
+            held = server.send_holds.active_bodies(go_ledger.GO_PATH)
+            with server.list_store_access():
+                states = list_page.go_words_states(server.root, server.store_folder, goes, held)
+        except ValueError as error:
+            self.browser_failure(400, str(error), error)
+        except OSError as error:
+            self.browser_failure(503, "The saved Go words cannot be read. Try again.", error)
+        else:
+            self.json_response(200, {"go_words": states})
 
     def go_no_post(self) -> None:
         """Close an open Go request when nate presses No, then tell its team to drop the step."""

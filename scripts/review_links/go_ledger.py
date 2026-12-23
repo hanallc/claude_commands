@@ -19,6 +19,8 @@ from scripts.review_links import change_page, new_item_dialog
 GO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go"
 GO_NO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go-no"
 GO_CHECK_PATH = f"/{change_page.CONSOLE_FOLDER}/go-check"
+# The page asks here if the server has the Go words that the browser keeps.
+GO_WORDS_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go-words"
 LEDGER_FOLDER = "go-ledger"
 CHECK_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py"
 GO_ID = re.compile(r"[0-9a-f]{32}")

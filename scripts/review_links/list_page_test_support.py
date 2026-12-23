@@ -35,7 +35,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
-from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
+from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
@@ -3196,7 +3196,8 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         markup = re.sub(r'data-park-retry-seconds="[^"]+"', 'data-park-retry-seconds="0"', markup, count=1)
         setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
-const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
+const requests=[],wordsStatusRequests=[],goWordsReads=[],itemSnapshots=new Map();
+let goWordsState=()=>undefined;
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
@@ -3240,6 +3241,11 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   pageReads++;
   if(typeof deliveryPending==='boolean') headers.set('X-Item-Delivery-Pending',String(deliveryPending));
   return {ok:true,headers,text:async()=>refreshMarkup};
+ }
+ if(path===''' + json.dumps(go_ledger.GO_WORDS_PATH) + '''){
+  const asked=options.body.getAll('go-words').map(text=>new URLSearchParams(text));
+  goWordsReads.push(asked);
+  return {ok:true,status:200,json:async()=>({go_words:asked.map(goWordsState)})};
  }
  const hold=new Headers(options.headers).get('X-Undo-Request');
  if(lostHold && hold===lostHold && !options.keepalive){

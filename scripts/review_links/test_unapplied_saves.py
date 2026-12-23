@@ -155,8 +155,8 @@ class UnappliedTests(ReviewLinksServerFixture):
             entry, = (entry for entry in list_page.records() if entry.item.id == item.id)
             return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot()))
 
-        def states() -> list[str]:
-            return list_page.go_words_states(self.root, self.root, [body, "keeper=x"])
+        def states() -> list[list_page.GoWordsState]:
+            return list_page.go_words_states(self.root, self.root, [given, "keeper=x"])
 
         self.assertIn("Go sent to", shown())
         self.assertIn(states(), (["waiting", "unknown"], ["delivered", "unknown"]))

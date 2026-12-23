@@ -72,13 +72,17 @@ class Note:
             result = self.reason
         elif self.reason == LOST_GO_REASON:
             result = LOST_GO_MESSAGE
-        lines = (f"nate pressed {self.action} on {self.identity}. {result}",
+        lines = (f"{_pressed(self.action, self.identity)} {result}",
                  f"Reason: {reason}" if reason else "", self.words)
         return "\n".join(line for line in lines if line)
 
     def feedback(self) -> list_records.PageFeedback:
         return list_records.PageFeedback(self.request, self.message(), action="not-applied",
                                          form_words=self.words, recipient=self.producer)
+
+
+def _pressed(action: str, identity: str) -> str:
+    return f"nate pressed {action} on {identity}."
 
 
 def button_name(path: str, fields: Mapping[str, list[str]]) -> str:
@@ -142,6 +146,20 @@ def _item_notes(keeper: str, identity: str) -> list[Note]:
 def lost_goes(keeper: str, identity: str) -> set[str]:
     """Return each ask whose Go the server lost."""
     return {note.ask for note in _item_notes(keeper, identity) if note.reason == LOST_GO_REASON}
+
+
+def has_words(root: Path, keeper: str, item: list_records.ListItem, ask: str, action: str, words: str) -> bool:
+    """Tell if the producer gets these words of this answer. A later answer removes the note, but the message stays on the item.
+
+    The message does not name its ask, so it never counts for an ask that is open.
+    """
+    paths = (root / FOLDER).glob(f"{_key(keeper, item.id)}.*.json")
+    return (any(isinstance(note := _read(path), Note) and (note.ask, note.action, note.words.strip()) == (ask, action, words)
+                for path in paths)
+            or all(entry.ask_id != ask or entry.state is not list_records.GoState.OPEN for entry in item.asks)
+            and any(notice.action == "not-applied" and notice.form_words.strip() == words
+                    and notice.words.startswith(_pressed(action, item.id))
+                    for notice in the_list.feedback_requests(item).values()))
 
 
 def note_html(keeper: str, identity: str) -> str:

@@ -5819,13 +5819,27 @@ Only a confirmed message or a message that the sender keeps durably is complete.
 The next answer to the changed ask removes its note. The words stay in the item.
 When the server has no record of a Go but its folder exists, an open page sends the words of that Go with `delivery-mode=lost`.
 The server keeps them in the same note and sends the same `not-applied` message. The words never count as a Go.
-The note says `The server lost its record.` and replaces the green Go line of that ask. The server refuses the request when the record exists or the Go has no words. After a refusal, the page reads the status again.
+The note says `The server lost its record.` and replaces the green Go line of that ask. The server refuses the request when the record exists or the Go has no words. After a refusal, the page reads the state once more. If the Go is still lost, the page returns the words with the reason of the server and sends them no more.
 The note leaves the page after a later Go gets an answer.
 When the team started the Go before the loss, the producer gets the words and the item shows no note.
 The same words of one Go make one message. The page sends them again at each refresh until the server has them, also when the card of that item is closed.
-The browser keeps the words of a Go in `localStorage` under `studio-go-words/` from the press until their delivery. A page reload or a closed tab does not lose them.
-At a refresh, one request with `go-words` reads the state of all Go words that the page keeps. A page without such words sends no request.
-When two reads show that the server saved no Go, the page shows “Not sent: The Go could not be saved. Try again.” The words go back to the empty words field when the card is open.
+The browser keeps the words of a Go in `localStorage` under `studio-go-words/` from the press. A page reload or a closed tab does not lose them.
+Each ask, answer and text has its own record, so other words for the same ask do not replace the first words.
+The words leave the browser only when the server has these same words with the same answer, or when the empty words field of the open card shows them.
+At a refresh, one `POST /console/list-go-words` sends each kept Go with its words and its answer. The server compares them with the Go record, the `not-applied` notes and messages, and the stored sends. A page without such words sends no request.
+
+| State | Meaning | What the page does |
+| --- | --- | --- |
+| `delivered` | The server has these words, and no delivery is open. | Removes the words and their notice. |
+| `waiting` | The server has these words. The sender has not confirmed delivery. | Keeps the words and shows the retry button. |
+| `stored` | The server holds the Go, for example during a List stop, and applies it later. | Shows “Saved. Delivery is pending.” without a retry button. |
+| `lost` | The server has no record of this Go. | Sends the words with `delivery-mode=lost`. |
+| `other` | The saved Go has no words, other words or another answer. | Shows “Not sent: Your words are not in the saved Go.” |
+| `unsaved` | The server has no save of this Go. | Shows “Not sent: The Go could not be saved. Try again.” |
+| `unknown` | The server cannot read a record. | Keeps the words and reads again at the next refresh. |
+
+The page shows `other` and `unsaved` after two reads, because another tab can still send the Go. The notice goes away when a later read finds the Go.
+A closed item has no words field, so its notice also shows the words. The browser keeps them.
 When the page has no words of a lost Go, the card shows the same note without words at its next load. A missing folder is no loss.
 The message to the producer says that the server lost the record, that the ask stays closed and that a new ask is necessary.
 A lost answer or approval stays in the item. The producer gets the words, and the item shows no note.

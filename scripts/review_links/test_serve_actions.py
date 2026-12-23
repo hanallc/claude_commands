@@ -50,7 +50,7 @@ from scripts.review_links import (
     linked_review_reads, record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
     console_tune, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
-    review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
+    review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page, unapplied_saves,
     test_review_page,
 )
 from scripts.lib.user_zone import user_zone
@@ -84,6 +84,52 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
             self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
                 [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
+
+    def test_go_words_state_names_what_the_server_has(self) -> None:
+        keeper, unit, item, _, body = self.go_fixture()
+
+        def form(words: str, base: str = body) -> str:
+            return base + "&" + urlencode({"words": words})
+
+        def states(*forms: str) -> list[str]:
+            code, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode([("go-words", entry) for entry in forms]))
+            self.assertEqual(code, 200, reply)
+            # The sender confirms a delivery after the answer, so "waiting" can come before "delivered".
+            return [state.replace("waiting", "delivered") for state in cast(dict[str, list[str]], json.loads(reply))["go_words"]]
+
+        def signed(identity: str) -> str:
+            token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id, go_ledger.token_prefix(identity))
+            return urlencode(dict(keeper=keeper.id, id=item.id, ask=identity, token=token, page=list_page.PAGE_PATH))
+
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Review-Delivery-Result": "go"}
+        kept, other = form("Keep the notes."), form("Remove the notes.")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            self.assertEqual(states(kept, "keeper=x"), ["unsaved", "unknown"])
+            with self.list_stop():
+                status, _, fields = self.held_http("POST", go_ledger.GO_PATH, kept.encode(), headers=headers)
+                self.assertEqual(status, 202)
+                self.assertEqual(states(kept, other), ["stored", "other"])
+            _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
+            self.assertEqual(states(kept, other), ["delivered", "other"])
+            code, reply = self.post(go_ledger.GO_PATH, other)
+            self.assertIs(cast(dict[str, object], json.loads(reply))["words_saved"], True, code)
+            self.assertEqual(states(kept, other), ["delivered", "delivered"], "The producer has the other words.")
+            later = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Start again.",
+                why="The first start ended.", config=False, requester=keeper.id, source=keeper.name).ask_id)
+            self.assertEqual(states(form("Remove the notes.", later)), ["unsaved"], "The message of another ask does not count.")
+            self.assertEqual(self.post(go_ledger.GO_PATH, later)[0], 200)
+            self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
+            self.assertEqual(states(other), ["delivered"], "The message to the producer stays after the note.")
+            silent = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.APPROVAL, target=unit.id,
+                what="Approve the page.", why="Check the page.", config=False, requester=keeper.id, source=keeper.name).ask_id)
+            self.assertEqual(self.post(go_ledger.GO_PATH, silent)[0], 200)
+            self.assertEqual(states(form("Keep the notes.", silent)), ["other"], "The saved Go has no words.")
+            choice = signed(the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id,
+                what="Which view?", why="The page has two views.", config=False, requester=keeper.id, source=keeper.name,
+                details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page.")).ask.ask_id)
+            self.assertEqual(self.post(go_ledger.GO_PATH, form("Use it.", choice + "&answer=Undo"))[0], 200)
+            self.assertEqual(states(form("Use it.", choice + "&answer=Undo"), form("Use it.", choice + "&answer=Keep")),
+                             ["delivered", "other"])
 
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:

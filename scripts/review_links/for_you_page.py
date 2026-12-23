@@ -553,7 +553,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
-  restore(error.message || String(error),response?.status<500);
+  // The server can still hold a send whose result it does not find, so a 404 proves no refusal.
+  restore(error.message || String(error),Boolean(response && !response.ok && response.status<500 && response.status!==404));
   return;
  }
   if(result.applied===false) notice('Your '+result.action+' was not applied. '+result.reason);
