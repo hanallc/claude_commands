@@ -4653,23 +4653,21 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         self.assertNotEqual(removed, body)
         steps: list[str] = []
 
-        def file_nothing() -> review_items.ReviewItem | review_page.ReviewRecordNotPublished:
-            steps.append("file")
-            return review_page.ReviewRecordNotPublished()
-
         def fail_to_file() -> review_items.ReviewItem | review_page.ReviewRecordNotPublished:
             steps.append("file")
             raise OSError("The List is offline.")
 
+        saved = review_page.ReviewActionSave(change_page.NoMessageDelivery(), "answer sent", words_saved=True)
         # A delivery retry can succeed after its row went away.
-        for request, file_answer in ((removed, file_nothing), (body, fail_to_file)):
-            action = review_page.ReviewActionSave(change_page.NoMessageDelivery(), "answer sent", words_saved=True,
-                                                  file_answer=file_answer)
-            with (self.subTest(file_answer.__name__), patch.object(review_page, "submit_snapshot", return_value=action),
+        for name, request, action, expected in (
+                ("nothing to file", body, saved, ["build"]), ("removed row", removed, saved, ["build"]),
+                ("failed filing", body, replace(saved, file_answer=fail_to_file), ["build", "file", "build"])):
+            steps.clear()
+            with (self.subTest(name), patch.object(review_page, "submit_snapshot", return_value=action),
                   patch.object(cache, "invalidate", side_effect=lambda: steps.append("build"))):
                 with suppress(OSError):
                     _ = cache.save(request, case.status)
-                self.assertEqual(steps[-2:], ["file", "build"])
+                self.assertEqual(steps, expected)
 
     def test_the_next_try_files_an_answer_that_the_list_missed(self) -> None:
         case = self.review_fixture()

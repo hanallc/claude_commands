@@ -2095,6 +2095,8 @@ class ReviewSnapshotCache:
         _ = self.get()
         fields = review_fields(body)
         saved, file_answer, selected = self._save_record(fields, status, request, reserve_response_delivery)
+        if file_answer is _file_nothing:
+            return saved
         try:
             # The other saves do not wait for the List filing.
             filed = file_answer()
@@ -2112,13 +2114,13 @@ class ReviewSnapshotCache:
                     logging.getLogger(__name__).warning('Review filed %s. Publication will retry: %s', filed.key, error)
                     return saved
         finally:
-            # A save that files nothing, or whose filing fails, can also change the page.
+            # A filing that fails can also change the page.
             self.invalidate()
 
     def _save_record(self, fields: dict[str, list[str]], status: change_page.DeliveryStatus, request: str,
                      reserve_response_delivery: ReserveResponseDelivery
                      ) -> tuple[ReviewSave, Callable[[], ReviewItem | ReviewRecordNotPublished], ReviewItem | None]:
-        """Save and publish the record. Return the List filing for the caller."""
+        """Save and publish the record, and ask for a page build. Return the List filing for the caller."""
         key = fields['row'][0]
         with self._save_lock:
             current = self.get()
@@ -2149,6 +2151,7 @@ class ReviewSnapshotCache:
             retained = selected or current.records.get(key)
             if retained is None:
                 # A delivery retry can succeed after the action removes the row.
+                self.invalidate()
                 kind = UnknownSubmittedReviewType()
                 return (ReviewSave(action.delivery, answer, version, item, kind,
                                    words_saved=action.words_saved, detail=ClosedReviewDetail()),
