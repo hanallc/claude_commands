@@ -691,6 +691,7 @@ function fixtureUndo(){
  const realFetch=window.fetch.bind(window),posts=[];
  window.fetch=async(url,options={})=>{
   if(options.method!=='POST') return realFetch(url,options);
+  if(String(url).endsWith('/confirm')) return Response.json({});
   if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
   if(new Headers(options.headers).get('X-Undo-Hold')!=='1') throw new Error('The action sent no hold header.');
   posts.push(new URLSearchParams(options.body));
@@ -698,7 +699,7 @@ function fixtureUndo(){
  };
 """ + UNTIL_SCRIPT + r"""
  const toast=()=>window.top.document.querySelector('[data-send-undo]');
- async function undo(expected='Saved.'){
+ async function undo(expected='Sending.'){
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   const current=toast();
   const button=current.querySelector('button');
@@ -896,7 +897,7 @@ window.fetch=async(url,options={})=>{
  })};
  if(original.includes('<title>Disks</title>') && String(url).includes('memory.json')) return {ok:false,status:404};
  if(options.method==='POST' && String(url)!=='measure')
-  return saveFails ? {...response(502),json:async()=>({reason:'HTTP 502'})} : response();
+  return saveFails && !String(url).endsWith('/confirm') ? Response.json({reason:'Read refused.'},{status:400}) : Response.json({});
  if(String(url)==='measure') return {ok:!measureFails,status:measureFails ? 502 : 200,
   json:async()=>({state:'current',reason:measureFails ? 'HTTP 502' : ''})};
  reads++;
@@ -939,7 +940,8 @@ window.fetch=async(url,options={})=>{
  };
  const shown=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const requestTimer=()=>[...intervals.values()].find(timer=>timer.ms===expectedPeriod);
- const clock=()=>[...intervals.values()].find(timer=>timer.ms===1000);
+ // The paste script has a timer of the same length.
+ const clock=()=>({run:()=>[...intervals.values()].filter(timer=>timer.ms===1000).forEach(timer=>timer.run())});
  const read=async()=>{if(expectedPeriod){perf+=expectedPeriod+1;requestTimer().run();}else shown();await flush();};
  try{
   checkMeasure();
@@ -1074,7 +1076,7 @@ window.fetch=async(url,options={})=>{
   if(failedSaveForm){
    mode='pending';saveFails=true;const first=pending.length;await read();
    failedSaveForm.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await flush();
-   check(failedSaveForm.querySelector('[data-save-status]').textContent==='Not saved: HTTP 502',
+   check(failedSaveForm.querySelector('[data-save-status]').textContent==='Read refused.',
     'the failed investigation save retains its error');
    const before=reads;await read();
    check(reads===before+1,'a failed investigation save permits the next scheduled read while the older read remains pending');
@@ -1230,8 +1232,10 @@ NEWER_SCRIPT_PROBE = r"""<script>
   const newer=NEWER,realFetch=window.fetch;
   let posts=0,timedOut=false;
   window.fetch=(url,options)=>{
-   // The save never answers, so only its timeout signal can end it. The reload after it checks the marker.
+   // Only the timeout signal ends the first attempt. The outbox repeats the save, and the repeat gets a refusal.
    if(SAVES && options?.method==='POST'){
+    if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+    if(timedOut) return Promise.resolve(Response.json({reason:'The fixture refuses the save.'},{status:400}));
     posts++;
     return new Promise((_,reject)=>options.signal?.addEventListener('abort',()=>{
      timedOut=true;sessionStorage.setItem('reload-probe-timeout','1');reject(options.signal.reason);
@@ -1261,7 +1265,7 @@ NEWER_SCRIPT_PROBE = r"""<script>
    ready();
    await refresh();
   }
-  // A save waits for its timeout, then the page reloads.
+  // A save waits for its timeout and its repeat, then the page reloads.
   for(let wait=0;wait<100;wait++) await pause(100);
   sessionStorage.removeItem('reload-probe');
   failures.push('the page did not reload; its status is '+status());
@@ -1277,7 +1281,7 @@ def newer_script_reload_results(page: str, *, newer: str, place: str, start: str
     `newer` supplies the refresh response. `place` scrolls the page and `placed` checks the open content.
     `start` sets the initial state. Use `type(field, words)` to set a draft.
     With `holds`, verify the held reload shows no status text, then run `end` to release the hold.
-    With `saves`, wait for the save timeout to release the hold.
+    With `saves`, the first attempt times out and the refusal of its repeat releases the hold.
     """
     probe = (NEWER_SCRIPT_PROBE.replace("PLACED", placed).replace("PLACE", place).replace("START", start)
              .replace("END", end).replace("HOLDS", "true" if holds else "false")

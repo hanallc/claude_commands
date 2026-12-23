@@ -51,7 +51,7 @@ from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXT
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     for_you_page, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, send_hold, serve, settings_page, studio_page,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -2010,7 +2010,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
             raise OSError("Fixture publication error.")
 
-        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(self.root), MODELS_CONFIG_FILE=str(self.root / "models.conf")):
+            status, content = self.post_context_after_failed_publication(advance_then_fail)
+            recovered = save_receipts.check(accounts_page.PAGE_PATH, {}, b"context_role=unit&context_tokens=300000",
+                                            send_hold.new_hold_id())
+            self.assertEqual(recovered, send_hold.Done(cast(dict[str, object], json.loads(content))))
         self.assertEqual((status, json.loads(content)), (200, {
             "state": "saved", "window": 333000,
             "notice": "Max context is saved locally. Publication failed. Fixture publication error.",
@@ -2461,9 +2465,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             stop.assert_not_called()
             status, hold, fields = self.held_http("POST", kill_action.PATH, form, headers=marked)
             self.assertEqual((status, hold), (202, "held"))
-            # The operator check ran when the hold started. The replay from this server does not repeat it.
+            # The operator and token checks ran when the hold started. The replay from this server does not repeat them.
             operator.return_value = False
-            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            with patch.object(self.server, "new_item_token", "token-of-a-later-start"):
+                status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
             stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
@@ -2787,6 +2792,11 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     assert isinstance(closed, send_hold.HeldResponse), closed
                     self.assertEqual(closed.status, 400)
             publish.assert_not_called()
+            # A save that waits for an earlier save of the setting answers with the result of its repeat.
+            holds = self.server.send_holds
+            with holds._lock:  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
+                    lambda: not holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")

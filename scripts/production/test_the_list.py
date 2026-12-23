@@ -9156,16 +9156,25 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("not-fixed", "--id", identity, "--words", words, "--reason", "Again.",
                                       "--source", "morty"), (1, "", f"the_list: {the_list.NOT_FIXED_STATES}\n"))
 
-        for index, eta in enumerate((list_records.EtaStatus.NOT_ASKED, list_records.EtaStatus.PENDING,
-                                     list_records.EtaStatus.DELIVERED, START)):
-            with self.subTest(action="Studio Not fixed", eta=eta):
+        cases = ((list_records.EtaStatus.NOT_ASKED, words), (list_records.EtaStatus.PENDING, words),
+                 (list_records.EtaStatus.DELIVERED, words), (START, words),
+                 (list_records.EtaStatus.DELIVERED, "Cannot scroll. ".ljust(12000, "x")))
+        for index, (eta, feedback) in enumerate(cases):
+            with self.subTest(action="Studio Not fixed", eta=eta, length=len(feedback)):
                 delivered = the_list.update(MORTY.id, identity, {"state": list_records.ItemState.DELIVERED,
                                             "next_step": "Scroll the List page.", "eta": eta}, source="morty")
-                saved = the_list.check_report(MORTY.id, identity, list_records.ReportVerdict.NOT_FIXED, words,
+                saved = the_list.check_report(MORTY.id, identity, list_records.ReportVerdict.NOT_FIXED, feedback,
                                               request=f"not-fixed-{index}", revision=delivered.repair_revision)
                 expected = START if eta is START else list_records.EtaStatus.NO_ETA_YET
                 self.assertEqual((saved.state, saved.eta), (list_records.ItemState.WORKING, expected))
-                self.assertEqual(list_records.load(MORTY.id, identity).eta, expected)
+                current = list_records.load(MORTY.id, identity)
+                self.assertEqual(current.eta, expected)
+                request = f"not-fixed-{index}"
+                self.assertEqual(the_list.feedback_requests(current)[request].words, feedback)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+                    list_page.deliver(list_page.RepairFeedbackDelivery(MORTY.id, identity, request))
+                messages = [call.args[2] for call in sent.call_args_list if call.args[0] == MORTY.id]
+                self.assertEqual(messages, [f"Studio: Not fixed for item {current.number}\n{feedback}"])
 
     def test_park_until_delivered_through_the_cli(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING})

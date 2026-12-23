@@ -176,7 +176,6 @@ class ListPageTests(ListPageFixture):
                     r'<tbody data-list-item data-key="([^"]+)"([^>]*)>', result)}
                 self.assertFalse(rows[f"{MORTY.id}/{match.id}"])
                 self.assertTrue(rows[f"{MORTY.id}/{other.id}"])
-        self.assertIn("Click Ready to retry.", page)
         request_detail = self.render_sequence_detail(request)
         self.assertIn("The next item starts when all items before it are Ready.", request_detail)
         self.assertIn("<dt>My turn</dt><dd>Choose a layout.</dd>", request_detail)
@@ -562,9 +561,9 @@ class ListPageTests(ListPageFixture):
  const fetchOriginal=window.fetch;
  const requests=[];
  window.fetch=(path,options)=>{
-  if(options?.body?.get?.('action')!=='turn-into') return fetchOriginal(path,options);
-  requests.push(options.body);
-  const reason='Cannot convert to '+options.body.get('target');
+  if(new URLSearchParams(options?.body).get('action')!=='turn-into') return fetchOriginal(path,options);
+  requests.push(new URLSearchParams(options.body));
+  const reason='Cannot convert to '+requests.at(-1).get('target');
   return Promise.resolve(new Response(JSON.stringify({reason}),{status:400}));
  };
  for(const target of ['Bug','Enhancement','Investigation','Proposal','Task','Plan']){
@@ -576,8 +575,8 @@ class ListPageTests(ListPageFixture):
   const data=requests.at(-1);
   check(data.get('target')===target,'target '+target);
   check(data.get('assignee_id')===(target==='Task'?item.dataset.owner:null),'assignment '+target);
-  await paint();
-  check(detail.querySelector('[data-send-status]').textContent.includes('Cannot convert to '+target),'failure '+target);
+  await until(()=>detail.querySelector('[data-send-status]').textContent.includes('Cannot convert to '+target));
+  await until(()=>!detail.querySelector('[data-work-item-toggle]').disabled);
  }
 """)
 
@@ -740,7 +739,26 @@ class ListPageTests(ListPageFixture):
  check(!detail.querySelector('[data-agent-reply="W1"]'),'completed answer');
  check(draft().value==='Use the body font.','other draft');
 """)
-        withdrawn = the_list.withdraw_question(MORTY.id, item.id, OWNER, other.question_id, "The design specifies the font.")
+            self.chrome().navigate("about:blank")
+            self.open_studio_review_fixture(origin, "#show=parked")
+            self.studio_review_check("""
+ check(!row(1).hidden,'The filter keeps the agent question.');
+ if(row(1).hidden) return failures;
+ const detail=await openRow(row(1));
+ check(detail.querySelector('[data-agent-reply="W2"] textarea').value==='Use the body font.','Reload keeps the reply.');
+ const feedback=detail.querySelector('[data-feedback-form]').elements.words;
+ feedback.value='Check the label.';
+ feedback.dispatchEvent(new Event('input',{bubbles:true}));
+""")
+            self.chrome().navigate("about:blank")
+            withdrawn = the_list.withdraw_question(MORTY.id, item.id, OWNER, other.question_id, "The design specifies the font.")
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(r"""
+ const detail=await openRow(row(1));
+ const form=detail.querySelector('[data-feedback-form]');
+ check(form.elements.words.value==='Check the label.\n\nUse the body font.','Append the withdrawn reply once.');
+ check(!form.querySelector('[value=tell]').disabled,'Tell can send both notes.');
+""")
         detail = self.render_sequence_detail(withdrawn)
         self.assertIn("Withdrew W2", detail)
         self.assertIn("The design specifies the font.", detail)
@@ -766,10 +784,15 @@ class ListPageTests(ListPageFixture):
   check(!reply.getClientRects().length,'immediate response');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
-  await flush();await flush();
+  await waitForAction(()=>reply.getClientRects().length);
   check(reply.getClientRects().length && reply.querySelector('[role=alert]').textContent==='Cannot save '+action,'failure');
   check(field.value==='Use blue.','keep the words');
  }
+ Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
+ submit('answer-question',reply);
+ check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
+ finishPost({reason:'Storage unavailable.'});
+ await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
 """, add_item=False, open_number=item.number)
 
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:
@@ -1732,6 +1755,7 @@ window.fetch=withDeliveredSeenResponse(async (path,options={})=>{
 const savedKey=__KEY__,savedNumber=__NUMBER__,owner=__OWNER__,fresh=__FRESH__,sends=[],captures=[];
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
+ if(String(path).endsWith('/confirm')) return Response.json({});
  if(path===location.pathname) return new Response(fresh);
  if(new URL(path,location.href).search==='?page=list')
   return Response.json({token:'fixture',page_owner:owner,recipients:[{id:owner,name:'morty'}]});
@@ -1741,7 +1765,7 @@ window.fetch=async (path,options={})=>{
   return new Promise(()=>{});
  }
  sends.push(payload);
- if(sends.length<=2) return Response.json({reason:'The save could not be confirmed.'},{status:503});
+ if(sends.length<=2) return Response.json({});
  return Response.json({id:'Q1',key:'fixture-review-key',version:'fixture',list_number:savedNumber});
 };
 </script>""".replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)).replace(
@@ -1794,9 +1818,10 @@ window.fetch=async (path,options={})=>{
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
   await until(document.body,()=>row() && !row().hidden,'the saved row');
   await frame();
-  check(captures.length===1 && captures[0] && sends[0]?.capture_key===captures[0] &&
+  // The screenshot goes in its own request. The words do not wait for it.
+  check(captures.length && captures.every(Boolean) &&
         sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
-        'Both repeated sends use the original draft and capture key.');
+        'Both repeated sends use the original draft.');
   check(!dialog.open && !recordIsOpen(row()),'The save closes the dialog and keeps the row closed.');
   check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
  }catch(error){failures.push(String(error));}
@@ -1976,6 +2001,18 @@ if(example.filterOn){
  check(!empty() && rows.every(row=>!row.hidden),'Show all items reveals every row.');
 }
 ''')
+
+    def test_stored_actions_show_no_save_error_while_they_wait(self) -> None:
+        from scripts.review_links import accounts_page, alerts_page, for_you_page, images, pause_actions, setting_controls
+
+        scripts = (list_page.SCRIPT, list_page.WORK_SCRIPT, review_page.SCRIPT, review_page.CARD_VIEW_SCRIPT,
+                   change_browser.SCRIPT, for_you_page.STOPS_SCRIPT, new_item_dialog.SCRIPT, images.SCRIPT,
+                   accounts_page.SCRIPT, alerts_page.SCRIPT, settings_page.SCRIPT, setting_controls.SCRIPT,
+                   pause_actions.SCRIPT, page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT)
+        for script in scripts:
+            for line in script.splitlines():
+                self.assertNotIn("Not saved", line)
+                self.assertNotIn("The save can still finish.", line)
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
         self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
@@ -2211,8 +2248,8 @@ const studioFetch=window.fetch.bind(window),moves=[];
 window.fetch=async(path,options)=>{
  if(new URL(path,location.href).searchParams.has('org-chart')) return {ok:true,text:async()=>ORG_MARKUP};
  if(options?.method==='POST'){
-  moves.push(Object.fromEntries(options.body));
-  return {ok:true,json:async()=>({})};
+  if(!String(path).endsWith('/confirm')) moves.push(Object.fromEntries(new URLSearchParams(options.body)));
+  return Response.json({});
  }
  return studioFetch(path,options);
 };
@@ -2334,6 +2371,369 @@ addEventListener('load',async()=>{
         for state, markup, reads in (("old", old, 1), ("current", current, 0)):
             with self.subTest(page=state):
                 self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_browser_studio_keeps_words_after_another_session_closes_the_item(self) -> None:
+        for action in ('delete', 'tell', 'park', 'schedule'):
+            with self.subTest(action=action):
+                self.browser_action_sequence(r'''
+ const initial=document.querySelector('[data-list]'),key=row.dataset.key;
+ const current=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+ const field=form.elements.words;
+ field.value='Keep this note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const page=new DOMParser().parseFromString(listSnapshot(),'text/html');
+ const closed=page.querySelector('[data-list-item]');
+ closed.dataset.state='Closed';
+ page.querySelector('[data-list]').dataset.closedRows=JSON.stringify([{...closed.dataset,replyChip:'closed'}]);
+ closed.remove();
+ refreshMarkup=studioFixtureMarkup(page.documentElement);
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await waitForAction(()=>!initial.isConnected);
+ check(current() && recordIsOpen(current()) && !current().hidden,'Keep the open card.');
+ const words=()=>recordDetails(current()).querySelector('textarea[name="words"]');
+ check(words().value==='Keep this note.','Keep the words.');
+ current().querySelector('.list-toggle').click();
+ await flush();
+ check(current() && !current().hidden,'Keep the collapsed row.');
+ current().querySelector('.list-toggle').click();
+ await waitForAction(()=>words());
+ check(words().value==='Keep this note.','Restore the words.');
+ const action='ACTION';
+ if(action!=='delete'){
+  const currentForm=words().form;
+  let instruction;
+  if(action==='tell'){
+   check(!currentForm.querySelector('[value=tell]').disabled,'Tell stays available.');
+   submit('tell',currentForm);
+  }else{
+   currentForm.querySelector('[data-later-toggle]').click();
+   if(action==='schedule'){
+    if(currentForm.querySelector('[data-later-custom]').hidden) currentForm.querySelector('[data-later-choose]').click();
+    instruction=currentForm.querySelector('[data-schedule-words]');
+    currentForm.elements.until.value='2030-11-30T09:00';
+    currentForm.elements.until.dispatchEvent(new Event('input',{bubbles:true}));
+    instruction.value='Check tomorrow.';
+    instruction.dispatchEvent(new Event('input',{bubbles:true}));
+    currentForm.querySelector('[value=park]').click();
+   }else currentForm.querySelector('[data-later-preset=soon]').click();
+  }
+  check(requests.at(-1)?.get('action')===action,'Send '+action+' on a closed item.');
+  check(requests.at(-1)?.get(action==='schedule'?'schedule_words':'words')===
+   (action==='schedule'?'Check tomorrow.':'Keep this note.'),'Send the selected words.');
+  if(action==='schedule'){
+   finishPost({state:'saved',applied:false,words_saved:true});
+   await waitForAction(()=>!instruction.value);
+   check(words()?.value==='Keep this note.','The separate feedback stays.');
+  }
+ }else{
+  words().value='';
+  words().dispatchEvent(new Event('input',{bubbles:true}));
+  await waitForAction(()=>!current());
+ }
+'''.replace('ACTION', action), reduced_motion=True, add_item=action == 'delete')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_studio_shows_a_closed_item_as_closed_while_it_keeps_the_draft(self) -> None:
+        item = self.add("Keep a note when the item closes", number=2)
+        _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("""
+ const field=(await openRow(row(2))).querySelector('textarea[name=words]');
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ row(2).querySelector('.list-toggle').click();
+""")
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            self.studio_review_check("""
+ window.postMessage('console-shown',location.origin);
+ await until(()=>row(2)?.dataset.state==='Closed');
+ check(document.querySelectorAll('[data-list-item][data-number="2"]').length===1,'Show the item once.');
+ const form=(await openRow(row(2))).querySelector('[data-feedback-form]');
+ check(form.elements.words.value==='Keep the delivery note.','Keep the words.');
+ check(!form.querySelector('[value=remove]'),'A closed item has no Close item button.');
+ check(!form.querySelector('[value=tell]').disabled,'The words can go.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_studio_sends_the_draft_after_a_closed_item_reload(self) -> None:
+        item = self.add("Keep a note across a reload", number=2)
+        _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("""
+ const field=(await openRow(row(2))).querySelector('textarea[name=words]');
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+""")
+            self.chrome().navigate("about:blank")
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ await until(()=>row(2)?.dataset.state==='Closed',new Promise(done=>setTimeout(done,10000)).then(()=>
+  'The closed item is not on the page. '+row(2)?.dataset.state));
+ const count=document.querySelector('[data-list-count]').textContent;
+ check(count.startsWith('1 of 1 items shown'),'Count the draft with Show Closed off. '+count);
+ const field=(await openRow(row(2))).querySelector('textarea[name=words]');
+ check(field.value==='Keep the delivery note.','The closed card restores the note.');
+ const tell=field.form.querySelector('[value=tell]'),form=field.form;
+ tell.click();
+ await until(()=>!field.isConnected || !field.value,new Promise(done=>setTimeout(done,15000)).then(()=>
+  'The sent words stay. '+JSON.stringify([tell.disabled,form.dataset.sending,form.innerText])));
+""")
+            saved = list_records.load(MORTY.id, item.id)
+            self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()
+                              if note.words == "Keep the delivery note."], ["Keep the delivery note."])
+
+        self.chrome().navigate("about:blank")
+        first = self.add("First closed draft", number=3)
+        second = self.add("Second closed draft", number=4)
+        for number in range(5, 36):
+            _ = self.add(f"Open item {number}", number=number)
+        setup = "window.readClosed=loadClosedRows;window.loaded=()=>closedRowsLoaded;"
+        script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
+        with (patch.object(settings_page, "studio_shows_closed", return_value=True),
+              patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("""
+ for(const number of [3,4]){
+  const field=(await openRow(row(number))).querySelector('[data-feedback-form]').elements.words;
+  field.value='Delete this draft.';
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+  row(number).querySelector('.list-toggle').click();
+ }
+""")
+            self.chrome().navigate("about:blank")
+            for target in (first, second):
+                _ = the_list.close(MORTY.id, target.id, "The work is complete.", source="morty")
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ for(const number of [3,4]){
+  await until(()=>row(number)?.dataset.state==='Closed');
+  const field=(await openRow(row(number))).querySelector('[data-feedback-form]').elements.words;
+  check(field.value==='Delete this draft.','Keep the draft before deletion.');
+  check(loaded()===(number===4),'Check both stages of the Closed load.');
+  field.value='';
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+  await paint();
+  show('closed');
+  const deadline=performance.now()+5000;
+  while((!row(number) || row(number).hidden) && performance.now()<deadline) await paint();
+  check(row(number) && !row(number).hidden,'The Closed filter restores item '+number);
+  const count=document.querySelector('[data-list-count]').textContent;
+  check(count.startsWith('3 of 34 items shown'),'Count the three closed items. '+count);
+  await readClosed();
+  show('all');
+ }
+""")
+
+    def test_studio_resumes_a_submitted_draft_after_reload(self) -> None:
+        _ = self.studio_team_question()
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Keep the feedback", number=2)
+        question = the_list.ask_question(MORTY.id, item.id, OWNER, "Which layout?", waits=False, request="layout")
+        browser = self.chrome()
+        hook = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": """
+ const originalFetch=window.fetch;
+ window.attempts=[];
+ window.fetch=(url,options)=>{
+  if(String(url).endsWith('/send-hold/'+sessionStorage.firstId)){
+   window.resultRead=originalFetch(url,options);
+   return window.resultRead;
+  }
+  if(options?.method!=='POST' || !String(url).includes('/studio')) return originalFetch(url,options);
+  const id=new Headers(options.headers).get('X-Undo-Request');
+  return new Promise(resolve=>attempts.push({id,send:()=>originalFetch(url,options),
+   finish:accept=>resolve(accept ? originalFetch(url,options) :
+    Response.json({reason:'The request changed.'},{status:400}))}));
+ };
+"""}, browser.session)
+        self.addCleanup(browser.command, "Page.removeScriptToEvaluateOnNewDocument", hook, browser.session)
+        setup = "window.openCopy=key=>showListCard(key,'Item',{key,restore:()=>{}});"
+        script = list_page.SCRIPT.replace('const savedStudioTop=', setup + 'const savedStudioTop=', 1)
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(list_page, "SCRIPT", script),
+              patch.object(list_page, "WORK_SCRIPT", list_page.WORK_SCRIPT.replace(
+                  'const savedStudioTop=', setup + 'const savedStudioTop=', 1)), self.studio_review_server() as origin):
+            for action in ("agent", "schedule", "inline", "refused", "tell", "again", "late", "other", "elsewhere", "withdrawn"):
+                with self.subTest(action=action):
+                    setup = """
+ const action='ACTION',twice=['again','late'].includes(action),number=action==='inline'?1:2,agent=['agent','withdrawn'].includes(action);
+ const selector=agent?'[data-agent-reply]':action==='inline'?'[data-studio-question-card] [data-review-form]':'[data-feedback-form]';
+ const detail=await openRow(row(number));
+ if(action==='inline') await until(()=>detail.querySelector(selector));
+ const form=detail.querySelector(selector);
+ const edit=(field,value)=>{field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));};
+ const fieldOf=target=>{
+  if(action!=='schedule') return target.elements.feedback ?? target.elements.words;
+  if(!target.querySelector('[data-schedule-words]')){
+   target.querySelector('[data-later-toggle]').click();
+   if(target.querySelector('[data-later-custom]').hidden) target.querySelector('[data-later-choose]').click();
+  }
+  return target.querySelector('[data-schedule-words]');
+ };
+ const button=agent?'[data-answer=words]':action==='schedule'?'[value=park]':action==='inline'?'[value=answer]':'[value=tell]';
+ const pending=()=>Object.keys(localStorage).filter(key=>key.startsWith('console-save:'));
+""".replace('ACTION',action)
+                    self.chrome().navigate("about:blank")
+                    _ = browser.command("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": "local_storage"}, browser.session)
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(setup + """
+ const field=fieldOf(form);
+ if(action==='schedule') edit(form.elements.until,'2030-11-30T09:00');
+ edit(field,twice?'First note across two reloads.':'Send this once.');
+ form.querySelector(button).click();
+ check(pending().length===1,'The browser stores the request.');
+ sessionStorage.firstId=attempts[0].id;
+ if(action==='other'){
+  const reply=await attempts[0].send();
+  check(reply.ok,'The other tab saves the note.');
+  localStorage.removeItem(pending()[0]);
+ }
+ if(action==='elsewhere'){
+  // Another tab reads and confirms the refusal before this tab reads it.
+  const key=pending()[0],entry=JSON.parse(localStorage.getItem(key));
+  const body=new URLSearchParams(entry.body);
+  body.set('words','');
+  await originalFetch(entry.path,{method:'POST',headers:entry.headers,body:String(body)});
+  const path='/send-hold/'+entry.id;
+  const refused=await originalFetch(path);
+  check(refused.status>=400 && refused.headers.get('X-Send-Hold-Outcome')==='result','The server refuses the note.');
+  sessionStorage.reason=(await refused.json()).reason;
+  const confirmed=await originalFetch(path+'/confirm',{method:'POST',headers:{'X-Undo-Request':entry.id}});
+  check(confirmed.ok,'The other tab confirms the refusal.');
+  localStorage.removeItem(key);
+ }
+""")
+                    self.chrome().navigate("about:blank")
+                    if action == "withdrawn":
+                        _ = the_list.withdraw_question(MORTY.id, item.id, OWNER, question.question_id, "We chose the layout.")
+                    self.open_studio_review_fixture(origin, "?show=all")
+                    if action in ("again", "late"):
+                        self.studio_review_check(setup + """
+ check(!fieldOf(form).value,'The pending note is separate.');
+ edit(fieldOf(form),'A newer note.');
+""")
+                        self.chrome().navigate("about:blank")
+                        self.open_studio_review_fixture(origin)
+                    self.studio_review_check(setup + r"""
+ if(action==='other'){
+  const reply=await window.resultRead;
+  check(reply?.headers.get('X-Send-Hold-Outcome')==='result','Read the saved result by request ID.');
+  await paint();
+  check(!attempts.length && !fieldOf(form).value,'A save in another tab stays saved.');
+  return failures;
+ }
+ if(action==='elsewhere'){
+  const reply=await window.resultRead;
+  check(reply?.headers.get('X-Send-Hold-Outcome')==='result' && !reply.ok,'Read the refusal after its confirmation.');
+  await openCopy(row(number).dataset.key);
+  for(const current of [form,dialog.querySelector(selector)]){
+   await until(()=>fieldOf(current).value);
+   check(fieldOf(current).value==='Send this once.','A refusal in another tab returns the words. '+fieldOf(current).value);
+   check(current.querySelector('[data-send-status]')?.textContent===sessionStorage.reason,'Show the reason of the refusal.');
+  }
+  check(!attempts.length,'Do not send the refused words again.');
+  edit(fieldOf(dialog.querySelector(selector)),'');
+  close();
+  return failures;
+ }
+ if(action==='schedule'){
+  check(!fieldOf(form)?.value,'The schedule starts empty.');
+  form.querySelector('[data-later-toggle]').click();
+  await paint();
+ }
+ await openCopy(row(number).dataset.key);
+ const copy=dialog.querySelector('[data-list-item]');
+ const target=action==='withdrawn'?'[data-feedback-form]':selector;
+ const forms=[detail.querySelector(target),copy.querySelector(target)];
+ if(action==='withdrawn') edit(forms[1].elements.words,'A newer note.');
+ else if(action!=='schedule') check(fieldOf(form)?.value===(twice?'A newer note.':''),'Do not restore submitted words.');
+ check(attempts.length===1 && attempts[0].id===sessionStorage.firstId,'Only the original request can run.');
+ if(twice){
+  edit(forms[1].elements.words,'Send the newer note.');
+  forms[1].querySelector(button).click();
+  check(attempts.length===2 && attempts[1].id!==attempts[0].id,'The newer note has its own request.');
+  if(action==='late'){
+   attempts[0].finish(false);
+   await until(()=>pending().length===1);
+   await paint();
+  }
+  attempts[1].finish(true);
+ }
+ attempts[0].finish(action==='tell' || action==='again');
+ const deadline=performance.now()+7500;
+ while(pending().length && performance.now()<deadline) await paint();
+ check(!pending().length,'The server confirms the save.');
+ await paint();
+ if(action==='again'){
+  check(attempts.length===2,'Send each request once.');
+ }else if(action==='late'){
+  for(const current of forms) check(fieldOf(current).value.includes('First note across two reloads.'),
+   'A newer save keeps the refused words. '+fieldOf(current).value);
+  edit(fieldOf(forms[1]),'');
+ }else if(action==='tell'){
+  check(!fieldOf(recordDetails(row(number)).querySelector(target)).value,'The saved words do not return.');
+ }else{
+  const newer=action==='withdrawn';
+  for(const current of forms){
+   const field=fieldOf(current);
+   const send=current.querySelector(action==='withdrawn'?'[value=tell]':button);
+   check(!current.hidden && !send.disabled,'Restore controls after a refusal.');
+   check(field?.value===(newer?'A newer note.\n\n':'')+'Send this once.',
+    'A refusal keeps the words in copy '+forms.indexOf(current)+'. '+field?.value);
+   const notice=current.closest('[data-studio-question-card]')?.querySelector('[data-send-status]') ??
+    current.querySelector(current.hasAttribute('data-agent-reply')?'[role=alert]':'[data-send-status]');
+   check(!notice?.hidden && notice?.textContent==='The request changed.','Both copies report the reason.');
+  }
+  edit(fieldOf(forms[1]),'');
+ }
+ close();
+""")
+                    if action == "again":
+                        saved = list_records.load(MORTY.id, item.id)
+                        notes = [note.words for note in the_list.feedback_requests(saved).values()]
+                        self.assertEqual(notes.count("First note across two reloads."), 1)
+                        self.assertEqual(notes.count("Send the newer note."), 1)
+
+    def test_studio_reloads_an_editable_question(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            for first in (True, False):
+                self.chrome().navigate("about:blank")
+                self.open_studio_review_fixture(origin, "" if first else "#show=parked")
+                self.studio_review_check("""
+ check(!row(1).hidden,'The filtered page includes the question draft.');
+ if(row(1).hidden) return failures;
+ const detail=await openRow(row(1));
+ const question=()=>detail.querySelector('[data-studio-question-card] [data-review-form]');
+ await until(question);
+ const field=question().elements.feedback;
+ if(FIRST){
+  field.value='Check the second layout.';
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ }else{
+  check(field.value==='Check the second layout.','The question keeps the words.');
+  field.value='';
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+  check(question().querySelector('[value=question]').disabled,'The restored question reacts to edits.');
+  field.value='Send the revised layout.';
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+""".replace('FIRST',json.dumps(first)))
+            self.chrome().navigate("about:blank")
+            _ = the_list.close(MORTY.id, item.id, "Withdraw the question.", source=DWIGHT.name,
+                               assigned_to=the_list.ListCloseCaller(DWIGHT, True))
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check("""
+ await until(()=>row(1)?.dataset.state==='Closed');
+ const detail=await openRow(row(1));
+ const form=detail.querySelector('[data-feedback-form]');
+ check(form?.elements.words.value==='Send the revised layout.','Move the closed question draft to Tell.');
+ check(form?.querySelector('[value=tell]')?.disabled===false,'Tell can send the answer.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
     def test_browser_coalesces_refreshes_until_typing_stops(self) -> None:
@@ -3497,7 +3897,7 @@ addEventListener('load',async()=>{
  const original=window.fetch;
  let release;
  const reply=new Promise(resolve=>{{release=resolve;}});
- window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title' ? reply : original(url,options);
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='edit-title' ? reply : original(url,options);
  const button={undo};
  button.click();
  const immediate=titleText(1);
@@ -3512,7 +3912,7 @@ addEventListener('load',async()=>{
  const original=window.fetch;
  let release;
  const reply=new Promise(resolve=>{{release=resolve;}});
- window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title'
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='edit-title'
   ? reply.then(()=>original(url,options)) : original(url,options);
  {undo}.click();
  const immediate=titleText(1);
@@ -3558,7 +3958,7 @@ addEventListener('load',async()=>{
         with self.studio_title_browser() as browser:
             _ = self.title_eval(browser, """
  const originalFetch=window.fetch;
- window.fetch=(url,options)=>['edit-title','edit-description'].includes(options?.body?.get?.('action'))
+ window.fetch=(url,options)=>['edit-title','edit-description'].includes(new URLSearchParams(options?.body).get('action'))
   ? Promise.resolve(Response.json({state:'saved',applied:false})) : originalFetch(url,options);
  titleRow(1).querySelector('.list-toggle').click();
  titleWait(()=>recordDetails(titleRow(1))?.querySelector('[data-description-editor]'));
@@ -3831,6 +4231,21 @@ function refreshAfterNewItem""", 1)
  check(scrollY!==before,'Studio adjusts the position of the open card.');
 """
         cases = {
+            "draft": r"""
+ document.querySelector('[data-filter-row="show"] [data-filter-value="parked"]').click();
+ test.tableView.apply(false);
+ test.release();await test.done;
+ check(document.querySelectorAll('[data-number="41"][data-list-item]').length===1,'One row returns.');
+ check(!row(41).hidden && document.querySelector('[data-list-count]').textContent.startsWith('1 of '),
+  'The count includes the visible draft.');
+ if(row(41).hidden) return failures;
+ const detail=await openRow(row(41));
+ const form=detail.querySelector('[data-feedback-form]');
+ form.querySelector('[data-later-toggle]').click();
+ if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ check(form.elements.words.value==='Ordinary feedback.','Reload keeps feedback on the same row.');
+ check(form.querySelector('[data-schedule-words]').value==='Check the result.','Reload keeps schedule words.');
+""",
             "recovery": r"""
  await openRow(row(1));
  row(1).querySelector('[data-edit-title]').click();
@@ -3937,6 +4352,21 @@ function refreshAfterNewItem""", 1)
                 for name, steps in group.items():
                     with self.subTest(case=name):
                         self.chrome().navigate("about:blank")
+                        if name == "draft":
+                            self.open_studio_review_fixture(origin)
+                            self.studio_review_check("""
+ batchTest.release();await batchTest.done;
+ const form=(await openRow(row(41))).querySelector('[data-feedback-form]');
+ form.elements.words.value='Ordinary feedback.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[data-later-toggle]').click();
+ if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
+ const words=form.querySelector('[data-schedule-words]');
+ words.value='Check the result.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ row(41).querySelector('.list-toggle').click();
+""")
+                            self.chrome().navigate("about:blank")
                         saved = name in ("scroll", "card", "automatic", "anchoring", "scroll_before_alignment", "wheel")
                         self.open_studio_review_fixture(origin, "#fixture=" + name if saved else "")
                         self.studio_review_check("const test=window.batchTest;check(!row(41),'The last row is pending.');" + steps)
@@ -4592,7 +5022,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(form.querySelector('[value="top"]')?.textContent==='Make top priority','Item 1 has the Make top priority button.');
  const listFetch=window.fetch;
  window.fetch=(path,options={})=>{
-  if(options.method==='POST') check(path===STUDIO_PATH,'Studio posts to its own path.');
+  if(options.method==='POST' && !String(path).endsWith('/confirm')) check(path===STUDIO_PATH,'Studio posts to its own path.');
   return listFetch(path,options);
  };
  refreshMarkup=FRESH_PAGE;
@@ -5233,8 +5663,8 @@ window.fetch=()=>new Promise(resolve=>{
  let refuseLayout;
  const layoutRefusal=new Promise(resolve=>{refuseLayout=resolve;});
  window.fetch=(url,settings)=>{
-  if(settings?.body?.get?.('action')!=='add-tag') return fetchPage(url,settings);
-  attempts.push(settings.body.get('words'));
+  if(new URLSearchParams(settings?.body).get('action')!=='add-tag') return fetchPage(url,settings);
+  attempts.push(new URLSearchParams(settings.body).get('words'));
   if(attempts.length===1) return layoutRefusal.then(()=>new Response(JSON.stringify({reason:'Try again.'}),{status:400}));
   return fetchPage(url,settings);
  };
@@ -5260,7 +5690,7 @@ window.fetch=()=>new Promise(resolve=>{
   'Enter retries the same tag and saves no tag from the query.');
  let releaseRemove;
  const holdRemove=new Promise(resolve=>{releaseRemove=resolve;});
- window.fetch=(url,settings)=>settings?.body?.get?.('action')==='remove-tag'
+ window.fetch=(url,settings)=>new URLSearchParams(settings?.body).get('action')==='remove-tag'
   ? holdRemove.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  const previous=input().getBoundingClientRect().left;
  editor().querySelector('[data-value-pill] button').click();
@@ -5303,7 +5733,7 @@ window.fetch=()=>new Promise(resolve=>{
   fullEditor().querySelector('[data-tag-pending]').hidden;
  let releaseAdd;
  const holdAdd=new Promise(resolve=>{releaseAdd=resolve;});
- window.fetch=(url,settings)=>settings?.body?.get?.('action')==='add-tag'
+ window.fetch=(url,settings)=>new URLSearchParams(settings?.body).get('action')==='add-tag'
   ? holdAdd.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  fullInput().focus();
  typeFull('fourth tag');
@@ -6345,7 +6775,8 @@ window.fetch=()=>new Promise(resolve=>{
         setup = """<script>
 let holdChartRead=false;
 window.fetch=async(path,options)=>{
- if(options?.body?.get('action')==='edit-title')
+ if(String(path).endsWith('/confirm')) return Response.json({});
+ if(new URLSearchParams(options?.body).get('action')==='edit-title')
   return Response.json({title:'Camera view',title_sort:'camera view'},{status:200});
  if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
  return {ok:true,text:async()=>ORG_MARKUP};
@@ -6424,6 +6855,9 @@ window.fetch=async(path,options)=>{
    'Clearing the search preserves the link, text and draft.');
   find('stdio');
   await wait(()=>marks(title)==='St|dio','The current search matches the original title.');
+  // A row with unsent words stays in the List.
+  words.focus();words.select();
+  check(document.execCommand('delete'),'The browser clears the words.');
   row.querySelector('[data-edit-title]').click();
   titleForm.elements.title.select();
   type('Camera view');

@@ -6087,8 +6087,6 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
     verdict_label = "Works" if verdict is ReportVerdict.WORKS else "Not fixed"
     if verdict is ReportVerdict.NOT_FIXED:
         words = words.strip(REPORT_WORD_WHITESPACE)
-        if len(words) > 10000:
-            raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
 
     guarded = open_question_ids(list_records.load(keeper, identity)) if verdict is ReportVerdict.WORKS else frozenset[str]()
 
@@ -12504,9 +12502,9 @@ def _settle_priority_words(store: record_store.NumberedRecords, item: ListItem, 
     try:
         outcome = staff.settle_priority_request(priority.delivery_key, command)
     except OSError:
-        if (command is staff.RefuseUnappliedPriority.REQUEST
+        if (command is staff.RefuseUnappliedPriority.REQUEST or notice.origin is PageNoticeOrigin.LIST_PAGE
                 or has_priority_start(item, notice.request.removesuffix("-words"))):
-            # A repeated start request can finish this write with the same staff receipt.
+            # A page save and a start request are repeated. The repeat finishes this write with the same staff receipt.
             raise
         # Resolve a lost writer reply under the same staff transaction lock.
         outcome = staff.settle_priority_request(priority.delivery_key, staff.RefuseUnappliedPriority.REQUEST)
@@ -12530,10 +12528,11 @@ def save_priority_words(keeper: staff.StaffId, identity: str, request: str, word
         if isinstance(previous, PageFeedback):
             if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
-            if (origin is PageNoticeOrigin.LIST_PAGE and item.state is ItemState.WORKING
+            # The browser and the server repeat a save that stopped before the priority write. A settled refusal stays final.
+            if (origin is PageNoticeOrigin.LIST_PAGE and item.state is not ItemState.CLOSED
                     and isinstance(previous.priority, PriorityWordsRequest)
                     and previous.priority.save is PriorityWordsSave.PREPARED
-                    and previous.recipient == item.producer and has_priority_start(item, request)):
+                    and previous.recipient == item.producer):
                 apply = staff.ApplyPriorityRequest(item.producer, staff.TopItem(item.number))
                 settled = _settle_priority_words(store, item, previous, apply)
                 return PriorityWordsSubmission(settled, new_request=True)

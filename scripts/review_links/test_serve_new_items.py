@@ -285,32 +285,26 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.addCleanup(configuration.write_bytes, configuration.read_bytes())
         _ = write_config_fixture(
             configuration,
-            "# whole: 1..20\nnew_item.max_words_chars=20\n"
-            + "# whole: 1..\nnew_item.max_words_chars.testhost=30\n"
-            + "# whole: 1..60\nnew_item.max_total_image_bytes=60\n"
+            "# whole: 1..60\nnew_item.max_total_image_bytes=60\n"
             + "# whole: 1..\nnew_item.max_total_image_bytes.testhost=600\n"
             + "# whole: 1..128\nnew_item.max_page_data_bytes=128\n"
             + "# whole: 1..128\nnew_item.max_bug_page_state_bytes=128\n")
         words = "Check the worker queue today."
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id)
-        body = self.new_item_body(replace(request, words=words.ljust(30, "?")))
+        body = self.new_item_body(replace(request, words=words))
         machine_request_bytes = 256 * 1024 + 800 + 128 + 128
         padded_body = body.ljust(machine_request_bytes, b" ")
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as deliver):
             with patch.object(conf, "local_host_key_name", return_value="otherhost"):
-                self.assertEqual(new_item_dialog.read_new_item_limits().words_chars, 20)
-                refused = self.new_item_http(body, finished=True)
-                self.assertEqual((refused.status, json.loads(refused.body)),
-                                 (400, {"error": "Your words must be text with at most 20 characters."}))
                 refused = self.new_item_http(padded_body, finished=True)
                 self.assertEqual((refused.status, json.loads(refused.body)),
                                  (400, {"error": "Invalid New item request size."}))
                 deliver.assert_not_called()
             with patch.object(conf, "local_host_key_name", return_value="testhost"):
                 limits = new_item_dialog.read_new_item_limits()
-                self.assertEqual((limits.words_chars, limits.body_read_bytes), (30, len(padded_body)))
+                self.assertEqual(limits.body_read_bytes, len(padded_body))
                 reply = self.new_item_http(padded_body, finished=True)
                 self.assertEqual(reply.status, 200, reply.body)
                 deliver.assert_called_once()
@@ -874,16 +868,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(options["page_owner"], keeper.id)
             recipients = cast(list[dict[str, object]], options["recipients"])
             self.assertNotIn(other.id, [row["id"] for row in recipients])
-            configuration = conf.path("review_links")
-            original_limit = conf.read("review_links").whole("new_item.max_words_chars")
-            for words_limit in (original_limit, 1):
-                with self.subTest(words_limit=words_limit):
-                    _ = write_config_fixture(configuration, f"new_item.max_words_chars={words_limit}\n")
-                    response = self.new_item_http(self.new_item_body(request), finished=True)
-                    self.assertEqual(response.status, 200, response.body)
-                    replay = cast(dict[str, object], json.loads(response.body))
-                    self.assertEqual(replay, {**saved, "version": replay["version"]})
-
+            response = self.new_item_http(self.new_item_body(request), finished=True)
+            self.assertEqual(response.status, 200, response.body)
+            replay = cast(dict[str, object], json.loads(response.body))
+            self.assertEqual(replay, {**saved, "version": replay["version"]})
         self.assertEqual(cache.get().records[cast(str, saved["key"])].owner, other.id)
         self.assertEqual(len(investigation.records(other.id)), 1)
         self.assertEqual(the_list.records(other.id), [])
@@ -1923,8 +1911,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(sync.call_count, 5)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
-    def test_browser_settings_retries_sync_and_reports_uncertainty(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+    def test_browser_settings_shows_only_the_confirmed_save_after_failed_syncs(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\nsave.retry_seconds=1\n")
         sync_folder = atomic_file.sync_folder
         settings_syncs = 0
 
@@ -1945,94 +1933,32 @@ addEventListener('DOMContentLoaded', async () => {
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
- const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now'),attempts=[];
- const tick=form.querySelector('.setting-slider-tick');
- const nativeFetch=window.fetch;
- window.fetch=(...args)=>{
-  const response=nativeFetch(...args);
-  if(args[0]===form.action) attempts.push(response.then(reply=>reply.clone().json()));
-  return response;
- };
- const choose=()=>new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{
-   if(!form.dataset.saving){observer.disconnect();resolve();}
-  });
-  observer.observe(form,{attributes:true,attributeFilter:['data-saving']});
-  input.value='7';
-  input.dispatchEvent(new Event('change',{bubbles:true}));
- });
- for(let attempt=0;attempt<2;attempt++){
-  await choose();
-  const toast=document.querySelector('[data-send-undo]');
-  if(now.textContent!=='Now 7 s' || !now.hidden || !tick.hidden || !error.hidden ||
-     !toast?.textContent.includes('The server could not confirm the save.') ||
-     toast.querySelector('button')?.textContent!=='Undo')
-   throw new Error('Settings shows the active choice and the sync error.');
- }
- await choose();
- const replies=await Promise.all(attempts);
- if(!replies[0].hold || !replies.every(reply=>reply.hold===replies[0].hold))
-  throw new Error('The retries return the original Undo receipt.');
- const toast=document.querySelector('[data-send-undo]');
- if(!error.hidden || toast?.querySelector('span').textContent!=='Saved.' ||
-    toast.querySelector('button')?.textContent!=='Undo')
-  throw new Error('The confirmed sync clears the error and shows Saved with Undo.');
-})();
-"""}, browser.session)
-            self.assertNotIn("exceptionDetails", result, result)
-            self.assertEqual(settings_syncs, 3)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
-    def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = shared_chrome(self)
-        failure = OSError("Directory sync failed.")
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(atomic_file, "sync_folder", side_effect=[failure, None, failure]) as sync):
-            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
-            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
-(async()=>{
- const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
  const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now');
- const tick=form.querySelector('.setting-slider-tick');
+ const tick=form.querySelector('.setting-slider-tick'),toast=()=>document.querySelector('[data-send-undo]');
+ const until=async(ready,message)=>{
+  const end=performance.now()+15000;
+  while(!ready()){
+   if(!error.hidden) throw new Error('A repeated save shows an error: '+error.textContent);
+   if(performance.now()>end) throw new Error(message);
+   await new Promise(requestAnimationFrame);
+  }
+ };
  const matchesSaved=seconds=>now.textContent==='Now '+seconds+' s' && input.value===String(seconds)
   && now.hidden && tick.hidden;
- const message='The server could not confirm the save.';
- const removed=(target,done)=>new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{
-   if(done()){observer.disconnect();resolve();}
-  });
-  observer.observe(target,{attributes:true,childList:true});
- });
- const choose=async seconds=>{
-  const saved=removed(form,()=>!form.dataset.saving);
-  input.value=String(seconds);
-  input.dispatchEvent(new Event('change',{bubbles:true}));
-  await saved;
-  const toast=document.querySelector('[data-send-undo]');
-  if(!matchesSaved(seconds) || !error.hidden ||
-     !toast?.querySelector('[role=alert]')?.textContent.includes(message) ||
-     toast.querySelector('button')?.textContent!=='Undo' || !toast.querySelector('[data-send-undo-bar]'))
-   throw new Error('The sync error and Undo appear in the same message.');
-  return toast;
- };
- const first=await choose(7);
- const undone=removed(first.parentElement,()=>!first.isConnected);
- first.querySelector('button').click();
- await undone;
- if(!matchesSaved(10) || !error.hidden)
-  throw new Error('Undo restores the previous choice and clears the error.');
- const second=await choose(5);
- const expired=removed(second.parentElement,()=>!second.isConnected);
- second.getAnimations()[0].finish();
- await expired;
- if(error.hidden || !error.textContent.includes(message) || document.querySelector('[data-send-undo]'))
-  throw new Error('The sync error stays visible after Undo expires.');
+ input.value='7';
+ input.dispatchEvent(new Event('change',{bubbles:true}));
+ await until(toast,'The repeated save did not finish.');
+ if(!matchesSaved(7) || form.dataset.saving || toast().querySelector('span').textContent!=='Saved.' ||
+    toast().querySelector('button')?.textContent!=='Undo')
+  throw new Error('The confirmed sync shows Saved with Undo.');
+ toast().querySelector('button').click();
+ await until(()=>!toast(),'Undo did not close the message.');
+ if(!matchesSaved(10)) throw new Error('Undo restores the previous choice.');
 })();
 """}, browser.session)
             self.assertNotIn("exceptionDetails", result, result)
-            self.assertEqual(sync.call_count, 3)
-        self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 5)
+            self.assertGreaterEqual(settings_syncs, 3)
+        self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 10)
 
     def test_an_invalid_slider_range_keeps_held_sends_and_undo_available(self) -> None:
         path = conf.path("review_links")
@@ -2172,20 +2098,25 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_shows_saved_after_undo_expires(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        elapsed = 0
+        sync_folder = atomic_file.sync_folder
+
+        def sync(folder: Path) -> None:
+            nonlocal elapsed
+            sync_folder(folder)
+            elapsed += 7_000_000_000
+
+        def undo_clock() -> int:
+            return time.time_ns() + elapsed
+
         browser = shared_chrome(self)
-        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(settings_page, "time", SimpleNamespace(time_ns=undo_clock)),
+              patch.object(atomic_file, "sync_folder", side_effect=sync)):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time');
- const nativeFetch=window.fetch,now=performance.now.bind(performance);
- let delay=0;
- Object.defineProperty(performance,'now',{value:()=>now()+delay});
- window.fetch=async(...args)=>{
-  const response=await nativeFetch(...args);
-  if(args[0]===form.action) delay=7000;
-  return response;
- };
  const saved=new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
    if(!form.dataset.saving){observer.disconnect();resolve();}
@@ -2215,7 +2146,9 @@ addEventListener('DOMContentLoaded', async () => {
         def sync(folder: Path) -> None:
             nonlocal elapsed
             sync_folder(folder)
-            elapsed += 2_000_000_000
+            # The save of the choice is slow. The records of the send have their own folder.
+            if folder == self.root:
+                elapsed += 2_000_000_000
 
         def undo_clock() -> int:
             return time.time_ns() + elapsed
@@ -2232,8 +2165,9 @@ addEventListener('DOMContentLoaded', async () => {
  let save,undo;
  window.fetch=(...args)=>{
   const response=nativeFetch(...args);
-  if(args[0]===form.action) save=response.then(answer=>answer.clone().json());
-  if(String(args[0]).endsWith('/undo')) undo=response.then(answer=>answer.clone().json());
+  const read=response.then(answer=>answer.clone().json()).catch(()=>null);
+  if(String(args[0]).endsWith('/undo')) undo=read;
+  else void read.then(reply=>{if(reply?.remaining_seconds!==undefined) save??=reply;});
   return response;
  };
  const toastAdded=new Promise(resolve=>{
@@ -2246,7 +2180,7 @@ addEventListener('DOMContentLoaded', async () => {
  const input=form.querySelector('input[type=range]');
  input.value='5';
  input.dispatchEvent(new Event('change',{bubbles:true}));
- const toast=await toastAdded, reply=await save;
+ const toast=await toastAdded, reply=save;
  const duration=toast.getAnimations()[0].effect.getTiming().duration;
  if(reply.seconds!==5 || !(reply.remaining_seconds>2 && reply.remaining_seconds<=3))
   throw new Error('The server counts down from the saved deadline.');
@@ -3072,7 +3006,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_new_item_command_files_a_proposal_for_its_producer(self) -> None:
         _ = self.check_new_item_command(kind=new_item.ItemType.PROPOSAL, review_type=review_items.ReviewType.PROPOSAL,
-                                        words_for_limit=lambda _limit: "frame time graph")
+                                        words="frame time graph")
 
     def test_new_item_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         for change_mapping in (False, True):
@@ -3124,18 +3058,18 @@ addEventListener('DOMContentLoaded', async () => {
         author = cast(dict[str, object], json.loads((self.submission_draft_folder(draft) / "list-filing.json").read_text()))
         self.assertEqual(author["author"], caller.id)
 
-    def test_enhancement_command_files_and_prefixes_the_list_title_at_the_word_limit(self) -> None:
+    def test_enhancement_command_files_and_prefixes_the_list_title_with_long_words(self) -> None:
         first_line = "Show the next check in the row."
         _ = self.check_new_item_command(
             kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            words=first_line + "\n" + "x" * 40_001,
             prefix="Enhancement: ")
 
     def test_feature_command_files_a_feature_and_prefixes_the_list_title(self) -> None:
         first_line = "Add a button that opens the run log."
         item = self.check_new_item_command(
             kind=new_item.ItemType.FEATURE, review_type=review_items.ReviewType.INVESTIGATION,
-            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            words=first_line + "\n" + "x" * 40_001,
             prefix="Feature: ")
         self.assertIs(list_records.item_type(item), list_records.ItemType.FEATURE)
 
@@ -3144,7 +3078,7 @@ addEventListener('DOMContentLoaded', async () => {
         with self.lose_list_send_response() as responses:
             item = self.check_new_item_command(
                 fail_retry=True, kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-                words_for_limit=lambda _limit: words, prefix="Enhancement: ")
+                words=words, prefix="Enhancement: ")
         first, = responses
         assert isinstance(item.report, list_records.ListReport)
         self.assertEqual((first["list_number"], first["key"]), (item.number, item.report.evidence_key))
@@ -5574,7 +5508,7 @@ addEventListener('DOMContentLoaded', async () => {
         images = tuple(new_item_dialog.PastedImage("image/png", base64.b64encode(byte * size).decode())
                        for byte, size in ((b"A", per_image), (b"B", per_image), (b"C", total - 2 * per_image)))
         request = replace(request, images=images, evidence=data, page_state=state,
-                          words="Preserve the image budget\n" + "😀" * (settings.whole("new_item.max_words_chars") // 2))
+                          words="Preserve the image budget\n" + "😀" * 20_000)
         payload = self.new_item_body(request)
         former_limit = total * 4 // 3 + 256 * 1024
         self.assertGreater(len(payload), former_limit)
@@ -6921,8 +6855,8 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual((status, result), (400, json.loads(direct.body)))
                 for confirmation in range(2):
                     self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200, confirmation)
-                self.assertEqual(self.held_result(endpoint)[0], 404)
-        self.assertCountEqual(self.hold_states(), ["released", "released"] + ["confirmed"] * 4)
+                self.assertEqual(self.held_http("GET", endpoint)[::2], (400, result))
+        self.assertCountEqual(self.hold_states(), ["released"] * 6)
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
@@ -7125,7 +7059,7 @@ addEventListener('DOMContentLoaded', async () => {
                               started_review_server(("127.0.0.1", 0), review_link.review_root()) as restarted):
                             recover_list.assert_called_once_with(
                                 restarted.store_folder, send_notice=restarted.deliver_list_notice,
-                                stopping=ANY)
+                                stopping=ANY, held=restarted.list_request_held)
                     self.assertEqual([call.args[0] for call in first.call_args_list], [producer, showrunner])
                     retry.assert_called_once_with(*first.call_args_list[0].args)
                     self.assertEqual(retry.call_args.args[0], producer)

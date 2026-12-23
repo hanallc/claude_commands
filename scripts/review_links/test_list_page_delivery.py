@@ -1,5 +1,6 @@
 """Test List delivery actions and receipts."""
 from __future__ import annotations
+import base64
 import html
 import io
 import json
@@ -29,6 +30,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, send as message_send, send_result, sessions
+from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
     change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
@@ -146,6 +148,63 @@ class ListPageDeliveryTests(ListPageFixture):
                              ['feedback: ' + words] * 3)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_tell_saves_a_picture_without_words(self) -> None:
+        item = self.add("Check this picture", number=1)
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const detail=await openRow(row(1));
+ const form=detail.querySelector('[data-feedback-form]'),words=form.elements.words;
+ const tell=form.querySelector('[value=tell]'),ask=form.querySelector('[value=question]');
+ const paste=file=>{
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(file);
+  words.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ };
+ const picture=new File([Uint8Array.from(atob('PNG_DATA'),c=>c.charCodeAt(0))],'gate.png',{type:'image/png'});
+ paste(new File([],'empty.png',{type:'image/png'}));
+ check(tell.disabled && ask.disabled && !words.value,'An empty picture cannot enable Tell or Ask.');
+ form.querySelector('[data-upload=failed] button').click();
+ paste(picture);
+ check(!tell.disabled && !ask.disabled && !words.textLength,'A picture enables Tell and Ask without visible text.');
+ form.querySelector('[data-upload=pending] button').click();
+ check(tell.disabled && ask.disabled && !words.value,'Delete disables both buttons.');
+ paste(picture);
+ const original=window.fetch,uploads=[],sends=[];
+ const stored=Promise.withResolvers();
+ window.fetch=async(path,options)=>{
+  const fields=new URLSearchParams(options?.body);
+  if(fields.get('action')==='tell'){
+   const headers=new Headers(options.headers);
+   sends.push(headers.get('X-Undo-Request'));
+   check(fields.get('words')==='Image:' && headers.get('X-Save-Pictures')==='1','Tell declares the picture.');
+  }
+  const response=await original(path,options);
+  if(String(path).startsWith('/console/save-picture?')){
+   uploads.push(new URL(path,location.href).searchParams);
+   stored.resolve(await response.clone().json());
+  }
+  return response;
+ };
+ tell.click();
+ const result=await Promise.race([stored.promise,new Promise((_,reject)=>
+  setTimeout(()=>reject(new Error('Tell did not store the picture.')),8000))]);
+ check(result.result==='stored' && sends.length===1 && uploads.length===1 &&
+  uploads[0].get('hold')===sends[0] && uploads[0].get('number')==='1' &&
+  uploads[0].get('name')==='gate.png','The picture uses the Tell request once.');
+ // The refresh after the save can install a new form.
+ const box=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
+ await until(()=>!box().form.dataset.sending && !box().value,new Promise(done=>setTimeout(done,15000)).then(()=>
+  'The delivered Tell keeps its words. '+JSON.stringify([box()===words,box().value,box().form.innerText])));
+ check(!document.hasUnresolvedImagePaste(box()),'The delivered Tell clears the box and picture.');
+""".replace("PNG_DATA", PNG))
+        saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
+        self.assertEqual([entry.words for entry in saved.values() if entry.action == "tell"], ["Image:"])
+        notice, = (entry.words for entry in saved.values() if entry.action == "action-words")
+        self.assertEqual(Path(notice.split("Picture 1 (gate.png) ")[1]).read_bytes(), base64.b64decode(PNG))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_thumb_sends_your_words(self) -> None:
         delivered = threading.Event()
         with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, _page, _status, deliveries):
@@ -156,7 +215,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_linked_change_quick_works_waits_for_the_review_image(self) -> None:
+    def test_linked_change_quick_works_sends_the_review_image_after_the_verdict(self) -> None:
         with self.studio_linked_changes_fixture():
             self.check_linked_verdict_upload("works")
 
@@ -168,25 +227,33 @@ class ListPageDeliveryTests(ListPageFixture):
   : recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The window closes too soon.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
- const original=window.fetch,feedback=[];
- let finishUpload,started;
- const uploading=new Promise(resolve=>{started=resolve;});
- window.fetch=(url,options)=>{
-  if(url==='/console/pasted-image') return new Promise(resolve=>{finishUpload=resolve;started();});
-  if(options?.body?.get?.('outcome')===verdict) feedback.push(options.body.get('feedback'));
+ const original=window.fetch,feedback=[],pictures=[];
+ const uploaded=Promise.withResolvers();
+ window.fetch=async(url,options)=>{
+  if(String(url).startsWith('/console/save-picture?')){
+   pictures.push(new TextDecoder().decode(options.body));
+   uploaded.resolve();
+   return Response.json({result:'stored'});
+  }
+  const fields=new URLSearchParams(options?.body);
+  if(fields.get('outcome')===verdict){
+   feedback.push(fields.get('feedback'));
+   check(new Headers(options.headers).get('X-Save-Pictures')==='1','The verdict declares one picture.');
+  }
   return original(url,options);
  };
  const clipboard=new DataTransfer();
  clipboard.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
  words.dispatchEvent(new ClipboardEvent('paste',{clipboardData:clipboard,bubbles:true,cancelable:true}));
  await ready(()=>words.nextElementSibling.querySelector('[data-upload]'),'the local preview');
+ check(!pictures.length,'Paste keeps the picture in the box.');
  thumb(1,verdict).click();
- check(!feedback.length && !row(1).getClientRects().length,'The item leaves while the upload continues.');
- await uploading;
- const path='/srv/attachments/pasted/'+'a'.repeat(20)+'.png';
- finishUpload(Response.json({path}));
+ check(!pictures.length && thumb(1,verdict).getAttribute('aria-pressed')==='true',
+  'The verdict appears before the picture upload.');
  await ready(()=>thumb(1,verdict).getAttribute('aria-pressed')==='true',verdict);
- check(feedback.length===1 && feedback[0].includes('The window closes too soon.') && feedback[0].split('Image: '+path).length===2,'The verdict includes the image once.');
+ await uploaded.promise;
+ check(feedback.length===1 && feedback[0]==='The window closes too soon.' &&
+  pictures.length===1 && pictures[0]==='picture','The verdict sends the words and then one picture.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -210,7 +277,7 @@ class ListPageDeliveryTests(ListPageFixture):
     }));
     resolve();
    });
-   if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+   if(url===location.pathname && options?.method==='POST' && new URLSearchParams(options.body).get('action')==='read')
     return realFetch(url,options).then(()=>Response.json({state:'read'}));
    return realFetch(url,options);
   };
@@ -218,15 +285,15 @@ class ListPageDeliveryTests(ListPageFixture):
  words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
  form.querySelector('[value="read"]').click();
  await reportReady;await paint();
- check(status.textContent===reviewSaveUnknown,'Show the unknown outcome while the report is pending.');
+ check(status.hidden && !status.textContent && words.value==='I will use that width.','Keep the draft without an error during the report.');
  if(recordIsOpen(item)) toggle.click();
  const line=()=>document.querySelector('[data-hidden-action-status]');
  await paint();
- check(line().textContent.includes(reviewSaveUnknown),'Keep the line visible after the card closes.');
+ check(line().hidden && !line().textContent,'Keep the line hidden after the card closes.');
  release();
  await until(()=>!row(1) || row(1).dataset.state==='Closed');
  check(receipt?.outcome==='saved' && receipt.words_saved===true,'The List receipt confirms the save.');
- check(line().hidden && !line().textContent.includes(reviewSaveUnknown),'Clear the line after the receipt confirms the save.');
+ check(line().hidden && !line().textContent,'Clear the line after the receipt confirms the save.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -257,7 +324,7 @@ class ListPageDeliveryTests(ListPageFixture):
     };
     resolve();
    });
-   if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+   if(url===location.pathname && options?.method==='POST' && new URLSearchParams(options.body).get('action')==='read')
     return realFetch(url,options).then(()=>Response.json({state:'read'}));
    return realFetch(url,options);
   };
@@ -270,8 +337,8 @@ class ListPageDeliveryTests(ListPageFixture):
  await until(form);
  const reopened=form();
  check(dialog.open && reopened!==original && !original.isConnected,'Open a new dialog for the same item.');
- check(status().textContent===reviewSaveUnknown && reopened.elements.words.value===words,
-  'The reopened dialog shows the pending save and the draft.');
+ check(status().hidden && !status().textContent && reopened.elements.words.value===words,
+  'The reopened dialog keeps the draft without an error.');
  await release();await paint();
  check(receipt?.outcome==='saved' && receipt.words_saved===true,'The List receipt confirms the save.');
  check(dialog.open && form()===reopened && status().hidden && !status().textContent,
@@ -292,8 +359,8 @@ class ListPageDeliveryTests(ListPageFixture):
  await paint();
  check(second.dataset.sending && status(second).hidden,'The older Bug does not change the pending request.');
  reply(Response.json({reason:'The second save was refused.'},{status:409}));
- await paint();
- check(status(second).textContent==='Not saved: The second save was refused. Your words were not sent.',
+ await until(()=>!second.dataset.sending);
+ check(status(second).textContent==='The second save was refused. Your words were not sent.',
   'The newer refusal stays visible.');
  check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
  close();
@@ -304,10 +371,10 @@ class ListPageDeliveryTests(ListPageFixture):
  close();
  const fourth=await linked(),refuse=await send(fourth,'Fourth words.');
  refuse(Response.json({reason:'The fourth save was refused.'},{status:409}));
- await paint();
+ await until(()=>!fourth.dataset.sending);
  reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
  await paint();
- check(status(fourth).textContent==='Not saved: The fourth save was refused. Your words were not sent.',
+ check(status(fourth).textContent==='The fourth save was refused. Your words were not sent.',
   'The older save receipt leaves the newer refusal visible.');
 """)
 
@@ -359,6 +426,7 @@ class ListPageDeliveryTests(ListPageFixture):
  const form=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
  await until(form);
  form().elements.feedback.value='Use the wide layout.';
+ form().elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  form().querySelector('[value="answer"]').click();
  await until(()=>!recordIsOpen(item));
  const status=document.querySelector('[data-hidden-action-status]');
@@ -391,6 +459,7 @@ class ListPageDeliveryTests(ListPageFixture):
  await until(readForm);
  const answer=readForm();
  answer.elements.feedback.value='Use the wide layout.';
+ answer.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  answer.querySelector('[value="answer"]').click();
  const undo=()=>document.querySelector('[data-send-undo] button');
  await until(undo);
@@ -580,8 +649,10 @@ class ListPageDeliveryTests(ListPageFixture):
 }})()""")
                     self.assertIsInstance(result, dict)
                     saved = cast(dict[str, object], result)
-                    self.assertEqual(saved["status"], 200, saved)
-                    self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
+                    # The page can confirm the result before this read.
+                    if saved != {"status": 404, "result": {"hold_state": "confirmed"}}:
+                        self.assertEqual(saved["status"], 200, saved)
+                        self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
 
                     if reload_during_undo:
                         self.open_studio_review_fixture(origin)
@@ -1713,14 +1784,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const missing=snapshot.cloneNode(true);
  item(missing).remove();
  applyListSnapshot(missing);
- check(!document.querySelector('[data-record-inline-view]'),'The refresh closes the submitted panel.');
+ check(recordIsOpen(item(document)),'The refresh keeps the row until the server confirms its words.');
  const replacement=snapshot.cloneNode(true);
  item(replacement).dataset.detailRevision='replacement';
  if(readonly) item(replacement).querySelector('[data-feedback-form]').remove();
  applyListSnapshot(replacement);
- item(document).querySelector('.list-toggle').click();
- check(!form.isConnected && recordIsOpen(item(document)),
-  'The refresh replaces the submitted panel and its request.');
+ if(!recordIsOpen(item(document))) item(document).querySelector('.list-toggle').click();
+ check((!readonly || !form.isConnected) && recordIsOpen(item(document)),
+  'The refresh shows the replacement panel.');
  check((readonly ? copy() : words())?.value===sent,'The replacement shows the draft before the reply.');
  if(editAfter && !readonly) edit(words(),later);
  finishPost({item_state:'Working',unread:'false'});

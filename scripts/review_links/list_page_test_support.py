@@ -71,6 +71,7 @@ DELIVERED_SEEN_FETCH_STUB = f"""
 function withDeliveredSeenResponse(fetchAction){{
  return (path,options)=>{{
   const target=new URL(path,location.href);
+  if(target.pathname.endsWith('/confirm')) return Promise.resolve(Response.json({{}}));
   if(target.pathname==={json.dumps(studio_page.PAGE_PATH)}){{
    if(options?.method==='POST' && target.search==={json.dumps("?" + list_page.DELIVERED_SEEN_QUERY)})
     return Promise.resolve(Response.json({{}}));  }}
@@ -192,12 +193,20 @@ async function checkReviewCardConflict(card,layout,check,advance){
  const submit=()=>form().requestSubmit(form().querySelector('[value="works"]'));
  const revision=form().elements.revision.value,original=form();
  const nextBody='The source changed while the card was open.';
- const reason='This item changed. '+('Check the current revision before saving. '.repeat(20)).trim();
- let posts=0;
+ const reason='Open the change on its List item. '.repeat(20).trim();
+ let posts=0,status;
  win.fetch=async(url,options)=>{
   if(options?.method!=='POST' || url!==win.location.pathname) return request.call(win,url,options);
   posts++;
-  return new win.Response(JSON.stringify({reason}),{status:409});
+  // Submit a linked Change form that lost its List address.
+  const body=new win.URLSearchParams(options.body);
+  body.delete('list_copy');
+  body.delete('list_item');
+  body.set('studio_item','');
+  const response=await request.call(win,url,{...options,body});
+  status=response.status;
+  if(status!==409) return response;
+  return win.Response.json({...await response.json(),reason},{status,headers:response.headers});
  };
  try{
   const before=await reviewCardPosition(card);
@@ -225,7 +234,7 @@ async function checkReviewCardConflict(card,layout,check,advance){
   if(layout==='phone') check(win.top.innerWidth===390 && win.frameElement.closest('dialog').hasAttribute('data-fullscreen'),
    'The phone card fills the List dialog at 390 pixels.');
   if(layout==='standalone') check(win===win.top,'The standalone card runs outside an iframe.');
-  check(marker==='Not saved: '+reason && notice.title===marker,
+  check(status===409 && marker===reason && notice.title===marker,
    'The fixed row shows the refusal and keeps the full reason in its title.');
   check(form()===original && form().elements.revision.value===revision &&
    !card.querySelector('[data-review-body]').textContent.includes(nextBody),
@@ -409,7 +418,7 @@ class ListPageFixture(unittest.TestCase):
  let responseType,etag,requestedTag,requestedDelta,change,reportFirst;
  const firstResponse=new Promise(resolve=>reportFirst=resolve);
  window.fetch=async(path,options)=>{
-  if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
+  if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='edit-title') titlePosts.push(new URLSearchParams(options.body));
   if(path===location.pathname && replies.length){
    const status=replies.shift();
    if(status===202) continued++;
@@ -740,8 +749,8 @@ class ListPageFixture(unittest.TestCase):
   send.click();
   if(dialog.open) throw new Error('Send did not close the window.');
   if(__RETRY__){
-   await until(document.body,()=>filed || dialog.open && send.disabled,'The lost reply');
-   if(filed || !dialog.open || !error.hidden) throw new Error('The lost reply did not reopen the window without an error.');
+   await until(document.body,()=>filed || dialog.open,'The repeated Send');
+   if(dialog.open) throw new Error('A lost reply opened the window again.');
   }
   await until(document.body,settled,'Send');
   if(!filed || dialog.open) throw new Error(error.textContent || 'The List did not confirm the item.');
@@ -787,8 +796,8 @@ class ListPageFixture(unittest.TestCase):
             @override
             def json_response(self, status: int, fields: Mapping[str, object], *,
                               hold: send_hold.HoldHeader | None = None,
-                              hold_outcome: Literal["undone", "missing"] | None = None) -> None:
-                if "id" in fields and "list_number" in fields:
+                              hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
+                if self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and "id" in fields:
                     saved.append((status, fields))
                 if lose_reply and self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and len(lost) < 2:
                     lost.append(status)
@@ -979,13 +988,13 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  const saved={item_state:closed ? 'Closed' : testCase==='scoped' ? 'Scheduled' : 'New'};
  if(lost) saved.remove_request_saved=!noReceipt;
  const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
- let post,reply,snapshot,reads=0,posts=0;
+ let post,reply,snapshot,reads=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
+  if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
-   posts++;
-   post=options.body;
-   if(lost) return Promise.reject(new Error('The Remove reply was lost.'));
+   post=new URLSearchParams(options.body);
+   if(lost) return Promise.resolve(saveResultMissing());
    if(closed) return new Promise(resolve=>{reply=()=>resolve(Response.json(saved));});
    return Promise.resolve(Response.json(testCase==='missing-state' ? {detail_unavailable:true} : saved));
   }
@@ -1041,7 +1050,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   if(noReceipt){
    const notice=document.querySelector('[data-hidden-action-status]');
    if(row.dataset.state!=='Closed' || form().elements.words.value!==draft ||
-      !notice.textContent.includes('Save not confirmed:'))
+      !notice.textContent.includes('The server has no result for this save.'))
     failures.push('Readback confirms closure and keeps the unconfirmed draft.');
   }
   checkPriority('before the snapshot');
@@ -1053,13 +1062,13 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
    if(!tell.disabled) failures.push('Closure keeps Tell disabled after cleanup.');
    reopened.elements.words.value='Words after closure.';
    reopened.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
-   if(!tell.disabled) failures.push('New words cannot enable Tell after closure.');
+   if(tell.disabled) failures.push('New words can go to the staff after closure.');
+   if(reopened.querySelector('[value="question"]:enabled')) failures.push('A closed item takes no question.');
    toggle.click();
    toggle.click();
-   if(row.dataset.state!=='Closed' || !tell.disabled)
-    failures.push('Opening the panel again cannot restore the old state or controls.');
-   reopened.dispatchEvent(new SubmitEvent('submit',{bubbles:true,cancelable:true,submitter:tell}));
-   if(posts!==1) failures.push('The closed item sends no Tell request.');
+   if(row.dataset.state!=='Closed' || form().querySelector('[value="tell"]').disabled ||
+      form().querySelector('[value="question"]:enabled'))
+    failures.push('The panel opens again as Closed and keeps the new words ready to send.');
   }
  }catch(error){failures.push(String(error));}
  await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1095,8 +1104,9 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  let restore,reads=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
+  if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
-   if(testCase==='readback') return Promise.reject(new Error('The Remove reply was lost.'));
+   if(testCase==='readback') return Promise.resolve(saveResultMissing());
    return Promise.resolve(Response.json(SAVED_STATE));
   }
   if(new URL(url,location.href).searchParams.has('item-state')){
@@ -1184,10 +1194,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  const snapshots=[],posts=[];
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
+  if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
-   posts.push(options.body);
+   posts.push(new URLSearchParams(options.body));
    if(lost && (posts.length===1 || testCase==='lost-twice'))
-    return Promise.reject(new Error('The Clear reply was lost.'));
+    return Promise.resolve(saveResultMissing());
    if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
    return Promise.resolve(saved ? Response.json({state:'saved',...SAVED_STATE}) :
     Response.json({reason:'The top priority changed.'},{status:400}));
@@ -1290,6 +1301,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  const priority=()=>document.querySelector('.list-top-link')?.textContent.trim();
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
+  if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST') return new Promise(resolve=>{finishSave=()=>resolve(Response.json(SAVED_STATE));});
   if(new URL(url,location.href).searchParams.has('item-state')) return Promise.resolve(Response.json({}));
   return new Promise(resolve=>requests.push(resolve));
@@ -1344,6 +1356,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  let readbacks=0,confirmReadback,confirmed=false,replyAt,reportedMs;
  window.fetch=(path,options)=>{
   if(path==='/results') return serverFetch(path,options);
+  if(confirmsSave(path)) return Promise.resolve(Response.json({}));
   const url=new URL(path,location.href);
   if(url.searchParams.has('words-status')){
    readbacks++;
@@ -1354,7 +1367,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
    };});
   }
   if(options?.method==='POST'){
-   if(lost) return Promise.reject(new Error('The Make reply was lost.'));
+   if(lost) return Promise.resolve(saveResultMissing());
    replyAt=performance.now();
    return Promise.resolve(Response.json({state:'saved',...SAVED_STATE}));
   }
@@ -1391,6 +1404,10 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
 
     def check_studio_probe(self, markup: str, probe: str, *, snapshot: str = "") -> None:
         helpers = r"""<script>
+// The server has no result for the save, so the page must read the item to learn its state.
+const saveResultMissing=()=>Response.json({hold_state:'missing',reason:'The server has no result for this save.',
+ keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+const confirmsSave=url=>String(url).startsWith('/send-hold/') && String(url).endsWith('/confirm');
 function studioRefresh(){
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
 }
@@ -1574,17 +1591,20 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   const hold='a'.repeat(24),posts=[];
   let releaseHold,completed=false;
   view.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(view.Response.json({}));
+   if(url==='/console/review-save-failure') return Promise.resolve(view.Response.json({outcome:'pending'}));
    if(String(url).endsWith('/'+hold)){
     completed=true;
-    return Promise.resolve(readable ? view.Response.json({answer:'follow-up sent',words_saved:true,state:'Waiting',type:'question'})
-     : new view.Response('{"answer":'));
+    const headers={'X-Send-Hold-Outcome':'result'};
+    return Promise.resolve(readable ? view.Response.json(
+     {answer:'follow-up sent',words_saved:true,state:'Waiting',type:'question'},{headers}) : new view.Response('{"answer":',{headers}));
    }
    posts.push(new URLSearchParams(options.body).get('feedback'));
    return new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold,seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}}));});
   };
   const field=form.elements.feedback;
-  field.value=sent;
+  field.value=sent;field.dispatchEvent(new view.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
   field.value=draft;field.dispatchEvent(new view.Event('input',{bubbles:true}));
@@ -1594,7 +1614,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   await until(()=>completed && !frame.hasAttribute('data-saving'),'The follow-up did not finish.');
   const message=doc.querySelector('[data-review-card-notice]').textContent;
   if(!dialog.open || frame.hidden || !field.isConnected || field.value!==draft ||
-   (readable ? message!=='Saved. Your newer words are unsent.' : !message.includes('The save outcome is not known yet.')))
+   (readable ? message!=='Saved. Your newer words are unsent.' : message!==''))
    failures.push('The send result returns the dialog with the newer, unsent words.');
   if(posts.length!==1 || posts[0]!==sent) failures.push('Only the original words were sent.');
   if(!readable){
@@ -1741,7 +1761,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         loads = "const linkedChangeLoads=new WeakMap();"
         loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
         change_key = "const key=card.dataset.studioChange;"
-        saving = "    pendingChangeVerdicts.set(key,action);"
+        saving = "pendingChangeVerdicts.set(key,action);"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
         finish = "     form.syncSendLabels?.();\n    }\n    refreshAfterListSave(refresh);"
         refresh_ready = "restorePictureDeletes();"
@@ -1991,7 +2011,7 @@ window.fixtureRefreshList=async()=>{
  window.fetch=(url,options)=>{
   if(url===reviewSaveFailurePath)
    return new Promise(reply=>reports.push({reply,body:new URLSearchParams(options.body)}));
-  if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+  if(url===location.pathname && options?.method==='POST' && new URLSearchParams(options.body).get('action')==='read')
    return new Promise(reply=>posts.push(reply));
   return realFetch(url,options);
  };
@@ -2021,7 +2041,8 @@ window.fixtureRefreshList=async()=>{
  const missing=reply=>reply(Response.json({outcome:'missing',reason:'The save was missing.',
   save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
  const checkReports=async count=>{
-  await paint();
+  const end=performance.now()+8000;
+  while(reports.length<count && performance.now()<end) await paint();
   if(reports.length!==count) throw new Error('Expected '+count+' reports. Received '+reports.length+'.');
  };
 """ + steps)
@@ -2281,7 +2302,7 @@ window.fixtureRefreshList=async()=>{
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace('ASK_AVAILABLE', json.dumps(ask_available))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
 
-    def browser_studio_retries_followup_after_answer(self, item: list_records.ListItem) -> None:
+    def browser_studio_repeats_a_lost_followup(self, item: list_records.ListItem) -> None:
         words = "Do the controls fit on mobile?"
         answer = "All controls fit on mobile."
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
@@ -2308,9 +2329,11 @@ window.fixtureRefreshList=async()=>{
  form.elements.words.dispatchEvent(new Event('input'));
  form.querySelector('[value="question"]').click();
  await until(()=>!form.dataset.sending);
- check(followupPosts.length===2 && lostReplies===0,'The first send and its transport retry lose their replies.');
- check(form.querySelector('[data-send-status]').textContent.includes('Fixture lost response'),
-  'Studio leaves the first follow-up unconfirmed.');
+ check(followupPosts.length===3 && lostReplies===0 && new Set(followupPosts.map(String)).size===1,
+  'The page repeats the same follow-up until a reply arrives.');
+ // The form of a question that waits for an answer has no Mark read button.
+ const next=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ check(next && !next.elements.words?.value,'The confirmed follow-up clears its words.');
 """.replace("FOLLOWUP_WORDS", json.dumps(words)))
             saved = list_records.load(MORTY.id, item.id)
             self.assertEqual([(question.question_id, question.words) for question in saved.questions
@@ -2319,18 +2342,22 @@ window.fixtureRefreshList=async()=>{
             self.studio_review_check(r"""
  const detail=()=>recordDetails(row(1));
  const toast=()=>detail().querySelector('[data-studio-question-update]');
- const list=document.querySelector('[data-list]');
+ const answered=()=>detail()?.querySelector('[data-question="Q2"]')?.textContent.includes(FOLLOWUP_ANSWER);
  document.dispatchEvent(new Event('visibilitychange'));
- await until(()=>!list.isConnected);
- const ask=detail().querySelector('[value="question"]');
- if(!toast() || !ask || ask.disabled) throw new Error('The answer must offer Show and enable Ask.');
- ask.click();
- const form=detail().querySelector('[data-question-read]');
- check(!toast() && detail().querySelector('[data-question="Q2"]')?.textContent.includes(FOLLOWUP_ANSWER),
-  'Ask reveals the new answer before it sends the retry.');
- check(form?.elements.words.value===followupPosts[0].get('words'),'Show keeps the draft during Retry.');
- await until(()=>!form?.dataset.sending);
- check(followupPosts.length===3 && form.elements.words.value==='','Retry confirms the saved follow-up.');
+ // The sent question leaves the Answered tab, so its row can close. The answer brings the row back.
+ // An open row can offer the filed question first and its answer next.
+ const returned=()=>!recordIsOpen(row(1)) && !row(1).hidden && row(1).dataset.unread==='true';
+ const deadline=new Promise((_,reject)=>setTimeout(()=>reject(new Error('Studio did not show the answer: '+
+  JSON.stringify({open:recordIsOpen(row(1)),hidden:row(1).hidden,row:{...row(1).dataset},
+   detail:detail()?.textContent}))),15000));
+ deadline.catch(()=>{});
+ while(!answered()){
+  await Promise.race([until(()=>toast() || answered() || returned()),deadline]);
+  if(toast()) toast().querySelector('button').click();
+  else if(!answered()) await Promise.race([openRow(row(1)),deadline]);
+  await paint();
+ }
+ check(followupPosts.length===3,'The answer sends no other follow-up.');
 """.replace("FOLLOWUP_ANSWER", json.dumps(answer)))
             saved = list_records.load(MORTY.id, item.id)
             self.assertEqual([(question.question_id, question.words) for question in saved.questions
@@ -2611,7 +2638,8 @@ window.fixtureRefreshList=async()=>{
  }
  const methods=[];
  window.fetch=new Proxy(window.fetch,{apply(fetch,receiver,args){
-  methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
+  if(!String(args[0]).endsWith('/confirm')) methods.push(args[1]?.method || 'GET');
+  return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
  // Item 1084: the log is folded under its button. Open it before the save: the row in motion takes no click.
@@ -2975,23 +3003,26 @@ window.fixtureRefreshList=async()=>{
  const words=()=>form().elements.words;
  const edit=value=>{words().value=value;words().dispatchEvent(new (win().Event)('input'));};
  const click=async({loseResult=false}={})=>{
-  const view=win(),target=form(),button=target.querySelector('[value="not works"]'),actual=view.fetch;
+  const view=win(),target=form(),button=target.querySelector('[value="not works"]');
+  // The top window repeats a save that started before the frame loaded again.
+  const views=[view,window],actual=views.map(page=>page.fetch);
   let result;
-  view.fetch=async(url,options)=>{
-   const response=await actual.call(view,url,options);
+  views.forEach((page,index)=>{page.fetch=async(url,options)=>{
+   const response=await actual[index].call(page,url,options);
+   if(String(url).endsWith('/confirm')) return response;
    if(String(url).startsWith('/send-hold/') && !options?.method &&
       response.headers.get('X-Send-Hold')!=='pending'){
     holdReads.push(url);
     if(loseResult && response.status===200){
-     result={status:503,fields:{reason:'The hold result was lost.'}};
-     return Response.json(result.fields,{status:result.status});
+     loseResult=false;
+     return Response.json({reason:'The hold result was lost.'},{status:503});
     }
     result={status:response.status,fields:await response.clone().json()};
    }else if(options?.method==='POST' && response.status!==202){
     result={status:response.status,fields:await response.clone().json()};
    }
    return response;
-  };
+  };});
   try{
    check(!button.disabled && button.getClientRects().length,'Not fixed is available on the card.');
    button.click();
@@ -3000,20 +3031,17 @@ window.fixtureRefreshList=async()=>{
     return result && !target.dataset.sending && current && (!current.disabled || !current.getClientRects().length);
    },'Not fixed did not finish.');
    return result;
-  }finally{view.fetch=actual;}
+  }finally{views.forEach((page,index)=>{page.fetch=actual[index];});}
  };
  try{
   await load(()=>{frame.src=location.pathname;document.body.append(frame);});
   await open();
   edit(SUBMITTED_WORDS);
   const first=await click({loseResult:loseHoldResult}),receipt=first.fields.not_fixed_receipt;
-  if(loseHoldResult){
-   check(first.status===503 && holdReads.length===1,'The first held result is lost.');
-  }else{
-   check(first.status===200 && !first.fields.delivery_pending && receipt?.state==='accepted',
-    'The first held result confirms the save and reports the unconfirmed delivery.');
-   check(row().dataset.state==='Working' && words().value===SUBMITTED_WORDS,'Working keeps the submitted words.');
-  }
+  if(loseHoldResult) check(holdReads.length===2 && holdReads[0]===holdReads[1],'The page reads the lost result again.');
+  check(first.status===200 && !first.fields.delivery_pending && receipt?.state==='accepted',
+   'The first held result confirms the save and reports the unconfirmed delivery.');
+  check(row().dataset.state==='Working' && words().value===SUBMITTED_WORDS,'Working keeps the submitted words.');
   edit('');
   check(!form().querySelector('[value="not works"]').disabled,'An empty draft still permits retry.');
   if(tellAfterFailure){
@@ -3034,17 +3062,9 @@ window.fixtureRefreshList=async()=>{
   const resuming=click();
   if(saveFails) await fetch('/let-saves-work',{method:'POST'});
   const resumed=await resuming;
-  if(loseHoldResult){
-   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='accepted',
-    'The first retry reads the original result without another send.');
-   check(holdReads.length===2 && holdReads[0]===holdReads[1],'The retry reads the original hold.');
-   const retried=await click();
-   check(retried.fields.not_fixed_receipt?.state==='delivered','The next retry confirms delivery.');
-  }else{
-   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
-    'The original request confirms delivery after reload.');
-   check(resumed.fields.not_fixed_receipt.request===receipt?.request,'The delivery receipt names the original request.');
-  }
+  check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
+   'The original request confirms delivery after reload.');
+  check(resumed.fields.not_fixed_receipt.request===receipt?.request,'The delivery receipt names the original request.');
   check(words().value===expectedDraft,'Confirmation keeps the current draft.');
   check(!form().querySelector('[value="not works"]').getClientRects().length,'The confirmed request leaves the card.');
   await until(()=>!beforeRefresh.isConnected,'The List did not refresh after the confirmed retry.');
@@ -3201,6 +3221,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
         setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
 const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
+let replies=0,results=0;
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
 let closedReviewsMarkup,closedReviewReads=0;
@@ -3209,6 +3230,7 @@ function studioFixtureMarkup(node){
  return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
 }
 window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
+ if(String(path).endsWith('/confirm')) return Response.json({});
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
   if(query.has('closed-rows')){
@@ -3247,17 +3269,22 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
  const hold=new Headers(options.headers).get('X-Undo-Request');
  if(lostHold && hold===lostHold && !options.keepalive){
   lostHold=null;
-  throw new Error('Fixture lost response');
+  return Response.json({hold_state:'missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
  }
  requests.push(new URLSearchParams(options.body));
  return new Promise((resolve,reject)=>{
   losePost=()=>{
-   if(options.keepalive) lostHold=hold;
+   lostHold=hold;
+   replies++;
    reject(new Error('Fixture lost response'));
+   top.addEventListener('console-save-failed',()=>queueMicrotask(()=>dispatchEvent(new Event('online'))),{once:true});
   };
-  failPostBody=()=>resolve({headers:new Headers(),ok:true,status:200,json:async()=>{throw new Error('The response is unreadable.');}});
-  finishPost=result=>resolve({headers:new Headers(),ok:result.status ? result.status<400 : !result.reason,status:result.status ?? (result.reason ? 400 : 200),
-   json:async()=>({unread:'true',...result})});
+  failPostBody=()=>resolve(new Response('{',{status:200}));
+  finishPost=result=>{
+   const status=result.status ?? (result.reason ? 400 : 200);
+   if(status<500 && status!==202) replies++;
+   resolve(Response.json({unread:'true',...result},{status}));
+  };
  });
 });
 </script>'''
@@ -3274,8 +3301,33 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   return {id:request.get('request'),token:request.get('token')};
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
- const flush=()=>new Promise(resolve=>setTimeout(resolve,0));
- const loseParkPost=async()=>{losePost();await flush();await flush();};
+ const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
+ // The page gets a reply after the outbox reads all its bytes.
+ const flush=async()=>{
+  await turn();
+  const deadline=performance.now()+2000;
+  while(results<replies && performance.now()<deadline) await turn();
+  if(!replies) return;
+  results=replies=0;
+  for(let turns=0;turns<5;turns++) await turn();
+ };
+ if(window.saveOutbox){
+  const send=saveOutbox.send;
+  const ended=()=>{results++;};
+  saveOutbox.send=(...values)=>{const answer=send(...values);answer.then(ended,ended);return answer;};
+ }
+ const waitForAction=async ready=>{
+  const deadline=performance.now()+8000;
+  while(!ready()){
+   if(performance.now()>=deadline) throw new Error('The List action did not finish.');
+   await flush();
+  }
+ };
+ const loseParkPost=async()=>{
+  const count=requests.length;
+  losePost();
+  await waitForAction(()=>requests.length!==count);
+ };
  const listSnapshot=()=>{
   const page=document.documentElement.cloneNode(true);
   const view=page.querySelector('[data-record-inline-view]');
@@ -3345,20 +3397,19 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
         return [(cast(staff.StaffId, call.args[0]), cast(str, call.args[2])) for call in send.call_args_list]
 
     def check_priority_words_in_browser(self, mode: Literal[
-            "lost", "new", "early", "refused", "sync", "in-transit", "reload",
-            "invalid-response", "prepare-failure", "retry-first"]) -> None:
+            "lost", "new", "early", "write-failure", "sync", "in-transit", "reload",
+            "invalid-response", "prepare-failure", "interrupted", "retry-first"]) -> None:
         item = self.add("Keep the original priority request", number=1)
         second = self.add("Set a different priority", number=2)
         root = self.root / "reviews"
         _ = write_config_fixture(conf.path("review_links"), "save.retry_seconds=1\n")
-        if mode in ("sync", "prepare-failure"):
+        if mode in ("sync", "prepare-failure", "early", "write-failure", "interrupted"):
             # The first reply must precede the one-second retry.
             _ = self.enterContext(patch.object(send_hold, "RESULT_WAIT_SECONDS", 0.25))
         complete = threading.Event()
         write_started = threading.Event()
         release_write = threading.Event()
         original_finished = threading.Event()
-        original_post = threading.local()
         results: list[list[str]] = []
         probe = r"""<!doctype html><meta charset="utf-8"><iframe style="width:100%;height:95vh"></iframe><script>
 const frame=document.querySelector('iframe'),errors=[],mode='PROBE_MODE';
@@ -3372,7 +3423,9 @@ function until(condition,message,handled){
   const observer=new MutationObserver(check);
   const watch=()=>observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
   let deadline;
+  const limit=setTimeout(()=>{finish();reject(new Error(message));},20000);
   function finish(){
+   clearTimeout(limit);
    observer.disconnect();
    progress.removeEventListener('change',check);
    clearTimeout(deadline);
@@ -3413,56 +3466,68 @@ function until(condition,message,handled){
   const checkedRequests=new Set();
   let finishedRetries=0;
   const stored=mode==='sync' || mode==='prepare-failure';
-  let saveFinished=false,holdPath,holdResult,unconfirmed=false;
+  let missingConfirmation,saveFinished=false,holdPath,holdResult,unconfirmed=false;
   const failures=[];
   if(stored){
    const observer=new MutationObserver(()=>{
-    if(notice().startsWith('Not saved') || notice().startsWith('Save not confirmed')) failures.push(notice());
+    if(notice().includes('has not confirmed the priority')) failures.push(notice());
     if(statusHandled() && !unconfirmed && retryReady()) failures.push('Retry after confirmed delivery.');
    });
    observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
   }
-  let lostStatus=false,firstTop,topStatus,checkedRefusal=false,latePost,releaseStatus,releaseRetry;
+  let lostStatus=false,topStatus,latePost,releaseStatus,lastTop,topPosts=0,brokenResult=false;
   let firstDeliveryToken,firstDeliveryStatus;
-  const beforePost=['in-transit','reload','retry-first'].includes(mode);
-  const postWins=mode==='in-transit' || mode==='reload';
+  const beforePost=['in-transit','retry-first'].includes(mode);
   const {dataset}=frame.contentDocument.querySelector('[data-list]');
   const requestTimeout=dataset.requestTimeoutSeconds;
   if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
   const intercept=async(path,options={})=>{
-   const url=new URL(path,win.location.href),data=options.body;
-   if(data?.get?.('action')==='top'){
-    topRequests.push(data.get('request'));
+   const url=new URL(path,win.location.href),data=new URLSearchParams(options.body);
+   if(url.pathname===missingConfirmation) return Response.json({hold_state:'missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   if(data.get('action')==='top'){
+    if(mode==='retry-first' && data.get('request')===topRequests[0]){
+     missingConfirmation='/send-hold/'+new Headers(options.headers).get('X-Undo-Request')+'/confirm';
+     return Response.json({hold_state:'missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+    }
+    // The browser repeats a lost save with the same request.
+    if(data.get('request')!==lastTop){lastTop=data.get('request');topPosts=0;topRequests.push(lastTop);}
+    topPosts++;
     // Only the first priority POST uses the short timeout. Its timer runs now.
     dataset.requestTimeoutSeconds=requestTimeout;
-    firstTop ??= new URLSearchParams(data);
     reportProgress();
-    if(beforePost && topRequests.length===1){
-     latePost=()=>fetch(path,{method:'POST',body:data});
+    if(beforePost && topRequests.length===1 && topPosts===1){
+     latePost=()=>fetch(path,{method:'POST',body:options.body,headers:options.headers});
      return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
     }
     if(mode==='invalid-response'){
      const request=topRequests.at(-1);
-     if(topRequests.length===1) return new Response('{',{status:200});
-     if(topRequests.length===2) return Response.json({priority_request:request,words_receipt:true});
-     if(topRequests.length===3)
+     if(topRequests.length===1 && topPosts===1) return new Response('{',{status:200,headers:{'Content-Type':'application/json'}});
+     if(topRequests.length===1) return Response.json({priority_request:request,words_receipt:true});
+     if(topRequests.length===2)
       return Response.json({priority_request:topRequests[0],priority_outcome:'saved',words_receipt:true});
      const saved=await fetch(path,options);
      firstDeliveryToken=(await saved.json()).delivery;
      return Response.json({priority_request:request,priority_outcome:'unknown',words_receipt:true});
     }
     const response=await fetch(path,options);
-    topStatus=response.status;
-    if(stored && topRequests.length===1 && response.headers.get('X-Send-Hold')==='held')
+    if((stored || mode==='interrupted' || mode==='write-failure') && topRequests.length===1 && response.headers.get('X-Send-Hold')==='held')
      holdPath='/send-hold/'+(await response.clone().json()).hold;
-    if(mode==='lost') firstDeliveryToken=(await response.json()).delivery;
+    const lost=['lost','reload'].includes(mode) && topRequests.length===1 && topPosts===1;
+    if(lost){
+     firstDeliveryToken=(await response.json()).delivery;
+     throw new Error('The action response was lost.');
+    }
+    topStatus=response.status;
     reportProgress();
-    if(mode==='lost' || (mode==='refused' && response.status===409)) throw new Error('The action response was lost.');
     return response;
    }
    if(url.pathname===holdPath){
     const response=await fetch(path,options);
     if(response.status===200) holdResult=await response.clone().json();
+    if(mode==='interrupted' && holdResult && !brokenResult){
+     brokenResult=true;
+     return new Response('{',{status:200,headers:response.headers});
+    }
     reportProgress();
     return response;
    }
@@ -3476,9 +3541,9 @@ function until(condition,message,handled){
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
       words_receipt:true,words_delivery:'delivered'});
     }
-    if((mode==='lost' || mode==='early' || beforePost) && !lostStatus){
+    if((mode==='lost' || mode==='early' || mode==='reload' || beforePost) && !lostStatus){
      if(url.searchParams.get('request')!==topRequests[0]) throw new Error('Status changed the request.');
-     if(beforePost){
+     if(mode==='retry-first'){
       const response=await fetch(path,options);
       if((await response.json()).priority_outcome!=='unknown') throw new Error('Early status settled the request.');
      }
@@ -3486,10 +3551,9 @@ function until(condition,message,handled){
      reportProgress();
      throw new Error('The first status response was lost.');
     }
-    if(stored || ['refused','new','retry-first'].includes(mode)){
+    if(stored || ['write-failure','new','interrupted','retry-first'].includes(mode)){
      const response=await fetch(path,options);
      const result=await response.clone().json();
-     if(result.priority_outcome==='not_saved') checkedRefusal=true;
      if(stored && (result.priority_request!==topRequests[0] || result.priority_outcome!=='saved' ||
         !result.words_receipt)) failures.push('Missing save receipt.');
      if(stored) unconfirmed=result.words_delivery==='unconfirmed';
@@ -3499,10 +3563,8 @@ function until(condition,message,handled){
     }
    }
    if(data?.get?.('action')==='retry-words'){
-    if(postWins) await new Promise(resolve=>{releaseRetry=resolve;reportProgress();});
     const response=await fetch(path,options);
     const result=await response.clone().json();
-    if(mode==='early' && response.headers.get('X-Send-Hold')==='held') holdPath='/send-hold/'+result.hold;
     retries.push({request:data.get('request'),status:response.status,
      result:result.words_receipt ? result.words_delivery : result.priority_outcome});
     reportProgress();
@@ -3553,10 +3615,10 @@ function until(condition,message,handled){
   }
   if(mode!=='invalid-response') pressTop();
   if(mode==='invalid-response'){
-   for(const response of ['invalid JSON','a missing outcome','a different request ID','an unknown outcome']){
+   for(const response of ['invalid JSON and a missing outcome','a different request ID','an unknown outcome']){
     releaseStatus=undefined;
     pressTop();
-    await until(()=>releaseStatus && notice().startsWith('Save not confirmed:'),
+    await until(()=>releaseStatus,
      'The browser reported a save after '+response+'.');
     releaseStatus();
     await until(()=>retryReady() && notice()==='The server has not confirmed the priority save.',
@@ -3567,10 +3629,15 @@ function until(condition,message,handled){
     await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && form() && !retry(),
      'Retry did not reach the final result.',retryHandled);
    }
+  }else if(mode==='interrupted' || mode==='write-failure'){
+   await until(()=>(brokenResult || mode!=='interrupted') && delivered.has(topRequests[0]) && form() && !retry(),
+    'The page did not confirm the interrupted priority save.');
+   if(topStatus!==202 || holdResult?.priority_outcome!=='saved' || topRequests.length!==1 || retries.length)
+    throw new Error('The stored save did not finish the interrupted request.');
   }else if(mode==='retry-first'){
    await until(()=>lostStatus && retryReady(),'The item offers Retry words.',statusHandled);
    const retryHandled=pressRetry();
-   await until(()=>retries.at(-1)?.result==='not_saved' && !retry() && notice().startsWith('Not saved'),
+   await until(()=>retries.at(-1)?.result==='not_saved' && !retry() && notice()==='The priority request did not apply.',
     'Retry did not settle the unsaved priority request.',retryHandled);
    const delayed=await latePost();
    if(delayed.status!==409 || (await delayed.json()).priority_outcome!=='not_saved')
@@ -3597,17 +3664,6 @@ function until(condition,message,handled){
    }
    if(topRequests.length!==1 || failures.length)
     throw new Error('The stored save repeated or showed a failure. '+failures.join(', '));
-  }else if(mode==='refused'){
-   await until(()=>topStatus===409 && checkedRefusal && !retry() && !form()?.querySelector('[value="top"]')?.disabled,
-    'The server did not acknowledge the durable refusal.',statusHandled);
-   const delayed=await fetch('STUDIO_PATH',{method:'POST',body:firstTop});
-   if(delayed.status!==409 || (await delayed.json()).priority_outcome!=='not_saved')
-    throw new Error('The request that failed stayed final.');
-   pressTop();
-   await until(()=>topRequests.length===2 && topStatus===200 && delivered.has(topRequests[1]) &&
-    !form()?.querySelector('[value="top"]') && !retry(),
-    'The new priority save finished.');
-   if(topRequests[0]===topRequests[1] || retry()) throw new Error('The new press reused the failed request.');
   }else if(mode==='new'){
    await until(retryReady,'The item offers Retry words.',statusHandled);
    const changed=await fetch('/set-second-priority',{method:'POST'});
@@ -3621,36 +3677,21 @@ function until(condition,message,handled){
     throw new Error('Make top priority must submit a new action.');
    await until(()=>delivered.has(topRequests[1]) && !form()?.querySelector('[value="top"]'),'The second action finished.');
   }else{
+   if(mode==='early'){
+    await until(()=>topPosts>=2,'The browser did not repeat the save.');
+    const released=await fetch('/release-priority',{method:'POST'});
+    if(!released.ok) throw new Error('The original write did not finish.');
+   }
    await until(()=>retryReady() && lostStatus,'The item offers Retry words after a save error.',statusHandled);
    // The probe reads the receipt after both page responses are lost.
-   if(mode==='lost') await waitForFirstDelivery();
+   if(mode==='lost' || mode==='reload') await waitForFirstDelivery();
    if(mode==='reload'){
     await new Promise(resolve=>{frame.onload=resolve;win.location.reload();});
     await until(()=>win.recordIsOpen?.(row()) && retryReady(),'The browser did not restore the priority request.');
     watchWords();
    }
-   let retryHandled;
-   if(mode==='early' || beforePost){
-    if(mode==='early'){
-     retryHandled=pressRetry();
-     await until(()=>retries.length===1,'The early Retry did not answer.');
-     if(retries[0].status!==202 || !holdPath || finishedRetries)
-      throw new Error('The early Retry did not keep the original request pending.');
-    }else if(postWins){
-     retryHandled=pressRetry();
-     await until(()=>releaseRetry,'Retry did not start before the original POST.');
-    }
-    const released=await (mode==='early' ? fetch('/release-priority',{method:'POST'}) : latePost());
-    if(!released.ok) throw new Error('The original write did not finish.');
-    if(beforePost){
-     const reply=await released.json();
-     const status=new URLSearchParams(firstTop);
-     status.set('item-state',status.get('id'));
-     status.set('words-status','1');
-     status.set('delivery',reply.delivery);
-     await fetch('STUDIO_PATH?'+status);
-    }
-   }
+   // The first POST arrives after the repeated POST. It must not write or send again.
+   if(mode==='in-transit') await latePost();
    if(mode==='reload'){
     const draft=form().querySelector('textarea[name=words]');
     draft.value='A newer draft.';
@@ -3658,11 +3699,8 @@ function until(condition,message,handled){
     const changed=await fetch('/set-second-priority',{method:'POST'});
     if(!changed.ok) throw new Error('The other item did not become top priority.');
    }
-   if(postWins) releaseRetry();else if(mode!=='early') retryHandled=pressRetry();
-   const sent=()=>mode==='early' ? holdResult?.priority_request===topRequests[0] &&
-    holdResult.priority_outcome==='saved' && holdResult.words_receipt && holdResult.words_delivery==='delivered'
-    : retries.at(-1)?.result==='delivered';
-   await until(()=>sent() && form() && !retry(),'The saved words were sent.',retryHandled);
+   const retryHandled=pressRetry();
+   await until(()=>retries.at(-1)?.result==='delivered' && form() && !retry(),'The saved words were sent.',retryHandled);
    if(topRequests.length!==1 || retries.some(attempt=>attempt.request!==topRequests[0]))
     throw new Error('Retry words changed the request.');
    if(mode==='reload' && form().querySelector('textarea[name=words]').value!=='A newer draft.')
@@ -3702,9 +3740,12 @@ async function applyActionWords(""", 1)
 
         def save_list(store: object, current: list_records.ListItem, **options: object) -> None:
             nonlocal prepare_failed
-            if mode == "prepare-failure" and not prepare_failed and the_list.feedback_requests(current):
+            if mode in ("prepare-failure", "interrupted") and not prepare_failed and the_list.feedback_requests(current):
                 prepare_failed = True
-                raise OSError("The List write did not start.")
+                if mode == "prepare-failure":
+                    raise OSError("The List write did not start.")
+                write_list(store, current, **options)
+                raise OSError("The connection failed after the words were saved.")
             write_list(store, current, **options)
 
         def sync_words(folder: Path) -> None:
@@ -3723,15 +3764,17 @@ async function applyActionWords(""", 1)
             if not isinstance(command, staff.ApplyPriorityRequest):
                 return settle(key, command)
             writes.append(command.item.number)
-            if mode == "refused" and not first_failed:
+            if mode == "write-failure" and not first_failed:
                 first_failed = True
                 raise OSError("The priority write did not start.")
             if mode == "early":
-                original_post.writes_priority = True
                 write_started.set()
                 if not release_write.wait(TEST_HANG_GUARD_SECS):
                     raise OSError("The probe did not release the write.")
-            return settle(key, command)
+            try:
+                return settle(key, command)
+            finally:
+                original_finished.set()
 
         class Probe(serve.ReviewLinksHandler):
             @override
@@ -3756,11 +3799,7 @@ async function applyActionWords(""", 1)
                     saved = write_started.is_set() and original_finished.wait(TEST_HANG_GUARD_SECS)
                     self.json_response(200 if saved else 500, {})
                 else:
-                    try:
-                        super().do_POST()
-                    finally:
-                        if getattr(original_post, "writes_priority", False):
-                            original_finished.set()
+                    super().do_POST()
 
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),
@@ -3771,7 +3810,7 @@ async function applyActionWords(""", 1)
               patch.object(atomic_file, "sync_folder", side_effect=sync_words),
               patch.object(the_list, "sync_folder", side_effect=sync_words),
               patch.object(change_page, "send_to_staff",
-                           side_effect=[None] if mode in ("early", "refused", "sync", "prepare-failure", "retry-first")
+                           side_effect=[None] if mode in ("early", "write-failure", "sync", "prepare-failure", "interrupted", "retry-first")
                            else [OSError("offline"), None]) as send,
               patch.object(change_page, "alert_delivery_failures", return_value=False),
               patch.object(staff, "settle_priority_request", side_effect=save_priority),
@@ -3794,12 +3833,15 @@ async function applyActionWords(""", 1)
             expected += [second.number, item.number]
         elif mode == "reload":
             expected.append(second.number)
-        elif mode == "refused":
+        elif mode == "write-failure":
             expected.append(item.number)
         self.assertEqual(writes, expected)
-        self.assertEqual(send.call_count, 1 if mode in ("early", "refused", "sync", "prepare-failure", "retry-first") else 2)
+        self.assertEqual(send.call_count, 1 if mode in ("early", "write-failure", "sync", "prepare-failure", "interrupted", "retry-first") else 2)
         if mode == "prepare-failure":
             self.assertTrue(prepare_failed)
+            saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
+            self.assertEqual(saved.form_words, "Check this item first.")
+            self.assertEqual(saved.state, "sent")
         if mode == "sync":
             self.assertEqual(sync_errors, 2)
         if mode in ("sync", "prepare-failure", "early"):
@@ -3834,8 +3876,8 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
    row.dataset.unread='false';recordDetails(row).querySelector('[value="read"]')?.remove();
    original=page.documentElement.outerHTML;
   }
-  const result={headers:new Headers(),ok:true,status:200,json:async()=>({state:'sent',unread:'false',
-   ...(fields.get('action')==='remove' ? {item_state:'Closed'} : {})})};
+  const result=Response.json({state:'sent',unread:'false',
+   ...(fields.get('action')==='remove' ? {item_state:'Closed'} : {})});
   if(holdPost) return await new Promise(resolve=>finishPost=(reply=result)=>resolve(reply));
   return result;
  }
@@ -4118,12 +4160,12 @@ try{
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
  check(reads.length===4 && rows().length===heldRows.length && rows().every((row,i)=>row===heldRows[i]),
   'The shared status event reads the page and keeps the rows during a row save.');
- finishPost({headers:new Headers(),ok:false,status:409,json:async()=>({reason:'The row save was refused.'})});
+ finishPost(Response.json({reason:'The row save was refused.'},{status:409}));
  holdPost=false;finishPost=undefined;
  await refused;
  check(reads.length===4 && refreshed.isConnected,'A refused row save makes no List request after the event.');
  check(refreshed.dataset.unread==='true' && refusedForm.elements.words.value==='Keep my draft' &&
-       refusedForm.querySelector('[data-send-status]').textContent==='Not saved: The row save was refused. Your words were not sent.',
+       refusedForm.querySelector('[data-send-status]').textContent==='The row save was refused. Your words were not sent.',
        'A refusal restores the unread state and shows the reason beside the draft.');
  realFeedback=true;lostReplies=2;
  const tellRow=rows().find(row=>row.dataset.number==='105');tellRow.querySelector('.list-toggle').click();
@@ -4134,14 +4176,16 @@ try{
  let retryForm=recordDetails(tellRow).querySelector('[data-feedback-form]');
  retryForm.elements.words.value='Deliver this feedback once';retryForm.elements.words.dispatchEvent(new Event('input'));
  const retryId=retryForm.elements.request.value,retryToken=retryForm.elements.token.value,startPosts=posts.length;
- await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
+ const delivery=submitted(retryForm,retryForm.querySelector('[value="tell"]'));
+ await until(()=>lostReplies===0,'the two lost replies');
+ check(retryForm.elements.request.value===retryId && retryForm.elements.token.value===retryToken,
+       'the pending form keeps the original request identity');
+ await delivery;
  const beforeRetryRefresh=document.querySelector('[data-list]');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await until(()=>!beforeRetryRefresh.isConnected,'the refreshed List after the lost response');
  retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');
- check(retryForm.elements.request.value===retryId && retryForm.elements.token.value===retryToken,'refresh keeps the failed request identity');
- await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
- check(posts.length===startPosts+3,'the lost response has one transport retry and one manual retry');
+ check(posts.length===startPosts+3,'The browser retries both lost replies.');
  check(posts.slice(startPosts).every(post=>post.get('request')===retryId && post.get('token')===retryToken),
        'each attempt uses the original signature');
  retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');

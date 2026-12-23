@@ -424,13 +424,13 @@ class NewItemTests(ServerFixture):
                 draft_id = new_item_dialog.ScheduledDraftId("s1-" + "c" * 32)
                 request = new_item_dialog.ScheduledSubmission(
                     draft_id, MORTY.id, f"{words} {monday}", "list")
-                saved = new_item.submit_scheduled(request, live_words_limit=100)
+                saved = new_item.submit_scheduled(request)
                 closed = the_list.close(MORTY.id, saved.id, "The user cancelled this item.", source="morty")
                 receipts = list((folder / "review-attachments").glob(f"**/{draft_id.value}/receipt.json"))
                 self.assertEqual(len(receipts), 2)
                 for receipt in receipts:
                     receipt.unlink()
-                self.assertEqual(new_item.submit_scheduled(request, live_words_limit=100), saved)
+                self.assertEqual(new_item.submit_scheduled(request), saved)
                 self.assertEqual(list_records.load(MORTY.id, saved.id), closed)
                 self.assertEqual(closed.new_item_draft_id, review_submissions.NewItemDraft(draft_id, saved.claim))
                 self.assertCountEqual(the_list.records(MORTY.id, include_closed=True), [*before, closed])
@@ -1619,33 +1619,25 @@ class NewItemServerTests(unittest.TestCase):
         replay = server.new_item_http(body, finished=True)
         self.assertEqual((replay.status, replay.body), (200, response.body))
 
-    def test_scheduled_send_checks_the_live_words_limit_only_on_first_filing(self) -> None:
+    def test_scheduled_send_keeps_long_instructions_once_after_replay(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
         server.setUp()
         _ = server.review_fixture()
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
-        configuration = conf.path("review_links")
-        words = ("Check the Scheduled item and confirm the current notes and times on the List."
-                 " Start 2099-11-30T09:00Z.")
-        self.assertEqual(len(words), 102)
+        instruction = "Check the schedule. " + "x" * 40_001
+        words = instruction + " Start 2099-11-30T09:00Z."
         request = {"token": server.server.new_item_token, "kind": new_item_dialog.SCHEDULED_KIND,
                    "page": "list", "page_recipient": "producer", "recipient_id": morty.id, "words": words}
         saved_body = json.dumps({**request, "request_id": "s1-" + "a" * 32}).encode()
-        fresh_body = json.dumps({**request, "request_id": "s1-" + "b" * 32}).encode()
-
-        _ = write_config_fixture(configuration, "new_item.max_words_chars=102\n")
         saved = server.new_item_http(saved_body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
-
-        _ = write_config_fixture(configuration, "new_item.max_words_chars=100\n")
-        refusal = server.new_item_http(fresh_body, finished=True)
-        self.assertEqual(refusal.status, 400, refusal.body)
-        self.assertEqual(json.loads(refusal.body), {"error": "Your words must be text with at most 100 characters."})
         replay = server.new_item_http(saved_body, finished=True)
         self.assertEqual((replay.status, replay.body), (200, saved.body))
-        self.assertEqual([item.id for item in the_list.records(morty.id)], [json.loads(saved.body)["id"]])
+        item, = the_list.records(morty.id)
+        self.assertEqual(item.id, json.loads(saved.body)["id"])
+        self.assertEqual(the_list.item_description(item), instruction)
 
     def test_report_filing_writes_the_number_and_owner_together(self) -> None:
         server = test_serve.ReviewLinksServerTests()

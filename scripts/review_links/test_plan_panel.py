@@ -540,7 +540,8 @@ class PlanPanelTests(ListPageFixture):
             busy.close()
             self.studio_review_check(r"""
  const answer=await fetch('/send-hold/'+sessionStorage.getItem('plan-hold'));
- check(answer.status===200,'The stored press must complete.');
+ // The page reads the result again after a reload and can confirm it first.
+ check(answer.status===200 || answer.headers.get('X-Send-Hold-Outcome')==='confirmed','The stored press must complete.');
  sessionStorage.removeItem('plan-hold');
  document.dispatchEvent(new Event('visibilitychange'));
  const detail=()=>recordDetails(row(9));
@@ -582,12 +583,12 @@ class PlanPanelTests(ListPageFixture):
             try:
                 with patch.object(send_hold, "result_wait", return_value=0.1):
                     self.studio_review_check(r"""
- const send=window.fetch.bind(window),now=Date.now;
- let received,reads=0,lost=true;
+ const send=window.fetch.bind(window);
+ let received,reads=0,lost=0;
  const reply=new Promise(resolve=>{received=resolve;});
  window.fetch=async(url,options={})=>{
   const approval=options.method==='POST' && new URLSearchParams(options.body).get('action')==='approve-plan';
-  if(approval && lost) throw new TypeError('The request is lost.');
+  if(approval && !lost){lost++;throw new TypeError('The request is lost.');}
   if(String(url).includes('/send-hold/')) reads++;
   const response=await send(url,options);
   if(approval) received(response.status);
@@ -595,15 +596,9 @@ class PlanPanelTests(ListPageFixture):
  };
  const button=()=>recordDetails(row(1)).querySelector('[data-choice="Work on now"]');
  button().click();
- await until(()=>recordDetails(row(1)).innerText.includes('Save not confirmed'));
- check(!recordDetails(row(1)).innerText.includes('Work on now runs.'),'A lost press must not show a running approval.');
- await until(()=>!button().disabled);
- lost=false;
- Date.now=()=>now()+121000;
- button().click();
- await until(()=>!button() || button().disabled);
- check(await reply===202,'A later press must reach the server, and the List stop must hold it.');
- Date.now=now;
+ check(await reply===202,'The page must send a lost press again, and the List stop must hold it.');
+ check(lost===1 && button().disabled,'One press must be sufficient.');
+ check(!recordDetails(row(1)).innerText.includes('Save not confirmed'),'A lost press must not ask for a second press.');
  reads=0;
  await new Promise(resolve=>setTimeout(resolve,1500));
  check(reads<=3,'A pending approval must read its result about one time each second, not '+reads+' times.');
