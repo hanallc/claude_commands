@@ -90,7 +90,7 @@ class MakeWorktreeTests(unittest.TestCase):
 
         with patch.dict(os.environ, environment, clear=True):
             snapshot = worktrees.staff_record()
-            for unit in ("finished", "unlanded", "changed", "untracked", "occupied", "unreadable",
+            for unit in ("finished", "unlanded", "changed", "untracked", "occupied", "sealed", "unreadable",
                          "linux-thread", "linux-foreign-process", "linux-permission-denied", "mac-omitted-pid",
                          "other-unit", "other-record", "other-unreadable-record", "home", "retry", "merge-gate",
                          "lock-held"):
@@ -101,7 +101,7 @@ class MakeWorktreeTests(unittest.TestCase):
                         held = workspace / "claude/another" / unit
                     add_tree(held)
                     recorded = root / "legacy checkout"
-                    directories = checkout_safety.ProcessDirectoriesRead((root,))
+                    directories = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, root),))
                     destination = unit_folder / "new"
                     expected: tuple[Path, ...] = ()
                     match unit:
@@ -118,7 +118,10 @@ class MakeWorktreeTests(unittest.TestCase):
                         case "untracked":
                             _ = (held / "untracked.txt").write_text("keep\n")
                         case "occupied":
-                            directories = checkout_safety.ProcessDirectoriesRead((held / "subdirectory",))
+                            directories = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, held / "subdirectory"),))
+                        case "sealed":
+                            directories = checkout_safety.ProcessDirectoriesRead(
+                                (checkout_safety.ProcessDirectory(42, root),), sealed_folders=(held / "home",))
                         case "unreadable":
                             directories = checkout_safety.ProcessDirectoriesUnreadable()
                         case "linux-thread" | "linux-foreign-process" | "linux-permission-denied":
@@ -314,3 +317,61 @@ class ExitingThreadScanTests(unittest.TestCase):
                                   ("other error", self.stat("R", checkout_safety.PF_EXITING), errno.EIO)):
             with self.subTest(name):
                 self.assertIsInstance(self.scan(stat, error=error), checkout_safety.ProcessDirectoriesUnreadable)
+
+
+class SealedFolderTests(unittest.TestCase):
+    def test_only_relocated_mounts_keep_their_host_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            for name in ("self", "10"):
+                (proc / name / "ns").mkdir(parents=True)
+                (proc / name / "ns/mnt").symlink_to(f"mnt:[{name}]")
+            thread = proc / "10/task/10"
+            thread.mkdir(parents=True)
+            (thread / "cwd").symlink_to("/box/repo")
+            _ = (proc / "self/mountinfo").write_text(
+                "1 0 8:1 / / rw - ext4 disk rw\n" +
+                "2 1 8:1 /home/user/session /session rw - ext4 disk rw\n")
+            source = Path("/home/user/session/run")
+            alias = Path("/session/run")
+            for root, point, expected in (
+                (source.parent, alias.parent, set[Path]()),
+                (source, source, set[Path]()),
+                (Path("/"), Path("/mirror"), set[Path]()),
+                (source, Path("/box"), {source, alias}),
+            ):
+                with self.subTest(root=root, point=point):
+                    _ = (proc / "10/mountinfo").write_text(f"3 1 8:1 {root} {point} rw - ext4 disk rw\n")
+                    scan = checkout_safety.linux_process_directories(proc)
+                    assert isinstance(scan, checkout_safety.ProcessDirectoriesRead)
+                    kept = {path for path in (source.parent, alias.parent, source / "repo")
+                            if checkout_safety.occupied(path, scan)}
+                    self.assertEqual(kept, {path.parent for path in expected})
+
+            worker = proc / "10/task/11"
+            (worker / "ns").mkdir(parents=True)
+            (worker / "ns/mnt").symlink_to("mnt:[11]")
+            (worker / "cwd").symlink_to("/")
+            table = worker / "mountinfo"
+            _ = table.write_text(f"4 1 8:1 {source} /box rw - ext4 disk rw\n")
+            _ = (proc / "10/mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+            scan = checkout_safety.linux_process_directories(proc)
+            assert isinstance(scan, checkout_safety.ProcessDirectoriesRead)
+            with self.subTest("thread mount"):
+                self.assertEqual(set(scan.sealed_folders), {source, alias})
+
+            read_bytes = Path.read_bytes
+
+            def change_namespace(path: Path) -> bytes:
+                if path == table:
+                    (worker / "ns/mnt").unlink()
+                    (worker / "ns/mnt").symlink_to("mnt:[12]")
+                return read_bytes(path)
+
+            mounts = checkout_safety.SealedFolderScan(proc)
+            with patch.object(Path, "read_bytes", change_namespace):
+                self.assertEqual(set(mounts.for_process(worker)), {source, alias})
+            (worker / "ns/mnt").unlink()
+            (worker / "ns/mnt").symlink_to("mnt:[11]")
+            _ = table.write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+            self.assertEqual(mounts.for_process(worker), ())
