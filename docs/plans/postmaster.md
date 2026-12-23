@@ -528,12 +528,13 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase unread — no unread message is lost at a session change (List 5855)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-unread-r1 a3aa2bcde3, main 8ef48ad90c): at a session change, Send reads the old transcript and delivers each queued message that the old session did not read.
-2. Second row (phase unread2, postmaster-unread2-r1 cbfde0410f) is on main 360b933607. Third row (phases unread3 and staffaddr, Lists 5855 and 5990, postmaster-unread3-r5 068fc69d6e) is on main 36c8af9735: each loss path ends in a recovered message or a notice. A message to a staff ID reaches the current member. The later points are in List 5985 and List 5990.
+2. Second row (phase unread2, postmaster-unread2-r1 cbfde0410f) is on main 360b933607. Third row (phases unread3 and staffaddr, Lists 5855 and 5990, postmaster-unread3-r5 068fc69d6e) is on main 36c8af9735: each loss path ends in a recovered message or a notice. A message to a staff ID reaches the current member. The later points are in List 5985.
+3. Fourth row (phases deadrows and lockretry, List 5990, postmaster-deadrows-r2 b5a0cd560e) is on main c0cf95c44b: a message to an ended session leaves the wait list, and its sender gets one notice. A busy lock is tried again.
 
 ## Phase laterun — a late worker result reaches the worker or the director (List 5860)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-laterun-r1 8aab17f454, main 8ef48ad90c): a pane change during a resume is retried; restore defers worker anomalies; worker.end prints its close reason; one line for each unreadable pane.
 2. Second row (phase laterun2, postmaster-laterun2-r1 965d06f15d) is on main f7ea600960: each unmatched stopped run reports its reason and one director notice; worker results stay after staff read errors; one director attempt per drain.
-3. morty's low points L1 and L2 are in phase laterun3.
+3. Third row (phases laterun3, laterun4 and laterun5, postmaster-laterun4-r2 2274d132b9) is on main c0cf95c44b: a run result goes to the worker first. After three copies or 15 minutes it goes to the director. A result after a stop goes only to the director. Old and new programs can run together.
 
 ## Phase retire — a message to a removed recipient reaches a person (List 5893)  · status: done (on main 2c878c230e)
 1. Cut (phase retire2, postmaster-retire2-r1 60da10732c, main 2c878c230e): when a saved group has no staff recipient, Send uses its late notice to tell the sender. A sender with no staff row gives the notice to the holder of `MESSAGE_OWNER_NOTICES`.
