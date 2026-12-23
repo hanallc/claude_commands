@@ -517,6 +517,21 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         review_hold.arm_director_group_retry()
         self.assertIn("--setenv=XDG_STATE_HOME=" + os.environ["XDG_STATE_HOME"], self.scan_timer().arguments)
 
+    def test_two_callers_that_stop_each_other_leave_a_timer(self) -> None:
+        self.director_config(4096)
+        (self.root / "director-group-retry-linux-other.timer").touch()
+        stop = review_hold._stop_timer  # pyright: ignore[reportPrivateUsage]
+
+        def both_stop(unit: str, *, known_active: bool = False) -> bool:
+            own, = (path for path in self.root.glob("director-group-retry-linux-*.timer") if path.stem != unit)
+            self.assertTrue(stop(own.stem, known_active=True))
+            return stop(unit, known_active=known_active)
+
+        with mock.patch.object(review_hold, "_stop_timer", side_effect=both_stop):
+            review_hold.arm_director_group_retry()
+        timer, = self.root.glob("director-group-retry-linux-*.timer")
+        self.assertNotIn("other", timer.name)
+
     def test_mac_retry_accepts_the_timer_of_another_caller(self) -> None:
         self.director_config(4096)
         with (mock.patch.object(review_hold.sys, "platform", "darwin"),

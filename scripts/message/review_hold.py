@@ -2333,6 +2333,11 @@ def _active_scan_timers(prefix: str) -> set[str]:
 
 def arm_director_group_retry() -> None:
     """Keep one scan timer. Its name changes with its command, so a new timer starts before the old one stops."""
+    def start() -> None:
+        if (not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", *timer], report_failure=False)
+                and unit not in _active_scan_timers(prefix)):
+            raise OSError("cannot start the group retry timer for the director scan")
+
     prefix = f"director-group-retry-{sys.platform}"
     shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
     command, environment = _timer_invocation([str(shell), "--retry"])
@@ -2345,14 +2350,15 @@ def arm_director_group_retry() -> None:
     except OSError:
         # Start the timer without the read. The unit name protects a timer that runs.
         active = set[str]()
-    if unit not in active and not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", *timer],
-                                             report_failure=False):
-        active = _active_scan_timers(prefix)
-        if unit not in active:
-            raise OSError("cannot start the group retry timer for the director scan")
-    for old in active - {unit}:
+    if unit not in active:
+        start()
+    others = active - {unit}
+    for old in others:
         # An old timer that stays only repeats the scan. The next request tries the stop again.
         _ = _stop_timer(old, known_active=True)
+    if others and unit not in _active_scan_timers(prefix):
+        # A caller with another command stopped this timer at the same time. The last stop leaves one timer.
+        start()
 
 
 def migrate_director_group_retry(unit: str, identity: str = "") -> int:

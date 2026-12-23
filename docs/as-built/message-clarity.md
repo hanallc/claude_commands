@@ -561,7 +561,8 @@ An unsuccessful handoff leaves the legacy timer active for another attempt.
 The timer `director-group-retry-<platform>` runs `director_group_recovery.sh --retry`.
 The timer name ends with a digest of its command, environment and intervals.
 Each request reads the active timers of its platform. If its own timer is absent, it starts that timer first.
-It then stops each scan timer with another name, so a scan timer is active at each time.
+It then stops each scan timer with another name.
+Two callers with different commands can stop the timer of each other. After its stops, each caller checks its own timer and starts it again if it is gone.
 If the read fails, the request starts its timer and stops none.
 After a code rollback, run `systemctl --user stop 'director-group-retry-linux*.timer'` on natedev.
 For the Mac timer, run `systemctl --user stop 'director-group-retry-darwin*.timer'` on natedev.
@@ -585,7 +586,8 @@ The scan uses the retirement journal and staff receipt to recover groups for ret
 A busy lock, a pending receipt or an unreadable file keeps the timer active.
 The first busy attempt prints one line to stderr. The delivery prints the wait time.
 If only the shared message lock is busy, the scan tries that group again until its limit of one interval.
-A busy lock does not fail the service. Each other fault gives the exit code 1.
+A busy lock in the group of a live director does not fail the service.
+A busy lock in the mailbox of a retired director or in the notice for a group without an owner gives the exit code 1. Each other fault also gives 1.
 The scan reports a missing staff receipt for a retirement journal on each attempt.
 For a saved group without a director or a local retirement journal, the scan logs one line and sends one notice to MESSAGE_OWNER_NOTICES. The notice names the saved file.
 An empty retired mailbox needs no journal.
