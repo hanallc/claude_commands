@@ -2877,7 +2877,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         forms = (
             (("--account", "claude2", "--request-id", "request"), "the following arguments are required: MODEL"),
             (("opus", "high", "--account", "claude2", "--preview-id", "preview"),
-             "Use --account with --dry-run, with --member and MODEL, or with the --request-id and --preview-id of a saved move"),
+             "Use --account with --dry-run, with MODEL, or with the --request-id and --preview-id of a saved move"),
         )
         for selector in (live.name, live.id):
             for args, message in forms:

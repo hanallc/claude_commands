@@ -944,8 +944,6 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     pilot_role = pilot and not member
     pilot_workers = pilot_role and selection.role == "worker"
-    if pilot_role and not moves.is_profile_pilot_registry(configuration.path):
-        raise ValueError("Use the configured pilot registry to change a role default.")
     saved_members = (frozenset(item["owner"] for item in saved_preview.get("members", ()))
                      if pilot_role and not isinstance(saved_preview, NoSavedPreview) else None)
     scope = ad_hoc_role or next(iter(role.worker_roles), role.kind)
@@ -1048,7 +1046,386 @@ def preview_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id:
         return _preview_account_move(scope, target, request_id, scheduled=scheduled)
     target = _with_default_effort(target)
     _validate_profile_target(scope, target)
+    if pilot and _is_live_role(scope):
+        return _prepare_role_move(scope, target, request_id, scheduled=scheduled).preview
     return _prepare_profile_move(scope, target, request_id, pilot=pilot, scheduled=scheduled).preview
+
+
+def _is_live_role(scope: ProfileMoveScope) -> bool:
+    """The installed registry holds the defaults of the live sessions. The pilot registry holds the test defaults."""
+    return (not scope.member and not _profile_role(scope.role)[1]
+            and not moves.is_profile_pilot_registry(models_registry.registry_path()))
+
+
+@dataclass(frozen=True)
+class PreparedRoleMove:
+    """A role default and the sessions that restart with it."""
+
+    preview: ModelPreview
+    role: Role
+    settings: models_registry.LaunchSettings
+    configuration: models_registry.RegistryEditBase
+    record: staff.StaffSnapshot
+    current_account: str
+
+    @property
+    def group(self) -> role_map.ClaudeGroup:
+        return _role_group(self.role)
+
+
+def _role_group(role: Role) -> role_map.ClaudeGroup:
+    return "units" if role.kind == "unit" else "producers" if role.kind == "producer" else "showrunners"
+
+
+def _live_role_rows(record: staff.StaffSnapshot, role: Role, configuration: models_registry.RegistryEditBase, *,
+                    own_settings: bool = False) -> list[staff.StaffRow]:
+    """Select the live sessions that use the role default, or the live sessions that have their own settings."""
+    kind = next(iter(role.worker_roles), role.kind)
+    rows = [row for row in role_rows(record, role)
+            if moves.is_profile_member(row, kind) and not isinstance(row.paused, staff.Paused)
+            and _has_named_profile(row, record, configuration) == own_settings]
+    if role.kind == "worker":
+        return rows
+    observed = _observe(rows)
+    return [row for row in rows if isinstance(live := observed[row.id], unit_lookup.LabeledSession)
+            or live.state is SessionState.NO_PANE]
+
+
+def _role_member_preview(row: staff.StaffRow, preview: ModelPreview, record: staff.StaffSnapshot,
+                         configuration: models_registry.RegistryEditBase, *, inherits: bool) -> ProfileMemberResult:
+    owner = models_registry.resolve_profile_owner(base_kind(row.kind), row.id, record)
+    actual = _member_settings(row, owner, configuration)
+    account = preview["account"]
+    if row.kind != "worker" and account == preview.get("actual_account"):
+        # The role account does not change, so a session with its own account stays on it.
+        group = role_map.member_account_role(moves.member_group(row), "codex" if account.startswith("codex") else "claude")
+        pin = moves.member_pin(row.id, group, test_member=False)
+        account = account if isinstance(pin, moves.FollowMemberGroup) else pin.label
+    return ProfileMemberResult(
+        member=row.name, owner=row.id, account=account, actual_profile=_profile_values(actual),
+        actual_account=_profile_member_account(row, actual.kind),
+        profile=preview["profile"] if inherits else _profile_values(actual), eligible=preview["eligible"],
+        reason=preview["reason"], revision=preview["revision"], operation_id="", status="preview")
+
+
+def _role_preview_id(role: Role, target: ProfileMoveTarget, request_id: str) -> str:
+    """Bind only the selection of the user. The sessions of the role can change before Save."""
+    binding = json.dumps((role.kind, target.model, target.effort, target.account, request_id))
+    return sha256(binding.encode()).hexdigest()
+
+
+def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str, *,
+                       scheduled: bool = False) -> PreparedRoleMove:
+    """Name each live session that restarts when the role default changes."""
+    role, _ = _profile_role(scope.role)
+    configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
+    settings = models_registry.requested_model(target.model, target.effort, configuration)
+    owners, _ = _default_edit(role, target.model, settings, configuration)
+    owner = owners[0]
+    actual = models_registry.resolve_owned_profile(owner, configuration).settings
+    record = staff.initial_snapshot()
+    account, current, reason, other = target.account, "", "", ""
+    try:
+        role_accounts = accounts.read_authoritative_role_map()
+        if role.kind == "worker":
+            other = accounts.role_accounts(role_accounts)["workers"].get("claude" if settings.kind == "codex" else "codex", "")
+        try:
+            current = accounts.profile_preview_account(role_accounts, settings.kind, _role_group(role),
+                                                       claude_worker=role.kind == "worker").label
+        except accounts.AccountsError:
+            if not account:
+                raise
+        account = account or current
+        if scheduled:
+            _ = accounts.scheduled_profile_destination(account, settings.kind)
+        elif account != current:
+            _ = _pilot_profile_account(account, settings, configuration)
+    except accounts.AccountsError as error:
+        reason = str(error)
+    preview = ModelPreview(
+        role=next(iter(role.worker_roles), role.kind), key=_preview_key(owner.key), source=_preview_key(owner.key),
+        account=account, requested_account=target.account, account_verified=not reason, eligible=not reason, reason=reason,
+        actual_profile=_profile_values(actual), profile=_profile_values(settings), revision=configuration.revision,
+        request_id=request_id, preview_id=_role_preview_id(role, target, request_id), actual_account=current)
+    rows = _live_role_rows(record, role, configuration)
+    inherits = frozenset(row.id for row in rows)
+    if role.kind == "worker":
+        # A new account moves all workers. The same account restarts only the workers of this role.
+        rows = [row for row in accounts.workers_to_restart(record, account, inherits)
+                if account != current or row.id in inherits] if account else []
+    preview["members"] = [_role_member_preview(row, preview, record, configuration, inherits=row.id in inherits)
+                          for row in rows]
+    if other:
+        # A worker in work on the other program keeps it until its next task.
+        preview["next_task"] = [row.name for row in accounts.workers_to_restart(record, other, inherits) if row.id in inherits]
+    return PreparedRoleMove(preview, role, settings, configuration, record, current)
+
+
+class RoleMoveProgress(TypedDict):
+    default_saved: bool
+    account_selected: bool
+    # These sessions started again, and their native settings are not proved yet.
+    restarted: list[str]
+    # `agents resume` reads the old setting of each program change here.
+    rollback_rows: dict[str, ProfileRowRollback]
+    members: list[ProfileMemberResult]
+
+
+def _open_role_move(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> moves.ProfileSubmission | None:
+    """Find the same Move of this role, if it saved the default and some sessions still wait for it."""
+    preview = prepared.preview
+    registry = str(models_registry.registry_path().absolute())
+    for saved in reversed(tuple(moves.profile_submissions())):
+        scope, saved_target = saved.request_target()
+        if (scope.member or saved.registry != registry or saved_target != target
+                or _profile_role(scope.role)[0] != prepared.role):
+            continue
+        if saved.result or not saved.progress or preview["actual_profile"] != preview["profile"]:
+            return None
+        progress = cast(RoleMoveProgress, json.loads(saved.progress))
+        account = cast(ModelPreview, json.loads(saved.preview))["account"]
+        role_account = prepared.role.kind == "worker" or prepared.settings.kind == "claude"
+        replaced = role_account and progress["account_selected"] and prepared.current_account != account
+        return None if replaced else saved
+    return None
+
+
+def _apply_role_move(preview_id: str, request_id: str, scope: ProfileMoveScope, target: ProfileMoveTarget, *,
+                     digest: bool, family: str, admission: AbstractContextManager[None] | None) -> ProfileMoveResult:
+    """Save the role default one time, then restart each live session that uses it at this time.
+
+    A new request for a Move that is still open continues that Move.
+    """
+    inputs = profile_submission_inputs(scope, target)
+    saved = moves.read_profile_submission(request_id, inputs, preview_id, digest=digest)
+    if saved is not None and saved.result:
+        result = cast(ModelPreview, json.loads(saved.result))
+        return ProfileMoveResult(result, result.get("exit_code", 0))
+    requested, target = target, _with_default_effort(target)
+    _validate_profile_target(scope, target)
+    prepared = _prepare_role_move(scope, target, request_id)
+    if family and prepared.preview["profile"]["family"] != family:
+        raise ValueError("The selected model belongs to a different family.")
+    if saved is None:
+        prepared_id = prepared.preview["preview_id"]
+        if (moves.profile_preview_digest(prepared_id) if digest else prepared_id) != preview_id:
+            raise moves.StaleProfilePreview()
+        if not prepared.preview["eligible"]:
+            raise ValueError(prepared.preview["reason"])
+        started = _open_role_move(prepared, requested)
+        if started is not None:
+            saved, digest = started, False
+            request_id, inputs, preview_id = saved.request_id, saved.inputs, saved.preview_id
+    if saved is not None:
+        prepared = replace(prepared, preview=cast(ModelPreview, json.loads(saved.preview)))
+    preview = prepared.preview
+    with moves.claim_profile_submission(request_id, inputs, preview_id, json.dumps(preview, sort_keys=True),
+                                        digest=digest, admission=admission) as submission:
+        if submission.result:
+            result = cast(ModelPreview, json.loads(submission.result))
+            return ProfileMoveResult(result, result.get("exit_code", 0))
+        progress = (cast(RoleMoveProgress, json.loads(submission.progress)) if submission.progress
+                    else RoleMoveProgress(default_saved=False, account_selected=False, restarted=[], rollback_rows={}, members=[]))
+        ended = {member["owner"]: member for member in progress["members"]}
+        waiting = [member for member in preview.get("members", []) if member["owner"] not in ended]
+        if not progress["default_saved"]:
+            _save_role_default(prepared, target)
+            progress["default_saved"] = True
+            progress["rollback_rows"] = _role_rollback_rows(prepared, waiting)
+            submission = moves.record_profile_submission_progress(submission, json.dumps(progress))
+        if not progress["account_selected"]:
+            _select_account_of_role(prepared)
+            progress["account_selected"] = True
+            submission = moves.record_profile_submission_progress(submission, json.dumps(progress))
+        outcomes = _restart_role_members(prepared, waiting, submission.operation_id, progress, resumed=saved is not None)
+        progress["members"].extend(member for member in outcomes if member["status"] != "pending")
+        ended.update((member["owner"], member) for member in outcomes)
+        report = preview.copy()
+        report["operation_id"] = submission.operation_id
+        report["members"] = [ended[member["owner"]] for member in preview.get("members", [])]
+        statuses = {member["status"] for member in report["members"]}
+        report["status"] = next((status for status in ("pending", "rolled back", "confirmed") if status in statuses),
+                                "scheduled")
+        report["reason"] = "; ".join(f"{member['member']}: {member['reason']}" for member in report["members"]
+                                     if member["status"] == report["status"] and member["reason"])
+        code = int(bool(statuses & {"pending", "rolled back"}))
+        report["exit_code"] = code
+        if "pending" in statuses:
+            _ = moves.record_profile_submission_progress(submission, json.dumps(progress))
+        else:
+            moves.finish_profile_submission(submission, json.dumps(report, sort_keys=True))
+        return ProfileMoveResult(report, code)
+
+
+def _save_role_default(prepared: PreparedRoleMove, target: ProfileMoveTarget) -> None:
+    configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
+    owners, changes = _default_edit(prepared.role, target.model, prepared.settings, configuration)
+    edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=prepared.role.kind)
+    saved = models_registry.apply_group_profile_edit(edit)
+    if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
+        raise ValueError(saved.detail)
+
+
+def _role_rollback_rows(prepared: PreparedRoleMove, waiting: list[ProfileMemberResult]) -> dict[str, ProfileRowRollback]:
+    """Keep the old setting of each session that changes its program as a possible own setting."""
+    rows: dict[str, ProfileRowRollback] = {}
+    for member in waiting:
+        row = prepared.record.by_id(staff.StaffId(member["owner"]))
+        if row is None or prepared.role.kind == "worker" or not _profile_family_changes(member):
+            continue
+        before = settings_from_profile(member["actual_profile"])
+        owner = models_registry.resolve_profile_owner(base_kind(row.kind), row.id, prepared.record)
+        old = models_registry.prepare_profile_edit(base_kind(row.kind), owner, "", prepared.configuration,
+            models_registry.role_profile(before.kind, before.model, before.effort)).rows.changes[-1]
+        rows[row.id] = ProfileRowRollback(key=old.key, previous=old.replacement, published="")
+    return rows
+
+
+def _role_change_reason(role: Role) -> str:
+    return f"the default of the {role.kind} role changed"
+
+
+def _select_account_of_role(prepared: PreparedRoleMove) -> None:
+    account, family, why = prepared.preview["account"], prepared.settings.kind, _role_change_reason(prepared.role)
+    if prepared.role.kind == "worker":
+        # Claude workers can use the account of the showrunners now. Save gives them their own account.
+        if family == "claude" or account != prepared.current_account:
+            _select_workers_account(family, account, why)
+    elif family == "claude" and account != prepared.preview.get("actual_account"):
+        _select_role_account(prepared, account, why)
+
+
+def _restart_is_open(row: staff.StaffRow, operation: str) -> bool:
+    """The worker started again, and its last step waits for the same operation."""
+    claim = moves.read_member_move_claims(row.id).admitted
+    return isinstance(claim, moves.MemberMoveClaim) and claim.request.operation == operation
+
+
+def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMemberResult], operation: str,
+                          progress: RoleMoveProgress, *, resumed: bool) -> list[ProfileMemberResult]:
+    """Restart the sessions of the role. Each session reads the saved role default."""
+    account, why = prepared.preview["account"], _role_change_reason(prepared.role)
+    results: dict[str, ProfileMemberResult] = {}
+    rows: dict[staff.StaffId, staff.StaffRow] = {}
+    switched: list[staff.StaffRow] = []
+    restarts: dict[staff.StaffId, str] = {}
+    for member in waiting:
+        result = member.copy()
+        result["operation_id"] = operation
+        results[member["owner"]] = result
+        row = prepared.record.by_id(staff.StaffId(member["owner"]))
+        if row is None:
+            result["status"], result["reason"] = "scheduled", ""
+        elif row.id in progress["rollback_rows"]:
+            switched.append(row)
+        else:
+            restart = sha256(f"{operation}:{row.id}".encode()).hexdigest()[:32]
+            confirms = row.kind == "worker" and _restart_is_open(row, restart)
+            if resumed and not confirms:
+                if _prove_role_member(row, result):
+                    continue
+                if row.id in progress["restarted"]:
+                    if _has_named_profile(row, prepared.record, prepared.configuration):
+                        # The session got its own setting after its restart. The role default is not its setting now.
+                        result["status"], result["reason"] = "scheduled", ""
+                    continue
+            rows[row.id] = row
+            restarts[row.id] = restart
+    outcomes: dict[staff.StaffId, accounts.SessionMoveOutcome] = {}
+    if prepared.role.kind == "worker":
+        # A worker of another role, or with its own setting, moves to the account and keeps its settings.
+        inherits = {row.id for row in _live_role_rows(prepared.record, prepared.role, prepared.configuration)}
+        restarts = {row: restart if row in inherits else "" for row, restart in restarts.items()}
+        outcomes = accounts.restart_workers(restarts, account, why=why)
+    else:
+        for selected in sorted({results[row]["account"] for row in rows}):
+            members = tuple(row for row in rows.values() if results[row.id]["account"] == selected)
+            outcomes.update(zip((row.id for row in members), accounts.move_sessions(
+                tuple(row.id for row in members), selected, why=why, staff_members=members, user_command=True,
+                check_target=False, restart=True), strict=True))
+    for row in rows.values():
+        if not _record_restart(row, results[row.id], outcomes.get(row.id)) and row.id not in progress["restarted"]:
+            progress["restarted"].append(row.id)
+    for row in switched:
+        results[row.id] = _switch_role_member(prepared, row, results[row.id], operation, progress["rollback_rows"][row.id])
+    return list(results.values())
+
+
+def _select_workers_account(family: staff.NativeFamily, account: str, why: str) -> None:
+    from scripts.whoami import quota_alert
+
+    if family == "codex":
+        _ = accounts.swap("workers", account, why=why, user_command=True, worker_moves="none")
+        return
+    role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+        quota_alert.claude_workers_route(account), why, datetime.now(timezone.utc).isoformat()))
+
+
+def _select_role_account(prepared: PreparedRoleMove, account: str, why: str) -> None:
+    """Select the group account. A session with its own setting stays on its account."""
+    group = prepared.group
+    own = _live_role_rows(prepared.record, prepared.role, prepared.configuration, own_settings=True)
+    _ = accounts.set_group_account(group, account, why=why, reuse_current=True,
+                                   hand_wait=moves.HandMoveWait(group, account, moves.MoveInitiator.HAND))
+    for row in own:
+        current = _profile_member_account(row, "claude") if models_registry.member_family(row) == "claude" else ""
+        if current and current != account:
+            # The group watcher leaves a pinned session on its account.
+            _ = moves.pin_member(row.id, group, current, test_member=False)
+
+
+def _prove_role_member(row: staff.StaffRow, result: ProfileMemberResult) -> bool:
+    """Record the native settings of a restarted session."""
+    proof = _profile_account_proof(row, settings_from_profile(result["profile"]))
+    if proof.state is SessionState.CONFIRMED and proof.account == result["account"]:
+        result["status"], result["reason"] = "confirmed", ""
+        result["observed_profile"], result["observed_account"] = result["profile"], proof.account
+        return True
+    result["status"], result["reason"] = "pending", proof.reason or "the native account is unconfirmed"
+    return False
+
+
+def _record_restart(row: staff.StaffRow, result: ProfileMemberResult, outcome: accounts.SessionMoveOutcome | None) -> bool:
+    """Record the result of a restart. False means that the session started and its settings are not proved yet."""
+    from scripts.agents import stop_results
+
+    if isinstance(outcome, stop_results.ClaudeUp):
+        return _prove_role_member(row, result)
+    if outcome is None or isinstance(outcome, accounts.SessionIdlePaneClosed) or (
+            isinstance(outcome, accounts.SessionMoveRefused) and outcome.returncode == 0):
+        # The session has no work now. Its next start uses the role default.
+        result["status"], result["reason"] = "scheduled", ""
+    elif isinstance(outcome, accounts.SessionMoveRefused):
+        unconfirmed = outcome.reason in tuple(accounts.UnconfirmedMove)
+        result["status"], result["reason"] = "pending" if unconfirmed else "rolled back", outcome.reason
+    else:
+        result["status"] = "pending"
+        result["reason"] = accounts.move_result_line(outcome).removeprefix(f"{outcome.session_id}: ")
+    return True
+
+
+def _switch_role_member(prepared: PreparedRoleMove, row: staff.StaffRow, result: ProfileMemberResult,
+                        operation: str, old: ProfileRowRollback) -> ProfileMemberResult:
+    """Change the program of one session. A failed change keeps the old setting as its own setting."""
+    from scripts.agents import stop_resume
+
+    before, settings = settings_from_profile(result["actual_profile"]), prepared.settings
+    account = result["account"]
+    # The Codex account of all workers stays, so another Codex account belongs to this session only.
+    selected = ProfileMoveTarget(account=account if settings.kind == "codex" and account != prepared.current_account else "")
+
+    def verify_profile() -> None:
+        member = models_registry.resolve_profile_owner(base_kind(row.kind), row.id, staff.authority_snapshot())
+        current = models_registry.resolve_owned_profile(member, models_registry.current_launch_snapshot(),
+                                                        requested_family=settings.kind)
+        if _profile_values(current.settings) != result["profile"]:
+            raise ValueError("the destination profile changed before the stop")
+
+    return _profile_switch_outcome(result, stop_resume.switch_profile(
+        row, prepared.record, settings, account, operation, result["revision"], before,
+        publish_profile=lambda: None, verify_profile=verify_profile,
+        restore_profile=partial(stop_resume.replace_model_row, old["key"], old["published"], old["previous"]),
+        pin_account=_switch_pins_account(row, selected, settings.kind, account)))
 
 
 def _account_member_state(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -1930,8 +2307,8 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
     if not target.model and target.account and not target.remove_override:
         return _apply_account_move(preview_id, request_id, scope, target)
     pilot_role = pilot and not scope.member
-    if pilot_role and not moves.is_profile_pilot_registry(models_registry.registry_path()):
-        raise ValueError("Use the configured pilot registry to change a role default.")
+    if pilot_role and _is_live_role(scope):
+        return _apply_role_move(preview_id, request_id, scope, target, digest=digest, family=family, admission=admission)
     inputs = profile_submission_inputs(scope, target)
     saved = moves.read_profile_submission(request_id, inputs, preview_id, digest=digest)
     if saved is not None and saved.result:
@@ -2058,6 +2435,21 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
         preview_id: str = "", dry_run: bool = False, remove_override: bool = False) -> int:
     scope = ProfileMoveScope(role_name, member)
     requested = ProfileMoveTarget(model, effort, account, remove_override)
+    if model and account and _is_live_role(scope):
+        operation_request = request_id if dry_run else request_id or uuid4().hex
+        if dry_run:
+            preview = preview_move(scope, requested, operation_request, pilot=True)
+            if preview_id and preview_id != preview["preview_id"]:
+                raise moves.StaleProfilePreview()
+            print(json.dumps(preview, sort_keys=True))
+            return 0
+        if not preview_id:
+            saved = moves.profile_submission_for_request(request_id) if request_id else None
+            preview_id = (saved.preview_id if saved is not None
+                          else preview_move(scope, requested, operation_request, pilot=True)["preview_id"])
+        result = apply_move(preview_id, operation_request, scope=scope, target=requested, pilot=True)
+        print(json.dumps(result.report, sort_keys=True))
+        return result.exit_code
     submitting = bool(preview_id and request_id and not dry_run)
     group_move = moves.profile_submission_for_request(request_id) if submitting and not member else None
     if member and not model and account and dry_run:

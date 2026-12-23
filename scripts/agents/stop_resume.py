@@ -1485,6 +1485,7 @@ class MoveBatch:
     worker_reads: worker.MoveWorkerReads | None = field(default=None, init=False)
     is_retry_command: bool = False
     automatic: bool = field(default=False, kw_only=True)
+    restart: bool = field(default=False, kw_only=True)
     transfer_held: bool = field(default=False, kw_only=True)
     request_id: str = field(default_factory=lambda: uuid4().hex)
     results: dict[str, MoveResult] = field(default_factory=dict)
@@ -4876,6 +4877,7 @@ def _handoff_batch(selected: list[str], target: str, why: str, warn_seconds: int
         group += ("--selection-id", batch.intent.selection_id)
     group_scope = ("--explicit-group-scope",) if batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT else ()
     user = ("--user-command", "--move-deadline", str(batch.deadline)) if batch.user_command else ()
+    restart = ("--restart",) if batch.restart else ()
     startup = (() if scheduled is None else
                ("--scheduled-trigger", str(scheduled.triggered_at), "--scheduled-parent", str(os.getpid())))
     logs = shutdown_state_root() / "logs"
@@ -4886,7 +4888,8 @@ def _handoff_batch(selected: list[str], target: str, why: str, warn_seconds: int
         if scheduled is None:
             _publish_batch_progress(batch)
         try:
-            _ = _detach(["batch", "--target", target, *group, *group_scope, *user, *startup, "--why", why, "--cause", cause,
+            _ = _detach(["batch", "--target", target, *group, *group_scope, *user, *restart, *startup, "--why", why,
+                         "--cause", cause,
                          "--warn-seconds", str(warn_seconds), "--request-id", batch.request_id,
                          *(arg for member in staff_members for arg in ("--staff-member", member)),
                          *(arg for session, identity in identities.items() if (label := source_accounts.get(session))
@@ -6210,12 +6213,13 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
                   staff_members: Collection[staff.StaffId] = (), user_command: bool = False,
                   refused_members: Mapping[str, str] = _NO_SOURCE_ACCOUNTS,
                   initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
-                  operation: str = "") -> list[MoveResult]:
+                  operation: str = "", restart: bool = False) -> list[MoveResult]:
     """Move the selected sessions now.
 
     A user command has priority. Automatic moves keep busy rows in the batch.
     A newer user command waits for an older user command.
     The source_accounts map contains process evidence. A retry reads its saved source from the request.
+    With restart, a live session on the target account stops and resumes too.
     """
     preparation = moves.current_move_preparation.get() or moves.MovePreparation(time.monotonic())
     if isinstance(request, DetachedScheduledMove):
@@ -6230,7 +6234,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
                          and (retry_command or isinstance(request, moves.PendingMoveRequest)))
     excludes_test = _group_excludes_test_members(intent, retry=retry_test_member)
     batch = MoveBatch(members, intent, request, target, is_retry_command=retry_command,
-                      user_command=user_command, initiator=initiator, preparation=preparation,
+                      user_command=user_command, initiator=initiator, preparation=preparation, restart=restart,
                       automatic=not user_command and (cause != "by hand" or initiator is moves.MoveInitiator.AUTOMATIC))
     if batch.needs_transferred_claim():
         batch.preparation = None
@@ -6458,7 +6462,7 @@ def _prepare_move(row: LockedMoveRow, account: str, record: StaffSnapshot, *, ch
     if isinstance(source, (StopFailed, SessionNotFound)):
         return source
     try:
-        if isinstance(source, LiveMoveSource) and source.session.account == account:
+        if isinstance(source, LiveMoveSource) and source.session.account == account and not (batch is not None and batch.restart):
             if (owner := row.member.staff_row(record)) is not None:
                 kind = "codex" if account.startswith("codex") else "claude"
                 member_account.repair_home(owner, kind, source.pid)
@@ -8070,6 +8074,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = batch.add_argument("--explicit-group-scope", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--user-command", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--move-deadline", type=float, help=argparse.SUPPRESS)
+    _ = batch.add_argument("--restart", action="store_true", help=argparse.SUPPRESS)
     _ = batch.add_argument("--scheduled-trigger", type=float, help=argparse.SUPPRESS)
     _ = batch.add_argument("--scheduled-parent", type=int, help=argparse.SUPPRESS)
     # The log path is the same file as the log descriptor, so the batch writes through the path.
@@ -8232,6 +8237,7 @@ def main(argv: list[str] | None = None) -> int:
                                 why=cast(str, args.why), warn_seconds=cast(int, args.warn_seconds),
                                 requester=cast(str, args.requester), cause=cast(moves.MoveCause, args.cause),
                                 request=request, intent=intent, user_command=user_command, initiator=initiator,
+                                restart=cast(bool, args.restart),
                                 staff_members=tuple(staff.StaffId(member) for member in staff_members),
                                 source_accounts={identity: label for item in cast(list[str], args.source_account)
                                                  for identity, _, label in (item.partition("="),)})

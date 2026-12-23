@@ -102,17 +102,11 @@ def _retry_failure_text(reason: str) -> str:
     return accounts_page.move_failure_text(moves.MoveFailureKind.OTHER)
 
 
-def _pilot_move_registry() -> Path:
-    registry = models_registry.registry_path().resolve()
-    if not moves.is_profile_pilot_registry(registry):
-        raise ValueError("Use the configured pilot registry to schedule a profile move.")
-    return registry
-
-
 def _scheduled_accounts_profile_preview(request: console.AccountsMoveRequest) -> moves.ModelPreview:
-    _ = _pilot_move_registry()
+    if request.scope.member and not moves.is_profile_pilot_registry(models_registry.registry_path()):
+        raise ValueError("Use the configured pilot registry to schedule a member move.")
     if request.profile_key or request.family not in ("claude", "codex") or not request.target.account or not request.target.model:
-        raise ValueError("Select a continuing test member or role, a profile and an account.")
+        raise ValueError("Select a member or role, a profile and an account.")
     if request.scope.member:
         row = staff.initial_snapshot().by_id(staff.StaffId(request.scope.member))
         if row is None or not moves.is_test_profile_member(row, request.scope.role):
@@ -146,10 +140,10 @@ def _accounts_move_error(request: console.AccountsMoveSubmission, error: Excepti
 
 def _queue_accounts_profile(request: console.AccountsMoveSubmission,
                             trigger: next_moves.ProfilePercent | next_moves.TargetReset) -> None:
-    registry = _pilot_move_registry()
+    registry = models_registry.registry_path().resolve()
     family = request.family
     if request.profile_key or family not in ("claude", "codex") or not request.target.account or not request.target.model:
-        raise ValueError("Select a continuing test member or role, a profile and an account.")
+        raise ValueError("Select a member or role, a profile and an account.")
     now = datetime.now(UTC)
     entry = next_moves.ProfileNextMove(request.request_id, registry, request.scope, request.target, family, trigger, now,
                                        registry_host=next_moves.profile_registry_host())
@@ -172,9 +166,7 @@ def _queue_accounts_profile(request: console.AccountsMoveSubmission,
         else:
             group = ("workers" if request.scope.role == "worker" else
                      next((group for role, group, _, _ in moves.PROFILE_ROLES if role == request.scope.role), ""))
-            selected = [row for row in reading.rows if group in row.selected_roles]
-            source = (selected[0].label if len(selected) == 1 else
-                      next((row.label for row in selected if row.tool == report["actual_profile"]["family"]), ""))
+            source = reading.role_accounts.get(group, {}).get(report["actual_profile"]["family"], "")
         if trigger.source != source:
             raise ValueError("Select a source account for this move.")
     next_moves.add_profile_next_move(entry)
@@ -5707,20 +5699,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 payload["moves"] = server.profile_moves.current(
                     runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]))
                 registry = models_registry.registry_path()
-                if moves.is_profile_pilot_registry(registry):
-                    try:
-                        host = next_moves.profile_registry_host()
-                        queued = next_moves.profile_next_move_status()
-                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                        print(f"review-links Accounts profile queue: {error}", file=sys.stderr)
-                    else:
-                        payload["queued_profiles"] = [
-                            {**{key: value for key, value in next_moves.encode_profile_next_move(entry).items()
-                                if key not in ("registry", "registry_host", "scoped_receipt")},
-                             "cancel_id": entry.controller_request}
-                            for entry in queued
-                            if (entry.registry_host, entry.registry) == (host, registry.resolve())
-                            and entry.outcome in ("", "refused")]
+                try:
+                    host = next_moves.profile_registry_host()
+                    queued = next_moves.profile_next_move_status()
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(f"review-links Accounts profile queue: {error}", file=sys.stderr)
+                else:
+                    payload["queued_profiles"] = [
+                        {**{key: value for key, value in next_moves.encode_profile_next_move(entry).items()
+                            if key not in ("registry", "registry_host", "scoped_receipt")},
+                         "cancel_id": entry.controller_request}
+                        for entry in queued
+                        if (entry.registry_host, entry.registry) == (host, registry.resolve())
+                        and entry.outcome in ("", "refused")]
         except (OSError, ValueError, staff.StaffRefused, subprocess.TimeoutExpired) as error:
             print(f"review-links Accounts move data: {error}", file=sys.stderr)
             self.json_response(503, {"reason": "The Accounts move data could not be read."})
@@ -5751,14 +5742,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     identity = fields.get("request_id")
                     if fields.keys() != {"action", "request_id"} or not isinstance(identity, str):
                         raise ValueError("Select one queued profile move.")
-                    next_moves.cancel_profile_next_move(_pilot_move_registry(), identity,
+                    next_moves.cancel_profile_next_move(models_registry.registry_path().resolve(), identity,
                                                         registry_host=next_moves.profile_registry_host())
                     self.json_response(200, {"state": "saved"})
                     return
                 if "when" in fields:
                     trigger = next_moves.parse_profile_trigger(fields.pop("when"))
                 if fields.get("scope") == {"role": "worker"}:
-                    _ = _pilot_move_registry()
                     request = console.accounts_move_request({**fields, "scope": {"role": "impl"}})
                     if not request.target.model or not request.target.account:
                         raise ValueError("Select a worker profile and an account.")

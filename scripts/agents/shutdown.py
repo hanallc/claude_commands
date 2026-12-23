@@ -1221,9 +1221,10 @@ def _parse_command(arguments: list[str]) -> CommandLine:
                 model_command.error(str(error))
         if not options.model and not options.remove_override and not extended_account:
             model_command.error("the following arguments are required: MODEL")
-        member_move = bool(options.account and options.member and options.model and not options.preview_id)
-        if options.account is not None and not (options.dry_run or extended_account or member_move):
-            model_command.error("Use --account with --dry-run, with --member and MODEL, "
+        model_move = bool(options.account and options.model
+                          and (not options.preview_id or options.request_id and not options.member))
+        if options.account is not None and not (options.dry_run or extended_account or model_move):
+            model_command.error("Use --account with --dry-run, with MODEL, "
                                 + "or with the --request-id and --preview-id of a saved move")
         if options.remove_override and (not options.member or options.model or options.effort or options.account):
             model_command.error("--remove-override needs --member and accepts no model, effort or account")
