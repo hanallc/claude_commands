@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.production import list_design, list_destination
 from scripts.review_links import console_paths, settings_page
+from scripts.console_text import check as console_text
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -63,6 +64,9 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+REFUSAL_LIMITS = ("Keep the length limits: --title 200 characters, --latest-status 80 characters, --next-step 72 characters, "
+                  + "--description 80 characters, --evidence 90 characters per line, --add-evidence 90 characters per line. "
+                  + console_text.FIXED_RULES)
 LIST_ROW_EXAMPLES = Path(__file__).with_name("fixtures") / "list_rows"
 LIST_CACHE_SETTINGS = "# whole: 1..\ndetail_cache_bytes=16777216\n# whole: 1..\nprojection_cache_rows=8192\n"
 
@@ -3589,7 +3593,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     result = self.command(*command, "--" + option, over_limit)
                     name = option.replace("-", "_")
                     self.assertEqual(result, (1, "", f"the_list: {name}: --{option} limit is {limit} {unit}. "
-                                                     + "write it for nate: two short sentences\n"))
+                                                     + f"write it for nate: two short sentences. {REFUSAL_LIMITS}\n"))
                     self.assertEqual(the_list.records(MORTY.id), before)
                     code, output, error = self.command(*command, "--" + option, at_limit)
                     self.assertEqual((code, error), (0, ""))
@@ -3668,6 +3672,48 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 code, _, errors = self.command(*second)
                 self.assertEqual((code, errors), (0, ""))
                 self.assertEqual(reader.call_count, calls)
+
+    def test_one_answer_shows_all_faults_and_limits(self) -> None:
+        """List 2474: a text, fixed rule and length fault in two fields give one answer, and the corrected call saves."""
+        limit = LIST_TEXT_LIMITS["max_chars.next_step"]
+        long_step = "Read /tmp/proof.txt. " + "x" * limit
+        four = "The fix is in. It is small. It merges today. You do nothing."
+        refused = review.QuestionReviewFailed("", ("Name the fix.",))
+        update = ("update", "--source", "nate", "--id", self.add().id)
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--title", "Fix the page")
+        for name, command, fields in (("update", update, 2), ("add", add, 3)):
+            with (self.subTest(name), patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / name)}),
+                  patch.object(review, "review_question", return_value=refused) as reader):
+                code, _, errors = self.command(*command, "--latest-status", four, "--next-step", long_step)
+                self.assertEqual(code, 1)
+                findings, _, limits = errors.partition("Keep the length limits:")
+                # The answer shows the next step before the latest status.
+                step, _, status = findings.partition("latest_status: ")
+                self.assertIn("next_step: ", step)
+                self.assertIn("point-at-most-three-sentences: ", status)
+                self.assertIn(f"--next-step limit is {limit} characters", step)
+                self.assertIn("omit-file-path: /tmp/proof.txt", step)
+                self.assertTrue("Name the fix." in status and "Name the fix." in step, errors)
+                self.assertEqual("Keep the length limits:" + limits, REFUSAL_LIMITS + "\n")
+                # One model call for each sent field, and none for the corrected call.
+                self.assertEqual(reader.call_count, fields)
+                self.assertEqual(self.command(*command, "--latest-status", "The fix is in.", "--next-step", "It merges today.")[::2],
+                                 (0, ""))
+                self.assertEqual(reader.call_count, fields)
+
+    def test_an_unreadable_limit_of_another_field_adds_no_refusal(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}))
+        item = self.add()
+        settings = self.list_config.read_text(encoding="utf-8")
+        old = f"max_chars.evidence_line={LIST_TEXT_LIMITS['max_chars.evidence_line']}"
+        self.assertIn(old, settings)
+        _ = self.list_config.write_text(settings.replace(old, "max_chars.evidence_line=0"), encoding="utf-8")
+        code, _, errors = self.command("update", "--source", "nate", "--id", item.id, "--next-step", "Read /tmp/proof.txt.")
+        self.assertEqual(code, 1)
+        self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+        self.assertIn(f"--next-step {LIST_TEXT_LIMITS['max_chars.next_step']} characters", errors)
+        self.assertNotIn("--evidence", errors)
+        self.assertEqual(self.command("update", "--source", "nate", "--id", item.id, "--next-step", "Read the proof."), (0, "", ""))
 
     def test_a_fixed_rule_refusal_is_the_one_refusal(self) -> None:
         """List 2474: a sentence or length refusal also gives the review, and the next call that keeps the rules saves."""
@@ -4696,8 +4742,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (working, "--eta", "Paused", "Use --mark Paused."),
             (working, "--eta", "Delivered", "A Working item needs an owner and an ETA. Set --owner and --eta."),
             (working, "--latest-status", "x" * (limit + 1),
-             f"latest_status: --latest-status limit is {limit} characters. write it for nate: two short sentences"),
-            (working, "--next-step", "Read /tmp/proof.txt.", "next_step: Revise the list field draft. omit-file-path: /tmp/proof.txt"),
+             f"latest_status: --latest-status limit is {limit} characters. write it for nate: two short sentences. {REFUSAL_LIMITS}"),
+            (working, "--next-step", "Read /tmp/proof.txt.",
+             f"next_step: Revise the list field draft. omit-file-path: /tmp/proof.txt. {REFUSAL_LIMITS}"),
             (closed, "--next-step", "Check it.", f"{closed.id}: reopen the Closed item before changing it"),
         )
         with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):

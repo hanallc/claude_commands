@@ -12555,31 +12555,55 @@ def producer_id(members: staff.StaffSnapshot, reference: str) -> staff.StaffId:
     return matches[0].id
 
 
+# Each text option with a length limit: its limit in the_list.conf, and its unit in a refusal.
+_LIMITED_TEXTS = {
+    "title": ("--title", "max_chars.title", "characters"),
+    "latest_status": ("--latest-status", "max_chars.latest_status", "characters"),
+    "next_step": ("--next-step", "max_chars.next_step", "characters"),
+    "description": ("--description", "max_chars.latest_status", "characters"),
+    "evidence": ("--evidence", "max_chars.evidence_line", "characters per line"),
+    "add_evidence": ("--add-evidence", "max_chars.evidence_line", "characters per line"),
+}
+
+
+def text_limit_words(*fields: str) -> str:
+    """Name the length limit of each text field, or of the given fields, for a refusal (List 2474).
+
+    A correction can make another field longer, so a List refusal names every limit. A limit that cannot be read
+    is left out: these words add no refusal.
+    """
+    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    limits: list[str] = []
+    for field in fields or _LIMITED_TEXTS:
+        option, key, unit = _LIMITED_TEXTS[field]
+        with suppress(conf.Unusable):
+            limits.append(f"{option} {settings.value(key, conf.positive_whole, recover_invalid=False)} {unit}")
+    return f"Keep the length limits: {', '.join(limits)}." if limits else ""
+
+
 def _cli_text_limit_failures(changes: ItemChanges, add_evidence: str, *, saved_title: str | None) -> dict[str, str]:
     """Return the length refusal of each field over its limit. A title is checked only when it changes."""
     failures: dict[str, str] = {}
     if (title := changes.get("title")) is not None and title != saved_title and (failure := title_limit_failure(title)):
         failures["title"] = failure
-    lengths: list[tuple[str, str, str, int]] = []
-    for field, value in (("latest_status", changes.get("latest_status")), ("next_step", changes.get("next_step"))):
+    lengths: list[tuple[str, int]] = []
+    for field, value in (("latest_status", changes.get("latest_status")), ("next_step", changes.get("next_step")),
+                         ("description", changes.get("description"))):
         if value is not None:
-            lengths.append((field, f"max_chars.{field}", "--" + field.replace("_", "-"), len(value)))
-    if "description" in changes:
-        lengths.append(("description", "max_chars.latest_status", "--description", len(changes["description"])))
+            lengths.append((field, len(value)))
     if "evidence" in changes:
-        longest = max(map(len, changes["evidence"].splitlines()), default=0)
-        lengths.append(("evidence", "max_chars.evidence_line", "--evidence", longest))
+        lengths.append(("evidence", max(map(len, changes["evidence"].splitlines()), default=0)))
     if add_evidence:
-        lengths.append(("add_evidence", "max_chars.evidence_line", "--add-evidence", len(add_evidence)))
+        lengths.append(("add_evidence", len(add_evidence)))
     if not lengths:
         return failures
     settings = conf.read("the_list")
-    for field, key, option, length in lengths:
+    for field, length in lengths:
+        option, key, unit = _LIMITED_TEXTS[field]
         limit = settings.origin(key, conf.positive_whole)
         if not isinstance(limit, conf.UsableLiveValue):
             raise ListError(f"{option} needs a valid {key} in {settings.source}")
         if length > limit.value:
-            unit = "characters per line" if key == "max_chars.evidence_line" else "characters"
             failures[field] = f"{option} limit is {limit.value} {unit}. write it for nate: two short sentences"
     return failures
 
@@ -12777,6 +12801,7 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     A call that sends a field with an earlier refusal gets no model review. A save clears the
     refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
     A new item clears every refusal of its draft.
+    The refusal ends with one line that names each length limit and each fixed rule, so the corrected call can keep them.
     """
     fields = _cli_review_texts(changes, add_evidence)
     limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
@@ -12792,10 +12817,13 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
         limit = limits.get(name, "")
         outcome = console_text.check(words, "list field", key=None if spent else key,
                                      one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(limit))
-        if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field")))):
+        if found := " ".join(filter(None, (limit, console_text.refusal_reason(outcome, "list field", name_fixed_rules=False)))):
             reasons.append(f"{name}: {found}")
     if reasons:
-        raise ListError("\n".join(reasons))
+        # The command prints the refusal on one line, so the last finding ends before the limits start.
+        findings = "\n".join(reasons)
+        end = "" if findings.endswith((".", "?", "!")) else "."
+        raise ListError("\n".join(filter(None, (findings + end, text_limit_words(), console_text.FIXED_RULES))))
     return keys
 
 

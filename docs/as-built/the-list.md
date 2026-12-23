@@ -102,6 +102,7 @@ A List CLI `add` or `update` draft gets one refusal in total, over all fields of
 Each caller has its own draft, so the save of another caller does not clear the refusal.
 A refusal by a length limit, a fixed text rule or the model counts as that refusal.
 That refusal names the findings of all sent fields. Each finding starts with its field name.
+Its end names the length limit of each text field and each fixed rule, so the corrected call can keep them. A limit that cannot be read is left out.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
 Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
@@ -112,7 +113,7 @@ After model feedback, repeat `/new_item`, List `add`, or Change `add` with the s
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The New item page and `/new_item` keep nate's words as the description. They skip the title limit and text review for his words.
 For a session's own words, `/new_item` skips both checks for a Bug, Enhancement or Feature.
-For other types, the model sees the title once. A refusal includes both the title limit and the model findings.
+For other types, the model sees the title once. A refusal includes the title findings, the model findings, the title limit and the fixed rules.
 A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
 The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
