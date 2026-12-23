@@ -37,7 +37,7 @@ from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
-from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
+from scripts.review_links import change_browser, change_page, console, for_you, full_cleanup, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
@@ -2397,6 +2397,7 @@ class ReviewSnapshotCache:
         if self._thread.ident is not None:
             self._thread.join(5)
 
+    @full_cleanup.PAGE_SERVER.work()
     def _timed_build(self, cause: str, build: Callable[[], ReviewSnapshot]) -> ReviewSnapshot:
         started, cpu = time.monotonic(), time.thread_time()
         fresh = build()

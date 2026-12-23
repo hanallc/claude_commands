@@ -63,7 +63,7 @@ from scripts.list_stop import admission as list_admission
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, workflow_page
+from scripts.review_links import console_tune, full_cleanup, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, workflow_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
@@ -972,6 +972,7 @@ class AccountsPageCache:
         self.rendering = True
         return attempt
 
+    @full_cleanup.PAGE_SERVER.work()
     def _render(self, attempt: AccountsRenderAttempt) -> bytes:
         try:
             page = self._replace(attempt)
@@ -2576,6 +2577,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.flush()
 
+    @override
+    @full_cleanup.PAGE_SERVER.work()
+    def do_GET(self) -> None:
+        super().do_GET()
+
+    @override
+    @full_cleanup.PAGE_SERVER.work()
+    def do_HEAD(self) -> None:
+        super().do_HEAD()
+
+    @full_cleanup.PAGE_SERVER.work()
     def do_POST(self) -> None:
         route = urlsplit(self.path)
         request_id = ''
@@ -7420,6 +7432,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def service_actions(self) -> None:
         if isinstance(self.accounts_program, ReadyProgram):
             self.accounts_program.reap()
+        cleaned = full_cleanup.PAGE_SERVER.run_if_due()
+        if cleaned is not None:
+            journal_line(cleaned.text())
         now = time.monotonic()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
@@ -7522,6 +7537,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
 def main(arguments: list[str]) -> int:
     reap_children_from_previous_image()
+    full_cleanup.PAGE_SERVER.start()
     sys.setswitchinterval(conf.read_or_repository("review_links", missing_keys_from_repository=True).number(
         "thread_switch_seconds"))
     parser = argparse.ArgumentParser(description=__doc__)
