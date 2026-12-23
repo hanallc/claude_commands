@@ -5265,16 +5265,22 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
 
 
 def _forward_reply(machine: str, key: str, words: str, token: str) -> int:
+    """Send the reply to its machine. SSH to the Mac ends with 0 also after a refusal, so the machine prints the exit code."""
+    from scripts.mac_test import mac_transport
     from scripts.notify.review import review_timeout_seconds
     arguments = shlex.join(["answer-question", "--item=" + key, "--question=" + token, "--text=" + words])
     command = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/change_page.py" ' + arguments
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", machine, command], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=30 + review_timeout_seconds(), check=False)
-    if result.stdout:
-        print(result.stdout, end="")
-    if result.stderr:
-        print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
+    result = mac_transport.run_mac_command(
+        ["ssh", "-o", "BatchMode=yes", machine], command,
+        lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=30 + review_timeout_seconds(), check=False), final_marker=True)
+    print(result.stderr, end="", file=sys.stderr)
+    if isinstance(result, mac_transport.MacCommandUnconfirmed):
+        print(f"change page: {machine} gave no exit code. The result is not known. "
+              + "Read the item before you send the answer again.", file=sys.stderr)
+        return result.ssh_status or 1
+    print(result.output.removesuffix("\n"), end="")
+    return result.status
 
 
 def main(arguments: list[str]) -> int:

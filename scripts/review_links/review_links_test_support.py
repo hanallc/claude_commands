@@ -1396,7 +1396,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         def on_mac(ssh: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(ssh[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            forwarded = shlex.split(ssh[4])[2:]
+            command = shlex.split(ssh[4])
+            forwarded = command[3:command.index(")")]
             self.assertEqual(forwarded[0], "answer-question")
             self.assertNotIn("--machine", forwarded)
             output = StringIO()
@@ -1404,7 +1405,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                   patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
-            return subprocess.CompletedProcess(ssh, status, output.getvalue(), "")
+            # SSH to the Mac ends with 0 for each command.
+            return subprocess.CompletedProcess(ssh, 0, output.getvalue() + f"\nrc={status}\n", "")
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(natedev / "review"),
                                     "SHOWRUNNER_STATE_DIR": str(natedev / "state")}),

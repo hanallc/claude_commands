@@ -21,7 +21,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from http.client import HTTPConnection
@@ -635,6 +635,26 @@ class ChangePageTests(unittest.TestCase):
             # A repeat with the same original words is a success with no second save.
             self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
             self.assertEqual(status.slots(self.page, "C1").question, saved)
+
+    def test_a_refused_reply_behind_an_ssh_exit_of_zero_is_not_saved(self) -> None:
+        arguments = ["answer-question", "--item", new_item_dialog.KEY_PREFIX + "fixture", "--question", "fixture",
+                     "--machine", "mac", "--text", "The window stays open."]
+        unknown = ("change page: mac gave no exit code. The result is not known. "
+                   + "Read the item before you send the answer again.\n")
+        for ssh_status, output, errors, expected in (
+                (0, "\nrc=1\n", "change page: The question changed.\n", (1, "", "change page: The question changed.\n")),
+                (0, "Answered\n\nrc=0\n", "", (0, "Answered\n", "")),
+                (0, "Answered\n", "", (1, "", unknown)), (0, "Answered\n\nrc=x\n", "", (1, "", unknown)),
+                (255, "", "ssh: No route\n", (255, "", "ssh: No route\n" + unknown))):
+            reply = subprocess.CompletedProcess(["ssh"], ssh_status, output, errors)
+            shown, failed = StringIO(), StringIO()
+            with (self.subTest(ssh_status=ssh_status, output=output), patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(remote, "this_machine", return_value="natedev"),
+                  patch.object(subprocess, "run", return_value=reply) as run,
+                  redirect_stdout(shown), redirect_stderr(failed)):
+                code = change_page.main(arguments)
+            self.assertEqual((code, shown.getvalue(), failed.getvalue()), expected)
+            run.assert_called_once()
 
     def test_reply_reader_runs_before_the_delivery_lock_and_fits_the_ssh_timeout(self) -> None:
         status = change_page.DeliveryStatus(self.root)
