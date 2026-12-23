@@ -629,6 +629,11 @@ For producer retirement, `--to PRODUCER` selects the recipient of open List item
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+Retirement removes the account pins and model rows of the selected live members.
+If neither the live registry nor local main has a row for them, retirement skips registry publication.
+If cleanup fails, run `agents retire STAFF_ID` with the ID in the error message.
+For an individual worker or an old unit without a journal, the command reads the saved cleanup rows on the same machine.
+
 When staff removes a test unit, it records the model keys for the unit's current and former names.
 `agents prune-test-state` checks current owners and pilot reservations before it removes those overrides.
 Prune keeps a named unit override when its only test evidence is a name prefix.
@@ -664,7 +669,7 @@ If retirement cannot verify the output, it reports the reason and keeps the outp
 Retirement also checks the checkout parent, even without a verified output.
 It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
 If retirement cannot read the repository name, it reports the reason and keeps the folder.
-Retirement keeps and reports folders with files, active staff homes, or unresolved publications or unit moves.
+Retirement keeps and reports folders with files, active staff homes, open retirement claims, or unresolved publications or unit moves.
 If removal fails, the journal stays.
 Run `agents retire STAFF_ID` again to finish the removal.
 Live units keep their build and workspace folders.

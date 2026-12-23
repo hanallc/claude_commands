@@ -5166,7 +5166,8 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.owner(member.current_session, host="unit")
         self.live[-1]["name"] = "owner unit"
         output, error = io.StringIO(), io.StringIO()
-        with redirect_stdout(output), redirect_stderr(error):
+        with (patch.object(accounts, "_local_codex_processes", return_value={}),
+              redirect_stdout(output), redirect_stderr(error)):
             code = accounts.main(["--detail"])
         self.assertEqual((code, error.getvalue()), (0, ""))
         line = next(line for line in output.getvalue().splitlines() if "owner unit" in line)

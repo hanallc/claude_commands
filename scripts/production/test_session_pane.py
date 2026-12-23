@@ -20,7 +20,7 @@ from typing import cast, override
 from unittest import mock
 
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import session_pane
 from scripts.herdr import pane_reader, herdr
 from scripts.message import sessions
@@ -118,7 +118,7 @@ class SessionPaneTests(unittest.TestCase):
             _ = self.enterContext(mock.patch.object(module, "running_session", side_effect=running))
         _ = self.enterContext(mock.patch.object(session_pane, "live_session", side_effect=live))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")))
-        self.owner_socket = Path(self.enterContext(short_socket_directory())) / "owner.sock"
+        self.owner_socket = Path(self.enterContext(shared_socket_directory())) / "owner.sock"
         owner_socket = socket.socket(socket.AF_UNIX)
         owner_socket.bind(str(self.owner_socket))
         owner_socket.listen(128)
@@ -164,7 +164,7 @@ class SessionPaneTests(unittest.TestCase):
 
     def record(self, environment: dict[str, str], parent: int = 0) -> SessionRecord:
         self.process(998042, parent, ["claude"], environment)
-        path = Path(self.enterContext(short_socket_directory())) / "session.sock"
+        path = Path(self.enterContext(shared_socket_directory())) / "session.sock"
         held = socket.socket(socket.AF_UNIX)
         held.bind(str(path))
         self.addCleanup(held.close)

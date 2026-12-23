@@ -1067,6 +1067,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.repeat_direct_save(go_ledger.GO_PATH, (body + "&" + urlencode({"words": words})).encode())
             for recipient in (unit.id, keeper.id):
                 sent.wait_until_any_call_with(recipient, ANY, ANY)
+            # The server answers before it sends the Go messages.
+            self.assertTrue(self.go_posts.wait_until_none_run())
         saved = list_records.load(keeper.id, item.id)
         go_id = next(row.go_id for row in saved.asks if row.ask_id == ask.ask_id)
         self.assertEqual([path.stem for path in self.go_ledger_records()], [go_id])
@@ -1552,6 +1554,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
  check(filter().getAttribute('aria-pressed')==='true','The producer filter stays active.');
  check(closed() && !closed().hidden && visible().length===52,'The Closed row stays visible after Tell saves.');
 """), undo_seconds=1, show_closed=True)
+            # The row can show the saved words before the server sends them.
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         item = list_records.load(keeper, "L504")
         self.assertEqual([entry.words for entry in the_list.feedback_requests(item).values()],
                          ["Tell from the filtered row."])

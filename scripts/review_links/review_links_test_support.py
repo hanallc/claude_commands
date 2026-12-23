@@ -366,6 +366,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.review_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
+        self.go_posts: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
 
     @property
@@ -379,6 +380,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
         for delivery in self.new_item_deliveries:
             delivery.join(TEST_HANG_GUARD_SECS)
             self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
@@ -479,6 +481,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         review_posts = self.review_posts
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
+        go_posts = self.go_posts
         self.new_item_deliveries.clear()
         start_delivery = server.start_new_item_delivery
 
@@ -526,6 +529,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
             def new_item_post(self) -> None:
                 with new_item_posts.running():
                     super().new_item_post()
+
+            @override
+            def go_post(self) -> None:
+                with go_posts.running():
+                    super().go_post()
 
         server.RequestHandlerClass = ReviewFixtureHandler
         self.port = server.server_port
