@@ -16,6 +16,7 @@
 // Use --ci-services with a private memory.json copy for the CI service proof.
 // Use --outside-queue after the output folder to check the outside command table.
 // Add a published page from main to save the before image.
+// Use --queue-drag with an optional baseline HTML file to compare the messages after a drop.
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
@@ -1030,7 +1031,7 @@ try {
       'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
       {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
-  const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
+  const beforePath = queueDragProof || queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
     .replace('__MEMORY_FEED_INTERVAL_SECONDS__', '0.125') : null;
   const swapBeforePage = !gateMode && process.env.SWAP_BEFORE_PAGE
@@ -1239,6 +1240,11 @@ try {
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
+  let queueUndoSeconds = 5;
+  let queueRefusal = null;
+  const accessDelays = [];
+  let loseMoveReply = false;
+  const moveReplies = new Map();
   let unnamedPlace = -1;
   let confirmedQueueLine = null;
   const undoAnchors = new Map();
@@ -1319,7 +1325,11 @@ try {
         res.end(JSON.stringify(result));
       };
       if (!queueFixture) return json(403, {});
-      if (req.method === 'GET') return json(200, {token:'fixture-token', highlight_seconds:20});
+      if (req.method === 'GET') {
+        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds};
+        await accessDelays.shift();
+        return json(200, access);
+      }
       req.setEncoding('utf8');
       let body = '';
       for await (const part of req) body += part;
@@ -1338,6 +1348,10 @@ try {
       assert.deepEqual(Object.keys(request).sort(), undo
         ? ['kind', 'move_request_id', 'request_id', 'revision', 'row_id', 'token']
         : ['destination', 'kind', 'request_id', 'revision', 'row_id', 'token']);
+      if (queueRefusal && (!queueRefusal.row || queueRefusal.row === row_id)) {
+        return json(queueRefusal.status, {reason:queueRefusal.reason, line:line()});
+      }
+      if (moveReplies.has(request.request_id)) return json(200, moveReplies.get(request.request_id));
       const previous = undoAnchors.get(request.move_request_id);
       const drop = undo
         ? previous === null ? {kind:'QueueHeadDrop'} : {kind:'QueueDrop', neighbor:previous, side:'after'}
@@ -1360,7 +1374,10 @@ try {
       // Readings of this fixture written after the answer hold the move.
       queueFixture.read_at += 1;
       confirmedQueueLine = line();
-      return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
+      const reply = {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5};
+      moveReplies.set(request.request_id, reply);
+      if (loseMoveReply) return res.end();
+      return json(200, reply);
     }
     if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
       res.setHeader('Content-Type','application/json');
@@ -1587,7 +1604,7 @@ try {
           const style = document.createElement('style');
           style.textContent = '* { transition: none !important; }';
           document.head.append(style);
-          await ${path === 'memory_live.html' ? 'pageRefresh.refresh(true)' : 'tick()'};
+          await ${path === 'memory_live.html' || queueDragProof ? 'pageRefresh.refresh(true)' : 'tick()'};
           if (typeof reportRequest !== 'undefined') await reportRequest;
           window.proofTip = (kind, index) => kind + ':' + (kind === 'row' ? latest.walk : latest.waiters)[index].key;
           window.proofRun = index => latest.walk[index].key;
@@ -3886,6 +3903,10 @@ try {
           console.log(JSON.stringify({pass:true,proof:'Queue conflict'}));
           break browserProof;
         }
+        if (queueDragProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:800,deviceScaleFactor:1,mobile:false});
+          if (beforePage) await checkQueueDrag(navigate, evaluate, call, true);
+        }
         await checkQueueDrag(navigate, evaluate, call);
         await checkLongQueueDrag(navigate, evaluate, call);
         if (queueDragProof) {
@@ -3988,7 +4009,7 @@ try {
         });
       }
 
-      async function checkQueueDrag(navigate, evaluate, call) {
+      async function checkQueueDrag(navigate, evaluate, call, before = false) {
         const template = readings.spacing.waiters.find(row => row.kind !== 'cloud');
         const units = ['natemerge', 'unit-board', 'aws', 'postmaster', 'typesafe'];
         unnamedPlace = -1;
@@ -4004,7 +4025,7 @@ try {
           queueFixture.waiters.push({...cloud, kind:'cloud', name:'cloud fixture', pid:600});
         }
         servedReading = queueFixture;
-        await navigate('memory_live.html');
+        await navigate(before ? 'before.html' : 'memory_live.html');
         await evaluate('window.render = window.renderReading; true');
         await waitForMoveHandle(evaluate, 'typesafe');
         const snapshot = () => evaluate(`({
@@ -4012,7 +4033,8 @@ try {
           lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
-          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent
+          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent,
+          messages:[...document.querySelectorAll('[data-send-undo] span')].map(node => node.textContent)
         })`);
         await evaluate("document.querySelector('#walk .queue-title').scrollIntoView({block:'center'}); true");
         const point = selector => evaluate(`(() => {
@@ -4044,37 +4066,165 @@ try {
         await evaluate(`renderReading({...latest, read_at:${dragReadAt}}); true`);
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
-        // The page writes the line in the same event as the drop, the key or the click. When the page has
-        // no drag and no move waits for its answer, another line is a failure: it ends at once with the page state.
-        const waitForLine = async line => {
-          const shown = await evaluate(`new Promise(resolve => {
-            const node = document.querySelector('#queue-status');
-            const ready = () => node.textContent === ${JSON.stringify(line)};
-            if (ready()) return resolve(true);
-            const observer = new MutationObserver(() => {
-              if (ready()) { observer.disconnect(); resolve(true); }
-            });
-            observer.observe(node, {childList:true, characterData:true, subtree:true});
-            // The action that writes the line also ends its drag, so an open drag here is part of the failure.
-            void queueSends.then(() => new Promise(next => setTimeout(next))).then(() => {
-              if (ready()) return;
-              observer.disconnect();
-              resolve({line:node.textContent, handles:[...document.querySelectorAll('.queue-grip')].map(grip => grip.dataset.moveId),
-                drag:queueDrag?.row.move.row_id ?? null, moves:queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
-                ready:displayedQueue?.queueReady ?? null});
-            });
-          })`);
-          assert.equal(shown, true, `The queue line is not ${JSON.stringify(line)}: ${JSON.stringify(shown)}`);
-        };
-        // Each move waits for its answer before the next step, so no answer changes the fixture during a step.
         const sent = () => evaluate('queueSends.then(() => true)');
-        await waitForLine('typesafe · test affected moved from 5 to 2');
+        const message = async text => assert.equal((await snapshot()).messages.at(-1), text);
+        const undo = async (id, place) => {
+          const restored = await evaluate(`(() => {
+            const button = [...document.querySelectorAll('[data-send-undo] button')].at(-1);
+            button.click();
+            return queuePlace(displayedQueue, ${JSON.stringify(id)});
+          })()`);
+          assert.equal(restored, place);
+          await sent();
+        };
         await sent();
-        assert.equal((await snapshot()).action,'Undo');
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('typesafe · test affected moved from 2 to 5');
-        await sent();
+        if (queueDragProof) {
+          const clip = await evaluate(`(async () => {
+            const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+            const title = '#walk .queue-title';
+            const bottom = [...document.querySelectorAll('#walk tr.wait')].at(-1).getBoundingClientRect().bottom;
+            scrollBy(0, bottom - innerHeight + 105);
+            await new Promise(requestAnimationFrame);
+            const y = Math.floor(bounds(title).top) - 8;
+            return {x:0, y:y + scrollY, width:innerWidth, height:innerHeight-y, scale:1};
+          })()`);
+          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
+          await writeFile(join(folder, before ? 'before.png' : 'drag-dark.png'), Buffer.from(shot.data,'base64'));
+          if (before) return;
+        }
+        await message('typesafe · test affected moved from 5 to 2');
+        assert.equal(await evaluate("document.querySelector('[data-send-undo] button').textContent"), 'Undo');
+        assert.equal((await snapshot()).action, '');
+        await undo('typesafe', 5);
         assert.deepEqual((await snapshot()).handles, units);
+        await evaluate(`(() => {
+          window.queueKeys = (id, ...keys) => {
+            for (const key of keys) document.querySelector('.queue-grip[data-move-id="' + id + '"]')
+              .dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true}));
+          };
+          window.liftQueueRow = async (id, seconds) => {
+            queueKeys(id, ' ');
+            const start = performance.now();
+            while (queueAccess.undo_seconds !== seconds) {
+              if (performance.now() - start > 3000) throw new Error('The lift did not refresh the Undo time.');
+              await new Promise(requestAnimationFrame);
+            }
+          };
+        })()`);
+        const keyMove = async (id, direction, seconds, undoNow = false) => {
+          queueUndoSeconds = seconds;
+          await evaluate(`(async () => {
+            const id = ${JSON.stringify(id)};
+            await liftQueueRow(id, ${seconds});
+            queueKeys(id, ...${JSON.stringify([direction].flat())}, 'Enter');
+            if (${undoNow}) document.querySelector('[data-send-undo] button').click();
+            await queueSends;
+          })()`);
+        };
+        const duration = () => evaluate(
+          "document.querySelector('[data-send-undo]').getAnimations()[0].effect.getTiming().duration");
+
+        // The first lift returns zero while the second read has no reply.
+        queueUndoSeconds = 0;
+        const secondRead = Promise.withResolvers();
+        accessDelays.push(null, secondRead.promise);
+        try {
+          await evaluate(`queueKeys('aws', ' ', 'Escape'); liftQueueRow('typesafe', 0)`);
+          await evaluate("queueKeys('typesafe', 'ArrowUp', 'Enter'); queueSends");
+          assert.deepEqual((await snapshot()).messages, []);
+          assert.equal((await snapshot()).handles[3], 'typesafe');
+        } finally {
+          secondRead.resolve();
+        }
+        await keyMove('typesafe', 'ArrowDown', 0);
+        queueUndoSeconds = 5;
+        await evaluate('refreshQueueAccess()');
+
+        // Send both moves before Chrome can process the first refusal.
+        queueRefusal = {row:'aws', status:409, reason:'The queue refused the move.'};
+        await evaluate(`queueKeys('aws', ' ', 'ArrowUp', 'Enter');
+          queueKeys('unit-board', ' ', 'ArrowUp', 'ArrowUp', 'Enter'); queueSends`);
+        queueRefusal = null;
+        assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
+        await undo('unit-board', 2);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        // The feed shows the accepted move before Retry gets its saved reply.
+        loseMoveReply = true;
+        await keyMove('aws', ['ArrowUp', 'ArrowUp'], 5);
+        loseMoveReply = false;
+        const lostId = queuePost.request_id;
+        await evaluate('pageRefresh.refresh(true)');
+        assert.equal((await snapshot()).handles[0], 'aws');
+        assert.equal((await snapshot()).action, 'Retry');
+        await evaluate("document.querySelector('#queue-action').click(); queueSends");
+        assert.equal(queuePost.request_id, lostId);
+        await message('aws · test affected moved from 3 to 1');
+        await undo('aws', 3);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        // Click Undo while the keyboard holds another row.
+        await keyMove('typesafe', 'ArrowUp', 5);
+        await evaluate("queueKeys('aws', ' ', 'ArrowUp')");
+        assert.equal((await snapshot()).lifted, 'aws');
+        const undoPoint = await point('[data-send-undo] button');
+        await call('Input.dispatchMouseEvent',{type:'mousePressed', ...undoPoint, button:'left', buttons:1, clickCount:1});
+        await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...undoPoint, button:'left', buttons:0, clickCount:1});
+        await sent();
+        assert.equal((await snapshot()).lifted, undefined);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        await keyMove('unit-board', 'ArrowUp', 5);
+        const firstMove = queuePost.request_id;
+        assert.equal(await duration(), 5000);
+        await keyMove('typesafe', 'ArrowUp', 5);
+        const secondMove = queuePost.request_id;
+        assert.deepEqual((await snapshot()).messages, [
+          'unit-board · test affected moved from 2 to 1', 'typesafe · test affected moved from 5 to 4']);
+        await undo('typesafe', 5);
+        assert.equal(queuePost.move_request_id, secondMove);
+        await undo('unit-board', 2);
+        assert.equal(queuePost.move_request_id, firstMove);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        queueRefusal = {status:409, reason:'That step left the queue.'};
+        const posts = queuePostCount;
+        await keyMove('typesafe', 'ArrowUp', 5);
+        assert.equal((await snapshot()).line, queueRefusal.reason);
+        assert.deepEqual((await snapshot()).messages, []);
+        queueRefusal = {status:503, reason:'The queue could not confirm the move.'};
+        await keyMove('typesafe', 'ArrowUp', 5, true);
+        assert.equal(queuePostCount, posts + 2, 'A failed move must cancel its pending Undo.');
+        assert.deepEqual((await snapshot()).handles, units);
+        assert.equal((await snapshot()).line, queueRefusal.reason);
+        assert.equal((await snapshot()).action, 'Retry');
+        const failedId = queuePost.request_id;
+        queueRefusal = null;
+        await evaluate("document.querySelector('#queue-action').click(); queueSends");
+        assert.equal(queuePost.request_id, failedId);
+        await message('typesafe · test affected moved from 5 to 4');
+        queueRefusal = {status:409, reason:'The old neighbor left the queue.'};
+        await undo('typesafe', 5);
+        assert.equal((await snapshot()).line, 'Undo not available');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        queueRefusal = null;
+        await keyMove('typesafe', 'ArrowDown', 0);
+        assert.deepEqual((await snapshot()).messages, []);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        await keyMove('typesafe', 'ArrowUp', 1);
+        await message('typesafe · test affected moved from 5 to 4');
+        assert.equal(await duration(), 1000);
+        await evaluate("document.querySelector('[data-send-undo]').getAnimations()[0].finished.then(() => true)");
+        assert.deepEqual((await snapshot()).messages, []);
+        assert.equal((await snapshot()).action, '');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        await keyMove('typesafe', 'ArrowDown', 5, true);
+        assert.equal(queuePost.kind, 'QueueUndoRequest');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        await keyMove('typesafe', 'ArrowDown', 0);
+        queueUndoSeconds = 5;
+        await evaluate('refreshQueueAccess()');
         unnamedPlace = 0;
         queueFixture.move_revision += 'head';
         await evaluate('pageRefresh.refresh(true)');
@@ -4087,13 +4237,20 @@ try {
         })()`);
         assert.equal((await snapshot()).line, 'Place 1');
         await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
-        await waitForLine('unit-board · test affected moved from 3 to 1');
+        await message('unit-board · test affected moved from 3 to 1');
+        assert.equal(await evaluate('document.activeElement.dataset.moveId'), 'unit-board');
         await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unit-board', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('unit-board · test affected moved from 1 to 3');
+        assert.equal(await evaluate(`(() => {
+          const button = document.querySelector('[data-send-undo] button');
+          button.focus();
+          return document.activeElement === button && button.tabIndex >= 0;
+        })()`), true);
+        await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',text:'\r',windowsVirtualKeyCode:13});
+        await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+        assert.equal(await evaluate("queuePlace(displayedQueue, 'unit-board')"), 3);
         await sent();
         unnamedPlace = -1;
         queueFixture.move_revision += 'named';
@@ -4106,7 +4263,7 @@ try {
           document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
           return true;
         })()`);
-        await waitForLine('unit-board · test affected moved from 2 to 3');
+        await message('unit-board · test affected moved from 2 to 3');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
         const moveStart = await grip('typesafe');
@@ -4120,7 +4277,7 @@ try {
           move:{row_id:'remote-start', movable:false}}, ...queueFixture.waiters]);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...moveTarget, button:'left', buttons:0, clickCount:1});
         const changed = ['natemerge', 'typesafe', 'aws', 'unit-board', 'postmaster'];
-        await waitForLine('typesafe · test affected moved from 5 to 2');
+        await message('typesafe · test affected moved from 5 to 2');
         assert.deepEqual((await snapshot()).handles, changed);
         await sent();
         // A reading written before the answer keeps the move on the page.
@@ -4143,7 +4300,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...retryStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 4 to 3');
+        await message('typesafe · test affected moved from 4 to 3');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
@@ -4159,7 +4316,7 @@ try {
         assert.ok(await evaluate('!latest.waiters.some(row => row.key === "remote-start")'));
         assert.ok(await evaluate(`Boolean(document.querySelector('tr[data-tip="wait:remote-start"]'))`));
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...nextTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 3 to 4');
+        await message('typesafe · test affected moved from 3 to 4');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'new-unit', 'aws', 'typesafe', 'unit-board', 'postmaster']);
         assert.ok(await evaluate('!document.querySelector(\'tr[data-tip="wait:remote-start"]\')'));
@@ -4176,7 +4333,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...macStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...macTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...macTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 5 to 1');
+        await message('typesafe · test affected moved from 5 to 1');
         assert.deepEqual(await evaluate(`['typesafe', 'natemerge', 'new-unit', 'mac-only'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '2', '3', '4']);
         assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr[data-tip="wait:mac-only"] td.machine .machine')]
@@ -4198,27 +4355,15 @@ try {
           document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
           return true;
         })()`);
-        await waitForLine('typesafe · test affected moved from 1 to 3');
+        await message('typesafe · test affected moved from 1 to 3');
         await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unnamed-wait', 'natemerge', 'typesafe']);
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('typesafe · test affected moved from 3 to 1');
-        await sent();
+        await undo('typesafe', 1);
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['typesafe', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles.slice(0, 2), ['typesafe', 'natemerge']);
 
-        if (queueDragProof) {
-          const clip = await evaluate(`(() => {
-            const walk = document.querySelector('#walk').getBoundingClientRect();
-            const top = document.querySelector('#walk .queue-title').getBoundingClientRect().top + scrollY - 10;
-            const bottom = document.querySelector('#queue-feedback').getBoundingClientRect().bottom + scrollY + 12;
-            return {x:Math.max(0,walk.left-10),y:top,width:Math.min(innerWidth-walk.left,walk.width+20),height:bottom-top,scale:1};
-          })()`);
-          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
-          await writeFile(join(folder, 'drag-dark.png'), Buffer.from(shot.data,'base64'));
-        }
         queueFixture = null;
         servedReading = base;
       }
@@ -4286,6 +4431,7 @@ try {
             destination:{kind:'QueueDrop', neighbor:'drag-7', side:'before'},
             message:'That step left the queue.',
           });
+          assert.equal(await evaluate("document.querySelectorAll('[data-send-undo]').length"), 0);
           assert.ok(await evaluate(`(() => {
             const {top, bottom, height} = document.querySelector('#queue-feedback').getBoundingClientRect();
             return height > 0 && top >= 0 && bottom <= innerHeight;
