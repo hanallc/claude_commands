@@ -54,7 +54,7 @@ from scripts.alerts import aws_reads
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_files
-from scripts.message import send_result, session_send
+from scripts.message import review_hold, send, send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
     firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
@@ -468,6 +468,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "REBUILD_NEEDS_DIR": str(temporary / "rebuild-needs"),
             "XDG_STATE_HOME": str(temporary / "key-state"),
             "STAFF_FILE": str(staff_file)})))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
         # The startup tests exercise code scans and recovery separately.
@@ -2601,9 +2602,11 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             go_post(handler)
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_error) as delivery,
+              patch.object(list_page, "deliver_go", wraps=list_page.deliver_go) as deliver,
               patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client)):
             code, reply = self.post(go_ledger.GO_PATH, body)
             self.assertTrue(self.go_posts.wait_until_none_run(), "The Go POST did not finish.")
+            self.assertEqual(deliver.called, code == 200, "A Go with code 200 starts its delivery.")
         return code, reply, delivery
 
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:

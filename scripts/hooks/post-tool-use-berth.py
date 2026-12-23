@@ -37,6 +37,8 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    not record, or a change of another file in the folder of a deleted path does not.
 6. The hook has one time limit for all its steps, a little shorter than the limit of Codex. At this limit it stops its
    steps and tells the worker. It clears the record of the checked paths, so the next shell command does the check again.
+   After a fault in its check, it does the same. The answer of cargo-berth is read before the check, so the worker gets
+   that answer in each case, and a stop stays a stop.
    cargo-berth can then hold a claim that the run state does not record. docs/direct/phase_reservation.md states what follows.
 
 The hook adds no new refusal of its own: a fail-open status allows the command.
@@ -49,6 +51,7 @@ except FileNotFoundError:
 
 import os
 import sys
+import time
 
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib import berth_bound  # noqa: E402
@@ -56,6 +59,7 @@ from scripts.lib import berth_bound  # noqa: E402
 TYPE_CHECKING = False
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from subprocess import CompletedProcess
 
@@ -71,6 +75,7 @@ if TYPE_CHECKING:
 CHECKED = 0
 # The time that stays for the last answer, and for a slow start, before Codex ends the hook.
 ANSWER_SECONDS = 5
+SHORTEST_SECONDS = 0.001
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
@@ -382,14 +387,14 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) 
     return notice
 
 
-def _run_berth_hook(payload: dict[str, object], cwd: str) -> CompletedProcess[str] | None:
-    """Give the payload to the cargo-berth hook; None when it does not start."""
+def _run_berth_hook(payload: dict[str, object], cwd: str, seconds: float) -> CompletedProcess[str] | None:
+    """Give the payload to the cargo-berth hook; None when it does not start. It raises TimeoutExpired at the time limit."""
     import json
     import subprocess
 
     try:
         return subprocess.run(BERTH_HOOK, input=json.dumps(payload), capture_output=True, check=False,
-                              text=True, cwd=cwd)
+                              encoding="utf-8", errors="replace", cwd=cwd, timeout=seconds)
     except OSError:
         return None
 
@@ -436,18 +441,28 @@ def _is_overlap_only(text: str) -> bool:
     return bool(causes) and all(any(re.fullmatch(form, line) for form in OVERLAP_LINES) for line in causes)
 
 
-def _report_overlap(text: str, fields: dict[str, object], cwd: str) -> Answer:
-    """Give the report of cargo-berth to the worker, then add the result of the check of all changed paths.
+def _said(answer: Answer | None) -> tuple[str, str]:
+    """Read the short and the full text of cargo-berth."""
+    from typing import cast
 
-    cargo-berth tells an overlap one time, so its text is in each answer, also after the time limit.
+    if answer is None:
+        return "", ""
+    message = answer.get("systemMessage")
+    detail_value = answer.get("hookSpecificOutput")
+    detail = cast(dict[str, object], detail_value) if isinstance(detail_value, dict) else {}
+    context = detail.get("additionalContext")
+    summary = message if isinstance(message, str) else ""
+    text = context if isinstance(context, str) and context else summary
+    return summary or text, text
+
+
+def _overlap_answer(text: str, found: Answer | None) -> Answer:
+    """Give the report of cargo-berth to the worker, then the result of the check of all changed paths.
+
+    cargo-berth tells an overlap one time, so its text is in each answer.
     """
     told = ("cargo-berth reports an overlap with another unit. The overlap stops no work, also where the report says STOP. "
             + f"Send the report to your unit director, who decides the order: {text}")
-    try:
-        _forget_checked(fields, cwd)
-        found = _legacy_check(fields, cwd, silent=True)
-    except OutOfTime:
-        found = _late_answer(fields, cwd)
     if found is None:
         return _notice(told, told)
     if "stopReason" in found:
@@ -456,62 +471,29 @@ def _report_overlap(text: str, fields: dict[str, object], cwd: str) -> Answer:
     return _notice(told, told)
 
 
-def _response(answer: Answer, stop: bool, fields: dict[str, object], cwd: str) -> Answer | None:
-    """Stop the worker's turn when cargo-berth says stop; else give its notice to the worker.
-
-    A stop only for an overlap gives a notice, and the turn continues.
-    """
-    from typing import cast
-
-    message = answer.get("systemMessage")
-    detail_value = answer.get("hookSpecificOutput")
-    detail = cast(dict[str, object], detail_value) if isinstance(detail_value, dict) else {}
-    context = detail.get("additionalContext")
-    summary = message if isinstance(message, str) else ""
-    text = context if isinstance(context, str) and context else summary
-    if not text:
-        return None
-    if stop and _is_overlap_only(text):
-        return _report_overlap(text, fields, cwd)
-    if stop:
-        # An overlap can be one of the causes, so the next check reads each path again.
-        _forget_checked(fields, cwd)
-        reason = (f"cargo-berth stopped this shell command's change: {text} Do not retry around it; "
-                  + "tell your unit director, who answers berth overlaps.")
-        return _stop_answer(reason)
-    return _notice(summary or text, text)
-
-
-def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
-    """Give the command to cargo-berth, then do the earlier check when its answer asks for it."""
-    identity = os.environ.get(BERTH_SESSION_ENV)
-    result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd)
-    if _found_no_change(result):
-        return _legacy_check(fields, cwd, silent=True)
-    answer = _berth_answer(result)
-    stop = _stated_stop(answer)
-    if answer is not None and stop is not None:
-        response = _response(answer, stop, fields, cwd)
-        if response is None and not stop:
-            return _legacy_check(fields, cwd, silent=True)
-        return response
-    return _legacy_check(fields, cwd)
-
-
 def _limit_seconds() -> float:
     return berth_bound.SHELL_HOOK_SECONDS - ANSWER_SECONDS
 
 
-def _late_answer(fields: dict[str, object], cwd: str) -> Answer:
-    """Tell the worker that the time limit ended the check, and make the next command check each path."""
-    _forget_checked(fields, cwd)
-    text = (f"The check of the changed files did not finish in {_limit_seconds():g} seconds. "
-            + "The next shell command does this check again.")
+def _unfinished(fields: dict[str, object], cwd: str, cause: str) -> Answer:
+    """Tell the worker that the check did not end, and make the next command check each path."""
+    import contextlib
+
+    with contextlib.suppress(Exception):
+        _forget_checked(fields, cwd)
+    text = f"The check of the changed files {cause}. The next shell command does this check again."
     return _notice(text, text)
 
 
-def _within_limit(fields: dict[str, object], cwd: str) -> Answer | None:
-    """Check the command. At the time limit, stop the running step and its process, and tell the worker."""
+def _late(fields: dict[str, object], cwd: str) -> Answer:
+    return _unfinished(fields, cwd, f"did not finish in {_limit_seconds():g} seconds")
+
+
+def _run_step(step: Callable[[], Answer | None], fields: dict[str, object], cwd: str, ends: float) -> Answer | None:
+    """Run this step of the check. At the time limit or after a fault, stop it and return a notice.
+
+    Only this step can end early. The answer of cargo-berth is read before it, so the caller always has that answer.
+    """
     import signal
 
     def end(_signal: int, _frame: object) -> None:
@@ -519,15 +501,51 @@ def _within_limit(fields: dict[str, object], cwd: str) -> Answer | None:
 
     previous = signal.signal(signal.SIGALRM, end)
     try:
-        _ = signal.setitimer(signal.ITIMER_REAL, _limit_seconds())
+        # A timer of zero seconds never ends.
+        _ = signal.setitimer(signal.ITIMER_REAL, max(ends - time.monotonic(), SHORTEST_SECONDS))
         try:
-            return _check_command(fields, cwd)
+            return step()
         finally:
             _ = signal.setitimer(signal.ITIMER_REAL, 0)
     except OutOfTime:
-        return _late_answer(fields, cwd)
+        return _late(fields, cwd)
+    except (Exception, SystemExit) as fault:
+        return _unfinished(fields, cwd, f"failed. Tell your unit director: {type(fault).__name__}: {fault}")
     finally:
         _ = signal.signal(signal.SIGALRM, previous)
+
+
+def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
+    """Give the command to cargo-berth, then do the earlier check when its answer asks for it.
+
+    The turn stops when cargo-berth says stop. A stop only for an overlap gives a notice, and the turn continues.
+    """
+    from subprocess import TimeoutExpired
+
+    ends = time.monotonic() + _limit_seconds()
+    identity = os.environ.get(BERTH_SESSION_ENV)
+    try:
+        result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd, _limit_seconds())
+    except TimeoutExpired:
+        return _late(fields, cwd)
+    answer = _berth_answer(result)
+    stop = _stated_stop(answer)
+    summary, text = _said(answer)
+    if stop is False and text:
+        return _notice(summary, text)
+    if stop and not _is_overlap_only(text):
+        # An overlap can be one of the causes, so the next check reads each path again.
+        _ = _run_step(lambda: _forget_checked(fields, cwd), fields, cwd, ends)
+        return _stop_answer(f"cargo-berth stopped this shell command's change: {text or 'it gave no reason.'} Do not retry "
+                            + "around it; tell your unit director, who answers berth overlaps.")
+
+    def check() -> Answer | None:
+        if stop:
+            _forget_checked(fields, cwd)
+        return _legacy_check(fields, cwd, silent=stop is not None or _found_no_change(result))
+
+    found = _run_step(check, fields, cwd, ends)
+    return _overlap_answer(text, found) if stop else found
 
 
 def decide(raw: str) -> int:
@@ -547,7 +565,7 @@ def decide(raw: str) -> int:
     if fields.get("tool_target_is_remote") is True:
         # Codex says the command ran on another filesystem, so a local fingerprint would read the wrong files.
         return 0
-    answer = _within_limit(fields, cwd)
+    answer = _check_command(fields, cwd)
     if answer is not None:
         print(json.dumps(answer))
     return 0

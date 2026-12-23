@@ -2684,6 +2684,12 @@ Under All, the rows load when the reader comes near the end of the open rows.
 So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
+A Closed row with linked reviews shows “Checking linked reviews…” until the page reads their status (`?closed-reviews=1`, List 6137).
+That read starts after the rows load and is separate from the counts, so the open rows never wait for it.
+The server makes the status from the row projections and keeps the Review records that it read for the next request.
+While a Closed row shows, each page refresh and each review saved on the page reads the status one time.
+A closed item in the dialog gets its status from the same read. The page reads no status while no Closed row shows.
+A new copy of a row keeps the earlier status until the next answer. So does a row after a failed read.
 The State cell shows the parking end time or delivery condition under the saved state.
 The row shows **New answer** under the state when it is in Answered (List 1088).
 The total does not count unread items.
@@ -2804,8 +2810,9 @@ The State cell shows “N changes for you” when every review that needs nate i
 It shows “N reviews for you” for other review types or mixed types.
 Without a review for nate, unfinished reviews show “N reviews waiting on others”.
 A count of 1 takes the singular, for example “1 change for you”.
-When every linked review is Done, it shows “Reviews done — decide: close, keep or park”.
-A missing review key counts as Done.
+When every linked review is Done, it shows “Reviews done — decide: close, keep or park”. A closed item shows only “Reviews done”.
+A Proposal whose file was removed counts as Done. Any other missing review shows “Linked review status unavailable”.
+A linked Proposal keeps its status after its author leaves the staff and after it closes (List 6137).
 An item without links shows no review line.
 The expanded List row repeats the line above its actions and shows each review's shown ID.
 Only types in `review_page.TYPES` link to Review cards.
@@ -3439,6 +3446,10 @@ If the List cannot read or decode a file, it uses no rows from that file. It rep
 An unreadable row gives no proof of delivery. The List counts the stop if it finds no delivery path.
 The message and group locks share a two-second limit for each delivery check.
 A busy message lock preserves the names, counts and alert records of all stopped recipients until the next check.
+An unreadable key state shows the name. This difference is wanted: the lock is free again in the next minute, and an unreadable state gives no proof of delivery.
+The timer waits two seconds for the delivery lock of a Go. A page action has no such limit for a Go.
+The timer and the page actions wait two seconds for each lock of a Studio alert.
+If a lock stays busy, the timer continues with the next notice and tries again the next minute. A busy lock gives no error line.
 A busy group lock has this effect only for its recipient. The timer tries again the next minute.
 A fault in one alert file keeps the notice open. The timer continues with the other recipients.
 The timer reports the fault on stderr and tries again with the same saved alert key.
@@ -3447,13 +3458,26 @@ If a worker misses a Builds Kill or Go notice, the parent can accept the alert.
 The worker's name stays until a receipt arrives.
 At `delivery_copy_limit` consecutive stops, the List alerts the showrunner unless the sender already has an accepted alert for this notice.
 An accepted sender alert shows the name immediately. A deadline mark alone does not prove acceptance.
-A later hard failure can still cause a separate List alert.
-If the List alerts first, the sender can still alert the parent at the deadline.
+An accepted stop alert of the List also covers the sender. The queue then sends no deadline alert for this notice.
+A new List group removes the mark, so the sender can alert again. The group file records the mark.
+If the message lock is busy, each later check tries the same change again.
+Two alerts for one notice are still possible in these orders:
+
+- a stop alert or a sender alert, and then a hard failure.
+- a hard failure, and then the deadline or the copy limit of the queue.
+- a List alert and a sender alert at the same moment.
+
 The timer saves the group, session, stop count and accepted alert in `notice-alerts` beside the Go ledger.
 A digest of the notice key and staff ID names each file.
 The timer retries each unaccepted alert with the same key for that person and fact.
 A damaged file starts a new group with zero stops and no accepted alert.
 The timer lists the files before it reads open notices. It removes obsolete files only after a complete read.
+The removal has these limits. A change outside them goes to bob first.
+
+- The code sets the folder. No path comes from input or configuration.
+- It removes files in that folder only. It removes no folder and reads no subfolder.
+
+Two checks at the same time use one group, so both use the same alert key.
 Go records keep the old format. The List saves one additional recipient as a string and two or more as a list.
 An older console cannot read a List item with a saved No (`go-no`) or two or more additional recipients.
 Before you restore an older console, add support for both forms to its List reader.
@@ -3471,13 +3495,16 @@ Three such stops end the group, keep the name on the page and cause one alert.
 If the sender stops after the last reservation, the next send puts the notice in the queue.
 The queue checks for a receipt and alerts the parent or the reader without sending another copy.
 A replacement row keeps the deadline, count and receipts of the group.
+The sender adds one line with `kept_event: lost` to `log.jsonl` for each missing row that it replaces.
 The sender checks postmaster receipts first. It then reads each session transcript backwards once for the group.
 The timer and startup recovery check for late receipts from all groups.
 They start another group only if the recipient has a session that received no previous copy.
 **Retry words** and **Retry Go delivery** start another group for each missing recipient who reached the copy limit.
 Each group uses the same notice key and can send up to three copies.
-When a queue row for a worker ends before the copy limit, the next List check starts a new group with count 0.
-Thus, the limit of three copies applies to one group.
+When a queue row for a worker ends before the copy limit, the next List check queues the notice again and continues the count.
+Thus, a worker gets at most three copies of a notice. **Retry words** or a new session starts the count again.
+If a worker has no open pane or its pane is blocked, its queue keeps the words and its holder gets one alert with the full words.
+The name clears only when the worker gives a receipt.
 The other machine needs this version before it receives `--retry-words` because an older `send.py` refuses the option.
 If a copy waits or a receipt confirms delivery, the button sends no new copy.
 Before List admission, the timer checks new transcript lines for receipts.
@@ -3496,7 +3523,8 @@ The List timer is the only retry loop for a notice that a List item holds, Studi
 A second thread repeats messages that no List item holds, such as the words of a Review row.
 The List timer starts the sender for each retry when the owner uses another host.
 The server reads the key file once per round with open notices. The file on natedev measures 26 MB.
-A damaged Go record stops alert cleanup. The server reports the path once.
+Alert cleanup skips a damaged Go record because no send uses it. A Go record that the server cannot read stops the cleanup.
+The server reports each path once.
 Page actions use the sender directly.
 The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.
@@ -3640,6 +3668,7 @@ The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
 A refresh keeps the current counts until the next counts request succeeds.
 A failed or timed-out counts request keeps waiting rows on “Checking linked reviews…”, and the next refresh asks again.
+A later answer replaces the status of a row that no longer waits.
 For each of these requests, the server runs one read at a time. The read continues after its request ends.
 A read can last longer than a browser request (List 6042). After half of `page_request_timeout_seconds`, the server answers `202` with `X-Studio-Refresh`.
 The browser returns this header and gets the same read. It stops when the page is hidden.
@@ -4571,6 +4600,12 @@ For example, `/console/workflow.html#code/normal/1` shows the second event.
 `/console/images.html` shows registered images with their instructions, oldest first.
 A new image goes to the end, so the cards above it keep their places.
 The console lists it as **Mockups**, with the Lucide `image` icon.
+Use `/console_shot` on natedev to compare a Builds page element on local `origin/main` and a branch.
+The command makes each page with the template and the code of its own commit, so a change in a shared page file shows in the picture.
+The command uses one clock and one private reading. For feed changes, supply separate readings with the same `read_at`.
+It writes `before.png` and `after.png` outside the build queue in a scope.
+`command.memory_max_gib` in `config/detached_runs.conf` sets the memory limit of the scope.
+
 A showrunner or unit uses one command to register an image, a pair or a sequence.
 
 ```sh
@@ -4598,7 +4633,8 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   Move the time bar to select a time. Press the video to enlarge it. Press it again or press Escape to close the large view.
   A refresh keeps the video, its size and its playback state for the same card and file.
   A failed request pauses the video and keeps its place. **Play** loads the video again.
-  The error text shows only for a file that the browser cannot play.
+  If the first load fails or the file is missing, the next refresh loads the video again.
+  The error text shows for a missing file or a file that the browser cannot play. A refresh does not load a file again that the browser cannot play.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
 - A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.

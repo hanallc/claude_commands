@@ -402,11 +402,8 @@ only to complete a report.
   The sender restores a parked worker for delivery.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
   detaches through `detached_runs.py` and handles TERM to stop its step.
-- For a run in the memory queue, cancel its owning run as above. The queue
-  drops dead callers on its next read. It has no separate cancel command;
-  `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet; report any run you
-  cannot cancel.
+- Change the tests of a waiting run with `--replace <run id>` on `copies.py run` or `verify.sh`.
+- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run id>`.
 </WorkerRuns>
 
 <WorkerLaunchFailure>

@@ -337,7 +337,7 @@ class SendTests(SendFixture):
             return send.RelayTransportResponse(0, events, "", target,
                                                send.RelayRequestForwarded("t1", send.agent_text(message, via_relay=True)))
 
-        self.outcome = send.UncertainRelayDelivery("failed", "No receipt.")
+        self.outcome: send.Result = send.UncertainRelayDelivery("failed", "No receipt.")
         self.session(name, name)
         _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_copy_limit=3")
         with (mock.patch.object(send, "now", return_value=send.now()) as clock,
@@ -5433,6 +5433,20 @@ class SendTests(SendFixture):
         self.release_producer_batch(at + timedelta(seconds=30))
         delivered, = self.relayed
         self.assertIn("Urgent report.", delivered.text)
+
+    def test_a_late_build_stop_for_a_closed_producer_reaches_its_parent(self) -> None:
+        at = self.producer_batch()
+        self.staff_member("parent", "parent")
+        self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], parent=staff.ReportsTo(staff.StaffId("parent")))
+        result = self.send_producer("Build stopped.", "--key", "builds-kill:one", "--review-delivery")
+        self.assertEqual(result.outcome, "kept", result.detail)
+        key = review_hold.BatchRecipientKey("recipient")
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=20)),
+              mock.patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent):
+            send.report_overdue_messages(key)
+            send.report_overdue_messages(key)
+        self.assertEqual({cast(tuple[object, ...], call.args)[0] for call in parent.call_args_list}, {"staff:parent"})
+        self.assertEqual(len({cast(tuple[object, ...], call.args)[-1] for call in parent.call_args_list}), 1)
 
     def test_only_new_producer_messages_send_late_notices(self) -> None:
         at = self.producer_batch()

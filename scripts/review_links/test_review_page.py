@@ -39,7 +39,7 @@ from scripts.agents.remote import local_machine
 from scripts.nightly_review import candidates
 from scripts.production.issues import Issue
 from scripts.production.investigation import InvestigationKind
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.review_links import (
     answer_sources, change_browser, change_page, question_record, for_you, page_frame, review_items, review_page, review_link,
     decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
@@ -3900,6 +3900,42 @@ function installCardTransport(view){
                 link = review_page.ListReviewLink(key, review_page.list_review_copy(item))
                 selected = unpublished.resolve_list_link(self.root, link)
                 self.assertEqual(review_items.source_path(selected), review_items.source_path(item))
+
+    def test_linked_proposals_keep_their_status_in_each_read(self) -> None:
+        proposal, _ = self.decisions()
+        source = Path(proposal.removeprefix('proposal/'))
+        text = source.read_text()
+        author_left = re.sub(r'(?m)^proposed_by: .*$', f"proposed_by: {fixture_runtime_id('author-left')}", text)
+        self.assertNotEqual(author_left, text)
+        keys: dict[str, str] = {}
+        for name, content in (('left', author_left), ('closed', author_left.replace('status: open', 'status: closed')),
+                              ('damaged', text.replace('status: open', 'status: open\nreview_state: blocked')),
+                              ('removed', None)):
+            path = source.with_name(f'linked-{name}.md')
+            if content is not None:
+                _ = path.write_text(content)
+            keys[name] = review_items.proposal_record_key(path)
+        owner = fixture_member("producer", name="morty").id
+        first = the_list.add(owner, "First", owner=list_records.UnassignedOwner.NATE, source="test", changes={})
+        first = the_list.link(owner, first.id, (keys['left'], keys['closed'], keys['damaged']), source='test')
+        second = the_list.add(owner, "Second", owner=list_records.UnassignedOwner.NATE, source="test", changes={})
+        _ = the_list.link(owner, second.id, (keys['removed'],), source='test')
+        snapshot = review_page.build_snapshot(self.root)
+        disk = list_page.LinkedReviewRead.FROM_DISK
+        with patch.object(review_items, 'log_source_failure'):
+            linked = list_page.linked_reviews(self.root, snapshot.members, disk, first)
+            updates = list_page.render_review_updates(self.root, snapshot.members, disk)
+        states = {keys['left']: review_items.ReviewState.OPEN, keys['closed']: review_items.ReviewState.DONE}
+        self.assertEqual({key: linked[key].state for key in linked}, states)
+        self.assertIn('data-list-review-read-error', updates)
+        done = updates.partition(f'data-list-review-key="{owner}/{second.id}"')[2].partition('</template>')[0]
+        self.assertIn('Reviews done', done)
+        self.assertNotIn('data-list-review-read-incomplete', done)
+        unpublished = replace(snapshot, records={}, list_detail_records={})
+        for key, state in states.items():
+            with self.subTest(key=key):
+                link = review_page.ListReviewLink(key, review_page.list_review_copy(linked[key]))
+                self.assertIs(unpublished.resolve_list_link(self.root, link).state, state)
 
     def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
         keeper, identity, report, _ = self.completed_list_investigation()
