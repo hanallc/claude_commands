@@ -365,7 +365,8 @@ worker, per <WritePromptContract/> item 3. A live run keeps the worker's
 launcher attached, so the dispatch finishes only when the worker is done.
 Records are in `${SESSION_DIR}/detached_runs/`, each log beside its record.
 For Python test runs, pass `--kind python-tests` before `--`.
-To limit memory for the detached command, use this scope form.
+Background commands have an 8 GiB limit (`command.memory_max_gib`) that `systemd-run` can only reduce, so use `/build:hand_made` for more memory.
+Use this scope form for a smaller limit.
 
 ```sh
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>

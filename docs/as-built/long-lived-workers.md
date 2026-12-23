@@ -699,8 +699,8 @@ The command uses that folder for `TMPDIR`, `TEMP`, and `TMP`.
 If the write to the admission pipe fails, `start` removes the folder under the lock.
 It releases the lock before it stops the command.
 For Verify, `start` also accepts the script pin before the command can run.
-If the scope fails before admission, the waiter starts the unscoped command once.
-The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
+If a limited scope fails before admission, the waiter reports exit 125 and skips the command.
+Only a command without this limit can retry once without a scope.
 `start` starts a shell to handle waiter signals.
 A signal makes the waiter write a note beside the run record.
 The shell starts the stop command, which sends TERM to the command group.
@@ -811,6 +811,16 @@ The memory test samples the waiter and its descendants. It excludes the workload
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The command runs in its own session.
 On natedev, the launcher starts the command scope in `builds-detached-<id>.slice`.
+`command.memory_max_gib` in `config/detached_runs.conf` limits the command scope to 8 GiB with no swap.
+At the limit, the kernel first reclaims memory. If that fails, it stops the whole scope.
+The launcher also limits a direct `systemd-run --scope` wrapper. If systemd refuses the limit, the command cannot start.
+A scope behind another program, such as `nice`, `timeout` or a shell, has no such limit.
+A host without a user manager runs the command without a scope or this limit.
+The test switch `BUILDLOG_SCOPE=0` disables the scope.
+Queue steps use separate scopes in the same slice. The queue controls their memory.
+The launcher exempts its own `verify.sh`, `copies.py run` and `production/hand_made.py` entry points.
+The finisher checks the run slice for memory kills before it removes the slice.
+The result gives the saved limit and directs the caller to `/build:hand_made`.
 The slice name uses the run ID without dashes.
 Each run slice is under `builds-detached.slice`, which is under `builds.slice`.
 The limits and anonymous memory totals of `builds.slice` include the nested scopes.
@@ -826,10 +836,12 @@ The scope launchers use the run slice when the variable is set.
 Transient services keep their usual placement.
 `detached_runs.py start` requires `systemd-run --scope` or `systemd-run --user --scope` when the program is `systemd-run`.
 Other `systemd-run` forms return exit 2.
-With a run slice, the launcher uses the user manager and adds `--slice-inherit` to this scope wrapper.
+The launcher adds `--slice-inherit` unless the wrapper specifies its own slice or already requests inheritance.
+A wrapper with its own `--slice=` gets the limit, but the run slice can miss its memory kill.
+In that case, the result gives the exit status without the memory message.
 The guard skips `env` assignments and the two-word `-u` and `--unset` options.
 If `env` uses another option, the guard refuses the start when a later argument contains `systemd-run`.
-To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
+To set a smaller limit, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
 The record saves the command's process group as `command_group`.
 
 1. Wait for the stop lock.
@@ -874,7 +886,7 @@ After a normal command exit, `finish` gives the slice members the stop grace to 
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
-The result includes the command's exit status.
+The result gives the exit status unless a memory failure replaces it with the saved limit.
 Exits 76 and 77 also include instructions for the next action.
 A stop ends only the detached run, regardless of who requests it.
 Agents start in the configured agents slice, even when a detached run starts them.

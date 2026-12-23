@@ -556,6 +556,12 @@ def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
         raise GateControllerStopFailed("\n".join(failures))
 
 
+def scope_memory_args(memory_max: int) -> list[str]:
+    if not memory_max:
+        return []
+    return [f"--property=MemoryMax={memory_max}", "--property=MemorySwapMax=0", "--property=OOMPolicy=kill"]
+
+
 def scope_slice_args(default: str = "", *, environment: Mapping[str, str] = os.environ) -> list[str]:
     """Use the detached run slice or the caller's usual slice."""
     name = environment.get(DETACHED_SLICE_ENV) or default
@@ -698,6 +704,19 @@ def _open_saved_slice(scope: RunSliceIdentity) -> int:
         os.close(directory)
         raise _SliceIdentityChanged("cannot open run slice: the directory identity changed")
     return directory
+
+
+def slice_memory_kill(scope: RunSliceIdentity) -> bool:
+    """The run slice keeps the counters after systemd removes the command scope."""
+    directory = _open_saved_slice(scope)
+    try:
+        events = dict(line.split() for line in _read_cgroup_file(directory, "memory.events").splitlines())
+        if not {b"oom", b"oom_group_kill"} <= events.keys() or any(not value.isdigit() for value in events.values()):
+            raise ValueError("invalid memory counters")
+        # Queue steps do not kill the group. A system-wide shortage does not increment oom in this slice.
+        return int(events[b"oom_group_kill"]) > 0 and int(events[b"oom"]) > 0
+    finally:
+        os.close(directory)
 
 
 def _check_saved_slice(scope: RunSliceIdentity) -> None:
