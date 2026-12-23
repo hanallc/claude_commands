@@ -24,7 +24,7 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - `verbose`: brief and gate each phase; bounded `auto` controls temporarily remove
   the per-phase stops without removing the briefings.
 - Free text amends or narrows the selected work.
-- In a sequenced plan, each phase represents one List item. Use the item number as the phase ID.
+- A plan with `### Item` headings is sequenced. Each phase represents one List item. Use the item number as the phase ID.
   The List holds its state and selects the next item. See “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
 - `single` and `verbose` are mutually exclusive.
 
@@ -829,9 +829,45 @@ answer from the completed report and preserve the gate.
 </VerbosePostPhaseGate>
 
 <NextPhase>
-At <PhaseEnd/>'s next boundary, choose the next phase or close the plan.
-If no todo phase remains, run <FinalGate/>, <RunAsBuilt/>, the final <PeriodicCI/>
-point and <CICleanup/>, then <RunSummary/>.
+Use the headings of the current plan to select its steps.
+`plan_tool.py format` identifies the owner's work source only.
+
+A plan with `### Phase` headings keeps all phased plan steps, even if the owner moves to the List.
+At the next <PhaseEnd/> boundary, choose the next todo phase.
+When no todo phase remains, complete the plan in this order.
+
+1. Run <FinalGate/>.
+2. Run <RunAsBuilt/>.
+3. Run the final <PeriodicCI/> point.
+4. Run <CICleanup/>.
+5. Run <RunSummary/>.
+
+After the summary, a moved owner uses steps 1 to 4 below.
+A plan with `### Item` headings is sequenced. Its end does not trigger <FinalGate/> or end the run.
+For a sequenced plan or a moved owner without a current plan, use these steps.
+The session start shows the queue rows. Never start work from a saved copy.
+
+1. Read `the_list.py queue --owner <staff id>` before each start.
+   Read it again after any of these messages.
+   - “Item <n> can start: <title>”
+   - “Start L<n>: <title>”
+   - “You are the producer of item <n>: <title>”
+   - “New Task List item <n>. You are the assignee.”
+2. Continue the first row with `continue` that has work for you.
+   Skip rows with the step `merging` or `proving`.
+3. Otherwise, run `the_list.py take L<n>` for the first row with `take`.
+   Start the item only if the command prints `L<n> Working`.
+   After `not taken`, read the queue again.
+   If the same row still shows `take`, report the row and the printed text to the showrunner.
+   Do not repeat that take. For a different result, use the new rows from step 2.
+   If no row offers `take`, use the first design action.
+   - For `take-design`, run `the_list.py design-take --id L<n> --run <design run>`.
+   - For `continue-design`, continue the design of that item.
+4. If no row has an action for you, report that no work is ready.
+   End the turn with a wait per <WaitRecord/>.
+
+The tools record Writing, Reviewing, Testing, Merging and Proving. Never type a step.
+See “Unit work queue” in `docs/as-built/showrunner-automation.md`.
 
 For `next N`, decrement after completion and clear at zero. For `through X`,
 clear after X. In verbose mode outside an active window, use <PhaseEnd/>'s

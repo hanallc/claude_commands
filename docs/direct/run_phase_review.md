@@ -65,7 +65,13 @@ Ad hoc work skips this section.
 <RunPhaseShrink>
 Style units apply <StyleStandingLifetime/> in `docs/direct/style_unit.md` instead of shrink.
 
-For a phased plan, read `~/.claude/commands/plan/shrink.md` in full and apply it
+For a sequenced plan, find pending shrinks in the plan and the run history.
+
+1. Find `### Item` sections that still contain a Work Order. Match their numbers to `phase_finished` events by `phase_id` with status `completed`.
+2. Check each item number on the List page. The queue omits Delivered and Closed items.
+3. Use each Delivered or Closed item number as `<current-id>`. Defer all others.
+
+For either plan format, read `~/.claude/commands/plan/shrink.md` in full and apply it
 with arguments `"${PLAN_DOC}" --phases <current-id> --closeout "${SESSION_DIR}"`
 at the shrink step. Shrink replaces only the completed phase's `Work Order`
 with `As-built`; prior `done` phases must remain byte-identical. Remaining

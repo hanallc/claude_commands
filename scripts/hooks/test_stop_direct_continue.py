@@ -478,6 +478,40 @@ class DirectorStopTests(unittest.TestCase):
             fixture.start_worker_dispatch()
             self.assert_blocked(fixture.call())
 
+    def test_direct_unit_uses_list_actions_after_the_move(self) -> None:
+        from scripts.production import list_records, queue_order, test_session_work, the_list, unit_queue, unit_queue_map
+        from scripts.production.staff_rows_test_support import OWNER
+
+        root = test_session_work.temporary_list(self)
+        hook = import_module("scripts.hooks.stop-direct-continue")
+        read = cast(Callable[[Path, staff.StaffRow], object], hook.direct_work_state)
+        found = cast(Callable[[str], object], hook.UnitWorkFound)
+        idle = cast(Callable[[], object], hook.UnitIdle)
+        _ = (root / "plan.md").write_text("## Phase 2 — Check the result · status: todo\n")
+        _ = (root / "progress_history_state.json").write_text(json.dumps({
+            "working_dir": str(root), "open_phases": [], "pass": {}, "plan_doc": "plan.md"}))
+        unit_queue_map.save(OWNER.id, ())
+        _ = unit_queue.state_path(OWNER.id).write_text(json.dumps([unit_queue.stored(unit_queue.QueuedItem("Old work"))]))
+        item = test_session_work.queued(OWNER, "Repair the page")
+        self.assertEqual(read(root, OWNER), found(f"{item.id} take"))
+        _ = the_list.update(test_session_work.KEEPER, item.id,
+                            {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="nate")
+        self.assertEqual(read(root, OWNER), idle())
+        _ = the_list.add(test_session_work.KEEPER, "Style tickets", owner=OWNER.id, source="style",
+                         changes={"item_type": list_records.ItemType.TASK, "state": list_records.ItemState.WORKING,
+                                  "tags": (list_records.Tag("style team"),)})
+        self.assertEqual(read(root, OWNER), idle())
+        working = the_list.add(test_session_work.KEEPER, "Check the text", owner=OWNER.id, source="nate",
+                               changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
+        self.assertEqual(read(root, OWNER), found(f"{working.id} continue"))
+        for step in (list_records.WorkStep.MERGING, list_records.WorkStep.PROVING):
+            with self.subTest(step=step):
+                event = list_records.StepStarted(step.value, working.working_count, "tool", "worker", step, the_list.now())
+                _ = the_list.record_step(test_session_work.KEEPER, working.id, event, source="tool")
+                self.assertEqual(read(root, OWNER), idle())
+        _ = queue_order.path(OWNER.id).write_text("{}")
+        self.assertIn("queue order", str(read(root, OWNER)))
+
     def test_direct_unit_with_a_pending_plan_phase_still_wakes(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("direct")
