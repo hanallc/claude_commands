@@ -717,15 +717,9 @@ class LedgerTestCase(WriterComparisonCase):
         return [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(style_ledger.__file__)), *arguments[:prefix],
                 "--repo", str(self.repo), *arguments[prefix:]]
 
-    def forget_tips(self) -> None:
-        """Drop the process tip cache, as a new ledger process starts with none."""
-        read_tip = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_read_tip"])
-        cast(Callable[[], None], getattr(read_tip, "cache_clear"))()
-
     @contextmanager
     def tip_builds(self) -> Generator[mock.MagicMock]:
-        """Spy on each tip build. Drop the process tip cache first, so the spy sees each read."""
-        self.forget_tips()
+        """Spy on each tip build."""
         builder = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_tip"])
         with mock.patch.object(style_ledger, "_tip", wraps=builder) as builds:
             yield builds
@@ -1353,7 +1347,7 @@ class LedgerTestCase(WriterComparisonCase):
         original = rules.load_rules
         loads: list[Path | None] = []
 
-        def load(repo: Path | None) -> tuple[rules.Rule, ...]:
+        def load(repo: Path | None, *, catalog: dict[str, object] | None = None) -> tuple[rules.Rule, ...]:
             # The checkpoint loads the catalog once per attempt, after it reads and before it locks.
             loads.append(repo)
             if len(loads) <= changes:
@@ -1363,7 +1357,7 @@ class LedgerTestCase(WriterComparisonCase):
                         + 'SELECT rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,ticket,?,?,declared_scope '
                         + "FROM judgments WHERE ticket='1' LIMIT 1",
                         (f"worker-{len(loads)}", datetime.now(timezone.utc).isoformat()))
-            return original(repo)
+            return original(repo, catalog=catalog)
 
         return ledger, checkpoint, self.enterContext(mock.patch.object(rules, "load_rules", side_effect=load))
 

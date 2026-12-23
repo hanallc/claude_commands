@@ -81,7 +81,14 @@ def latest_held(ledger: style_ledger.Ledger) -> dict[tuple[str, str], str]:
 
 
 def last_kind(ledger: style_ledger.Ledger, unit: str) -> str | None:
-    return cast(str | None, ledger._shared_read({"last_issued": str(ledger.unit_row(unit).id)}))  # pyright: ignore[reportPrivateUsage]
+    """Read the kind of the last ticket assigned to the unit. Ignore a predecessor of an assigned ticket."""
+    connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+    row = cast(tuple[str] | None, connection.execute(
+        "SELECT kind FROM tickets WHERE unit=?1 AND branch<>'' AND id NOT IN ("
+        + "SELECT p.predecessor FROM ticket_predecessors p JOIN tickets s ON s.id=p.ticket "
+        + "WHERE s.unit=?1 AND s.branch<>'') ORDER BY updated_at DESC,CAST(id AS INTEGER) DESC LIMIT 1",
+        (str(ledger.unit_row(unit).id),)).fetchone())
+    return row[0] if row else None
 
 
 def judged(ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding) -> style_ledger.JudgedCommit | style_ledger.NoJudgedCommit:

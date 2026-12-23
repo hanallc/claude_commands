@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -575,7 +576,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.compare_ticket_writers(seed, actions, exercise, resume=(remaining, finish),
                                         proves=("add", "assign", "base", "hold", "record", "file-held",
                                                 "decide-shared/queued", "decide-shared/open", "decide-shared/assigned",
-                                                "decide-shared/files", "decide-shared/unit_open", "decide-shared/last_issued"))
+                                                "decide-shared/files", "decide-shared/unit_open"))
             return
         actions += ("checkpoint", "merge") + assign + ("set-tip", "checkpoint", "merge", "handoff", "handoff", "duplicate")
         self.compare_ticket_writers(seed, actions, exercise,
@@ -5180,9 +5181,10 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
                     if state == "checkpointed":
                         ledger.ticket_checkpoint("2", self.initial_tip)
                     before = ledger.ticket_open(ticket_owner_id("names"))[0]
-                    # All membership/ownership writes remain in the existing release operation.
-                    with mock.patch.object(style_ledger.Ledger, "bulk_release", autospec=True,
-                                           side_effect=style_ledger.Ledger.bulk_release) as release:
+                    # The refuse command makes all its membership and ownership writes in one release operation.
+                    release_findings = style_ledger.Ledger._rust_release  # pyright: ignore[reportPrivateUsage]
+                    with mock.patch.object(style_ledger.Ledger, "_rust_release", autospec=True,
+                                           side_effect=release_findings) as release:
                         result = self.cli("ticket", "refuse", "--id", "2", "--finding", ids[0],
                                           "--by", "Nate", "--reason", "would shadow an enclosing binding")
                     release.assert_called_once()
@@ -5442,7 +5444,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
             _ = connection.execute("CREATE TRIGGER stop_restore BEFORE UPDATE OF state ON tickets "
                                    + "BEGIN SELECT RAISE(ABORT,'stop restore'); END")
         before = self.ledger_contents(ledger)
-        with self.assertRaisesRegex(sqlite3.IntegrityError, "stop restore"):
+        with self.assertRaisesRegex(style_ledger.LedgerError, "^stop restore$"):
             ledger.ticket_restore_checkpoint("1")
         self.assertEqual(self.ledger_contents(ledger), before)
 
@@ -5520,14 +5522,12 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         path = self.sources[1]
         (self.repo / path).unlink()
         deleting = self.commit("Ticket deletes the file")
-        original = style_ledger._cell_scope  # pyright: ignore[reportPrivateUsage]
 
-        def cancel_then_scope(definition: rules.Rule, cell: str, tip: style_ledger.RepositoryTip) -> style_ledger.CellInputScope:
+        def cancel() -> None:
             with self.ledger() as other:
                 other.ticket_drop("1")
-            return original(definition, cell, tip)
 
-        with (mock.patch.object(style_ledger, "_cell_scope", side_effect=cancel_then_scope),
+        with (self.after_history_read(ledger, "deleted", cancel),
               self.assertRaisesRegex(style_ledger.LedgerError, "cannot judge from dropped")):
             ledger.record(rule, path, deleting, self.blob(rule), "removed", ticket="1", worker="test")
         self.assertEqual(self.cell_rows(ledger, path), [])
@@ -5571,7 +5571,8 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
 
                 def stop(statement: str) -> None:
                     # CREATE TABLE has executed, but neither it nor the version is committed.
-                    if statement == "DELETE FROM schema_version":
+                    # SQLite adds "-- " to a statement that an SQL function runs.
+                    if statement == "-- DELETE FROM schema_version":
                         os._exit(73)
 
                 connection.set_trace_callback(stop)
@@ -5667,6 +5668,43 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
     def git_read_failure(self) -> style_ledger.GitReadFailed:
         return style_ledger.GitReadFailed(("git", "-C", str(self.repo), "rev-parse"), 128, "fatal: PRIVATE GIT STDERR")
 
+    @contextmanager
+    def failed_git(self, word: str) -> Generator[None]:
+        """Fail each Git command that has this argument, in Python and in the Rust ticket code."""
+        git = shutil.which("git")
+        assert git is not None
+        folder = self.root / f"failed-git-{word}"
+        folder.mkdir(exist_ok=True)
+        script = folder / "git"
+        _ = script.write_text(f"""#!/bin/sh
+for argument; do
+    if [ "$argument" = "{word}" ]; then
+        echo 'fatal: PRIVATE GIT STDERR' >&2
+        exit 128
+    fi
+done
+exec "{git}" "$@"
+""")
+        script.chmod(0o755)
+        # The shared reader keeps its first PATH. Start a new reader for this PATH.
+        with (mock.patch.dict(os.environ, {"PATH": str(folder) + os.pathsep + os.environ["PATH"]}),
+              mock.patch.object(_rule_request, "_history_reader", None)):
+            yield
+
+    @contextmanager
+    def after_history_read(self, ledger: style_ledger.Ledger, name: str, change: Callable[[], None]) -> Generator[None]:
+        """Make a change after the named Git history read and before the write lock."""
+        read = ledger._history  # pyright: ignore[reportPrivateUsage]
+
+        def read_then_change(writer: style_reader.TicketWriter, request: dict[str, object]) -> object:
+            answer = read(writer, request)
+            if name in request:
+                change()
+            return answer
+
+        with mock.patch.object(ledger, "_history", side_effect=read_then_change):
+            yield
+
     def assert_git_refusal(self, ledger: style_ledger.Ledger, context: str, operation: Callable[[], object]) -> None:
         before = self.ledger_contents(ledger)
         with self.assertRaises(style_ledger.LedgerError) as refused:
@@ -5682,7 +5720,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         executable = self.root / "failed-reader"
         read_tip = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_tip"])
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
-            _ = settings.write_text("protocol=1\nminimum_version=0.1.0\n")
+            _ = settings.write_text("# whole: 1..\nprotocol=1\n# text:\nminimum_version=0.1.0\n")
             cache = style_ledger.GitReadCache(self.repo)
             _ = cache.tip(self.initial_tip)
             for failure, command in (("exit", "exit 7"), ("reply", "printf 'invalid JSON\\n'")):
@@ -5709,19 +5747,9 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         ledger.ticket_assign("5001", "main")
         _ = ledger.ticket_base("5001")
         self.record(self.rule("read"), self.sources[2], self.initial_tip, ticket="5001")
-        ledger._ancestors.clear()  # pyright: ignore[reportPrivateUsage]
-        original = mock.Mock(wraps=subprocess.run)
-
-        def fail_ancestry(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            if "merge-base" in command:
-                return subprocess.CompletedProcess(command, 128, b"", b"fatal: PRIVATE GIT STDERR")
-            return cast(subprocess.CompletedProcess[bytes], original(command, **kwargs))
-
-        with mock.patch.object(subprocess, "run", side_effect=fail_ancestry):
+        with self.failed_git("merge-base"):
             self.assert_git_refusal(ledger, "ticket 5001 checkpoint:",
                                     lambda: ledger.ticket_checkpoint("5001", self.initial_tip, "held-run", "7"))
-        failure = self.git_read_failure()
-        with mock.patch.object(style_ledger, "_git", side_effect=failure):
             # The catch inside checkpoint_restamps must propagate, rather than silently omit verdicts.
             with self.assertRaises(style_ledger.GitReadFailed):
                 _ = ledger.checkpoint_restamps(ledger.ticket_open(ticket_owner_id("other"))[0], self.initial_tip)
@@ -5733,18 +5761,14 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
                           list(self.sources[2:]), [rule])
         ledger.ticket_assign("26001", "main")
         _ = ledger.ticket_base("26001")
+        # A verdict at the ticket start carries without a path history read.
+        self.write("README.md", "a judged commit\n")
+        judged = self.commit("Advance the ticket")
         for path in self.sources[2:]:
-            self.record(rule, path, self.initial_tip, ticket="26001")
+            self.record(rule, path, judged, ticket="26001")
         self.write("README.md", "a later checkpoint\n")
         checkpoint = self.commit("Advance checkpoint")
-        original = mock.Mock(wraps=subprocess.run)
-
-        def fail_history(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            if "--full-history" in command:
-                return subprocess.CompletedProcess(command, 128, b"", b"fatal: PRIVATE GIT STDERR")
-            return cast(subprocess.CompletedProcess[bytes], original(command, **kwargs))
-
-        with mock.patch.object(subprocess, "run", side_effect=fail_history):
+        with self.failed_git("--full-history"):
             self.assert_git_refusal(ledger, "ticket 26001 checkpoint:",
                                     lambda: ledger.ticket_checkpoint("26001", checkpoint, "held-run", "5"))
 
@@ -5752,18 +5776,11 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         ledger = self.checkpointed_read_transition()
         rule = ledger.ticket_open(ticket_owner_id("read"))[0]["rules"][0]
         ledger.ticket_add("1002", ticket_owner_id("read"), "read", "names", "crates/beta", [self.sources[2]], [rule])
-        original = mock.Mock(wraps=subprocess.run)
-
-        def fail_changed_paths(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            if "log" in command and "--name-only" in command:
-                return subprocess.CompletedProcess(command, 128, b"", b"fatal: PRIVATE GIT STDERR")
-            return cast(subprocess.CompletedProcess[bytes], original(command, **kwargs))
-
-        with mock.patch.object(subprocess, "run", side_effect=fail_changed_paths):
+        with self.failed_git("--name-only"):
             self.assert_git_refusal(ledger, "ticket 1002 assign:", lambda: ledger.ticket_assign("1002", "main"))
         ledger.ticket_assign("1002", "main")
         self.record(rule, self.sources[2], self.initial_tip, ticket="1002")
-        with mock.patch.object(subprocess, "run", side_effect=fail_changed_paths):
+        with self.failed_git("--name-only"):
             self.assert_git_refusal(ledger, "ticket 1002 resume check:", lambda: ledger.check_ticket_pipeline("1002"))
             self.assert_git_refusal(ledger, "ticket 1002 checkpoint:",
                                     lambda: ledger.ticket_checkpoint("1002", self.initial_tip, "held-run", "8"))
@@ -5796,7 +5813,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         ledger.ticket_add("28001", ticket_owner_id("new"), "read", "names", "crates/beta",
                           list(self.sources[2:]), [rule])
         ledger.ticket_assign("28001", "main")
-        with mock.patch.object(style_ledger, "_git", side_effect=self.git_read_failure()):
+        with self.failed_git("rev-parse"):
             self.assert_git_refusal(ledger, "ticket 28001 base:", lambda: ledger.ticket_base("28001"))
             self.assert_git_refusal(ledger, "ticket 1001 merge:", lambda: ledger.ticket_merge("1001"))
         with mock.patch.object(ledger, "_proof_read", side_effect=self.git_read_failure()):
@@ -5814,7 +5831,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
                           list(self.sources[2:]), [self.rule("other")])
         ledger.ticket_assign("5001", "missing-branch")
         # other sorts before read; reconcile commits its drop before a later 1001 merge fails.
-        with mock.patch.object(ledger, "_load_rules", side_effect=self.git_read_failure()):
+        with mock.patch.object(ledger, "checkpoint_restamps", side_effect=self.git_read_failure()):
             with self.assertRaisesRegex(style_ledger.LedgerError, r"ticket 1001 reconcile \(merge\): git rev-parse failed") as refused:
                 _ = ledger.reconcile("main", "main")
         self.assertNotIn("PRIVATE GIT STDERR", str(refused.exception))
@@ -5998,8 +6015,9 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         path = self.rule_dir / "listed.md"
         _ = path.write_text(path.read_text().replace("first_marker", "second_marker"))
         self.assertEqual(self.cli("tip", "seen", "--tip", tip).stdout.strip(), "seen")
-        self.assertEqual({site.path for site in listed_sites(self.ledger(), rule_id)}, {self.sources[2]})
+        # The coverage read lists the sites again at the same tip.
         self.assertEqual({cell.path for cell in self.ledger().cells(rule_id)}, {self.sources[2]})
+        self.assertEqual({site.path for site in listed_sites(self.ledger(), rule_id)}, {self.sources[2]})
 
     def test_sync_without_style_branch_keeps_unmerged_judgments_awaiting_merge(self) -> None:
         rule_id = self.rule("read")
@@ -6053,8 +6071,9 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         self.assertEqual(status["unclassified_rules"], [])
         self.assertEqual({site.path for site in listed_sites(ledger, rule_id)}, set(self.sources))
         _ = self.rule("legacy", "mechanism: llm\ncandidates:\n  kind: regex\n  pattern: value\n")
-        self.assertEqual(listed_sites(ledger, rule_id), ())
+        # The coverage read removes the listed sites of the unclassified rule.
         self.assertEqual(list(ledger.cells()), [])
+        self.assertEqual(listed_sites(ledger, rule_id), ())
 
     def test_zero_site_markers_survive_repeated_reads_and_refresh_to_new_sites(self) -> None:
         rule_id = self.rule(
@@ -6960,14 +6979,12 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         path = self.sources[1]
         (self.repo / path).unlink()
         deleting = self.commit("Ticket deletes the file")
-        original = style_ledger._cell_scope  # pyright: ignore[reportPrivateUsage]
 
-        def yield_then_scope(definition: rules.Rule, cell: str, tip: style_ledger.RepositoryTip) -> style_ledger.CellInputScope:
+        def yield_path() -> None:
             with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                _ = connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", ("1", path, "now"))
-            return original(definition, cell, tip)
+                _ = connection.execute("INSERT OR IGNORE INTO ticket_yields VALUES (?,?,?)", ("1", path, "now"))
 
-        with (mock.patch.object(style_ledger, "_cell_scope", side_effect=yield_then_scope),
+        with (self.after_history_read(ledger, "deleted", yield_path),
               self.assertRaisesRegex(style_ledger.LedgerError, f"^1: {re.escape(path)} was yielded$")):
             self.record_removed(ledger, rule, path, deleting)
         self.assertEqual(self.cell_rows(ledger, path), [])
@@ -7042,7 +7059,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
             _ = connection.execute("CREATE TRIGGER lost_reservation BEFORE UPDATE OF reservation_session_dir ON tickets "
                                    + "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
             connection.commit()
-        with self.assertRaisesRegex(sqlite3.IntegrityError, "disk full"):
+        with self.assertRaisesRegex(style_ledger.LedgerError, "^disk full$"):
             self.ledger().ticket_checkpoint("3001", "HEAD", str(session), "7")
         self.assertEqual(self.ticket_row("3001"), ("assigned", "", ""))
         with closing(sqlite3.connect(style_ledger.ledger_location(self.repo).database)) as connection:
@@ -7543,9 +7560,9 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         for name, kept, freed, files, reason in cases:
             with self.subTest(name):
                 self.setUp()
-                # Load the ticket before checking the legacy rules for yields by path.
-                with (mock.patch.object(style_ledger.Ledger, "check_assignment_paths"),
-                      mock.patch.object(style_ledger.Ledger, "_save_reservation")):
+                # Assign the ticket with an empty plan, so only the rules for yields by path can refuse.
+                with mock.patch.object(style_ledger.Ledger, "check_assignment_paths",
+                                       return_value=style_ledger.TicketReservation(frozenset())):
                     kept_id, freed_id, _ = self.yield_proposal(kept, freed, {**self.yield_files, **files})
                 ledger = self.ledger()
                 with self.assertRaises(style_ledger.LedgerError) as refused:
@@ -7705,21 +7722,18 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         ledger.set_tip(self.initial_tip, "style/main")
         self.write(self.sources[0], "pub fn value() -> u32 { 2 }\nmod a; mod b; mod c; mod other;\n")
         repair = self.commit("Repair while the previous checkpoint merges")
-        style_tip = ledger._style_branch_tip  # pyright: ignore[reportPrivateUsage]
         repaired = False
 
-        def repair_after_branch_read() -> tuple[str, str]:
+        def repair_checkpoint() -> None:
             nonlocal repaired
             with closing(sqlite3.connect(ledger.database)) as connection:
                 # A second writer must be able to take the lock during the Git proof.
                 _ = connection.execute("BEGIN IMMEDIATE")
-            tip = style_tip()
             if not repaired:
                 repaired = True
                 ledger.ticket_checkpoint("1001", repair)
-            return tip
 
-        with mock.patch.object(ledger, "_style_branch_tip", side_effect=repair_after_branch_read):
+        with self.after_history_read(ledger, "merge_branch", repair_checkpoint):
             with self.assertRaisesRegex(style_ledger.LedgerError,
                                         f"1001: checkpoint {repair[:7]} is not on refs/heads/style/main"):
                 _ = ledger.ticket_merge("1001")

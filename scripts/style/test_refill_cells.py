@@ -199,7 +199,6 @@ class JudgmentCellsTests(LedgerTestCase):
                 _ = object_path.rename(hidden)
                 try:
                     for maintained in (False, True):
-                        self.forget_tips()
                         with self.subTest(maintained=maintained), self.ledger() as ledger:
                             with mock.patch.object(ledger, "_maintain_judgments", maintained):
                                 with self.assertRaises(style_ledger.GitReadFailed):

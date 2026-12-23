@@ -173,7 +173,6 @@ class FindingComparisons(LedgerTestCase):
         tip = self.commit("Ignore generated files")
 
         def exercise(copy: ledger.Ledger) -> object:
-            self.forget_tips()
             tree = ledger.GitReadCache(self.repo).tip(tip)
             copy.set_tip(tip, "main")
             return (tree.rust_files, tree.crate_dirs, tree.crate(self.sources[0]), tree.crate("outside"),
