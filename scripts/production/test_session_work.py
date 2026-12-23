@@ -11,7 +11,7 @@ import shlex
 import unittest
 from unittest.mock import patch
 
-from scripts.production import display_cells, list_records, list_settings, owner_work, queue_order, session_work, staff
+from scripts.production import display_cells, list_records, list_settings, owner_work, queue_order, session_work, showrunners, staff
 from scripts.production import test_the_list, the_list, unit_phases, unit_queue, unit_queue_map
 from scripts.direct import plan_tool
 from scripts.lib import main_publish, peer_reach
@@ -132,6 +132,18 @@ class SessionWorkTests(unittest.TestCase):
                         self.assertEqual(run(arguments), 1)
                 self.assertEqual(output.getvalue(), "the answer\n")
                 self.assertEqual(errors.getvalue(), f"{Path(script).stem}: {SILENT}\n")
+        errors = io.StringIO()
+        with (patch.object(display_cells, "pane_columns", return_value=None), redirect_stdout(io.StringIO()),
+              redirect_stderr(errors), mac(root, "the answer\n") as calls):
+            with patch.object(showrunners, "own_name", return_value="sdlc"):
+                self.assertEqual(unit_phases.command([]), 0)
+            self.assertEqual(sent(calls, "production/unit_phases.py"), ["--production", "sdlc"])
+            with patch.object(showrunners, "own_name", side_effect=["", staff.StaffUnreachable("natedev")]):
+                self.assertEqual([unit_phases.command([]), unit_phases.command([])], [1, 1])
+            self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.assertEqual(errors.getvalue(),
+                         "unit_phases: this session is no production's showrunner; pass --production <staff name>\n"
+                         + "unit_phases: natedev not reached\n")
         with patch.object(unit_phases, "main", return_value=0) as board:
             self.assertEqual(unit_phases.command(["--columns", "120", "--production", "sdlc"]), 0)
         board.assert_called_once_with(["--production", "sdlc"], 120)

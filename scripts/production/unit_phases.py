@@ -2045,6 +2045,13 @@ def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], 
     return lines
 
 
+def _own_production() -> str:
+    name = showrunners.own_name()
+    if not name:
+        print("unit_phases: this session is no production's showrunner; pass --production <staff name>", file=sys.stderr)
+    return name
+
+
 def main(arguments: list[str], columns: int | None = None) -> int:
     match arguments:
         case ["--help"] | ["-h"]:
@@ -2053,10 +2060,8 @@ def main(arguments: list[str], columns: int | None = None) -> int:
         case ["--production", name]:
             pass
         case []:
-            name = showrunners.own_name()
+            name = _own_production()
             if not name:
-                print("unit_phases: this session is no production's showrunner; pass --production <staff name>",
-                      file=sys.stderr)
                 return 1
         case _:
             print("usage: unit_phases.py [--production <staff name>]", file=sys.stderr)
@@ -2129,8 +2134,14 @@ def command(arguments: list[str]) -> int:
         return main(arguments, columns)
     pane = [] if columns is None else ["--columns", str(columns)]
     try:
+        if not arguments:
+            # natedev cannot see the Claude process of the Mac that names the production.
+            name = _own_production()
+            if not name:
+                return 1
+            arguments = ["--production", name]
         return ssh_command.show(staff.natedev_read(__file__, [*pane, *arguments]))
-    except ssh_command.NatedevSilent as error:
+    except (ssh_command.NatedevSilent, staff.StaffUnreadable) as error:
         print(f"unit_phases: {error}", file=sys.stderr)
         return 1
 
