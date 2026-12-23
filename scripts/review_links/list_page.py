@@ -5298,6 +5298,8 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
         return RepairFeedbackDelivery(keeper, item.id, request)
     if notice.studio_save_notice:
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
+    if notice.action == "not-applied" and notice.state == "pending":
+        return review_actions.UnappliedDelivery(keeper, item.id, request)
     return ListFeedbackDelivery(keeper, item.id, request) if notice.state == "pending" else change_page.NoMessageDelivery()
 
 

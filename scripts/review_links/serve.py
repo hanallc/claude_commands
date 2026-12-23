@@ -7291,7 +7291,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
-        self._studio_notice_retries: set[review_actions.StudioNoticeDelivery] = set()
+        self._studio_notice_retries: set[review_actions.StudioNoticeDelivery | review_actions.UnappliedDelivery] = set()
+        self._unapplied_messages: set[Path] = set()
         self._unapplied_retries: set[unapplied_saves.Note] = set()
         self.studio_notice_recovery: threading.Thread | None = None
         self.branch_deletions: set[Path] = set()
@@ -7418,6 +7419,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                         recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
                     recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
                     recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
+                    recover("producer message", self.restore_unapplied_messages)
 
                     recover("stored question", partial(review_submissions.recover_stored_question_messages,
                                                        self.delivery_status.root, stopping=stopping))
@@ -7668,6 +7670,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def _deliver_list_notice(self, delivery: review_actions.ListFeedbackDelivery) -> change_page.DeliveryOutcome:
         if isinstance(delivery, review_actions.StudioNoticeDelivery) and delivery.alert_status is not self.delivery_status:
             delivery = replace(delivery, alert_status=self.delivery_status)
+        repeats = isinstance(delivery, (review_actions.StudioNoticeDelivery, review_actions.UnappliedDelivery))
         try:
             result = list_page.deliver_with_outcome(delivery)
         except FileNotFoundError:
@@ -7675,7 +7678,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
         except OSError as error:
             print(f"review-links List delivery {delivery.identity}: {error}", file=sys.stderr)
             result = change_page.DeliveryUnconfirmed()
-        if isinstance(delivery, review_actions.StudioNoticeDelivery):
+        except (ValueError, RuntimeError):
+            if repeats:
+                with self._item_delivery_lock:
+                    self._studio_notice_retries.add(delivery)
+            raise
+        if repeats:
             with self._item_delivery_lock:
                 if isinstance(result, change_page.DeliveryConfirmed):
                     self._studio_notice_retries.discard(delivery)
@@ -7689,7 +7697,29 @@ class ReviewLinksServer(ThreadingHTTPServer):
             with self._item_delivery_lock:
                 self._unapplied_retries.add(note)
 
+    def restore_unapplied_messages(self) -> None:
+        """Give each producer message that is still pending after the start to the retry worker."""
+        pending = change_page.unapplied_messages(self.delivery_status)
+        with self._item_delivery_lock:
+            self._unapplied_messages |= pending
+
+    def retry_unapplied_messages(self) -> None:
+        with self._item_delivery_lock:
+            paths, self._unapplied_messages = self._unapplied_messages, set()
+        for path in paths:
+            pending = True
+            try:
+                if not self._stopping.is_set():
+                    change_page.recover_review_messages(self.delivery_status, paths=(path,))
+                    pending = change_page.unapplied_message_pending(path)
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f"review-links producer message {path.name}: {error}", file=sys.stderr)
+            if pending:
+                with self._item_delivery_lock:
+                    self._unapplied_messages.add(path)
+
     def retry_studio_notices(self) -> None:
+        self.retry_unapplied_messages()
         with self._item_delivery_lock:
             retries, self._studio_notice_retries = self._studio_notice_retries, set()
             notes, self._unapplied_retries = self._unapplied_retries, set()
@@ -8229,7 +8259,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     self.next_fault_retry = now + settings.number("unrouted_alert_retry_seconds")
                 self.alert_recovery = self.recovery_thread("Alert recovery", partial(self.recover_alerts, retry_faults))
             with self._item_delivery_lock:
-                studio_notices_pending = bool(self._studio_notice_retries or self._unapplied_retries)
+                studio_notices_pending = bool(self._studio_notice_retries or self._unapplied_retries
+                                              or self._unapplied_messages)
             if (studio_notices_pending
                     and (self.studio_notice_recovery is None or not self.studio_notice_recovery.is_alive())):
                 self.studio_notice_recovery = self.recovery_thread("Studio notice recovery", self.retry_studio_notices)

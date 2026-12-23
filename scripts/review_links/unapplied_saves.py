@@ -7,7 +7,7 @@ import html
 import json
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import Enum
 from glob import escape
@@ -263,8 +263,8 @@ def _review_comment(note: Note) -> bool:
         review_actions.record_action(item, words, root=root)
         return ""
 
-    delivery, _ = review_actions.save_action_feedback(replace(item, owner=note.producer), "feedback", note.action,
-                                                       words, comment, status, revision=note.hold)
+    delivery, _ = review_actions.save_unapplied_words(note.row, note.producer, item.title, note.action, words,
+                                                       comment, status, revision=note.hold)
     return (not isinstance(delivery, change_page.MessageDelivery)
             or isinstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryConfirmed))
 

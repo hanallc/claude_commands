@@ -230,6 +230,7 @@ class ReviewActionFeedback(TypedDict):
     answer: str
     delivered: bool
     mark_read: NotRequired[ReviewMarkReadProof]
+    not_applied: NotRequired[bool]
 
 
 class StoredReviewMessage(TypedDict):
@@ -4446,9 +4447,32 @@ def recover_deferred_studio_notices(status: DeliveryStatus, *, stopping: Callabl
             status.defer_studio_notice(path, delivery)
 
 
-def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bool] = lambda: False) -> None:
-    """Restore Review messages through the existing claims, retries and alerts."""
+def unapplied_message_pending(path: Path) -> bool:
+    """Return whether the producer still waits for the message of an action that was not applied."""
+    try:
+        saved = cast(StoredDeliverySlots, stored_record(path)).get("review_message")
+    except FileNotFoundError:
+        return False
+    feedback = None if saved is None else saved.get("action_feedback")
+    return feedback is not None and feedback.get("not_applied", False) and not feedback["delivered"]
+
+
+def unapplied_messages(status: DeliveryStatus) -> set[Path]:
+    """Find the messages that the server must send again without a restart."""
+    pending: set[Path] = set()
     for path in status.read_view().paths:
+        try:
+            if unapplied_message_pending(path):
+                pending.add(path)
+        except (OSError, ValueError) as error:
+            print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
+    return pending
+
+
+def recover_review_messages(status: DeliveryStatus, *, paths: Iterable[Path] | None = None,
+                            stopping: Callable[[], bool] = lambda: False) -> None:
+    """Restore Review messages through the existing claims, retries and alerts."""
+    for path in status.read_view().paths if paths is None else paths:
         if stopping():
             return
         claimed: tuple[str,...] = ()
