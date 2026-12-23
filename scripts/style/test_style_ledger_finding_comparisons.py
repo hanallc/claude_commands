@@ -66,7 +66,7 @@ class FindingComparisons(LedgerTestCase):
         self.compare_ticket_writers(seed, ("replace-held", "file-held"), exercise, proves=(
             "replace-held", "decide-finding-replace", "decide-finding-restore-cells", "decide-finding-row",
             "decide-finding-list/all", "decide-finding-list/state", "decide-finding-list/open",
-            "decide-finding-indices/state", "decide-finding-indices/open", "file-held", "decide-finding-file"))
+            "file-held", "decide-finding-file"))
 
     def test_anchor(self) -> None:
         seed, rule, finding = self.site_fixture()

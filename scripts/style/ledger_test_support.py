@@ -330,7 +330,7 @@ def has_ticket_extension() -> bool:
 
 
 TICKET_OPERATIONS = frozenset({
-    "decide-build-inputs", "decide-finding-anchor", "decide-checkpoint", "decide-coverage", "decide-finding-indices",
+    "decide-build-inputs", "decide-finding-anchor", "decide-checkpoint", "decide-coverage",
     "decide-finding-list", "decide-finding-marks", "decide-handoff", "decide-history",
     "build-change", "decide-reservation-plan", "decide-reservation-finish",
     "decide-plan", "decide-proof-rows", "decide-shared", "decide-withdrawal", "handoff",
@@ -443,8 +443,15 @@ class _TicketResult:
     after: int
 
 
+def _masked(text: str) -> str:
+    """Give the order of a text independently of the values that change in each run."""
+    return _variable.sub(lambda match: f"<{match.lastgroup}>", text)
+
+
 def _reply(value: object) -> str:
     """Sort mappings and sets, including those inside a decision."""
+    if isinstance(value, datetime):
+        return f"datetime({value.isoformat(timespec='microseconds')})"
     if is_dataclass(value) and not isinstance(value, type):
         parts = [f"{field.name}={_reply(cast(object, getattr(value, field.name)))}"
                  for field in fields(value) if field.compare or field.repr]
@@ -455,10 +462,10 @@ def _reply(value: object) -> str:
             parts.append(f"complete={value.complete}")
         return type(value).__name__ + "(" + ", ".join(parts) + ")"
     if isinstance(value, dict):
-        pairs = sorted((_reply(k), _reply(v)) for k, v in cast(dict[object, object], value).items())
-        return "{" + ", ".join(f"{k}: {v}" for k, v in pairs) + "}"
+        pairs = [f"{_reply(k)}: {_reply(v)}" for k, v in cast(dict[object, object], value).items()]
+        return "{" + ", ".join(sorted(pairs, key=_masked)) + "}"
     if isinstance(value, (frozenset, set)):
-        items = sorted(map(_reply, cast(set[object] | frozenset[object], value)))
+        items = sorted(map(_reply, cast(set[object] | frozenset[object], value)), key=_masked)
         if not items:
             return "frozenset()" if isinstance(value, frozenset) else "set()"
         group = "{" + ", ".join(items) + "}"
@@ -484,18 +491,26 @@ def _ticket_changes(root: Path, seed: Counter[str], results: list[_TicketResult]
             names[value] = f"<{kind}{counts[kind]}>"
         return names[value]
 
+    def known(row: str) -> str:
+        """Order the rows by the names given so far, then by their text without the new values."""
+        return _variable.sub(lambda match: names.get(match.group(), f"<{match.lastgroup}>"), row)
+
     lines: list[str] = []
+
+    def add(line: str) -> None:
+        lines.append(_variable.sub(name, line.replace(str(root), "<root>")))
+
     for result in results:
         reply = _reply(result.reply)
         reply = re.sub(rf"\b{result.before}\b", "<revision>", reply)
-        lines.append("reply " + reply)
-        lines.append(" ".join(("writes", *result.writes)))
-        lines.append("revision " + ("same" if result.before == result.after else "changed"))
+        add("reply " + reply)
+        add(" ".join(("writes", *result.writes)))
+        add("revision " + ("same" if result.before == result.after else "changed"))
         for sign, rows in (("-", seed - result.rows), ("+", result.rows - seed)):
-            for row in sorted(rows.elements()):
-                lines.append(sign + " " + row.removeprefix("INSERT INTO ").removesuffix(";"))
+            for row in sorted(rows.elements(), key=known):
+                add(sign + " " + row.removeprefix("INSERT INTO ").removesuffix(";"))
         seed = result.rows
-    return [_variable.sub(name, line.replace(str(root), "<root>")) for line in lines]
+    return lines
 
 
 class WriterComparisonCase(unittest.TestCase):

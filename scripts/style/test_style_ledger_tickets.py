@@ -142,7 +142,6 @@ def _writer_actions() -> set[str]:
                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.IfExp) and "open" in _tags(node.value):
                     if "state" in _tags(node.value):
                         actions.update("decide-finding-list/" + tag for tag in _tags(node.value))
-                        actions.update("decide-finding-indices/" + tag for tag in _tags(node.value) - {"all"})
                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
                     if any(isinstance(t, ast.Name) and t.id == "change" for t in node.targets):
                         if "update" in _tags(node.value):
