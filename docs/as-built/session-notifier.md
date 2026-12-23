@@ -97,6 +97,9 @@ job (15 s) → notifier.sh tick
   wait for every subshell, release .tick.lock
 ```
 
+After the lock, the tick starts the job `unit-run-end-recovery` (`progress_history.py recover-run-ends`).
+This job also recovers detached runs whose waiter died. See “Detached run recovery” in `long-lived-workers.md`.
+
 A run-only instance (`RUN`) is not run inside the tick. `launch_run` starts `notifier.sh run-due <name>` in its own transient service (`systemd-run --user --collect --quiet --no-block --unit session-notifier-<name>-<pid>-<random>` on Linux; on the Mac a `launchctl submit` job that runs `run-due-and-remove`, which removes its own label). The Mac job is then started with `launchctl kickstart gui/<uid>/<label>`: on macOS 27 a submitted job is only registered and never runs on its own (measured 2026-10-16). With neither launcher, or when the Mac kickstart fails (the tick then removes the label), the tick logs `run launcher unavailable: <name>; waiting after tick` to `notifier.log` and runs the job once it has released `.tick.lock`.
 The job claims its slot and replaces `<instance>/run.log` with the command output. The `zselect` watchdog sends TERM at `TIMEOUT`.
 A background child of the tick would die with the tick's cgroup or launchd job.

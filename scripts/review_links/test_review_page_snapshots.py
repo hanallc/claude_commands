@@ -34,7 +34,7 @@ from scripts.review_links import (
     change_browser, change_page, console, record_table, review_items, review_page, image_store,
     page_version, question_path, reply_proofs, serve, studio_cache, review_later,
 )
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, wait_for_firefox_load
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, shared_firefox
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
     unpack_index, NEXT_FRAME_SCRIPT, CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE, WAIT_FOR_BROWSER_STATE, snapshot_probe_page,
@@ -2652,8 +2652,10 @@ frame.src=PLACE;
         with patch_snapshot_records(records):
             page = self.fixture.temporary / 'tab-review.html'
             _ = page.write_bytes(review_page.build_snapshot(self.root).render())
-        with self.firefox_commands(page.as_uri()) as command:
-            wait_for_firefox_load(command, page.as_uri())
+        browser = shared_firefox()
+        with browser.page(page.as_uri(), 1600, 1100):
+            command = browser.send
+            browser.wait_for_load(page.as_uri())
             cross_window = command('WebDriver:ExecuteAsyncScript', args=[], script=r"""
 const done=arguments[0];
 const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));

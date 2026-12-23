@@ -1465,6 +1465,15 @@ Without a change or failure, the worker keeps the current result.
 Startup builds, explicit invalidations and builds that a read needs start at once.
 Both workers check the configuration stamp before they reuse the settings.
 
+Three background repairs keep the List index, the refusal answer index and the Mockups answer files correct.
+The server checks for work every five seconds. A repair runs at once in these cases:
+
+- A folder that the repair reads changed after its last run started.
+- The last run left work, such as an unreadable record or an answer that waits for its next delivery attempt.
+- `page_idle_build_minutes` passed after the last complete run.
+
+A new, replaced or removed file changes its folder. A file changed in place does not, so the full check after `page_idle_build_minutes` finds it.
+
 With a reader, a source event wakes the worker to check stamps. A queue overflow signals both workers.
 The reader watches each symbolic link on a source path, including paths to missing targets.
 The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
@@ -1889,9 +1898,23 @@ A live Codex worker can move to the workers account or keep its current account 
 The window shows each choice only if that account has capacity for the selected model.
 The page shows **Move** if any Codex model has at least one choice.
 **Remove** stays available for a worker with its own profile.
-The row shows **Pending** while the request runs or the result stays unknown.
-The row shows **Failed** if the server refuses the move or reports a failed member.
-A failed save keeps the choices in the dialog.
+With **Now**, **Save** closes the window at once, and the row shows **Moving** with no buttons.
+The server answers `202` and does the move on its own thread (`profile_move_runs.py`).
+`?view=move-data` gives the last move of each row in `moves`, so a reload shows the same state.
+A second press for a row starts no second move.
+During a move the page refreshes every `accounts_move_refresh_seconds`.
+At the end the row shows the new profile and its **Override** mark.
+If the move fails, the row shows **Not moved:** and the reason.
+For **Remove**, the words are **Removing** and **Not removed:**. Click the reason to open the window with the saved choices.
+The text goes away when a different move changes the row.
+A move of all test workers shows these words beside the **Next** button of the workers.
+The row shows **Pending** while the controller has no final result.
+If the page got no answer, the next read of the moves shows if the server has the request.
+The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
+The page service does not restart for new code while a move runs. A stop of the service ends the move.
+The row then shows **Pending** if the controller has the request, or the old values.
+For a scheduled move, the row shows **Pending** until the server answers.
+If the save fails, the window opens again with the choices and the reason.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
@@ -2675,6 +2698,12 @@ Under All, the rows load when the reader comes near the end of the open rows.
 So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
+A Closed row with linked reviews shows “Checking linked reviews…” until the page reads their status (`?closed-reviews=1`, List 6137).
+That read starts after the rows load and is separate from the counts, so the open rows never wait for it.
+The server makes the status from the row projections and keeps the Review records that it read for the next request.
+While a Closed row shows, each page refresh and each review saved on the page reads the status one time.
+A closed item in the dialog gets its status from the same read. The page reads no status while no Closed row shows.
+A new copy of a row keeps the earlier status until the next answer. So does a row after a failed read.
 The State cell shows the parking end time or delivery condition under the saved state.
 The row shows **New answer** under the state when it is in Answered (List 1088).
 The total does not count unread items.
@@ -2795,8 +2824,9 @@ The State cell shows “N changes for you” when every review that needs nate i
 It shows “N reviews for you” for other review types or mixed types.
 Without a review for nate, unfinished reviews show “N reviews waiting on others”.
 A count of 1 takes the singular, for example “1 change for you”.
-When every linked review is Done, it shows “Reviews done — decide: close, keep or park”.
-A missing review key counts as Done.
+When every linked review is Done, it shows “Reviews done — decide: close, keep or park”. A closed item shows only “Reviews done”.
+A Proposal whose file was removed counts as Done. Any other missing review shows “Linked review status unavailable”.
+A linked Proposal keeps its status after its author leaves the staff and after it closes (List 6137).
 An item without links shows no review line.
 The expanded List row repeats the line above its actions and shows each review's shown ID.
 Only types in `review_page.TYPES` link to Review cards.
@@ -3436,6 +3466,10 @@ If the List cannot read or decode a file, it uses no rows from that file. It rep
 An unreadable row gives no proof of delivery. The List counts the stop if it finds no delivery path.
 The message and group locks share a two-second limit for each delivery check.
 A busy message lock preserves the names, counts and alert records of all stopped recipients until the next check.
+An unreadable key state shows the name. This difference is wanted: the lock is free again in the next minute, and an unreadable state gives no proof of delivery.
+The timer waits two seconds for the delivery lock of a Go. A page action has no such limit for a Go.
+The timer and the page actions wait two seconds for each lock of a Studio alert.
+If a lock stays busy, the timer continues with the next notice and tries again the next minute. A busy lock gives no error line.
 A busy group lock has this effect only for its recipient. The timer tries again the next minute.
 A fault in one alert file keeps the notice open. The timer continues with the other recipients.
 The timer reports the fault on stderr and tries again with the same saved alert key.
@@ -3444,13 +3478,26 @@ If a worker misses a Builds Kill or Go notice, the parent can accept the alert.
 The worker's name stays until a receipt arrives.
 At `delivery_copy_limit` consecutive stops, the List alerts the showrunner unless the sender already has an accepted alert for this notice.
 An accepted sender alert shows the name immediately. A deadline mark alone does not prove acceptance.
-A later hard failure can still cause a separate List alert.
-If the List alerts first, the sender can still alert the parent at the deadline.
+An accepted stop alert of the List also covers the sender. The queue then sends no deadline alert for this notice.
+A new List group removes the mark, so the sender can alert again. The group file records the mark.
+If the message lock is busy, each later check tries the same change again.
+Two alerts for one notice are still possible in these orders:
+
+- a stop alert or a sender alert, and then a hard failure.
+- a hard failure, and then the deadline or the copy limit of the queue.
+- a List alert and a sender alert at the same moment.
+
 The timer saves the group, session, stop count and accepted alert in `notice-alerts` beside the Go ledger.
 A digest of the notice key and staff ID names each file.
 The timer retries each unaccepted alert with the same key for that person and fact.
 A damaged file starts a new group with zero stops and no accepted alert.
 The timer lists the files before it reads open notices. It removes obsolete files only after a complete read.
+The removal has these limits. A change outside them goes to bob first.
+
+- The code sets the folder. No path comes from input or configuration.
+- It removes files in that folder only. It removes no folder and reads no subfolder.
+
+Two checks at the same time use one group, so both use the same alert key.
 Go records keep the old format. The List saves one additional recipient as a string and two or more as a list.
 An older console cannot read a List item with a saved No (`go-no`) or two or more additional recipients.
 Before you restore an older console, add support for both forms to its List reader.
@@ -3468,13 +3515,16 @@ Three such stops end the group, keep the name on the page and cause one alert.
 If the sender stops after the last reservation, the next send puts the notice in the queue.
 The queue checks for a receipt and alerts the parent or the reader without sending another copy.
 A replacement row keeps the deadline, count and receipts of the group.
+The sender adds one line with `kept_event: lost` to `log.jsonl` for each missing row that it replaces.
 The sender checks postmaster receipts first. It then reads each session transcript backwards once for the group.
 The timer and startup recovery check for late receipts from all groups.
 They start another group only if the recipient has a session that received no previous copy.
 **Retry words** and **Retry Go delivery** start another group for each missing recipient who reached the copy limit.
 Each group uses the same notice key and can send up to three copies.
-When a queue row for a worker ends before the copy limit, the next List check starts a new group with count 0.
-Thus, the limit of three copies applies to one group.
+When a queue row for a worker ends before the copy limit, the next List check queues the notice again and continues the count.
+Thus, a worker gets at most three copies of a notice. **Retry words** or a new session starts the count again.
+If a worker has no open pane or its pane is blocked, its queue keeps the words and its holder gets one alert with the full words.
+The name clears only when the worker gives a receipt.
 The other machine needs this version before it receives `--retry-words` because an older `send.py` refuses the option.
 If a copy waits or a receipt confirms delivery, the button sends no new copy.
 Before List admission, the timer checks new transcript lines for receipts.
@@ -3493,7 +3543,8 @@ The List timer is the only retry loop for a notice that a List item holds, Studi
 A second thread repeats messages that no List item holds, such as the words of a Review row.
 The List timer starts the sender for each retry when the owner uses another host.
 The server reads the key file once per round with open notices. The file on natedev measures 26 MB.
-A damaged Go record stops alert cleanup. The server reports the path once.
+Alert cleanup skips a damaged Go record because no send uses it. A Go record that the server cannot read stops the cleanup.
+The server reports each path once.
 Page actions use the sender directly.
 The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.
@@ -3615,6 +3666,8 @@ A successful send clears the saved request ID and only the text that the user se
 The page checks the current text even when the user edits the words and then restores them.
 A complete read keeps the names of all missing recipients, including those for notices without words.
 A complete read removes retries that another browser confirmed. It keeps sends that started during the read.
+If the record of a Go no longer exists, the page keeps the words that it has and does not read that record again.
+A missing Go folder makes the read incomplete.
 The card keeps keyboard focus on **Retry words** when the retry data stays the same.
 Each successful POST returns a fresh signed request ID for the next action.
 A retry retains its original request ID.
@@ -3635,9 +3688,18 @@ The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
 A refresh keeps the current counts until the next counts request succeeds.
 A failed or timed-out counts request keeps waiting rows on “Checking linked reviews…”, and the next refresh asks again.
+A later answer replaces the status of a row that no longer waits.
+For each of these requests, the server runs one read at a time. The read continues after its request ends.
+A read can last longer than a browser request (List 6042). After half of `page_request_timeout_seconds`, the server answers `202` with `X-Studio-Refresh`.
+The browser returns this header and gets the same read. It stops when the page is hidden.
+A request gets only a read that began after the request and after the last save in the browser.
+Requests that arrive during a read share the next read.
 A refresh lets an active counts request finish.
-The response updates linked Review status only when the row version matches the request and the response.
-If a row starts waiting for linked Review status during a request, the List starts a follow-up when that request ends.
+If a refresh shows a newer List during the read, the rows with the same version show the status from that read.
+These rows then wait for a second read. The counts strip and the rows with a version that the read does not have wait for it too.
+The response updates linked Review status only when the row version matches the response.
+A row that comes during a request takes its response only if no List save ran after the request started.
+If a row still waits for linked Review status when the request ends, the List starts a follow-up.
 The counts strip shows only the waiting rebuilds (List 1096, nate 2026-12-01).
 The rebuilds count links to the Rebuilds page.
 With no waiting rebuild, the strip is absent.
@@ -4557,6 +4619,12 @@ For example, `/console/workflow.html#code/normal/1` shows the second event.
 `/console/images.html` shows registered images with their instructions, oldest first.
 A new image goes to the end, so the cards above it keep their places.
 The console lists it as **Mockups**, with the Lucide `image` icon.
+Use `/console_shot` on natedev to compare a Builds page element on local `origin/main` and a branch.
+The command makes each page with the template and the code of its own commit, so a change in a shared page file shows in the picture.
+The command uses one clock and one private reading. For feed changes, supply separate readings with the same `read_at`.
+It writes `before.png` and `after.png` outside the build queue in a scope.
+`command.memory_max_gib` in `config/detached_runs.conf` sets the memory limit of the scope.
+
 A showrunner or unit uses one command to register an image, a pair or a sequence.
 
 ```sh
@@ -4583,6 +4651,9 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   The card shows the first frame. Press **Play** or **Pause** to control playback.
   Move the time bar to select a time. Press the video to enlarge it. Press it again or press Escape to close the large view.
   A refresh keeps the video, its size and its playback state for the same card and file.
+  A failed request pauses the video and keeps its place. **Play** loads the video again.
+  If the first load fails or the file is missing, the next refresh loads the video again.
+  The error text shows for a missing file or a file that the browser cannot play. A refresh does not load a file again that the browser cannot play.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
 - A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.
@@ -5490,14 +5561,22 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   A failed process replacement or new start exits 1, and the service manager starts the service again.
 - The server percent-decodes the path and removes the query. A path with a `..` segment gets 404. The server resolves the path under the root and follows symlinks. The result must be a regular file under the root. Folders and targets outside the root get 404. Index names, the `.review-link-` prefix, and atomic temporary names get 404. The server never lists a folder.
 - The live server starts no automatic full memory cleanup (`full_cleanup.py`, List 6017).
-  A full cleanup of Python stops each thread while it reads each object of the process. The smaller cleanups stay automatic.
-  Every 0.5 s, the serve loop checks if a full cleanup is due. The interval constants are in `full_cleanup.py`.
-  - Quiet moment: no request and no page build is in progress, and the last one ended 2 seconds ago or earlier.
-    A cleanup then runs if the process holds 1.1 times the memory blocks that stayed after the last cleanup.
-  - No quiet moment: a cleanup runs at 2 times those memory blocks, so the memory has a limit.
-  Each full cleanup writes one journal line with its seconds, the number of removed objects and the memory blocks that stay.
-  The server does not use `gc.freeze`, because it does not make the smaller cleanups shorter.
-  In page code, do not write an inner function that calls itself. Its objects stay until a full cleanup.
+  A cleanup of Python stops each thread while it reads its objects. The smallest cleanups stay automatic.
+  Every 0.5 s, the serve loop checks if a cleanup is due. The interval constants are in `full_cleanup.py`.
+  - Cleanup of the new objects: it reads only the objects that came after the last cleanup.
+    `gc.freeze` then puts each object that stays out of the next one. An object with no reference still goes away at once.
+    It runs once at each quiet moment after a request or a page build.
+    At a quiet moment, no request and no build is in progress, and the last one ended 2 seconds ago or earlier.
+    With no quiet moment, it runs 5 seconds after the new work started, and then every 5 seconds.
+  - Full cleanup with no page open: it reads each object, also the old ones, so it removes loops of old objects.
+    It runs at a quiet moment when no request came for 60 seconds and the memory grew to 1.1 times its size after the last full cleanup.
+  - Full cleanup at the memory limit: it runs when the memory grew to 2 times that size, also while a page is open.
+    This cleanup can start during a request. A request that comes during any cleanup waits until it ends.
+  Before the first full cleanup, the size at the first quiet moment after the start counts.
+  With no quiet moment, the size at the first cleanup 60 seconds or more after the start counts.
+  Each full cleanup writes one journal line with its kind, its seconds, the number of removed objects and the memory blocks that stay.
+  A cleanup of the new objects writes a line only when it takes 0.1 s or more. One line each hour gives their number, their time together and the longest one.
+  In page code, do not write an inner function that calls itself. Its objects stay until a cleanup, and until a full cleanup if they are in use at one cleanup.
   Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
   After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.
@@ -5815,7 +5894,7 @@ A repeat with the same body uses the same ID.
    Early release updates the due time on disk. If that write fails, the server still starts the send.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
-3. In `released`, the file holds the response. A failed result write leaves the request on disk. The page can read the result from memory.
+3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
 4. In `confirmed`, the file keeps the request digest, confirmation time and any picture receipts. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.

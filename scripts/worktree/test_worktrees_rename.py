@@ -305,6 +305,8 @@ class RenameBranchTests(WorktreeLayoutFixture):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             proof.touch()
 
+        # A kept place names no commit, so it holds no branch.
+        _ = self.queue.write_text(json.dumps([{"label": "alpha p1", "commits": [], "batch": "", "kept_for": "alpha"}]))
         with patch.object(worktrees, "write_record", verify):
             _ = self.rename(str(self.tree))
         self.assertTrue(proof.exists())

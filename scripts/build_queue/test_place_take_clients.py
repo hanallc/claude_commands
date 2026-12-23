@@ -115,6 +115,24 @@ class ReplacedClientTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), errors_text)
             self.assertEqual(output.getvalue(), output_text)
 
+    def test_replace_refusal_prints_once_with_or_without_a_pin(self) -> None:
+        reason = "--replace 11:22 names no waiting run of unit queue in fixture; this run did not enter the line"
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned), AdmissionFixture() as fixture:
+                answer_with(fixture, Exchange(reply_bytes(wire.Refused(reason))))
+                request = placement_request(fixture)
+
+                def place(*_args: object) -> None:
+                    _ = client.request_placement(request, report_refusal=not pinned)
+
+                with mock.patch.object(client, "_place_step", side_effect=place), redirect_stderr(io.StringIO()) as errors, \
+                     redirect_stdout(io.StringIO()) as output:
+                    status = client.main(["place-step", "--since", "1", "--assignment-file", "/nonexistent/a",
+                                          *(["--pinned-refusals"] if pinned else [])])
+                self.assertEqual(status, 2)
+                self.assertEqual(errors.getvalue(), "" if pinned else reason + "\n")
+                self.assertEqual(output.getvalue(), f"refused\t{reason}\n" if pinned else "")
+
     def test_a_named_machine_refusal_reads_as_the_rule_not_an_outage(self) -> None:
         with AdmissionFixture() as fixture:
             answer_with(fixture, Exchange(reply_bytes(wire.Refused(NAMED_REASON))))
@@ -258,7 +276,7 @@ class PlaceTakePageTests(unittest.TestCase):
         return memory_feed.reading()
 
     def held_page(self, *places: records.HeldPlace) -> memory_feed.MemoryPage:
-        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading(), ())
+        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading())
         return self.page(replace(reading, held_places=places))
 
     def test_a_held_place_shows_one_row_in_arrival_order_with_no_machine_and_no_memory(self) -> None:
@@ -285,7 +303,7 @@ class PlaceTakePageTests(unittest.TestCase):
         self.assertEqual(row["kept_until"], "17:10 UTC")
 
     def test_a_run_that_took_a_place_shows_its_order_note(self) -> None:
-        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading(), ())
+        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading())
         waiting = reading.view.waiting
         took = (replace(waiting[0], took_place="failed"), replace(waiting[1], took_place="waiting"), *waiting[2:])
         reading = replace(reading, view=replace(reading.view, waiting=took))

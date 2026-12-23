@@ -616,6 +616,89 @@ class LedgerTests(CostFixture):
         self.assertEqual((corrected.at, corrected.established_days), (now, ()))
         self.assertEqual((unchanged.at, unchanged.established_days), (now - 1, valid_floor))
 
+    def test_a_floor_above_its_bill_reads_only_the_boxes_of_its_period(self) -> None:
+        """List 2697: one floor of November made each start read each box since that day."""
+        day = 86400
+        today = self.start + 4 * day
+        now = today + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        self.costs({'daily_limit_usd': '100', 'monthly_limit_usd': '1000'})
+        request = ledger.GateReservation('preview', now, now + 600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+
+        def box(attempt: str, at: int, end: int) -> ledger.GateReservation:
+            return replace(request, attempt=attempt, at=at, expires=end, state=ledger.GateTerminated(end, 'i-' + attempt))
+
+        floor_day = box('floor', self.start + 60, self.start + 3660)
+        middle = self.start + 2 * day
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((
+                floor_day, box('over-midnight', self.start + day - 1800, self.start + day + 1800),
+                replace(request, attempt='old-open', at=self.start + day + 7200, expires=now + 600,
+                        state=ledger.GateRunning('i-old-open')),
+                box('middle', middle, middle + 3600),
+                replace(box('outside', middle + 60, middle + 3660), daily_limit=OutsideDailyLimit('run the ten box trials')),
+                box('today', today + 60, today + 1860)))
+            state.reconciliations.append(ledger.CostReconciliation(now, self.start, self.start + day, Decimal(10),
+                'Cost Explorer', established_days=(ledger.EstablishedDayCost('2026-01-15', Decimal(21)),)))
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        (staging / 'charges').mkdir()
+        # Each day of the month before today has a complete bill.
+        first = int(datetime.fromtimestamp(now, UTC).replace(day=1, hour=0, minute=0, second=0).timestamp())
+        for start in range(first, today, day):
+            name = datetime.fromtimestamp(start, UTC).date().isoformat()
+            write_text_atomic(staging / 'charges' / (name + '.json'), json.dumps(ledger.charge_record(ledger.ChargeRead(
+                name, start + day, start, start + day, Decimal(10), Decimal(0), Decimal(0),
+                (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(8), Decimal(10), 'Hrs'),
+                 ledger.UsageTypeCost('Requests-Tier1', Decimal(2), Decimal(1), 'Requests'))))))
+        # A bill gives a share of its request cost only for a day with recorded launches.
+        for reservation in book.read_snapshot().gate_reservations:
+            store.append_line(book.launch_history_path, {'attempt': reservation.attempt, 'time': reservation.at,
+                'result': 'launched', 'instance_type': reservation.instance_type})
+        history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
+        history = history_type(staging)
+
+        def read_each_box(target: ledger._GateBookingHistory, record: ledger._GateStartRecord,  # pyright: ignore[reportPrivateUsage]
+                          *_: object, **_options: object) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
+            return target.read(record)
+
+        def check() -> tuple[ledger._GateBookingProjection, dict[str, ledger.GateReservation]]:  # pyright: ignore[reportPrivateUsage]
+            with mock.patch.object(ledger, '_gate_spending_cache', ledger._GateSpendingCache()):  # pyright: ignore[reportPrivateUsage]
+                reader = ledger.GateSpendingReader(staging)
+                snapshot = reader.read_snapshot()
+                record = snapshot.start_record
+                assert record is not None
+                projection = reader.project_start_reservation(snapshot, self.settings, request)
+            state = history.account(record)
+            readings = book.read_bills()
+            ended = history.for_spending(record, config.read_settings(self.settings), now, readings, set(), state.reconciliations)
+            state.gate_reservations = [row.reservation for row in sorted((*record.bookings, *ended), key=lambda row: row.number)]
+            book.price_gates(state, readings, now)
+            self.assertEqual([row.established_days for row in state.reconciliations], [()])
+            return projection, {row.attempt: row for row in state.gate_reservations}
+
+        for daily, reason in (('100', ''), ('1', 'daily_limit')):
+            with self.subTest(daily=daily):
+                self.costs({'daily_limit_usd': daily})
+                projection, prices = check()
+                with mock.patch.object(history_type, 'for_spending', read_each_box):
+                    expected, every_price = check()
+                self.assertEqual((projection.reason, expected.reason), (reason, reason))
+                self.assertEqual(projection.breach, expected.breach)
+                # Each save gives its cost readings a new random revision name.
+                self.assertEqual(projection.record is None, expected.record is None)
+                if projection.record is not None and expected.record is not None:
+                    self.assertEqual(replace(projection.record, account_revision=''),
+                                     replace(expected.record, account_revision=''))
+                    self.assertEqual(history.account(projection.record).reconciliations,
+                                     history.account(expected.record).reconciliations)
+                self.assertEqual(set(every_price), {'floor', 'over-midnight', 'old-open', 'middle', 'outside', 'today'})
+                self.assertEqual(prices, {name: every_price[name] for name in ('floor', 'over-midnight', 'old-open', 'today')})
+
     def test_compact_close_keeps_the_launch_day_and_spot_price(self) -> None:
         midnight = self.start + 86400
         now = midnight + 3605
@@ -7010,15 +7093,17 @@ class LedgerTests(CostFixture):
         with mock.patch.object(time, 'time', side_effect=lambda: now):
             with self.subTest('midnight while writing'):
                 with mock.patch.object(os, 'fchmod', side_effect=cross_midnight):
-                    ledger.record_limit_alert(daily, 'Daily notice')
+                    ledger.record_limit_alert(daily)
                 self.assertEqual(now, midnight)
                 self.assertFalse((active.folder() / '21.json').exists())
 
             with self.subTest('live monthly alert'):
                 now = midnight - 1
-                ledger.record_limit_alert(monthly, 'Monthly notice')
+                ledger.record_limit_alert(monthly)
                 saved = active.active(now)[21]
-                ledger.record_limit_alert(daily, 'Daily notice')
+                until = int(datetime(2026, 2, 1, tzinfo=UTC).timestamp())
+                self.assertIn(f"The monthly limit applies until [time:{until}].", saved.notice)
+                ledger.record_limit_alert(daily)
                 self.assertEqual(active.active(now)[21], saved)
 
     def test_saved_hana_limit_notice_uses_the_spending_alert_switch(self) -> None:
@@ -7045,6 +7130,8 @@ class LedgerTests(CostFixture):
                     self.assertEqual(alert[0], 21)
                     self.assertEqual(alert[1].sent_to, f"staff:{LIMIT_HOLDER.id}" if sends else event.recipient)
                     self.assertEqual(alert[1].until, self.start + 86400)
+                    self.assertIn(f"The daily Hana limit applies until [time:{int(self.start) + 86400}].", alert[1].notice)
+                    self.assertNotIn("limit for", alert[1].notice)
                     if calls:
                         arguments, = calls
                         self.assertEqual(arguments[arguments.index("--key") + 1], "aws-limit:daily Hana:2026-01-15")

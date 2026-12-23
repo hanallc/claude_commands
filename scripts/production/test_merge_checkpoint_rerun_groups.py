@@ -440,8 +440,8 @@ class MergeGroupRerunTests(MergeGroupRerunFixture):
         contents = f"beta 2 {beta.commit}\ndelta 2 {delta.commit}\n"
         _ = batch.write_text(contents, encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            land_queue.add("direct batch", batch="", commits=[beta.commit[:12], delta.commit], first=False, before=None)
-            land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
+            land_queue.add("direct batch", batch="", commits=[beta.commit[:12], delta.commit])
+            land_queue.add("queued batch", batch=str(batch), commits=[])
             with land_queue.edited() as items:
                 items[-1].update(destination="example", branch="production")
         with self.gate(self._verdict):
@@ -503,7 +503,7 @@ class MergeGroupRerunTests(MergeGroupRerunFixture):
         batch = self.root / "queued-batch.txt"
         _ = batch.write_text(f"beta 2 {beta.commit}\n{kept}", encoding="utf-8")
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
-            land_queue.add("queued batch", batch=str(batch), commits=[], first=False, before=None)
+            land_queue.add("queued batch", batch=str(batch), commits=[])
             with land_queue.edited() as items:
                 items[-1].update(destination="example", branch="production")
         contents = f"--started {shlex.quote(STARTED)} beta 2 {beta.commit}\n{kept}"

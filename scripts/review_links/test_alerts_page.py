@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 import os
 import re
 import shutil
@@ -97,6 +98,26 @@ class AlertsPageTests(unittest.TestCase):
         active.record(21, SPEND)
         body = alerts_page.render(10_000.0).decode()
         self.assertIn('data-state="green"', self.row(body, 21))
+
+    def test_an_open_alert_names_the_present_member_and_shows_times_in_the_present_zone(self) -> None:
+        holder = replace(member("builds", "showrunner"), id=staff.StaffId("0a18dbb7-e8f7-4641-93dd-bb2071ab9d7a"))
+        midnight = datetime(2026, 12, 23, tzinfo=UTC).timestamp()
+        active.record(21, replace(SPEND, notice=f"The daily limit applies until {active.time_mark(midnight)}. "
+                                  + f"Sent to staff:{holder.id} · 4", sent_to=f"staff:{holder.id}"))
+        renamed = staff.StaffSnapshot((replace(holder, name="gates"),))
+        cases = ((renamed, "Asia/Ho_Chi_Minh", "gates", "Dec 23, 2026, 07:00 +07"),
+                 (staff.StaffSnapshot((holder,)), "America/New_York", "builds", "Dec 22, 2026, 19:00 EST"),
+                 (staff.StaffSnapshot(()), "America/New_York", "Name unavailable", "Dec 22, 2026, 19:00 EST"),
+                 (staff.StaffRefused("fixture"), "America/New_York", "Name unavailable", "Dec 22, 2026, 19:00 EST"))
+        for record, zone, name, end in cases:
+            with (self.subTest(name=name, zone=zone, record=type(record).__name__),
+                  patch.object(staff, "snapshot", side_effect=[record]), patch.dict(os.environ, {"USER_ZONE": zone})):
+                body = alerts_page.render(5_000.0).decode()
+                detail = re.search(r'<tr class="detail" data-detail="21"[^>]*>.*?</tr>', body)
+                assert detail is not None
+                self.assertIn(f"The daily limit applies until {end}. Sent to {name} · 4", detail.group(0))
+                self.assertIn(f"<dt>Sent to</dt><dd>{name}</dd>", detail.group(0))
+                self.assertNotIn(holder.id, detail.group(0))
 
     def test_active_disks_report_alert_opens_the_disks_repair_steps(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "disks.conf",

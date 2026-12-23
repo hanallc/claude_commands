@@ -33,6 +33,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import (
     build_copies, build_folders, copy_record, git_files, process_start, scratch, session_folder, folder_publication,
 )
+from scripts.lint import session_sweep, tmp_sweep
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from textwrap import dedent
 from scripts.mac_test import floor_claims, offload
@@ -43,6 +44,7 @@ from scripts.production.nightly_test_support import nightly_cgroup
 from scripts.production import checkpoint_gate, merge_bisect, merge_checkpoint, nightly_run, production_doc, staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.copies.standing_copy_test_support import SSH_SOURCE_TRUST, StandingCopyFixture
+from scripts.worktree import worktree_records
 
 
 class StandingTests(StandingCopyFixture):
@@ -1458,6 +1460,25 @@ class StandingTests(StandingCopyFixture):
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertFalse(tree.exists())
+
+    def test_the_session_sweep_knows_each_file_that_the_copy_tool_writes(self) -> None:
+        """List 6062: a new file of the copy tool must fail here, and not keep each ended session folder."""
+        work = self.base / "work"
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(work), self.published)
+        with self.clone_build_root(self.base / "ended"):
+            tree = copies.clone(work, "gate:ended", owner=self.owner_id, repository="hana", session="fixture")
+        session = tree.parent
+        with copies.claim_tree(tree, create=True):
+            pass
+        self.assertTrue((tree / ".git" / scratch.BUSY).is_file())
+        shutil.rmtree(work)
+        # The fixture uses one folder as build root and session folder. A real session folder is no build root.
+        shutil.rmtree(session / ".build-claim-locks")
+        with (mock.patch.object(session_sweep.SessionOwners, "keep", return_value=None),
+              mock.patch.object(worktree_records, "main_checkout_for_word", return_value=self.source)):
+            found = session_sweep.ended_folder(session, session_sweep.SessionOwners(frozenset(), None),
+                                               tmp_sweep.ProcessUsesKnown([]), time.time())
+        self.assertIsInstance(found, int, found)
 
     def test_owner_remove_uses_the_local_clone_marker_and_lease(self) -> None:
         remove_cases = ("no registry", "no task record", "ended lease holder", "stopped after move")

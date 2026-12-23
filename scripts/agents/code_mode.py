@@ -9,14 +9,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast, get_args
 
 from scripts.production.development_roles import base_kind
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
-from scripts.lib import atomic_file, file_lock
+from scripts.lib import atomic_file, file_lock, models_registry
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
 from scripts.production import staff
 
+SECTION = "code_mode"
+StartRole = Literal["unit", "showrunner"]
+START_ROLES: tuple[StartRole, ...] = get_args(StartRole)
 START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAcceptedV1")
 
 
@@ -150,6 +153,18 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
     return kept
 
 
+def start_mode(role: StartRole, configuration: models_registry.LaunchModelConfiguration
+               ) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the mode for a new Claude session of this role."""
+    values = {row.key: row.value for row in configuration.rows if row.section == SECTION and row.key}
+    for key, value in values.items():
+        if key not in START_ROLES:
+            raise ValueError(f"{configuration.path}: [{SECTION}] {key}: use {' or '.join(START_ROLES)}")
+        if value not in ("true", "false"):
+            raise ValueError(f"{configuration.path}: [{SECTION}] {key}: use true or false, not {value!r}")
+    return staff.CodeMode() if values.get(role) == "true" else staff.NoCodeMode()
+
+
 def live_mode(row: staff.StaffRow | None, environment: Mapping[str, str]) -> staff.CodeMode | staff.NoCodeMode:
     """Use the staff setting or the launch environment of a live session, with no transcript read."""
     if row is not None and isinstance(row.code_mode, staff.CodeMode):
@@ -187,9 +202,9 @@ def launch_environment(mode: staff.CodeMode | staff.NoCodeMode, environment: Map
 
 
 def launch_form(mode: staff.CodeMode | staff.NoCodeMode, name: str, *, remote_control: bool) -> list[str]:
-    """Build Claude's name and Remote Control arguments."""
+    """Build Claude's name and Remote Control arguments. Code Mode always has Remote Control."""
     arguments = ["-n", name] if name else []
-    if isinstance(mode, staff.NoCodeMode) and remote_control:
+    if isinstance(mode, staff.CodeMode) or remote_control:
         arguments.extend(("--remote-control", name) if name else ("--remote-control",))
     return arguments
 
