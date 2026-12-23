@@ -9594,9 +9594,9 @@ class StopResumeTests(unittest.TestCase):
                   step.OPENING_BUILD, step.COMMAND_BUILD, step.CODE_MODE, step.TRANSCRIPT_OFFSETS, step.PANE_PROOF)
         for key in (step.RESUME_SETUP, step.COMMAND_BUILD, step.PANE_PROOF):
             self.assertGreater(times[key], 0.0, key.value)
-        self.assertEqual(times[step.COMMAND_SUBMIT], 2.0)
-        self.assertEqual(times[step.EXIT_TO_SUBMIT_GAP], pause)
-        self.assertEqual(sum(times[key] for key in inside) + pause, times[step.EXIT_TO_SUBMIT])
+        self.assertAlmostEqual(times[step.COMMAND_SUBMIT], 2.0)
+        self.assertAlmostEqual(times[step.EXIT_TO_SUBMIT_GAP], pause)
+        self.assertAlmostEqual(sum(times[key] for key in inside) + pause, times[step.EXIT_TO_SUBMIT])
 
     def test_a_live_move_keeps_its_result_after_the_start_window(self) -> None:
         from scripts.message import review_hold
