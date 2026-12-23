@@ -215,11 +215,13 @@ class SetTests(unittest.TestCase):
                  host: str = "mac") -> subprocess.CompletedProcess[str] | str:
             if "live_settings.py" not in command:
                 return ssh(command, ssh_program=ssh_program, time_limit=time_limit, host=host)
-            order, _, _, *arguments = shlex.split(command)
+            order, _, _, *arguments = shlex.split(command.splitlines()[1])
             self.assertEqual(order, "LIVE_SETTINGS_SAVE_ORDER=1")
-            return subprocess.run([sys.executable, receiver, *arguments],
+            done = subprocess.run([sys.executable, receiver, *arguments],
                                   env={**mac_env, "LIVE_SETTINGS_SAVE_ORDER": order.split("=", 1)[1]},
                                   capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            done.stdout += f"\nrc={done.returncode}\n"
+            return done
 
         with mock.patch.dict(os.environ, self.env, clear=True), \
                 mock.patch.object(main_publish, "ssh", side_effect=send), redirect_stdout(io.StringIO()) as output:

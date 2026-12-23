@@ -162,15 +162,17 @@ def read_local(since: datetime) -> list[StopLine]:
 
 def read_remote(alias: str, since: datetime) -> list[StopLine] | str:
     """The lines of the record on `alias`; a string says why it could not be read."""
+    from scripts.mac_test import mac_transport
+
     command = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lib/limit_stops.py" --here --json --since '
                + shlex.quote(since.isoformat()))
-    done = ssh_command.run(command, ssh_program=os.environ.get("LIMIT_STOPS_SSH") or "ssh", host=alias)
+    done = mac_transport.run_mac_command((), command, lambda argv: ssh_command.run(
+        argv[-1], ssh_program=os.environ.get("LIMIT_STOPS_SSH") or "ssh", host=alias))
     if isinstance(done, str):
         return done
-    if done.returncode:
-        return next((line.strip() for line in reversed(done.stderr.splitlines()) if line.strip()),
-                    f"exit {done.returncode}")
-    return list(_lines(done.stdout))
+    if not isinstance(done, mac_transport.MacCommandExited) or done.status:
+        return mac_transport.failure_line(done)
+    return list(_lines(done.output))
 
 
 def _since(text: str) -> datetime:

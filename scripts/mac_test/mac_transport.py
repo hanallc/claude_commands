@@ -103,6 +103,14 @@ def read_mac_status(ssh_status: int, stdout: str, stderr: str, *,
     return MacCommandUnconfirmed(ssh_status, receipt, stdout, stderr)
 
 
+def failure_line(result: MacCommandExited | MacCommandUnconfirmed) -> str:
+    """Say in one line why the command did not succeed."""
+    error = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()), "")
+    if isinstance(result, MacCommandUnconfirmed) and result.ssh_status == 0:
+        return f"the exit code is {result.receipt.value}" + (f"; {error}" if error else "")
+    return error or f"exit {result.status if isinstance(result, MacCommandExited) else result.ssh_status}"
+
+
 def recover_smoke_over_ssh(host: str, episode: str) -> int:
     """Recover one smoke run and report the status to mac_run.sh."""
     work = ('exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/mac_test/mac_queue_run.py"'

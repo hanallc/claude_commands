@@ -483,9 +483,38 @@ for folder in masks:
                 self.assertEqual((status, errors), (0, ""))
                 self.assertIn(f"The Mac did not answer ({detail}). This list has no folders of the Mac.\n", output)
                 self.assertNotIn("ssh debug detail", output)
-                ssh.assert_called_once_with(
-                    ("ssh", "-o", "BatchMode=yes", "mac", cleanup_old_folders.REMOTE_COMMAND + " --json"),
-                    capture_output=True, text=True, timeout=17, check=False)
+                command = f"(\n{cleanup_old_folders.REMOTE_COMMAND} --json\n)\nprintf '\\nrc=%s\\n' \"$?\""
+                ssh.assert_called_once_with(("ssh", "-o", "BatchMode=yes", "mac", command),
+                                            capture_output=True, text=True, timeout=17, check=False)
+
+    def test_a_mac_list_that_fails_behind_an_ssh_exit_of_zero_is_not_a_list(self) -> None:
+        self.write_settings("~/missing")
+        empty = json.dumps(cleanup_old_folders.HostList(cleanup_old_folders.Machine.MAC, ()).record())
+        for output, detail in ((empty + "\n\nrc=3\n", "exit 3"), (empty + "\n", "the exit code is missing")):
+            with self.subTest(output=output):
+                status, shown, errors = self.command(
+                    runner=lambda arguments: subprocess.CompletedProcess(arguments, 0, output, ""))
+                self.assertEqual((status, errors), (0, ""))
+                self.assertIn(f"The Mac did not answer ({detail}). This list has no folders of the Mac.\n", shown)
+
+    def test_a_mac_removal_that_fails_behind_an_ssh_exit_of_zero_fails_the_cleanup(self) -> None:
+        self.write_settings("~/old")
+        path = self.candidate()
+        mac = cleanup_old_folders.HostList(cleanup_old_folders.Machine.MAC, (cleanup_old_folders.Row(
+            self.home / "mac-old", 9, cleanup_old_folders.WouldRemove("a" * 64)),))
+        removal = ""
+
+        def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if " --json\n" in arguments[-1]:
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(mac.record()) + "\n\nrc=0\n", "")
+            return subprocess.CompletedProcess(arguments, 0, removal, "")
+
+        approval = self.list_digest(self.command(runner=run)[1])
+        for removal, detail in (("kept\n\nrc=1\n", "exit 1"), ("kept\n", "the exit code is missing")):
+            with self.subTest(removal=removal):
+                status, output, errors = self.command("--go", approval, runner=run)
+                self.assertEqual((status, output, errors), (1, "kept\n", f"mac removal failed: {detail}\n"))
+                self.assertTrue(path.exists())
 
     def test_cleanup_import_skips_session_move_and_showrunners(self) -> None:
         program = """
@@ -2961,10 +2990,10 @@ assert not loaded, sorted(loaded)
         visited: list[str] = []
 
         def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            visited.append(arguments[-1])
-            if arguments[-1].endswith(" --json"):
-                return subprocess.CompletedProcess(arguments, 0, json.dumps(mac_record), "")
-            return subprocess.CompletedProcess(arguments, 0, f"removed {str(mac_path)!r}\n", "")
+            visited.append(arguments[-1].splitlines()[1])
+            if " --json\n" in arguments[-1]:
+                return subprocess.CompletedProcess(arguments, 0, json.dumps(mac_record) + "\n\nrc=0\n", "")
+            return subprocess.CompletedProcess(arguments, 0, f"removed {str(mac_path)!r}\n\nrc=0\n", "")
 
         status, output, errors = self.command(runner=run)
         self.assertEqual((status, errors), (0, ""))
