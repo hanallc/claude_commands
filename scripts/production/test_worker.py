@@ -4627,7 +4627,7 @@ class WorkerCommandTests(unittest.TestCase):
         scope: process_stop.RunSliceIdentity = {"unit": "fixture.slice", "path": "/fixture.slice",
                                                 "device": 4, "inode": 9}
         record.update(pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
-                      exit_code=143, worker_park_confirmed=True, shell_waiter=True, completion_after_slice_cleanup=True,
+                      exit_code=143, shell_waiter=True, completion_after_slice_cleanup=True,
                       finished_at=datetime.now(timezone.utc).isoformat(), command_slice=scope)
         atomic_file.write_text_atomic(path, json.dumps(record))
         with (patch.object(process_stop, "slice_has_ended", return_value=True),
