@@ -252,7 +252,11 @@ The default reason is `resumed by name`.
 
 The shared resume path keeps the conversation ID, folder and options such as Code Mode.
 `member_launch.configured_launch` reads the model and effort from `config/models.conf`.
-It reads the account from the member pin or the current group selection.
+A showrunner or unit director keeps the program of its conversation, also when its role default names the other program.
+If its model rows have no model for that program, `saved_launch_settings` supplies the model and effort of the saved launch.
+The same rule applies to restarts, account moves and quota recovery.
+Only a [program change](#program-change) gives the member the other program.
+`configured_launch` reads the account from the member pin or the current group selection.
 Staff resumes, restarts and pane restores use these settings.
 An explicit account move records a member pin before the stop.
 The next move of the group ends that pin.
@@ -796,6 +800,41 @@ Producer retirement keeps the staff row on failure.
 If the wait expires, `agents remove-stray` keeps the cleanup record and retries the pane step on the next run.
 Promotion reports the error on one anomaly line and continues.
 
+### Program change
+
+A producer, showrunner or unit director changes between Claude and Codex through `stop_resume.switch_profile`.
+`agents set-model --member` and `agents resume` use this path. Test workers use it too. A live worker keeps its program.
+
+1. Check the model, the account and its capacity.
+2. Prove the source session and take the move claim.
+3. Record the owner on the staff row. Save the switch journal, the open run and the restart hold.
+4. Publish the model row and any selected account pin.
+5. Fence the staff row. For a Codex source, save the [unread messages](message-clarity.md) of its queue.
+6. Stop the source session. The change does not wait for the end of a turn.
+7. Start the new session in a new tab and prove it.
+8. Publish the new session and the account home on the staff row.
+9. Send the first prompt.
+10. Close the old tab, remove the recorded owner of a live row and close the claim.
+
+The staff ID, name, parent, run, worktree, phase reservations and workers do not change.
+The first prompt tells the member to read the old conversation with `catch_up.py`, run its role command and continue its work.
+Timers and background shell tasks of the old session do not move. The prompt tells the member to start the necessary ones again.
+Detached runs use the staff ID and continue.
+
+On a definite start failure, the switch restores the old model row and starts the old session again.
+This way back ends when the old session runs and the staff row names it. It does not wait for proof of the first prompt.
+If that proof is missing, the result says that the first prompt is not confirmed.
+An uncertain result stays pending with an open claim. The same command continues it.
+If a different move is open, the command refuses and prints the command that finishes the open move.
+
+A paused member does not start. The command saves the model row and the account, and reports `scheduled`.
+The next `agents resume` changes the program from the stopped session and closes the saved move.
+`--to ACCOUNT` can select the account for a change that has not started.
+
+`restart.source_code_mode` reads the Code Mode of the source: the mark, the running process, or the saved launch or transcript of a stopped session.
+If a showrunner or unit director runs in Code Mode, step 8 also writes its `code_mode` mark. The mark has no effect on Codex.
+A later change to Claude starts in Code Mode from this mark. The way back starts the old session in its own mode.
+
 ## Producer launch and admission
 
 `resume <producer name>` uses `stop_resume.resume`.
@@ -815,14 +854,10 @@ The context hook reads the nearest Claude ancestor's window first.
 It then checks `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `autoCompactWindow` in `settings.json`, in that order.
 
 When the configured family matches the current session, a named resume uses that session.
-When the family changes, `stop_resume._resume_once` uses the first-start path.
-It stops the old conversation and waits for the shell before it closes the pane.
-It then starts a fresh conversation in a new tab.
-If the old process exits before the `ended` write, a retry can use the saved binding to identify its family.
-The retry checks that the old process has stopped before it writes `ended`.
-First admission binds the new conversation to the existing producer row.
-A retry uses the saved admission record to complete the launch or bind the live conversation.
-If an interruption occurs after tab creation and before the admission write, a retry can leave an extra shell tab open.
+When the family changes, `stop_resume._resume_once` uses the [program change](#program-change).
+If the staff row does not identify the current family, the saved producer binding supplies it.
+A repeated resume continues the open claim and its switch journal.
+On a way back, the producer gets a model row of its own with the old model and effort.
 
 `agents set-model producers` saves the default producer profile as `family:model:effort`.
 The command writes `producer` in `[roles]`.
@@ -856,7 +891,8 @@ A paused move uses its target account.
 A change to the workers selection invalidates the previous pin.
 Test members use their test account.
 The director uses the Codex model from its named profile first, then from its role.
-If neither has a Codex model, the resume fails and keeps the session record.
+If neither has a Codex model, the saved launch of the conversation supplies it.
+If the saved launch also names no model, the resume fails and keeps the session record.
 A producers group move includes eligible Claude producers.
 Claude unit directors and showrunners keep their group selection.
 
@@ -1528,6 +1564,7 @@ The record holds only rows that a restart starts:
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
 - A director row marked `code_mode` converts on its first `agents restart` or `agents resume` if its saved conversation uses ordinary tools. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally. An unavailable transcript prevents the takeover. The `accounts.py exec` command and terminal relaunch use plain resume.
+  A marked director on Codex needs no takeover and keeps its conversation.
   The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.

@@ -471,10 +471,22 @@ class NextMovesTests(unittest.TestCase):
               patch.object(accounts, "profile_account_capacity", side_effect=[
                   accounts.ProfileAccountCapacity("", ()), accounts.ProfileAccountCapacity(ready.label, (ready,))]),
               patch.object(accounts, "preview_move", side_effect=staff.StaffSlotBusy("Fixture row is busy."))):
-            self.assertEqual(self.run_profile_queue(NOW), ["unit: codex2: no capacity for sol"])
-            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="codex2: no capacity for sol"),))
+            reason = ("codex2: no capacity for sol. To see the accounts, run `agents status`. "
+                      + "Then move again with a different account.")
+            self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=reason),))
             self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
             self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture row is busy."),))
+
+    def test_installed_registry_schedules_a_role_but_no_member(self) -> None:
+        from scripts.lib import models_registry
+
+        entry = self.profile_entry(next_moves.TargetReset(NOW))
+        with patch.object(models_registry, "DEFAULT_PATH", entry.registry):
+            with self.assertRaisesRegex(next_moves.NextMoveError, "cannot open this registry"):
+                next_moves.add_profile_next_move(replace(entry, scope=moves.ProfileMoveScope("unit", "gomez")))
+            next_moves.add_profile_next_move(entry)
+        self.assertEqual(next_moves.read_profile_next_moves(), (entry,))
 
     def test_profile_queue_saves_the_last_reason_and_clears_it_on_later_passes(self) -> None:
         entry = self.profile_entry(next_moves.TargetReset(NOW))

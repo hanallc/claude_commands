@@ -24,7 +24,7 @@ Use the `agents` program.
 - Use `agents resume --production SHOWRUNNER` to resume its units.
 - `agents resume NAME [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
   Resume the parent of a paused tree to resume its members.
-  A Codex showrunner or unit resumes on the current `workers` account, also when `--to` names a different account.
+  A Codex showrunner or unit resumes on its own selected account or the current `workers` account, also when `--to` names a different account.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
@@ -148,11 +148,9 @@ Stop selects the producer row's `current_session` when several tabs have the sam
 The Claude session registry proves a plain start without a session ID in its arguments.
 
 After the producer default changes family, run `agents resume NAME` for each producer.
-The command stops the old conversation and closes its pane.
-It starts a fresh conversation in a new tab and binds it to the producer's row.
+The command changes the program as a member move does. See Set a model.
 Claude uses the producers account. Codex uses the workers account. `--to ACCOUNT` selects a different account.
-Repeat the command to continue from a saved admission record.
-If an interruption occurs before the admission write, a retry can leave an extra shell tab open.
+Repeat the command to continue an interrupted change.
 If transfer reports a pending admission, run `agents resume NAME` first.
 
 Remove a stray producer with these steps:
@@ -173,21 +171,32 @@ A repeated command prints `unchanged` when no cleanup record or selected resourc
 
 ## Set a model
 
-`agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
+`agents set-model producers sol high` sets the group default. Add `--dry-run` to preview the change.
 Add `--member NAME` to select one member. Use a staff ID or `SHOWRUNNER/UNIT` to select a namesake unit.
+Add `--account ACCOUNT` to move the member to that account. Without it, the account of its role applies.
 Use `agents set-model units --member STAFF_ID --remove-override` to remove the override of a live or test unit.
-The command reports the inherited profile after removal.
+The member then takes the role default and its program. The command reports the inherited profile.
+
+A producer, showrunner or unit director can change between Claude and Codex. A live worker keeps its program.
+The change does not wait for the end of a turn.
+A new conversation starts, reads the old one and continues its work. The staff ID, run, worktree and workers stay.
+If the new session cannot start, the old session returns with its old model.
+On `pending`, run the same command again.
+A paused member stays stopped. `agents resume NAME` starts it with the new program.
+If a member pauses during the move, `agents resume NAME` finishes the move.
+A unit or showrunner then stays paused. Run `agents resume NAME` again to end the pause.
 
 `astra-designer` and `astra-reviewer` save the role default.
 The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
 The command reports each session that it cannot update.
-Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+Without `--member`, `--account ACCOUNT` saves the role default, selects the account for the role and restarts each live session that uses the default.
+Add `--dry-run` to see the sessions that restart. For workers, the account changes for all worker roles.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.
-Use `agents move` for an account change.
+Use `agents move` to change only the account.
 
 ```sh
-agents set-model units sol high --account codex2 --request-id R --dry-run
+agents set-model producers sol high --account codex2 --dry-run
 ```
 
 ## Rename or retire a producer
@@ -227,7 +236,7 @@ A stop dry run prints the selected session and workers without stopping them.
 An exited director starts through the shared resume path.
 Stop does not save or restore composer drafts.
 Resume restores the saved folder and environment.
-Codex uses the `workers` account. For a Codex showrunner or unit, `--to ACCOUNT` does not change this.
+Codex uses the member's own selected account or the `workers` account. For a Codex showrunner or unit, `--to ACCOUNT` does not change this.
 Claude units, showrunners, and producers use their group accounts.
 For a Claude unit, showrunner or producer, `--to ACCOUNT` selects a different account. The member keeps it until its group moves.
 A registered session without a role uses the account of its saved folder. Other Claude sessions use the units account.

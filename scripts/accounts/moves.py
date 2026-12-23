@@ -1218,6 +1218,7 @@ class ModelPreview(TypedDict):
     observed_account: NotRequired[str]
     status: NotRequired[str]
     members: NotRequired[list[ProfileMemberResult]]
+    next_task: NotRequired[list[str]]
     exit_code: NotRequired[int]
 
 
