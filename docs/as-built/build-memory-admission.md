@@ -674,7 +674,7 @@ Without `--replace`, a new run replaces no waiting run.
 
 Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
 The ids do not change the command match, the build key or the saved result.
-The option has no effect in the AWS line.
+The option works in each line, the AWS line included.
 
 Each named run must wait in the same unit and repository.
 If any id fails this check, the service refuses the new run before it enters the line.
