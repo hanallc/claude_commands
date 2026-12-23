@@ -581,5 +581,11 @@ On main, a send can still fail and require manual recovery.
 ## Phases testtypes and nighttypes3 — the type errors of the nightly check (List 5860)  · status: done (on main f0ca034394)
 1. The two commits (8d44d7437a and 82ab0c614d) remove the 48 errors of the nightly result. No product behavior changes.
 
-## Phase l6014 — a session hears that a result is late (List 6014)  · status: in test (postmaster-lateresult-r1 113eb0fc44)
-1. The notifier tick finds a detached run whose run program died. If the command still runs, the waiting session gets one message. If the command ended, the tick delivers the result.
+## Phase l6014 — a session hears that a result is late (List 6014)  · status: done (on main c13097efda)
+1. The notifier tick (postmaster-lateresult-r2 f195ff773e) finds a detached run whose run program died. If the command still runs, the waiting session gets one message. If the command ended, the tick delivers the result.
+
+## Phase l6131 — a hook test leaves no program behind (List 6131)  · status: done (on main c13097efda)
+1. The shared message test fixture (postmaster-hookchild-r1 c0c0eb8f16) starts no detached sound program. That program wrote into the test folder during its removal and made the test fail.
+
+## Phase unread4 — open points of kept and late messages (List 5985)  · status: first part in test (postmaster-busynotice-r1 751d9f4f07)
+1. First part: a late notice that meets a busy lock goes to the mailbox of the sender. An absence notice uses the saved sender IDs to find its reader.
