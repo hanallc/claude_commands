@@ -3318,6 +3318,9 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
         second = self.add("Set a different priority", number=2)
         root = self.root / "reviews"
         _ = write_config_fixture(conf.path("review_links"), "save.retry_seconds=1\n")
+        if mode in ("sync", "prepare-failure"):
+            # The first reply must precede the one-second retry.
+            _ = self.enterContext(patch.object(send_hold, "RESULT_WAIT_SECONDS", 0.25))
         complete = threading.Event()
         write_started = threading.Event()
         release_write = threading.Event()
@@ -3376,7 +3379,16 @@ function until(condition,message,handled){
   const topRequests=[],retries=[],delivered=new Set();
   const checkedRequests=new Set();
   let finishedRetries=0;
-  let syncSaveFinished=false,syncRecoveryStarted=false;
+  const stored=mode==='sync' || mode==='prepare-failure';
+  let saveFinished=false,holdPath,holdResult,unconfirmed=false;
+  const failures=[];
+  if(stored){
+   const observer=new MutationObserver(()=>{
+    if(notice().startsWith('Not saved') || notice().startsWith('Save not confirmed')) failures.push(notice());
+    if(statusHandled() && !unconfirmed && retryReady()) failures.push('Retry after confirmed delivery.');
+   });
+   observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  }
   let lostStatus=false,firstTop,topStatus,checkedRefusal=false,latePost,releaseStatus,releaseRetry;
   let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
@@ -3408,14 +3420,20 @@ function until(condition,message,handled){
     }
     const response=await fetch(path,options);
     topStatus=response.status;
+    if(stored && topRequests.length===1 && response.headers.get('X-Send-Hold')==='held')
+     holdPath='/send-hold/'+(await response.clone().json()).hold;
     if(mode==='lost') firstDeliveryToken=(await response.json()).delivery;
     reportProgress();
-    if(mode==='lost' || (mode==='refused' && response.status===409) ||
-       (mode==='prepare-failure' && response.status===503)) throw new Error('The action response was lost.');
+    if(mode==='lost' || (mode==='refused' && response.status===409)) throw new Error('The action response was lost.');
+    return response;
+   }
+   if(url.pathname===holdPath){
+    const response=await fetch(path,options);
+    if(response.status===200) holdResult=await response.clone().json();
+    reportProgress();
     return response;
    }
    if(url.searchParams.has('words-status')){
-    if(mode==='sync' && url.searchParams.get('request')===topRequests[0]) syncRecoveryStarted=true;
     if(firstDeliveryToken && url.searchParams.get('request')===topRequests.at(-1)){
      url.searchParams.set('delivery',firstDeliveryToken);
      firstDeliveryStatus=url;
@@ -3425,7 +3443,7 @@ function until(condition,message,handled){
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
       words_receipt:true,words_delivery:'delivered'});
     }
-    if((mode==='lost' || mode==='early' || beforePost || mode==='prepare-failure') && !lostStatus){
+    if((mode==='lost' || mode==='early' || beforePost) && !lostStatus){
      if(url.searchParams.get('request')!==topRequests[0]) throw new Error('Status changed the request.');
      if(beforePost){
       const response=await fetch(path,options);
@@ -3435,10 +3453,13 @@ function until(condition,message,handled){
      reportProgress();
      throw new Error('The first status response was lost.');
     }
-    if(['refused','new','retry-first'].includes(mode)){
+    if(stored || ['refused','new','retry-first'].includes(mode)){
      const response=await fetch(path,options);
      const result=await response.clone().json();
      if(result.priority_outcome==='not_saved') checkedRefusal=true;
+     if(stored && (result.priority_request!==topRequests[0] || result.priority_outcome!=='saved' ||
+        !result.words_receipt)) failures.push('Missing save receipt.');
+     if(stored) unconfirmed=result.words_delivery==='unconfirmed';
      if(result.words_delivery==='delivered') delivered.add(url.searchParams.get('request'));
      reportProgress();
      return response;
@@ -3448,6 +3469,7 @@ function until(condition,message,handled){
     if(postWins) await new Promise(resolve=>{releaseRetry=resolve;reportProgress();});
     const response=await fetch(path,options);
     const result=await response.clone().json();
+    if(mode==='early' && response.headers.get('X-Send-Hold')==='held') holdPath='/send-hold/'+result.hold;
     retries.push({request:data.get('request'),status:response.status,
      result:result.words_receipt ? result.words_delivery : result.priority_outcome});
     reportProgress();
@@ -3470,11 +3492,6 @@ function until(condition,message,handled){
    });
   }
   const statusHandled=()=>checkedRequests.has(topRequests.at(-1));
-  function syncStatusHandled(){
-   if(!syncSaveFinished) return false;
-   if(!syncRecoveryStarted) throw new Error('The save handler did not start words recovery.');
-   return statusHandled();
-  }
   async function waitForFirstDelivery(){
    if(!firstDeliveryStatus) throw new Error('The saved request did not provide a delivery token.');
    const receipt=await fetch(firstDeliveryStatus);
@@ -3489,8 +3506,8 @@ function until(condition,message,handled){
    return ()=>finishedRetries>=next;
   }
   watchWords();
-  if(mode==='sync') win.addEventListener('fixture-save-finished',()=>{
-   syncSaveFinished=true;
+  if(stored) win.addEventListener('fixture-save-finished',()=>{
+   saveFinished=true;
    reportProgress();
   });
   function pressTop(){
@@ -3530,6 +3547,23 @@ function until(condition,message,handled){
     !form()?.querySelector('[value="top"]') && !retry(),
     'The new priority save finished.');
    if(topRequests[0]===topRequests[1]) throw new Error('The new press reused the failed request.');
+  }else if(stored){
+   await until(()=>saveFinished,'The stored priority save did not finish.');
+   if(topStatus!==202 || !holdPath || holdResult?.priority_request!==topRequests[0] ||
+      holdResult.priority_outcome!=='saved' || !holdResult.words_receipt)
+    throw new Error('The page did not follow the stored save to its receipt.');
+   if(mode==='sync'){
+    await until(()=>unconfirmed && retryReady(),'The saved words without delivery need Retry.',statusHandled);
+    const retryHandled=pressRetry();
+    await until(()=>retries.length===1 && retries[0].request===topRequests[0] &&
+     retries[0].result==='delivered' && form() && !retry(),'Retry did not deliver the saved words.',retryHandled);
+   }else{
+    await until(()=>delivered.has(topRequests[0]) && form() && !retry(),
+     'The page did not confirm delivery of the stored words.',statusHandled);
+    if(retries.length) throw new Error('The page retried confirmed words.');
+   }
+   if(topRequests.length!==1 || failures.length)
+    throw new Error('The stored save repeated or showed a failure. '+failures.join(', '));
   }else if(mode==='refused'){
    await until(()=>topStatus===409 && checkedRefusal && !retry() && !form()?.querySelector('[value="top"]')?.disabled,
     'The server did not acknowledge the durable refusal.',statusHandled);
@@ -3554,13 +3588,9 @@ function until(condition,message,handled){
     throw new Error('Make top priority must submit a new action.');
    await until(()=>delivered.has(topRequests[1]) && !form()?.querySelector('[value="top"]'),'The second action finished.');
   }else{
-   await until(()=>retryReady() && (mode==='sync' ? topStatus!==undefined : lostStatus),
-    'The item offers Retry words after a save error.',mode==='sync' ? syncStatusHandled : statusHandled);
+   await until(()=>retryReady() && lostStatus,'The item offers Retry words after a save error.',statusHandled);
    // The probe reads the receipt after both page responses are lost.
    if(mode==='lost') await waitForFirstDelivery();
-   if(mode==='sync' && topStatus!==503) throw new Error('The sync error did not return 503.');
-   // The server repeats this save. Retry then finds the saved words and starts no second save.
-   if(mode==='prepare-failure' && topStatus!==503) throw new Error('The preparation error did not return 503.');
    if(mode==='reload'){
     await new Promise(resolve=>{frame.onload=resolve;win.location.reload();});
     await until(()=>win.recordIsOpen?.(row()) && retryReady(),'The browser did not restore the priority request.');
@@ -3569,10 +3599,10 @@ function until(condition,message,handled){
    let retryHandled;
    if(mode==='early' || beforePost){
     if(mode==='early'){
-     const earlyRetryHandled=pressRetry();
-     await until(()=>retries.length===1 && retryReady(),'The early Retry finished.',earlyRetryHandled);
-     // The server stores the Retry until the original save ends.
-     if(!retry() || retries[0].status!==202) throw new Error('The early Retry lost the request.');
+     retryHandled=pressRetry();
+     await until(()=>retries.length===1,'The early Retry did not answer.');
+     if(retries[0].status!==202 || !holdPath || finishedRetries)
+      throw new Error('The early Retry did not keep the original request pending.');
     }else if(postWins){
      retryHandled=pressRetry();
      await until(()=>releaseRetry,'Retry did not start before the original POST.');
@@ -3595,8 +3625,11 @@ function until(condition,message,handled){
     const changed=await fetch('/set-second-priority',{method:'POST'});
     if(!changed.ok) throw new Error('The other item did not become top priority.');
    }
-   if(postWins) releaseRetry();else retryHandled=pressRetry();
-   await until(()=>retries.at(-1)?.result==='delivered' && form() && !retry(),'The saved words were sent.',retryHandled);
+   if(postWins) releaseRetry();else if(mode!=='early') retryHandled=pressRetry();
+   const sent=()=>mode==='early' ? holdResult?.priority_request===topRequests[0] &&
+    holdResult.priority_outcome==='saved' && holdResult.words_receipt && holdResult.words_delivery==='delivered'
+    : retries.at(-1)?.result==='delivered';
+   await until(()=>sent() && form() && !retry(),'The saved words were sent.',retryHandled);
    if(topRequests.length!==1 || retries.some(attempt=>attempt.request!==topRequests[0]))
     throw new Error('Retry words changed the request.');
    if(mode==='reload' && form().querySelector('textarea[name=words]').value!=='A newer draft.')
@@ -3619,7 +3652,7 @@ async function checkActionWords(item,submission,data,options){
 }
 async function applyActionWords(""", 1)
         self.assertNotEqual(script, list_page.SCRIPT)
-        if mode == "sync":
+        if mode in ("sync", "prepare-failure"):
             submit = "void submit(event.submitter);"
             self.assertIn(submit, script)
             script = script.replace(
@@ -3736,6 +3769,7 @@ async function applyActionWords(""", 1)
             self.assertTrue(prepare_failed)
         if mode == "sync":
             self.assertEqual(sync_errors, 2)
+        if mode in ("sync", "prepare-failure", "early"):
             saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
             assert isinstance(saved.priority, list_records.PriorityWordsRequest)
             self.assertTrue(send.call_args.kwargs["key"] == saved.priority.delivery_key.value)

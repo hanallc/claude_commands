@@ -119,6 +119,20 @@ class ItemLinkTarget:
         return studio_dialog_link(href, label, title=self.title, style=style, review_overlay=True)
 
 
+def row_target(row: list_records.ScannedListRow) -> ItemLinkTarget:
+    item = row.item
+    return ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
+
+
+def change_link(key: str) -> str:
+    """Return the item that holds a moved change. A change on no item has no address here."""
+    if item_changes.moved():
+        index = item_changes.index()
+        if identity := index.holders.get(key):
+            return row_target(index.items[identity]).studio_url()
+    return ""
+
+
 type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 # Give the href that filters the List by a tag, or None when no item has that tag.
 type TagLinkLookup = Callable[[str], str | None]

@@ -1140,12 +1140,12 @@ def linux_mounts() -> tuple[LinuxMount, ...]:
     table = Path("/proc/self/mountinfo").read_bytes()
     if table and table == _last_mount_table[0]:
         return _last_mount_table[1]
-    parsed = _parse_linux_mounts(table)
+    parsed = parse_linux_mounts(table)
     _last_mount_table = (table, parsed)
     return parsed
 
 
-def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
+def parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
     mounts: list[LinuxMount] = []
     for line in table.splitlines():
         fields = line.split()
@@ -1155,9 +1155,10 @@ def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
         if separator + 1 == len(fields):
             raise ValueError("invalid Linux mount table entry")
         root, point = map(_decode_mount_path, fields[3:5])
-        if not root.is_absolute() or not point.is_absolute():
+        filesystem = fields[separator + 1]
+        if not point.is_absolute() or (filesystem != b"nsfs" and not root.is_absolute()):
             raise ValueError("invalid Linux mount path")
-        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, fields[separator + 1]))
+        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, filesystem))
     return tuple(mounts)
 
 

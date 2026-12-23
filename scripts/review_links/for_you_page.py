@@ -544,7 +544,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
  hide();
  let response,result;
  try{
-  response=await fetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'}});
+  response=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'},
+   repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){

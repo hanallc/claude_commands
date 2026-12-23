@@ -2862,6 +2862,15 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         self.assertIs(raw["stop_pass_requested"], True)
         self.assertEqual(list(folder.glob("*.notice")), [])
 
+    def test_builds_recognizes_a_committed_run_stop(self) -> None:
+        target = self.detached_target()
+        for status, expected in (("running", kill_action.RunningDetachedRun(True, False)),
+                                 ("finished", kill_action.EndedDetachedRun(True))):
+            with self.subTest(status=status):
+                self.write_run(target, status=status, run_stop_committed=True, stop_notice_id="notice")
+                self.assertEqual(kill_action.detached_run_state(target.route, target.recipient, notice_id="notice"),
+                                 expected)
+
     def save_unfinished_request(self, target: kill_action.KillTarget, *, committed: bool = False) -> None:
         actions = kill_action.KillActions(self.root)
         reference = target.candidate.reference
