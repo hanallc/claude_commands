@@ -2566,7 +2566,8 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   // nate, Dec 9 15:38: a Claude gate that waits for AWS says so in two sentences.
   const candidateReasons = row.wait_lines?.length
     ? [...detailRows('Waits for', row.wait_lines[0].replace(/^Waits for /, '')), ...detailRows('Because', row.wait_lines[1])]
-    : detailRows('Waits for', row.candidate_reasons);
+    : detailRows('Waits for', row.show_reason_in_tip
+      ? [row.reason, row.candidate_reasons].filter(Boolean).join(' · ') : row.candidate_reasons);
   const duration = tipDuration(key, row, data);
   const state = waiting ? 'waiting' : row.between_steps ? 'between steps' : 'running';
   const verify = row.verify;

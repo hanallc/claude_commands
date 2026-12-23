@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from scripts.style import approved_renames, declarations, rules, style_reader
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
@@ -120,7 +120,9 @@ def follow_proofs(repo: Path, database: Path, ids: Sequence[str], catalog: Seque
                   pins: Mapping[str, set[str]], approved: Callable[[Path], bool], *,
                   recheck: Sequence[Path] = (),
                   outside: Callable[..., dict[str, object]] | None = None,
-                  follow: Callable[[Path, Path], dict[str, object]] | None = None) -> FindingReplies:
+                  follow: Callable[[Path, Path, Sequence[str]], dict[str, object]] | None = None,
+                  scope: Literal["rows", "batch"] = "rows",
+                  changed: type[Exception] = style_reader.ReaderError) -> FindingReplies:
     """Read every declaration and request approval only for decisions that affect a proof."""
     with tempfile.TemporaryDirectory(prefix="style-finding-") as folder:
         rules_path = Path(folder) / "rules.json"
@@ -129,19 +131,35 @@ def follow_proofs(repo: Path, database: Path, ids: Sequence[str], catalog: Seque
         if outside is not None:
             return _decode(outside("outside_rename", rules=str(rules_path), ids=ids), ids)
         decisions = {str(path): "approved" if approved(path) else "unanswered" for path in dict.fromkeys(recheck)}
+        positions = tuple(range(len(ids)))
+        snapshot: tuple[str | NoSyncedTip, object] | None = None
+        rows: list[dict[str, object]] = []
         while True:
             _ = approvals_path.write_text(json.dumps({"decisions": decisions}), encoding="utf-8")
+            pending = tuple(ids[index] for index in positions)
             if follow is None:
-                reply = _read_rows(repo, database, ids, _DECLARATION_SCHEMA,
+                reply = _read_rows(repo, database, pending, _DECLARATION_SCHEMA,
                                    ("--rules", str(rules_path), "--approvals", str(approvals_path)))
             else:
-                reply = _decode(follow(rules_path, approvals_path), ids)
-            requested = tuple(dict.fromkeys(text(outcome["path"]) for row in reply.rows
-                              if "declaration" in row
-                              and (outcome := json_object(row["declaration"]))["status"] == "approval_unobserved"))
-            if not requested:
-                return reply
-            for path in requested:
+                reply = _decode(follow(rules_path, approvals_path, pending), pending)
+            if snapshot is None:
+                snapshot = (reply.tip, reply.revision)
+                rows.extend(reply.rows)
+            else:
+                if snapshot != (reply.tip, reply.revision):
+                    raise changed("the ledger changed between approval rounds; rerun")
+                for index, row in zip(positions, reply.rows, strict=True):
+                    rows[index] = row
+
+            # Rust stops each dependent row at its first missing decision.
+            waiting = {index: text(outcome["path"]) for index in positions
+                       if "declaration" in rows[index]
+                       and (outcome := json_object(rows[index]["declaration"]))["status"] == "approval_unobserved"}
+            if not waiting:
+                return FindingReplies(reply.tip, reply.revision, tuple(rows))
+            for path in dict.fromkeys(waiting.values()):
                 if path in decisions:
                     raise style_reader.ReaderError(f"cargo style finding did not observe the approval for {path}")
                 decisions[path] = "approved" if approved(Path(path)) else "unanswered"
+            if scope == "rows":
+                positions = tuple(waiting)

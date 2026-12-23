@@ -1561,7 +1561,7 @@ window.fetch=(url,options)=>{
     return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
    }
    if(url==='/send-hold/'+hold)
-    return Promise.resolve(Response.json({reason:reviewSaveUnconfirmed},{status:503}));
+    return Promise.resolve(Response.json({reason:'The server is busy.'},{status:503}));
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));

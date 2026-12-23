@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -24,6 +24,41 @@ from scripts.agents import pane_record
 
 
 class PrivateClaudeCompactionTests(unittest.TestCase):
+    def test_work_context_for_each_start_source(self) -> None:
+        from scripts.production import test_session_work, unit_queue_map
+        from scripts.production.staff_rows_test_support import OWNER
+
+        _ = test_session_work.temporary_list(self)
+        _ = test_session_work.queued(OWNER, "Repair the page")
+        script = Path(__file__).with_name("session-start-pane-record.py")
+        main = cast(Callable[[], None], runpy.run_path(str(script))["main"])
+        for moved in (False, True):
+            if moved:
+                unit_queue_map.save(OWNER.id, ())
+            for family in ("claude", "codex"):
+                for source in ("startup", "resume", "clear", "compact"):
+                    payload = {"session_id": OWNER.current_session, "source": source, "native_family": family}
+                    output = io.StringIO()
+                    with (self.subTest(moved=moved, family=family, source=source), redirect_stdout(output),
+                          mock.patch.dict(os.environ, {"HERDR_ENV": ""}), mock.patch("sys.argv", [str(script)]),
+                          mock.patch("sys.stdin", io.StringIO(json.dumps(payload)))):
+                        main()
+                        if moved:
+                            result = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))
+                            hook = result["hookSpecificOutput"]
+                            self.assertEqual(hook["hookEventName"], "SessionStart")
+                            self.assertEqual(hook["additionalContext"].count("Repair the page"), 1)
+                        else:
+                            self.assertEqual(output.getvalue(), "")
+
+        _ = Path(os.environ["STAFF_FILE"]).write_text("{")
+        payload = {"session_id": OWNER.current_session, "source": "startup", "native_family": "codex"}
+        output, errors = io.StringIO(), io.StringIO()
+        with (redirect_stdout(output), redirect_stderr(errors), mock.patch.dict(os.environ, {"HERDR_ENV": ""}),
+              mock.patch("sys.argv", [str(script)]), mock.patch("sys.stdin", io.StringIO(json.dumps(payload)))):
+            main()
+        self.assertEqual((output.getvalue(), errors.getvalue()), ("", ""))
+
     def test_private_claude_compaction_uses_only_an_active_run(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "config"
