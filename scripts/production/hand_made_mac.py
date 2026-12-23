@@ -282,7 +282,7 @@ def check_block() -> None:
     paths = claim_state.state_paths()
     session = owning_session()
     try:
-        block = mac_test.blocking_claim_block(paths, session)
+        block = mac_test.blocking_claim_block(paths, session, claim_state.local_lineage(os.getpid()))
         if not isinstance(block, claim_state.NoMacBlock):
             block = mac_test.lift_expired_claim_block(paths, session, block)
     except (OSError, claim_state.StateReadError) as error:
