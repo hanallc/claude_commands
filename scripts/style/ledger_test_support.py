@@ -562,10 +562,7 @@ class LedgerTestCase(WriterComparisonCase):
         config = cls.template_repo.parent / "config"
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
         _ = config_environment(config)
-        # Name the ticket writer here. The live setting can select a library that this machine does not have.
-        writer = os.environ.get("STYLE_TEST_TICKET_SOURCE") or style_config.ReaderSource.PYTHON.value
-        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, {
-            "CONF_DIR": str(config), "STYLE_TEST_TICKET_SOURCE": writer})))
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo

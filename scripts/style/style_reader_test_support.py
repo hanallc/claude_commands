@@ -15,8 +15,13 @@ from scripts.style import style_config, style_reader
 
 @contextmanager
 def python_reader() -> Generator[None]:
-    """Select the Python reader for the test and its child processes."""
-    with (patch.dict(os.environ, {"STYLE_TEST_READER_SOURCE": style_config.ReaderSource.PYTHON.value}),
+    """Select the Python reader for the test and its child processes.
+
+    Name the ticket writer also. The live setting can select a library that this machine does not have.
+    """
+    python = style_config.ReaderSource.PYTHON.value
+    writer = os.environ.get("STYLE_TEST_TICKET_SOURCE") or python
+    with (patch.dict(os.environ, {"STYLE_TEST_READER_SOURCE": python, "STYLE_TEST_TICKET_SOURCE": writer}),
           patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.PYTHON)):
         yield
 
