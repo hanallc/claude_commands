@@ -3842,10 +3842,13 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
         remotes = configured.stdout.splitlines()
         if not remotes:
             return RepositoryWorkKept("it has commits and no remote")
-    tips = ("HEAD", "--not", "--branches", "--remotes") if linked else ("HEAD", "--branches", "--tags", "--not", "--remotes")
-    unpushed = query("rev-list", "-n1", *tips)
+    tips = ("HEAD",) if linked else ("HEAD", "--branches", "--tags")
+    saved = ("--branches", "--remotes") if linked else ("--remotes",)
+    # Git reads tips in order. Only the exclusions may have missing objects.
+    unpushed = query("rev-list", "-n1", *tips, "--not", "--ignore-missing", *saved)
     if unpushed.returncode:
-        return RepositoryWorkKept("git cannot list its commits")
+        detail = (unpushed.stderr.strip().splitlines() or ["no message"])[0]
+        return RepositoryWorkKept(f"git cannot list its commits ({detail})")
     if not unpushed.stdout.strip():
         return RemovalWorkSaved()
     if remotes:
