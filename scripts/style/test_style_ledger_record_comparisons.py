@@ -36,7 +36,8 @@ class RecordComparisons(LedgerTestCase):
             return str(single.exception), str(batch.exception), result, copy.named_held(ids)
 
         self.compare_ticket_writers(seed, ("build-change", "build-change"), build,
-                                    proves=("decide-build-inputs/mark_built", "decide-build-inputs/mark_built_at_merge"))
+                                    proves=("decide-build-inputs/mark_built", "decide-build-inputs/mark_built_at_merge"),
+                                    other_writer=True)
 
         def refused(copy: style_ledger.Ledger) -> str:
             copy.mark_built(ids[0])
