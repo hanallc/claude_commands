@@ -39,6 +39,7 @@ import time
 import unittest
 import urllib.request
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from functools import partial
@@ -54,7 +55,7 @@ from scripts.accounts.home_test_support import clear_notes_directory_cache, scra
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import account_faults, accounts, next_moves, refusal_watch, refusals, role_map, session_state, status_note
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
-from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, folder_publication, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry, peer_reach
@@ -312,6 +313,8 @@ class LaunchWarningTests(unittest.TestCase):
         "herdr agents:w16:p6BC: pane is starting",
         "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: agent argv is unavailable; row placement retained",
         "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
+        "session folder: publication name held",
+        "session folder: preparation failed",
     )
     account_notes = ("claude1: fixture account problem", "codex1: fixture account problem")
     start = datetime(2026, 11, 26, 23, 56, tzinfo=timezone.utc)
@@ -3652,6 +3655,32 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual(child_environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude3")))
                 self.assertEqual(child_environment["PRESERVED_MARKER"], "keep")
                 launch.assert_called_once()
+
+    def test_claude_records_a_missing_folder_without_private_details(self) -> None:
+        self.login_directory("claude2", "main@example.invalid", default=True)
+        root = self.root / "session"
+        warning = self.home / ".local/state/accounts/launch_warnings.json"
+        for name in (session_folder.HOLDS, session_folder.INDEX, session_folder.LOCK, Path.cwd().name):
+            names = folder_publication.path_change_names((root / name,))
+            self.assertTrue(names)
+            with (self.subTest(name=name), folder_publication.hold_publication_names(names),
+                  patch.object(session_folder, "_lock_wait_seconds", return_value=0),
+                  patch.object(os, "execvpe") as launch):
+                # The cleanup and the start have separate publication holds.
+                self.assertEqual(Context().run(self.run_cli, "exec", "claude2"), (0, "", ""))
+                environment = cast(dict[str, str], launch.call_args.args[2])
+                self.assertNotIn("CLAUDE_SESSION_FOLDER", environment)
+        (root / session_folder.LOCK).mkdir()
+        with patch.object(os, "execvpe"):
+            code, _, error = self.run_cli("exec", "claude2")
+            self.assertEqual(code, 0)
+            self.assertIn("session folder:", error)
+        text = warning.read_text()
+        self.assertNotIn(str(root), text)
+        self.assertNotIn("main@example.invalid", text)
+        warnings = cast(dict[str, dict[str, object]], json.loads(text)["warnings"])
+        self.assertEqual(warnings["SESSION_FOLDER_HELD"]["read_count"], 4)
+        self.assertEqual(warnings["SESSION_FOLDER_ERROR"]["reason"], "EISDIR")
 
     def test_exec_reports_an_unavailable_claude_executable_with_exit_two(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
