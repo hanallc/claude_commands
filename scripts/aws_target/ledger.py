@@ -60,6 +60,7 @@ LEDGER_WRITER_PROTOCOL = 3
 _GATE_START_VERSION = 3
 _GATE_START_TARGET_BYTES = 32 * 1024
 GATE_BOOKING_HISTORY_NAME = 'cost-ledger-history.sqlite'
+CPU_JOURNAL = "cpu-gate-trial-launches.jsonl"
 LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 GATE_ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
@@ -5788,32 +5789,43 @@ class CostLedger:
             return tuple(_journal_row(line) for line in stream)
 
     def report_launch_rows(self, since: float) -> tuple[dict[str, object], ...]:
-        """Read the journal rows that a cost report uses, one line at a time, with only the fields it reads.
+        """Read each journal once and keep only the fields that the cost report uses.
 
-        The result has the first timed launch and the last timed finish of each attempt, and each row with a
-        reason that is newer than since. A row that cannot be read fails the read, as in launches().
+        Keep the first timed launch and the last timed finish for each attempt.
+        Also keep the last timed fallback with a unit name for each attempt.
+        Keep each gate reason newer than since. An unreadable row stops the read, as in launches().
         """
-        path = self.launch_history_path
-        if not path.exists():
-            return ()
+        def events() -> Iterator[tuple[bool, dict[str, object]]]:
+            for path, gate_history in ((self.launch_history_path, True), (self.directory / CPU_JOURNAL, False)):
+                try:
+                    stream = path.open('rb')
+                except FileNotFoundError:
+                    continue
+                with stream:
+                    for line in stream:
+                        yield gate_history, _journal_row(line)
+
         launched: dict[str, dict[str, object]] = {}
         finished: dict[str, dict[str, object]] = {}
+        fallbacks: dict[str, dict[str, object]] = {}
         reasons: list[dict[str, object]] = []
-        with path.open('rb') as stream:
-            for line in stream:
-                row = _journal_row(line)
-                at = _report_row_time(row)
-                if at is None:
-                    continue
-                attempt, result = row.get('attempt'), row.get('result')
-                if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
-                    if result == 'launched' and attempt not in launched:
-                        launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
-                    elif result == 'finished':
-                        finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
-                if 'reason' in row and at > since:
-                    reasons.append({'time': row['time'], 'reason': row['reason']})
-        return (*launched.values(), *finished.values(), *reasons)
+        for gate_history, row in events():
+            at = _report_row_time(row)
+            if at is None:
+                continue
+            attempt, result = row.get('attempt'), row.get('result')
+            if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
+                if result == 'launched' and attempt not in launched:
+                    launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
+                elif result == 'finished':
+                    finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
+                elif result == 'fallback' and isinstance(job := row.get('gate_job'), dict):
+                    unit = cast(dict[str, object], job).get('unit')
+                    if isinstance(unit, str) and unit:
+                        fallbacks[attempt] = {key: row[key] for key in ('attempt', 'result', 'time', 'gate_job')}
+            if gate_history and 'reason' in row and at > since:
+                reasons.append({'time': row['time'], 'reason': row['reason']})
+        return (*launched.values(), *finished.values(), *fallbacks.values(), *reasons)
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,

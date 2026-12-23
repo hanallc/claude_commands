@@ -195,6 +195,16 @@ def listed_kill_rows() -> ListedKillRows:
     return ListedKillRows(frozenset(queued | outside), frozenset(outside))
 
 
+def mark_builds_view(data: Path) -> None:
+    """Tell the feed that a browser reads the Builds data. A failed mark does not stop the read."""
+    try:
+        settings = conf.read("memory_feed")
+        if memory_files.configured_output_folder(settings).resolve() == data.parent:
+            memory_files.mark_view(data.parent, settings.number("interval_seconds"))
+    except (OSError, ValueError) as error:
+        print(f"review-links Builds view: {error}", file=sys.stderr)
+
+
 def published_console_page(root: Path, path: str) -> str:
     """Recognize the decoded path of a published console page."""
     leaf = path.rsplit("/", 1)[-1]
@@ -2448,6 +2458,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 requested.suffix.lower() not in image_store.SUFFIXES or file.suffix.lower() not in image_store.SUFFIXES
             ):
                 raise FileNotFoundError("not a Mockups picture file")
+            if self.command == "GET" and file.name == memory_files.DATA_NAME:
+                mark_builds_view(file)
             stream: BinaryIO = file.open("rb")
         except (OSError, ValueError, RuntimeError):
             self.html_response(404, change_page.document("<p>This review page is not available.</p>"))

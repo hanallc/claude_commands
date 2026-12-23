@@ -71,6 +71,8 @@ def test_environment(value: object) -> dict[str, str]:
 
 def request(repo: Path, commit: str, folder: Path, arguments: Sequence[str], environment: Mapping[str, str],
             *, guest: Path = GUEST_REPO) -> dict[str, object]:
+    from scripts.production import gate
+
     _ = nextest_name_filters(arguments)
     tests = test_environment(dict(environment))
     release = version(subprocess.check_output(['cargo-nextest', 'nextest', '--version'], text=True))
@@ -87,7 +89,7 @@ def request(repo: Path, commit: str, folder: Path, arguments: Sequence[str], env
         for pack in (source, folder):
             (pack / gate_source.SOURCE_ARCHIVE).unlink(missing_ok=True)
         raise
-    return {'task': 'cargo', 'attempt': folder.name, 'commit': head, 'tree': tree, 'head': head,
+    return {'task': 'cargo', 'unit': gate.aws_run_unit(repo), 'attempt': folder.name, 'commit': head, 'tree': tree, 'head': head,
             'origin_main': head, 'origin_main_tree': tree, 'origin': 'local', 'source_key': '',
             'source_form': gate_source.SOURCE_FORM, 'modules': [], 'mode': 'test-affected', 'split': True,
             'cargo_commit': candidate, 'cargo_tree': candidate_tree, 'nextest_version': release,

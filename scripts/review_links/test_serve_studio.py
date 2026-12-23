@@ -1,6 +1,6 @@
 """Test serve studio."""
 from __future__ import annotations
-from scripts.build_queue import kill_action
+from scripts.build_queue import kill_action, memory_files
 from scripts.review_links import go_ledger, review_save_bug, sequence_unlinks
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
@@ -1539,6 +1539,26 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertNotEqual(response.getheader("ETag"), etag)
         self.assertEqual(response.getheader("Last-Modified"), modified)
         self.assertEqual(gzip.decompress(response.read()), updated)
+
+    def test_only_a_browser_read_of_the_builds_data_marks_an_open_page(self) -> None:
+        folder = self.root / "builds"
+        self.publish_kill_rows()
+        for path in (folder / "notes.txt", self.root / memory_files.DATA_NAME):
+            _ = path.write_text("{}")
+        viewed = folder / memory_files.VIEWED_NAME
+        # No feed runs, so the first read waits for the whole age limit.
+        with patch.object(memory_files, "page_age_limit", return_value=0.1):
+            for method, path, marked in (("HEAD", "/builds/memory.json", False), ("GET", "/builds/notes.txt", False),
+                                         ("GET", "/memory.json", False), ("GET", "/builds/memory.json", True)):
+                with self.subTest(method=method, path=path):
+                    connection = HTTPConnection("127.0.0.1", self.port, timeout=TEST_HANG_GUARD_SECS)
+                    self.addCleanup(connection.close)
+                    connection.request(method, path)
+                    self.assertEqual(connection.getresponse().status, 200)
+                    self.assertIs(viewed.exists(), marked)
+        with patch.object(memory_files, "page_age_limit", return_value=TEST_HANG_GUARD_SECS):
+            self.assertTrue(memory_files.viewer_present(folder))
+        self.assertFalse((self.root / memory_files.VIEWED_NAME).exists())
 
     def test_review_request_passes_the_selected_show_view(self) -> None:
         snapshot = review_page.build_snapshot(self.review_fixture().root)
