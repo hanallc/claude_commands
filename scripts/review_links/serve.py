@@ -13,6 +13,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache, partial
+from uuid import uuid4
 import html
 import gzip
 import hashlib
@@ -69,7 +70,7 @@ from scripts.review_links import stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links import console_tune, full_cleanup, go_ledger, linked_review_reads, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
@@ -120,6 +121,27 @@ def _scheduled_accounts_profile_preview(request: console.AccountsMoveRequest) ->
     if report["profile"]["family"] != request.family:
         raise ValueError("The selected model belongs to a different family.")
     return report
+
+
+def _accounts_error_reply(request: console.AccountsMoveRequest, error: Exception) -> profile_move_runs.MoveReply:
+    reason = str(error) or "The Accounts move failed."
+    print(f"review-links accounts POST: {reason}", file=sys.stderr)
+    if not isinstance(error, (ValueError, staff.StaffRefused)):
+        return profile_move_runs.MoveReply(503, {"state": "unknown", "reason": reason})
+    status = 409 if isinstance(request, console.AccountsMoveSubmission) else 400
+    return profile_move_runs.MoveReply(status, {"state": "refused", "reason": reason})
+
+
+def _accounts_move_error(request: console.AccountsMoveSubmission, error: Exception) -> profile_move_runs.MoveReply:
+    """Give the saved pending move, or the error reply, for a move that raised."""
+    reply = _accounts_error_reply(request, error)
+    reason = str(reply.payload["reason"])
+    try:
+        pending = console.pending_accounts_move(request, reason)
+    except Exception as read_error:
+        print(f"review-links accounts POST: {read_error}", file=sys.stderr)
+        return profile_move_runs.MoveReply(503, {"state": "unknown", "reason": reason})
+    return reply if pending is None else profile_move_runs.MoveReply(200, pending)
 
 
 def _queue_accounts_profile(request: console.AccountsMoveSubmission,
@@ -5706,9 +5728,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def accounts_move_data(self) -> None:
         server = cast(ReviewLinksServer, self.server)
+        # Read the runs first. A move that ends during this read shows its result at the next read.
+        runs = server.profile_moves.entries()
         try:
             with server.staff_read_scope():
                 payload = console.accounts_move_data()
+                payload["moves"] = server.profile_moves.current(
+                    runs, cast(list[dict[str, object]], payload["members"]), cast(list[dict[str, object]], payload["roles"]))
                 registry = models_registry.registry_path()
                 if moves.is_profile_pilot_registry(registry):
                     try:
@@ -5793,24 +5819,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 report = _scheduled_accounts_profile_preview(request)
                 self.json_response(200, console.accounts_move_reply(report, scope=request.scope))
                 return
-            payload = console.accounts_move(request)
+            if not isinstance(request, console.AccountsMoveSubmission):
+                self.json_response(200, console.accounts_move(request))
+                return
         except Exception as error:
-            reason = str(error) or "The Accounts move failed."
-            try:
-                pending = None if timed or trigger is not None else console.pending_accounts_move(request, reason)
-            except Exception as read_error:
-                self.accounts_post_failure(503, str(read_error), {"state": "unknown", "reason": reason})
-                return
-            if pending is None:
-                refusal = isinstance(error, (ValueError, staff.StaffRefused))
-                status = (409 if isinstance(request, console.AccountsMoveSubmission) else 400) if refusal else 503
-                self.accounts_post_failure(status, reason, {"state": "refused" if refusal else "unknown", "reason": reason})
-                return
-            payload = pending
-        if isinstance(request, console.AccountsMoveSubmission):
-            server.reset_accounts_cache()
-            server.clear_staff_snapshot()
-        self.json_response(200, payload)
+            status, refused = _accounts_error_reply(request, error)
+            self.json_response(status, refused)
+            return
+        posted = cast(dict[str, object], fields)
+        run = server.profile_moves.start(posted["scope"], posted["target"], request.request_id,
+                                         partial(server.run_profile_move, request), server.start_capture_worker)
+        if run is None:
+            self.json_response(409, {"state": "refused", "reason": "The server stops now. Try again."})
+            return
+        self.json_response(202, run.entry())
 
     def accounts_post(self, query: str) -> None:
         """Apply one Accounts page action."""
@@ -7609,6 +7631,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._shutdown_timeout: float = settings.whole("page_request_timeout_seconds")
         self._startup_workers: list[threading.Thread] = []
         self._capture_workers: set[threading.Thread] = set()
+        self.profile_moves: profile_move_runs.ProfileMoveRuns = profile_move_runs.ProfileMoveRuns()
         self._capture_workers_lock: threading.Lock = threading.Lock()
         self.delivered_draft_keys: DeliveredDraftKeys = DeliveredDraftKeys()
         self.bound_address: str = address[0]
@@ -8274,6 +8297,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
             result = ImageReadResult(ImageReadState.FAILED)
         self.image_read.set_result(result)
 
+    def run_profile_move(self, request: console.AccountsMoveSubmission) -> profile_move_runs.MoveReply:
+        """Do one submitted move and report a fault that is not a refusal."""
+        try:
+            reply = profile_move_runs.MoveReply(200, console.accounts_move(request))
+        except Exception as error:
+            reply = _accounts_move_error(request, error)
+            if not isinstance(error, (ValueError, staff.StaffRefused)):
+                try:
+                    _ = review_save_bug.save_failed(review_save_bug.SavePage.ACCOUNTS, "", str(reply.payload["reason"]), uuid4().hex)
+                except (OSError, ValueError, RuntimeError) as report_error:
+                    print(f"review-links Accounts move report: {report_error}", file=sys.stderr)
+        else:
+            if not reply.failure():
+                try:
+                    review_save_bug.save_succeeded(review_save_bug.SavePage.ACCOUNTS)
+                except (OSError, ValueError, RuntimeError) as report_error:
+                    print(f"review-links Accounts move report: {report_error}", file=sys.stderr)
+        self.reset_accounts_cache()
+        self.clear_staff_snapshot()
+        return reply
+
     def start_capture_worker(self, name: str, operation: Callable[[], None]) -> bool:
         def run() -> None:
             try:
@@ -8628,6 +8672,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                         return
                 delivery = self.last_zone_delivery
                 if delivery is not None and not delivery.done():
+                    return
+                if self.profile_moves.running():
                     return
                 # A restart waits for each replay, and no replay starts after this stop.
                 if not self.send_holds.stop_if_idle():
