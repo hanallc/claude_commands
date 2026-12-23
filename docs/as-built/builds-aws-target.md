@@ -408,6 +408,7 @@ If that record ends with the start of a known credential, it replaces that part 
 During nextest, it writes each complete stderr record to the log once.
 The parser reads the original output.
 One `cargo nextest run` tests the selection in private folders.
+The tests can use the systemd user session through D-Bus.
 Only the box reads `cargo_test.debug_info` in `cloud_gate.conf`.
 The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0`. Set `on` to keep the project profile.
 
@@ -2089,6 +2090,11 @@ Preparation, its worker, the service launcher, and the online worker hold folder
 The locks and cleanup receipts stay in `.locks` under the trial root.
 New trials store inputs in `<build root>/claude/.aws/trial-<id>`.
 The target folder stays available after preparation ends.
+After AWS confirms that no machine remains open, the stop step removes the assigned Hana run's input folder.
+If preparation stops, the runner ends the preparation program and starts a removal service.
+The service waits for the runner to end and removes the input folder for this trial.
+If the service cannot start, the runner removes the folder.
+If SIGKILL stops the runner before it starts the service, the input folder stays.
 Manifest schema 3 uses the trial ID to find the inputs.
 Manifest schema 2 reads the inputs from the state folder.
 

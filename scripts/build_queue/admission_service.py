@@ -128,6 +128,21 @@ class ProviderConfiguration:
     fixed_eligibility: dict[str, dict[str, placement.AllowedHost | placement.FixedExclusion]] = field(default_factory=dict)
     source_folders: dict[str, str] = field(default_factory=dict)
     mac_claims: dict[str, tuple[StatePaths, tuple[HeldClaim, ...]] | OSError | ValueError] = field(default_factory=dict)
+    lost_mac_waits: dict[str, tuple[tuple[HeldClaim, str], ...]] = field(default_factory=dict)
+
+    def lost_mac_claim_wait(self, destination: placement.PlacementDestination) -> str:
+        """Name the lost claim that holds the Mac lane, or give no text. Read the reasons of a target once per pass."""
+        from scripts.mac_test import claim_state, mac_test
+
+        target = destination.target
+        try:
+            paths = claim_state.state_paths("" if target == "mac" else target)
+            if target not in self.lost_mac_waits:
+                self.lost_mac_waits[target] = mac_test.lost_claim_waits(paths)
+        except (OSError, ValueError):
+            self.lost_mac_waits[target] = ()
+            return ""
+        return mac_test.lost_claim_wait(paths, self.lost_mac_waits[target], destination.scope)
 
     def source_folder(self, folder: str) -> str:
         """Resolve each source folder once per pass."""
@@ -9314,7 +9329,7 @@ done
         """Publish pass reasons and check that each assignment still holds its place."""
         waits = self.placement_candidate_waits.get(episode)
         if not waits:
-            return candidates
+            return tuple(self._with_lost_mac_claim(candidate) for candidate in candidates)
         reading: list[placement.CandidateEligibility] = []
         for candidate in candidates:
             wait = waits.get(candidate.destination)
@@ -9332,7 +9347,18 @@ done
                               else placement.PLACEMENT_REASON_TEXT["busy"])
             reading.append(replace(candidate, eligibility=placement.TemporaryExclusion(reason))
                            if reason is not None else candidate)
-        return tuple(reading)
+        return tuple(self._with_lost_mac_claim(candidate) for candidate in reading)
+
+    @staticmethod
+    def _with_lost_mac_claim(candidate: placement.CandidateEligibility) -> placement.CandidateEligibility:
+        """Name the lost run that holds the Mac and why its claim stays, in place of a busy reason."""
+        state = candidate.eligibility
+        if (candidate.destination.provider != "mac" or not isinstance(state, placement.TemporaryExclusion)
+                or not (placement.candidate_reason_words(state.reason) == placement.PLACEMENT_REASON_TEXT["busy"]
+                        or state.reason.startswith(placement.MAC_ASSIGNMENT_HOLD_PREFIX))):
+            return candidate
+        reason = _provider_configuration().lost_mac_claim_wait(candidate.destination)
+        return replace(candidate, eligibility=placement.TemporaryExclusion(reason)) if reason else candidate
 
     def _newer_remote_free_readings(self, queued: list[wire.PlacementRequest]
                                    ) -> dict[tuple[str, placement.PlacementDestination], float]:

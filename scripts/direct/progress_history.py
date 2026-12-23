@@ -953,19 +953,22 @@ _dispatch_reads: ContextVar[DispatchReads | ReadDispatches] = ContextVar("dispat
 
 @contextmanager
 def dispatch_reads(record: staff.StaffSnapshot, runs: Iterable[Path], *,
-                   expected_states: Collection[Path] = ()) -> Generator[DispatchReads]:
+                   expected_states: Collection[Path] = (),
+                   read: Callable[[Path], dict[str, object]] | None = None) -> Generator[DispatchReads]:
     """Share history reads within one command, without retaining them afterward."""
     states: dict[Path, dict[str, object] | DispatchHistoryUnknown] = {}
     for run in runs:
         path = run / unit_runs.STATE_FILE
         try:
-            state = pass_recorder.json_object(path.read_text(encoding="utf-8"))
+            state = read(run) if read is not None else pass_recorder.json_object(path.read_text(encoding="utf-8"))
             states[path] = (DispatchHistoryUnknown(f"{path}: invalid recorder state") if state is None else state)
         except FileNotFoundError as error:
             if path in expected_states or path.is_symlink():
                 states[path] = DispatchHistoryUnknown(str(error))
         except (OSError, UnicodeError) as error:
             states[path] = DispatchHistoryUnknown(f"{path}: {error}")
+        except ValueError as error:
+            states[path] = DispatchHistoryUnknown(str(error))
     reads = DispatchReads(record, states, {})
     token = _dispatch_reads.set(reads)
     try:

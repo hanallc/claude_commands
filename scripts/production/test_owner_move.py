@@ -120,7 +120,7 @@ class OwnerMoveTests(unittest.TestCase):
             kept.id: (RUNNER.id, list_records.ItemState.NEW), working.id: (OTHER.id, list_records.ItemState.WORKING),
             back.id: (OWNER.id, list_records.ItemState.QUEUED), later.id: (OWNER.id, list_records.ItemState.DELIVERED)})
         self.assertEqual(queue_order.read(OWNER.id), (first.id, second.id, back.id))
-        # The write changes no producer field: morty changes each one on a producer's word.
+        # The write changes no producer field: the producer of each item changes it.
         self.assertEqual({item.producer for item in saved.values()}, {first.producer})
         self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS, self.folder / "backup2.json"),
                          "6 rows read, 0 owners changed, 0 items queued, 1 states kept\n" + kept_line)

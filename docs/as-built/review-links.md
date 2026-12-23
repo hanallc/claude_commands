@@ -2638,7 +2638,8 @@ The option refuses a name or ID that does not resolve to exactly one current pro
 New assignments, batch creation, and reopen require a current producer staff row.
 Morty's adds without `--producer` assign the item to morty.
 Another producer's adds without `--producer` assign the item to the caller.
-That producer can name only itself in `--producer`.
+On `add`, that producer can name only itself in `--producer`.
+On `update`, a producer can assign its own item to a different producer.
 Old records without the field use their record keeper.
 The terminal list shows a Producer column after Owner.
 The CLI shows producers only their assigned items. Morty can see every item.
@@ -2771,6 +2772,11 @@ The open panel has one column (List 1084, 1087 and 1088).
 4. The words box and the buttons.
 5. The folded log.
 The Log row spans the open item and uses the same chevron as the rows.
+With the new model, the Log and Links sections label each saved Unit value as Owner.
+The Log uses the staff name and color when it can identify the owner. Otherwise it shows the saved text.
+Each entry shows the same owner once and keeps different owners in their original positions.
+The Log omits empty Unit values and updates that show only an empty Unit.
+It keeps the original entry numbers and counts only visible rows.
 The latest status card is the only accent card. The description has no box border.
 The open item shows its creation time beside **Latest status** (List 2238).
 If the status card is absent, the creation time appears at the top of the detail.
@@ -3871,6 +3877,9 @@ It has three parts in this order: Working, Queued and New. An empty part does no
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
 `queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+With the new model, nate can drag a Queued item to any place in the owner's queue, across List folders.
+Before a drag or **Bottom of queue**, the server appends missing Queued items to the saved order by item number.
+This keeps the order that the page shows until the move.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
