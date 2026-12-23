@@ -5312,6 +5312,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"reason": str(error), "refusal": "parking-deadline-passed"})
             return
         except ValueError as error:
+            if replay and isinstance(error, review_page.SnapshotNotReady):
+                # The page build after a List stop can take longer than one send. The hold sends the form again.
+                self.json_response(503, {"pending": True})
+                return
             self.review_refusal(400, str(error), error, fields, attempt, hold_id)
             return
         except (OSError, RuntimeError, change_page.Refusal, change_review.ChangeReviewError) as error:
