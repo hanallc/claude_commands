@@ -497,6 +497,7 @@ class MainSyncTests(unittest.TestCase):
 
     def test_a_blocked_run_delivers_the_notice_to_the_staff_session(self) -> None:
         from scripts.message import failed_lookup, repeat_guard, send, test_send
+        from scripts.message.send_test_support import local_options
         from scripts.message.repeat_guard_test_support import guard_worker_in_process
 
         _ = self.commit("b")
@@ -513,7 +514,7 @@ class MainSyncTests(unittest.TestCase):
         def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
             if command[:2] != [sys.executable, str(session_send.SEND_SCRIPT)]:
                 return run_subprocess(command, **options)
-            result = send.send(test_send.local_options(command[2:]))
+            result = send.send(local_options(command[2:]))
             results.append(result)
             return subprocess.CompletedProcess(command, send.EXIT[result.outcome], b"", result.detail.encode())
 

@@ -1797,6 +1797,15 @@ class TempParentTests(TmpSweepCase):
         self.assert_reviewed(run_idle)
         self.assertIn(str(live_root), result.kept[tmp_sweep.SESSION_RUNS])
 
+    def test_an_idle_list_copy_stays_because_no_record_proves_that_its_run_ended(self) -> None:
+        temporary = self.unit / "run-1" / "tmp"
+        copy = write(temporary / "list-copy-ab_12cde" / "root" / "a").parents[1]
+        idle = write(temporary / "tmp.abcdefgh" / "a").parent
+        result = self.sweep()
+        self.assert_reviewed(idle)
+        self.assertNotIn(copy, self.plan.rows)
+        self.assertEqual(result.kept[tmp_sweep.LIST_COPY], [str(copy)])
+
     def test_a_session_temp_folder_lists_idle_entries_and_keeps_held_work_and_the_scratch_tree(self) -> None:
         unit = self.tmp.parent / "session-parent" / "natest" / "unit"
         temporary = unit / "tmp"
