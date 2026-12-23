@@ -3445,7 +3445,7 @@ Rows without a unit show their plain name and leave the small text and `Step` em
 The small text is empty when the showrunner is the same name as the unit.
 `Step` shows the step only when the feed's `title.unit` names a unit. When the step text is the unit, the feed sends an empty `title.unit`, so `Step` stays empty and the unit does not show twice.
 `queueRowLabels` gives the row start, the small text, the `Step` cell and the step command from one place.
-For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `vCPU`, `CPU`, and `Tokens`, then the Kill control at the row end (List 1076).
+For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `Region`, `Machine`, `Cost`, `vCPU` and `CPU`, then the Kill control at the row end (List 1076).
 The table has no `Verify` column (List 1093).
 The `Machine` header shows a server icon. Its `title` and `aria-label` are `Machine` (List 1080).
 The `Machine` icons of running and waiting rows have the same box: a 7% ink background and a 16% ink ring.
@@ -3453,12 +3453,15 @@ In a running row, the `Stage` value uses the stage color: blue for `building` an
 The `Done` value goes from 30% of the stage color at 0% done to the full stage color at 100% done.
 The `Dur` value is green under 20 minutes, yellow from 20 to 40 minutes and red from 40 minutes. The red is full at 60 minutes or more.
 `runningRowLook` sets these colors as `data-stage`, `--done-mix` and `--dur-h`, `--dur-s` and `--dur-l`. Light mode makes `Dur` darker by `--dur-shift`.
-The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (List 1060).
-The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
+The waiting table uses `#` and `Waiting`, and omits `Region`, `Cost`, `vCPU` and `CPU` (List 1060).
+The headers and values for `Done`, `Dur`, `Cost`, `vCPU` and `CPU` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
-The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
+The waiting `Machine` cell spans the running `Machine`, `Region`, `Cost`, `vCPU` and `CPU` columns and holds every target icon.
 The first running `Machine` cell shows the target icon.
-The second shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
+`Region` shows the AWS region of the run, and `—` when no record has it (List 2402).
+A natedev row shows the place from `place.natedev`, and a `mac` or `mac-linux` row shows the place from `place.mac`.
+Both keys are in `config/build_targets.conf`.
+The second `Machine` cell shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
 The row tooltip uses `mac` and `mac-linux` in `Runs on`.
 Build limits uses these names in its headings and tooltips.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
