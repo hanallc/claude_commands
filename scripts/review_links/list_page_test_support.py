@@ -2318,9 +2318,14 @@ window.fixtureRefreshList=async()=>{
  const toast=()=>detail().querySelector('[data-studio-question-update]');
  const answered=()=>detail()?.querySelector('[data-question="Q2"]')?.textContent.includes(FOLLOWUP_ANSWER);
  document.dispatchEvent(new Event('visibilitychange'));
- await until(()=>toast() || answered());
- toast()?.querySelector('button').click();
- await until(answered);
+ // The page can offer the filed question first and its answer next. Show each update.
+ const deadline=new Promise((_,reject)=>setTimeout(
+  ()=>reject(new Error('Studio did not show the answer: '+detail()?.innerText)),15000));
+ while(!answered()){
+  await Promise.race([until(()=>toast() || answered()),deadline]);
+  if(!answered()) toast().querySelector('button').click();
+  await paint();
+ }
  check(followupPosts.length===3,'The answer sends no other follow-up.');
 """.replace("FOLLOWUP_ANSWER", json.dumps(answer)))
             saved = list_records.load(MORTY.id, item.id)

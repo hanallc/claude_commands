@@ -929,7 +929,8 @@ RESTORED_SEND_PROBE = r"""
     if (!original && scenario === 'unconfirmed') {
      return Response.json({error:'The result is uncertain.'}, {status:404});
     }
-    if (!original) return Response.json({});
+    // This refusal keeps the draft and its pictures.
+    if (!original) return Response.json({code:'draft_pending', error:'Retry the original Send for this draft.'}, {status:409});
     if (captureChoice && !expired) {
      expired = true;
      return Response.json({code:'screenshot_expired', error:'The screenshot expired.'}, {status:409});
@@ -1043,8 +1044,10 @@ RESTORED_SEND_PROBE = r"""
           panel.querySelector('[data-repeat]').matches(':disabled'), 'Recovery restores and locks the schedule.');
    }
    if (kind === 'bug') {
-    const attachment = dialog.querySelector('[data-previews] button');
-    check(attachment?.disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
+    // The browser reads the stored picture after the window opens.
+    const attachment = () => dialog.querySelector('[data-previews] button');
+    await ready(() => attachment());
+    check(attachment().disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
    }
    recipient('builds-staff').click();
    check(recipient('cargo-liner').checked, 'The submitted recipient cannot change during recovery.');

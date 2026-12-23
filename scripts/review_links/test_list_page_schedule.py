@@ -3391,12 +3391,12 @@ window.scheduleChecks=(async function*(){
                 evaluate(r"""
 (async () => {
  await refreshSchedules();
- for(const number of [15,14]){
+ for(const [number,instruction] of [[15,'Use this draft.'],[14,'Use the current schedule.']]){
   const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('[data-feedback-form]') : openItem(number);
   form.querySelector('[data-later-toggle]').click();
   check(form.elements.until.value==='2026-11-30T16:00' &&
-   form.querySelector('[data-schedule-words]').value==='Use the current schedule.',
-   'Refresh uses the new start and instruction for item '+number+'.');
+   form.querySelector('[data-schedule-words]').value===instruction,
+   'Refresh uses the new start and keeps only unsent words for item '+number+'.');
   form.querySelector('[data-later-toggle]').click();
  }
 })();
