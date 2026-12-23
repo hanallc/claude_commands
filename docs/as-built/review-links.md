@@ -3629,7 +3629,7 @@ The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
 A refresh keeps the current counts until the next counts request succeeds.
 A failed or timed-out counts request keeps waiting rows on “Checking linked reviews…”, and the next refresh asks again.
-The server runs one read at a time for the counts strip and the linked Review status. The read continues after its request ends.
+For each of these requests, the server runs one read at a time. The read continues after its request ends.
 A read can last longer than a browser request (List 6042). After half of `page_request_timeout_seconds`, the server answers `202` with `X-Studio-Refresh`.
 The browser returns this header and gets the same read. It stops when the page is hidden.
 A request gets only a read that began after the request and after the last save in the browser.
