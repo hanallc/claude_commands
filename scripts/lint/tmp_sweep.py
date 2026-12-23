@@ -248,6 +248,7 @@ TASK_OPEN = "its task is open and it changed in the last 7 days"
 SMALL_IN_LIVE_SESSION = "under 1 GiB in a running session's folder"
 UNLISTED_REASONS = (RECENT, RECENT_WIDE, SMALL_IN_LIVE_SESSION, TASK_OPEN,
                     *(reason.value for reason in ended_work.WorkKeepReason if reason not in ended_work.FAULTS))
+LIST_COPY = "no record proves that the run of this List copy ended"
 UNREADABLE = "it cannot be read"
 PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
@@ -2086,6 +2087,9 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
             if isinstance(scope, EndedScratch) and entry.path != scope.path:
                 continue
             if entry.path in recorded:
+                continue
+            if scratch.LIST_COPY_NAME.fullmatch(entry.name):
+                yield KeptEntry(entry.path, LIST_COPY)
                 continue
             reason = owner_reason(entry, root, roots, temp_live,
                                   record=pane_use.record if isinstance(pane_use, PaneRunUse) else pane_use,

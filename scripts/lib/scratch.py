@@ -4190,12 +4190,18 @@ RUN_VERIFY_CACHE = "verify_cache"
 RUN_COPY_MARKERS = (".git", ".rustc_info.json", "CACHEDIR.TAG")
 
 
+# list_copy/box.py makes and removes this folder. An old or starting run has no lock that names it, so no scan can
+# prove that the run ended. Each scan leaves the folder out; it goes only with the whole folder of ended work.
+LIST_COPY_NAME = re.compile("list-copy-" + build_folders.MKDTEMP_SUFFIX_PATTERN)
+
+
 def is_run_copy(folder: str) -> bool:
     return any(os.path.lexists(os.path.join(folder, marker)) for marker in RUN_COPY_MARKERS)
 
 
 def run_scratch_folders(run: Path, protected: Collection[Path]) -> list[Path]:
-    """verify_cache/ and each outermost checkout or cargo target under run, never run itself or a protected folder."""
+    """verify_cache/ and each outermost checkout or cargo target under run, never run itself, a protected folder or
+    a sealed List copy."""
     if run.is_symlink() or not run.is_dir():
         return []
     found: list[Path] = []
@@ -4210,7 +4216,7 @@ def run_scratch_folders(run: Path, protected: Collection[Path]) -> list[Path]:
             continue
         for folder in sorted(folders):
             candidate = Path(folder).resolve()
-            if candidate in protected:
+            if candidate in protected or LIST_COPY_NAME.fullmatch(os.path.basename(folder)):
                 continue
             if ((current == str(run) and os.path.basename(folder) == RUN_VERIFY_CACHE)
                     or is_run_copy(folder) or removal_mark(Path(folder)).exists()):
