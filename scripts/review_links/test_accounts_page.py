@@ -1273,6 +1273,62 @@ MOVE_DIALOG_PROBE = '''<script>
 })();</script>'''
 
 class ReadyProgramTests(unittest.TestCase):
+    def page_environment(self, home: Path) -> dict[str, str]:
+        config = home / "config"
+        settings = write_accounts_console_config(config)
+        # Use the private settings as the template so the helper skips the checkout.
+        overrides = (LOGIN_CARD_SETTINGS + "# whole: 1..\nfault_bug.after_minutes=5\n"
+                     + "# whole: 1..\ngithub_unlock_remote_read_minutes=5\n# whole: 1..\ngithub_unlock_days=7\n")
+        _ = write_config_fixture(config / "accounts.conf", overrides, template=str(config / "accounts"))
+        return {**settings, "HOME": str(home), "PATH": os.environ["PATH"], "PYTHONPATH": str(home),
+                "REVIEW_LINKS_ROOT": str(home / "review-links")}
+
+    def test_page_child_finishes_after_the_full_write_and_keeps_errors(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(__file__).resolve().parents[2]
+        environment = self.page_environment(home)
+        registry = Path(environment["MODELS_CONFIG_FILE"])
+        _ = (home / "sitecustomize.py").write_text("""
+import atexit, sys
+atexit.register(lambda: print('normal exit', file=sys.stderr))
+""")
+        command = (sys.executable, "-m", "scripts.review_links.accounts_page")
+        for args, prefix in (((), b""), (("--ready",), accounts_ready.READY)):
+            with self.subTest(args=args):
+                result = subprocess.run((*command, *args), cwd=root, env=environment, input=b"page\n", capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith(prefix + b"<!doctype html>"))
+                self.assertIn(b"<title>Accounts</title>", result.stdout)
+                self.assertTrue(result.stdout.endswith(page_frame.complete_detail(b"</body></html>")))
+                self.assertNotIn(b"normal exit", result.stderr)
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            broken = subprocess.run(command, cwd=root, env=environment, stdout=pipe, stderr=subprocess.PIPE)
+        self.assertNotEqual(broken.returncode, 0)
+        _ = registry.write_text("[invalid registry")
+        error = subprocess.run(command, cwd=root, env=environment, capture_output=True)
+        self.assertEqual(error.returncode, 1)
+        self.assertIn(b"ValueError: Cannot read max context from the model registry", error.stderr)
+        self.assertIn(b"normal exit", error.stderr)
+
+    def test_ready_child_has_all_page_modules_before_the_request(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(__file__).resolve().parents[2]
+        probe = """
+import sys
+from scripts.review_links import accounts_page as child
+if child.accounts_ready.accept_request(child.LOAD_STARTED_NS):
+    loaded = set(sys.modules)
+    print('scripts.agents.shutdown_record' in loaded)
+    child.page()
+    print(sorted(name for name in sys.modules.keys() - loaded if name.startswith('scripts.')))
+"""
+        result = subprocess.run((sys.executable, "-c", probe), cwd=root, input=b"page\n", capture_output=True,
+                                env=self.page_environment(home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, accounts_ready.READY + b"True\n[]\n")
+
     def program(self) -> tuple[accounts_ready.ReadyProgram, accounts_ready.Child, Path]:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home)})))
@@ -8492,7 +8548,8 @@ window.fetch=async(path,options)=>{
         output = io.BytesIO()
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
         with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
-              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output, flush=output.flush)),
+              patch.object(os, "_exit", side_effect=sys.exit),
               patch.object(accounts, "read_status", return_value=reading),
               self.assertRaises(SystemExit) as result):
             _ = runpy.run_path(accounts_page.__file__, run_name="__main__")
