@@ -87,7 +87,8 @@ class ScratchTests(unittest.TestCase):
             scratch.HOLDS_ENV: str(self.base / "holds.json"), copy_record.COPIES_ENV: str(self.base / "copies"),
             "CODEX_THREAD_ID": MAKER_ID, "STAFF_FILE": str(self.base / "staff.json"),
             # An absent session root: a run without the test-run folder must not reach the live root.
-            session_folder.ROOT_ENV: str(self.base / "session")}, clear=True))
+            session_folder.ROOT_ENV: str(self.base / "session"),
+            session_folder.FORMER_ROOT_ENV: str(self.base / "former-session")}, clear=True))
         tools = self.base / "unconfigured"
         tools.mkdir()
         write_unconfigured_berth(tools)
@@ -1701,6 +1702,83 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertTrue(clone.with_name(clone.name + ".lock").is_file())
         self.assertTrue(clone.with_name(clone.name + ".lease.json").is_file())
         self.git(worktree, "cat-file", "-e", "HEAD^{commit}")
+
+    def source_clone(self, name: str = "bf", task: str = "gate:upstream") -> Path:
+        source = self.base / "source"
+        if not source.exists():
+            source.mkdir()
+            self.git(source, "init", "-q")
+            self.git(source, "commit", "--allow-empty", "-qm", "source")
+        return copies.clone(source, task, name)
+
+    def test_old_clone_without_a_borrow_record_keeps_its_source(self) -> None:
+        clone = self.source_clone()
+        # The task of the old clone ended, its record names no source, and its name is not a copy name.
+        old = self.base / "session/typesafe/clone-typesafe.nov19"
+        old.parent.mkdir(parents=True)
+        self.git(clone, "clone", "--shared", "-q", str(clone), str(old))
+        _ = (old / copy_record.RECORD).write_text(json.dumps({
+            "task": "until:2000-01-01T0000Z", "source_path": str(clone), "source_commit": "a" * 40, "ended": 1.0}))
+
+        self.assertEqual(self.removal_attempt(clone, "gate:upstream"),
+                         scratch.KeptFolder(clone, f"borrowed: {old} still uses its git objects"))
+        self.git(old, "cat-file", "-e", "HEAD^{commit}")
+
+    def test_unrecorded_separate_git_directory_keeps_its_folder(self) -> None:
+        clone = self.source_clone()
+        checkout = self.base / "session/unit/deep/er/checkout"
+        checkout.parent.mkdir(parents=True)
+        self.git(clone, "init", "-q", "--separate-git-dir", str(clone / "other.git"), str(checkout))
+        self.assertEqual(scratch.borrower_reason(clone),
+                         f"borrowed: {checkout} still uses its git objects")
+
+    def test_unreadable_folder_in_a_temporary_root_keeps_a_source(self) -> None:
+        clone = self.source_clone()
+        closed = self.base / "session/unit/closed"
+        (closed / "child").mkdir(parents=True)
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        result = self.removal_attempt(clone, "gate:upstream")
+        assert isinstance(result, scratch.KeptFolder)
+        self.assertIn(f"cannot rule out a borrower of Git objects in {clone}: {closed}: ", result.reason)
+        self.assertTrue(clone.is_dir())
+
+    def test_borrower_scan_past_its_time_limit_keeps_a_source(self) -> None:
+        clone = self.source_clone()
+        (self.base / "session").mkdir()
+        walk = scratch._walk_repositories  # pyright: ignore[reportPrivateUsage]
+
+        def late(roots: tuple[Path, ...], _deadline: float) -> scratch.TemporaryRepositories:
+            return walk(roots, time.monotonic())
+
+        with mock.patch.object(scratch, "_walk_repositories", side_effect=late):
+            result = self.removal_attempt(clone, "gate:upstream")
+        assert isinstance(result, scratch.KeptFolder)
+        self.assertIn("the search for Git borrowers passed its time limit", result.reason)
+        self.assertTrue(clone.is_dir())
+
+    def test_folders_that_git_cannot_open_do_not_keep_a_source(self) -> None:
+        clone = self.source_clone()
+        root = self.base / "session/unit"
+        (root / "no-objects/.git").mkdir(parents=True)
+        for name, text in (("no-pointer", ""), ("lost-worktree", f"gitdir: {self.base / 'absent'}\n")):
+            (root / name).mkdir()
+            _ = (root / name / ".git").write_text(text)
+        closed = root / "closed"
+        closed.mkdir()
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        if closed.stat().st_nlink == 2:
+            self.assertEqual(scratch.borrower_reason(clone), "")
+
+    def test_one_borrower_walk_serves_each_copy_of_a_command(self) -> None:
+        (self.base / "session").mkdir()
+        clones = {task: self.source_clone(task[-3:], task) for task in ("gate:one", "gate:two")}
+        with mock.patch.object(scratch, "_walk_repositories",
+                               wraps=scratch._walk_repositories) as walk:  # pyright: ignore[reportPrivateUsage]
+            for task, clone in clones.items():
+                self.assertEqual(self.removal_attempt(clone, task), scratch.RemovedCopy())
+        walk.assert_called_once()
 
     def test_removal_completes_when_a_sidecar_unlink_fails(self) -> None:
         source = self.base / "source"
