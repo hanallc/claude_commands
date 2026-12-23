@@ -481,7 +481,7 @@ class UnappliedTests(ReviewLinksServerFixture):
         started = time.monotonic()
         with patch.object(the_list, "save_title", side_effect=OSError("The disk is full.")):
             status, result = self.submit(studio_page.PAGE_PATH, form, hold)
-            self.assertEqual(status, 503, result)
+            self.assertEqual((status, result.get("hold")), (202, hold), result)
         self.assertEqual(list_records.load(keeper.id, item.id).title, item.title)
         result_after_retry = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
         assert isinstance(result_after_retry, send_hold.HeldResponse)

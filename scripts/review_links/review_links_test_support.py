@@ -2004,7 +2004,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             reviews = efficiency_reviews.stored_reviews(efficiency_reviews.path(path))
             review = cast(dict[str, object], reviews[decision_store.efficiency_identity(item)])
             return (text, reviews), review_events.from_rows(cast(list[review_events.StoredReviewLog], review.pop('log')))
-        saved, = cast(list[str], re.findall(r'"?\[\{\\?"time\\?": .*\}\]"?', text))
+        saved, = cast(list[str], re.findall(r'"\[\{\\"time\\": (?:[^"\\]|\\.)*"|\[\{"time": .*\}\]', text))
         log = cast(str, json.loads(saved)) if saved.startswith('"') else saved
         return text.replace(saved, ''), review_events.decode(log)
 
