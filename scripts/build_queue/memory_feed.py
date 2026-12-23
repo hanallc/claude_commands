@@ -23,12 +23,13 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import closing, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
 from enum import Enum, auto
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, assert_never, cast, final, overload
 
@@ -65,7 +66,7 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
 from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
+from scripts.build_queue import approved_moves, cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
@@ -87,7 +88,7 @@ from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, comm
                                            public_queue_text, recorded_step, verify_value_options)
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, NotServiceSlice, ScopeProcesses
 from scripts.build_queue import admission_records, target_availability
-from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
+from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder, viewer_present
 from scripts.build_targets import target_config
 from scripts.copies import remote_copy_records
 from scripts.herdr import pane_reader
@@ -97,9 +98,10 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
-from scripts.lib import agent_program, code_version, conf, process_start, showrunner_state, waits
+from scripts.lib import agent_program, background_read, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
@@ -754,6 +756,7 @@ class RowQueueNotes(CallNotes):
     priority_entries: NotRequired[list[admission_records.PriorityEntry]]
     # Each line names the unit or the one run, the actor that asked, and the user's words.
     priority_lines: NotRequired[list[str]]
+    approved_move: NotRequired[ApprovedMoveNote]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
     # The AWS region of a run on an AWS machine, as the box reported it.
@@ -2553,10 +2556,12 @@ class HeldPlaceRow(TypedDict):
     # The Verify and Step cells of the kept run, in the form of a run row.
     verify: str
     step: str
+    approved_move: NotRequired[ApprovedMoveNote]
 
 
 def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: StepNames,
-                   move: admission_records.QueueMoveMember | None = None) -> HeldPlaceRow:
+                   move: admission_records.QueueMoveMember | None = None,
+                   approved: ApprovedMoveNote | None = None) -> HeldPlaceRow:
     """Show the kept place and its times in the user's zone."""
     unit = public_queue_text(place.unit)
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
@@ -2575,6 +2580,8 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
         "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
     if move is not None:
         row["move"] = move
+    if approved is not None:
+        row["approved_move"] = approved
     return row
 
 
@@ -2773,6 +2780,22 @@ class BumpNotice(TypedDict):
     detail: str
 
 
+class MoveNotice(TypedDict):
+    """A saved move record that waits for the queue, or the reason the queue refused it."""
+    unit: str
+    detail: str
+
+
+class ApprovedMoveNote(TypedDict):
+    """The approved move of the exact waiting run or kept place (List 408)."""
+    from_place: int
+    to_place: int
+    at: str
+    by: str
+    words: str
+    grant: bool
+
+
 class OutsideQueueProcess(TypedDict):
     kill_ref: NotRequired[str]
     pid: int
@@ -2824,6 +2847,7 @@ class MemoryPage(TypedDict):
     priority_text: str
     queued_priority_units: list[str]
     bump_notices: list[BumpNotice]
+    move_notices: list[MoveNotice]
     unmatched_priority_text: str
     unmatched_priority_entries: list[admission_records.PriorityEntry]
     unmatched_priority_lines: list[str]
@@ -3507,7 +3531,8 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
             reason = placement.candidate_reason_words(state.reason)
-            if destination.provider == "mac" and reason.startswith(placement.MAC_ASSIGNMENT_HOLD_PREFIX):
+            if destination.provider == "mac" and reason.startswith(
+                    (placement.MAC_ASSIGNMENT_HOLD_PREFIX, placement.LOST_MAC_CLAIM_PREFIX)):
                 mac_assignment_wait = True
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"
@@ -5408,6 +5433,51 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
         return person_actions.BumpProgress()
 
 
+def action_name(action: approved_moves.MoveRun | approved_moves.GrantMoves | approved_moves.RevokeGrant) -> str:
+    return ("Move" if isinstance(action, approved_moves.MoveRun)
+            else "Grant" if isinstance(action, approved_moves.GrantMoves) else "End of a grant")
+
+
+def move_notices(directory: Path, zone: tzinfo, progress: approved_moves.MoveProgress) -> list[MoveNotice]:
+    try:
+        status = approved_moves.action_status(directory, progress)
+    except (OSError, ValueError, TypeError) as error:
+        print(f"builds: cannot read move records: {error}", file=sys.stderr)
+        return []
+    notices: list[MoveNotice] = []
+    for entry in status:
+        if isinstance(entry, approved_moves.ActionNotApplied):
+            detail = f"Not applied: {entry.reason}"
+        else:
+            saved = datetime.fromtimestamp(entry.written_at, zone).strftime("%H:%M %Z")
+            detail = f"{action_name(entry.action)} saved at {saved}, waiting for the queue"
+        notices.append({"unit": entry.unit, "detail": detail})
+    return notices
+
+
+def approved_progress(directory: Path) -> approved_moves.MoveProgress:
+    try:
+        return approved_moves.move_progress(directory)
+    except (OSError, ValueError, TypeError) as error:
+        print(f"builds: cannot read applied moves: {error}", file=sys.stderr)
+        return approved_moves.MoveProgress()
+
+
+def approved_move_notes(progress: approved_moves.MoveProgress, zone: tzinfo, members: staff.StaffSnapshot
+                        ) -> dict[str, ApprovedMoveNote]:
+    """Name, for each moved run or kept place, who moved it and nate's words for the move."""
+    notes: dict[str, ApprovedMoveNote] = {}
+    for key, move in progress.moves.items():
+        reference = move.agent or move.actor
+        member = members.by_member_reference(reference) if reference else None
+        by = (member.name if member is not None
+              else "nate in a plain shell" if move.actor == admission_records.PLAIN_SHELL_ACTOR else move.actor)
+        notes[key] = {"from_place": move.from_place, "to_place": move.to_place,
+                      "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z"), "by": by, "words": move.words,
+                      "grant": isinstance(move.approval, approved_moves.GrantApproval)}
+    return notes
+
+
 @target_config.command_configuration()
 def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
             report_version: str = "", holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET,
@@ -5452,6 +5522,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     members = FeedStaff(staff_display.members)
     zone = user_zone()
     bump_progress = move_progress(admission)
+    applied_moves = approved_progress(admission)
+    move_notes = approved_move_notes(applied_moves, zone, staff_display.members)
     routes = target_availability.MacRoutes(snapshots, labels, zone)
     if isinstance(snapshots, target_availability.SnapshotsUnreadable):
         mac_routes_by_target = {MAC_TARGET: routes}
@@ -6064,6 +6136,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+            if (note := move_notes.get(member.row_id)) is not None:
+                waiters[place]["approved_move"] = note
     for place, wait_row in waiters.items():
         step = parsed.view.waiting[place - 1]
         if numbered_places.get((step.pid, step.since), 0) in wait_reason_places:
@@ -6334,11 +6408,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  "swap_in_window_bytes": captured.returning_swap, "window_seconds": host.swap_in_window_seconds},
         "build_reserve": build_reserve_basis(captured, explanation.policy.build_reserve_share_percent),
         "walk": work_rows, "waiters": waiting_rows, "swap_by": swap.rows, "psi": pressure_values,
-        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)))
+        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)),
+                                       move_notes.get(admission_records.kept_id(place)))
                         for place in held_places],
         "priority_text": head_facts.priority_text(explanation.priority),
         "queued_priority_units": queued_priority_units,
         "bump_notices": bump_notices(admission, zone, bump_progress),
+        "move_notices": move_notices(admission, zone, applied_moves),
         "unmatched_priority_text": unmatched_priority_text,
         "unmatched_priority_entries": unmatched_priority_entries,
         "unmatched_priority_lines": unmatched_priority_lines,
@@ -6421,6 +6497,24 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
             admission_state.SourceAlert(source.alert_key("", script.program), message))
 
 
+def check_mac_builds(notified: set[tuple[int, float]]) -> None:
+    """Read the Mac builds and send their alerts. This work needs no open page."""
+    queue_view.refresh_mac_builds()
+    mac_reading = queue_view.read_mac_builds()
+    notify_unplaced_mac_runs(mac_reading, notified)
+    notify_mac_script_sources(mac_reading)
+
+
+def wait_for_viewer(configuration: FeedConfiguration) -> None:
+    """Wait one feed interval, or until a browser reads the page."""
+    folder = configuration.output_folder
+    with local_release_waiter(folder, folder) as changes:
+        # Watch before the check, so a read between the two still ends the wait.
+        changes.arm()
+        if not viewer_present(folder):
+            changes.wait(configuration.interval_seconds)
+
+
 def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
@@ -6435,6 +6529,7 @@ def main(argv: Sequence[str]) -> int:
 
 
 def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: ReportRefresh) -> int:
+    """Publish the page data while a browser reads it. The Mac check runs at all times."""
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
     outside_cpu = OutsideCpuReadings()
@@ -6451,8 +6546,11 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     timeline = ""
     timeline_refresh = None
     timeline_due = False
-    body = ""
+    encoded = body = ""
     report_costs: aws_costs.AwsCosts | None = None
+    cost_read: Future[aws_costs.AwsCosts] | None = None
+    costs_due = False
+    costs_at = 0
     feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
@@ -6467,6 +6565,8 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
         return mac_refresh.current(snapshots, time.monotonic(), once=args.once)
 
     next_mac_at = 0.0
+    mac_check: Future[None] | None = None
+    paused = False
     holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET
     next_tokens_at = 0.0
     notified_mac_runs: set[tuple[int, float]] = set()
@@ -6475,26 +6575,54 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()
+        if now >= next_mac_at and mac_check is None:
+            mac_check = background_read.start(queue_view.refresh_mac_builds if args.once
+                                              else partial(check_mac_builds, notified_mac_runs), "mac-builds-refresh")
+            next_mac_at = now + queue_view.mac_activity_refresh_seconds()
+        if mac_check is not None and (args.once or mac_check.done()):
+            try:
+                mac_check.result()
+            except Exception as error:
+                print(f"Mac builds: {error}", file=sys.stderr)
+            mac_check = None
+        if not args.once and not viewer_present(configuration.output_folder):
+            paused = True
+            wait_for_viewer(configuration)
+            continue
+        resumed, paused = paused, False
+        if resumed:
+            # A CPU share or a runner reading from before the pause is not a present number.
+            ci_history, outside_cpu, step_cpu = CIRunnerHistory(), OutsideCpuReadings(), StepCpuReadings()
+            next_tokens_at = now
         try:
             requested = refresh_request.read_text(encoding="utf-8")
         except FileNotFoundError:
             requested = ""
-        refresh_report = now >= next_report_at or requested != last_refresh_request
+        # The first reading after a pause goes out before the report.
+        refresh_report = not resumed and (now >= next_report_at or requested != last_refresh_request)
         if refresh_report:
             encoded, read_again = reports.current(scheduled=now >= next_report_at)
-            instant = int(time.time())
-            try:
-                report_costs = aws_costs.read_saved_costs(instant)
-            except aws_costs.SPEND_READ_ERRORS as error:
-                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
-                if report_costs is None:
-                    report_costs = aws_costs.empty_costs(instant)
-            body = with_aws_costs(encoded, report_costs)
+            costs_due = True
             last_refresh_request = requested
             if read_again:
                 next_report_at = now + configuration.report_refresh_seconds
-        # Keep the refresh due while the previous read is pending.
+        # Keep each refresh due while its previous read is pending.
         timeline_due |= refresh_report
+        if costs_due and cost_read is None:
+            costs_due = False
+            costs_at = int(time.time())
+            cost_read = background_read.start(partial(aws_costs.read_saved_costs, costs_at), "aws-costs-refresh")
+        if cost_read is not None and (args.once or cost_read.done()):
+            try:
+                report_costs = cost_read.result()
+            except aws_costs.SPEND_READ_ERRORS as error:
+                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
+                if report_costs is None:
+                    report_costs = aws_costs.empty_costs(costs_at)
+            cost_read = None
+            refresh_report = True
+        if refresh_report and report_costs is not None:
+            body = with_aws_costs(encoded, report_costs)
         completed = None
         if timeline_refresh is not None and timeline_refresh.done():
             completed, timeline_refresh = timeline_refresh, None
@@ -6514,7 +6642,8 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
             print(f"Scheduled runs: {error}", file=sys.stderr)
             timeline = schedule_field({"error": "Scheduled runs are unavailable."})
             refresh_report = True
-        if refresh_report:
+        # The page keeps the last published report until the first cost read ends.
+        if refresh_report and body:
             completed = None
             report = published_report(body, timeline)
             if report.version != report_version:
@@ -6523,14 +6652,6 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 report_version = report.version
             del report
         try:
-            if now >= next_mac_at:
-                queue_view.refresh_mac_builds()
-                if not args.once:
-                    mac_reading = queue_view.read_mac_builds()
-                    notify_unplaced_mac_runs(mac_reading, notified_mac_runs)
-                    notify_mac_script_sources(mac_reading)
-                    del mac_reading
-                next_mac_at = now + queue_view.mac_activity_refresh_seconds()
             if now >= next_tokens_at:
                 # Read the dump that the previous request wrote, then ask for the next one.
                 holders = newest_token_holders(configuration.token_dump_seconds)
@@ -6538,7 +6659,9 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 if refused:
                     holders = TokenHoldersUnknown(refused)
                 # Count from after the request, so slow reads before it never shorten the interval.
-                next_tokens_at = time.monotonic() + configuration.token_dump_seconds
+                # After a pause, read the new dump in the next pass.
+                next_tokens_at = time.monotonic() + (configuration.interval_seconds if resumed
+                                                     else configuration.token_dump_seconds)
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 staff_source=feed_names.read, program_memory=program_memory, ci_history=ci_history,
                 outside_cpu=outside_cpu, outside_sampled_at=now,

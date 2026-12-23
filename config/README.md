@@ -46,8 +46,8 @@
 8. **Change and approval.** Get the user's approval for each value change.
    Run `/tune` with the user's words.
    Send each key change, rename, or deletion to the showrunner for Nate's approval before merge.
-   Merge a new key with the working name that Bob gives through the showrunner.
-   Bob asks Nate about the name after the merge.
+   Merge a new key with the working name that the producer gives through the showrunner.
+   The producer asks Nate about the name after the merge.
    A later name change is a rename.
    You can delete a key without approval if no code reads it.
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
@@ -462,7 +462,7 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | --- | --- |
 | `holds_file` | File that records scratch holds. |
 | `default_life_seconds` | Lifetime of a scratch folder without an explicit task. |
-| `repo_depth` | Maximum folder depth for the repository scan. |
+| `repo_depth` | Limits `repos()` scans, including searches for Cargo output and recovery state. Removal checks read every folder level. |
 | `suffix_length` | Number of random characters in a scratch folder name. |
 | `repo_skip` | Folder names excluded from repository scans and folder audit scans. |
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
@@ -584,7 +584,7 @@ Each machine entry gives its instance type, kind and vCPUs.
 Add `off` as the fourth word to exclude the type from new launches.
 The ledger still reads the kind and vCPUs of an off type.
 The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
-The cargo-liner merge test uses enabled.cargo-aws, lanes.cargo-aws.cargo-liner, needs.cargo-aws.cargo-liner and cap.cargo-aws.cargo-liner.
+Cargo-liner unit and merge tests use enabled.cargo-aws, lanes.cargo-aws.cargo-liner, needs.cargo-aws.cargo-liner and cap.cargo-aws.cargo-liner.
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.

@@ -242,6 +242,24 @@ class Bytecode(unittest.TestCase):
         self.assertEqual(live.returncode, 0, output + errors)
         self.assertEqual(list(live_folder.parent.iterdir()), [])
 
+    def test_the_next_run_starts_and_keeps_a_killed_run_with_a_read_only_backup(self) -> None:
+        stopped, folder, child, _ = self.start()
+        # A killed test of the List stop leaves a backup that is read only.
+        backup = child / "backup"
+        backup.mkdir()
+        lock = backup / ".list-allocation.lock"
+        lock.touch(0o400)
+        backup.chmod(0o500)
+        self.addCleanup(backup.chmod, 0o700)
+        stopped.kill()
+        _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
+        following, following_folder, _, _ = self.start()
+        output, errors = following.communicate("x", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(following.returncode, 0, output + errors)
+        self.assertFalse(following_folder.exists())
+        self.assertTrue(lock.is_file())
+        self.assertEqual(build_folders.build_folder_state(folder), "free")
+
     def test_a_gate_job_keeps_its_folder_when_a_test_imports_the_maker(self) -> None:
         # On Linux the child finds the gate module among its ancestors and keeps the folder that the
         # gate job gives it. On other systems the child cannot read its ancestors, so it is a direct

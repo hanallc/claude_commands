@@ -10,15 +10,26 @@ import platform
 import subprocess
 
 from scripts.buildlog.repository import checkout_git_environment, repository_git_timeout
-from scripts.lib import git_files, process_start
+from scripts.lib import folder_publication, git_files, process_start
 
 
 MAC_SCAN_SECONDS = 1
 
 
 @dataclass(frozen=True)
+class ProcessDirectory:
+    pid: int
+    path: Path
+
+    def inside(self, checkout: Path) -> bool:
+        return self.path.is_relative_to(checkout) or (
+            self.path.name.endswith(" (deleted)") and Path(str(self.path).removesuffix(" (deleted)")).is_relative_to(checkout))
+
+
+@dataclass(frozen=True)
 class ProcessDirectoriesRead:
-    paths: tuple[Path, ...]
+    paths: tuple[ProcessDirectory, ...]
+    sealed_folders: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,8 +58,64 @@ def thread_in_exit(stat: Path) -> bool:
     return fields[0] in (b"Z", b"X", b"x") or bool(int(fields[6]) & PF_EXITING)
 
 
+def _sealed_folders(host: tuple[folder_publication.LinuxMount, ...],
+                    mounts: tuple[folder_publication.LinuxMount, ...]) -> set[Path]:
+    """Find host folders that a sealed program mounts at a different path."""
+    folders: set[Path] = set()
+    for mount in mounts:
+        if mount.filesystem == b"nsfs" or mount.root == Path("/"):
+            continue
+        names = {local.point / mount.root.relative_to(local.root) for local in host
+                 if local.device == mount.device and mount.root.is_relative_to(local.root)}
+        if mount.point not in names:
+            folders.update(names)
+    return folders
+
+
+class SealedFolderScan:
+    """Share one mount table read across all processes in each Linux mount namespace."""
+
+    def __init__(self, proc: Path) -> None:
+        self.proc: Path = proc
+        self.host: tuple[folder_publication.LinuxMount, ...] = ()
+        self.folders: dict[str, tuple[Path, ...]] = {}
+
+    def for_process(self, process: Path) -> tuple[Path, ...]:
+        try:
+            link = process / "ns/mnt"
+            namespace = os.readlink(link)
+            if namespace in self.folders:
+                return self.folders[namespace]
+            if not self.host:
+                caller = os.readlink(self.proc / "self/ns/mnt")
+                self.folders[caller] = ()
+                if namespace == caller:
+                    return ()
+                self.host = folder_publication.parse_linux_mounts((self.proc / "self/mountinfo").read_bytes())
+                if not self.host:
+                    raise ValueError("empty Linux mount table")
+            mounts = folder_publication.parse_linux_mounts((process / "mountinfo").read_bytes())
+            if not mounts:
+                return ()
+            unchanged = os.readlink(link) == namespace
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # Another process can still supply this namespace's table.
+            return ()
+        except OSError as error:
+            # A task can lose its namespace during exit.
+            if error.errno == errno.EINVAL:
+                return ()
+            raise
+        folders = tuple(sorted(_sealed_folders(self.host, mounts)))
+        if unchanged:
+            self.folders[namespace] = folders
+        return folders
+
+
 def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
-    paths: list[Path] = []
+    paths: list[ProcessDirectory] = []
+    sealed: set[Path] = set()
+    mounts = SealedFolderScan(proc)
     uid = os.getuid()
     try:
         for process in proc.iterdir():
@@ -59,6 +126,7 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                     continue
             except (FileNotFoundError, ProcessLookupError):
                 continue
+            sealed.update(mounts.for_process(process))
             tasks = process / "task"
             try:
                 threads = [thread for thread in tasks.iterdir() if thread.name.isdecimal()]
@@ -73,6 +141,8 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
             before = len(paths)
             permission_denied = False
             for thread in threads:
+                if thread.name != process.name:
+                    sealed.update(mounts.for_process(thread))
                 try:
                     cwd = (thread / "cwd").readlink()
                 except PermissionError:
@@ -88,15 +158,15 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                     return ProcessDirectoriesUnreadable()
                 if not cwd.is_absolute():
                     return ProcessDirectoriesUnreadable()
-                paths.append(cwd)
+                paths.append(ProcessDirectory(int(process.name), cwd))
             # Each thread is in exit. The process is in exit too, unless its own stat shows a live process.
             if len(paths) == before and not permission_denied and not thread_in_exit(process / "stat"):
                 state = process_start.proc_table_start(int(process.name), proc)
                 if not isinstance(state, (process_start.Gone, process_start.Zombie)):
                     return ProcessDirectoriesUnreadable()
-    except OSError:
+    except (OSError, ValueError):
         return ProcessDirectoriesUnreadable()
-    return ProcessDirectoriesRead(tuple(paths)) if paths else ProcessDirectoriesUnreadable()
+    return ProcessDirectoriesRead(tuple(paths), tuple(sealed)) if paths else ProcessDirectoriesUnreadable()
 
 
 def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
@@ -105,7 +175,7 @@ def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnre
                                 text=True, errors="surrogateescape", timeout=MAC_SCAN_SECONDS, check=False)
         if result.returncode not in (0, 1) or result.stderr or not result.stdout.startswith("p"):
             return ProcessDirectoriesUnreadable()
-        paths: list[Path] = []
+        paths: list[ProcessDirectory] = []
         for process in result.stdout[1:].rstrip("\n").split("\np"):
             pid, *fields = process.split("\n")
             if not pid.isdecimal() or not fields or len(fields) % 2:
@@ -113,7 +183,7 @@ def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnre
             for descriptor, name in zip(fields[::2], fields[1::2], strict=True):
                 if descriptor != "fcwd" or not name.startswith("n/") or "\\" in name:
                     return ProcessDirectoriesUnreadable()
-                paths.append(Path(name[1:]))
+                paths.append(ProcessDirectory(int(pid), Path(name[1:])))
         return ProcessDirectoriesRead(tuple(paths))
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -162,9 +232,8 @@ def _regenerated_ignored_entry(name: str) -> bool:
 
 def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
     """Tell if a process works in the checkout; a removed working folder reads "<path> (deleted)"."""
-    deleted_paths = tuple(Path(str(cwd).removesuffix(" (deleted)"))
-                          for cwd in directories.paths if cwd.name.endswith(" (deleted)"))
-    return any(cwd.is_relative_to(path) for cwd in (*directories.paths, *deleted_paths))
+    return (any(entry.inside(path) for entry in directories.paths)
+            or any(folder.is_relative_to(path) for folder in directories.sealed_folders))
 
 
 def checkout_keep_reason(path: Path, *,

@@ -240,7 +240,8 @@ with (state / "validation-locks").open("a") as output:
             production = member.parent.id
         self.assertRegex(review.read_text(encoding="utf-8").splitlines()[-1],
                          rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \| L1 \|$")
-        self.assertIn("change review: ok — 1 row(s) added", result.process.stdout)
+        self.assertIn("changes: ok — 1 change(s) added to their items before main moved", result.process.stdout)
+        self.assertIn("change review: ok — 0 row(s) added", result.process.stdout)
         self.assertNotIn("change review: drift", result.process.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
     def test_a_production_without_a_list_writes_no_rows(self) -> None:
