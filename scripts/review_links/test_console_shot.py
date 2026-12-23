@@ -17,7 +17,7 @@ import zlib
 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links import page_pictures
+from scripts.review_links import console_shot
 
 PAGE = """<!doctype html><button onclick="document.querySelector('section').hidden=false">Show</button>
 <section hidden><div id="first" class="sample"></div><div class="sample"></div></section>
@@ -65,7 +65,7 @@ def pixels(path: Path) -> tuple[tuple[int, int], bytes]:
     return (width, height), zlib.decompress(compressed)[1:4]
 
 
-class PagePicturesTests(unittest.TestCase):
+class ConsoleShotTests(unittest.TestCase):
     repo: Path = Path()
     folder: Path = Path()
     out: Path = Path()
@@ -84,7 +84,7 @@ class PagePicturesTests(unittest.TestCase):
         _ = (self.folder / "report.json").write_text('{"value":12}')
         _ = (self.folder / "memory.json").write_text('{"value":12,"read_at":123}')
         _ = subprocess.run(["git", "init", "-q", str(self.repo)], check=True, env=self.environment)
-        page = self.repo / page_pictures.PAGE
+        page = self.repo / console_shot.PAGE
         page.parent.mkdir(parents=True)
         _ = page.write_text(PAGE.replace("COLOR", "red"))
         main = commit_repository(self.repo, "before", env=self.environment)
@@ -94,8 +94,8 @@ class PagePicturesTests(unittest.TestCase):
         self.branch = commit_repository(self.repo, "after", env=self.environment)
 
     def command(self, part: str) -> list[str]:
-        return [str(page_pictures.ROOT / "scripts/lib/py"), "-c",
-                "from scripts.review_links.page_pictures import main; import sys; from pathlib import Path; "
+        return [str(console_shot.ROOT / "scripts/lib/py"), "-c",
+                "from scripts.review_links.console_shot import main; import sys; from pathlib import Path; "
                 + "sys.exit(main(sys.argv[2:],Path(sys.argv[1])))", str(self.repo),
                 "--branch", self.branch, "--page", "builds", "--part", part, "--click", "button", "--out", str(self.out)]
 
@@ -159,7 +159,7 @@ class PagePicturesTests(unittest.TestCase):
             with os.fdopen(writer, "wb") as stream:
                 _ = stream.write(data)
             path.symlink_to(f"/proc/self/fd/{reader}")
-        before, after = page_pictures.readings(str(self.folder))
+        before, after = console_shot.readings(str(self.folder))
         self.assertEqual(before, after)
         self.assertEqual((before.read_at, after.report), (123, b'{"value":12}'))
 
@@ -177,7 +177,7 @@ class PagePicturesTests(unittest.TestCase):
         for name in ("before.png", "after.png"):
             _ = (self.folder / name).write_bytes(b"replacement")
         with self.assertRaises(IsADirectoryError):
-            _ = page_pictures.publish(self.folder, self.out)
+            _ = console_shot.publish(self.folder, self.out)
         self.assertEqual(before.read_bytes(), b"original")
 
     def test_missing_part_cancels_both_pictures(self) -> None:
@@ -186,7 +186,7 @@ class PagePicturesTests(unittest.TestCase):
         self.assertEqual(list(self.out.glob("*.png")), [])
 
     def test_post_cannot_change_the_local_reading(self) -> None:
-        with page_pictures.serve({"/memory.json": b"original"}) as url:
+        with console_shot.serve({"/memory.json": b"original"}) as url:
             with closing(HTTPConnection(urlsplit(url).netloc, timeout=TEST_HANG_GUARD_SECS)) as client:
                 client.request("POST", "/memory.json", b"replacement")
                 response = client.getresponse()

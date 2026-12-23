@@ -264,7 +264,7 @@ def scope_memory_args(memory_max: int) -> list[str]:
 
 def start_scope(unit: str, work: Path, repo: Path, args: Options) -> subprocess.Popen[bytes]:
     command = [str(ROOT / "scripts/lib/py"), "-c",
-               "from scripts.review_links.page_pictures import render_main; raise SystemExit(render_main())",
+               "from scripts.review_links.console_shot import render_main; raise SystemExit(render_main())",
                str(work), str(repo), "--page", args.page, "--branch", args.branch, "--part", args.part,
                "--width", str(args.width), "--height", str(args.height), "--data", args.data,
                "--out", args.out, "--hover", args.hover, *(word for click in args.click for word in ("--click", click))]
@@ -301,7 +301,7 @@ def defer_stop() -> Generator[None]:
 
 
 def run_scope(work: Path, repo: Path, args: Options) -> int:
-    unit = "page-pictures-" + uuid.uuid4().hex + ".scope"
+    unit = "console-shot-" + uuid.uuid4().hex + ".scope"
     print(f"Scope {unit} in {work}", flush=True)
     process = None
     try:

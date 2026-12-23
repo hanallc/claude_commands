@@ -4240,7 +4240,7 @@ For example, `/console/workflow.html#code/normal/1` shows the second event.
 `/console/images.html` shows registered images with their instructions, oldest first.
 A new image goes to the end, so the cards above it keep their places.
 The console lists it as **Mockups**, with the Lucide `image` icon.
-Use `/build:page_pictures` on natedev to compare a Builds page element on local `origin/main` and a branch.
+Use `/console_shot` on natedev to compare a Builds page element on local `origin/main` and a branch.
 The command uses one clock and one private reading. For feed changes, supply separate readings with the same `read_at`.
 It writes `before.png` and `after.png` outside the build queue in a scope with an 8 GiB memory limit.
 
