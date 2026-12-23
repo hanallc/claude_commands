@@ -2231,13 +2231,26 @@ function videoLength(video) {
   const ranges = video.seekable;
   return ranges.length ? ranges.end(ranges.length - 1) : 0;
 }
-function videoFailed(video) {
+async function videoFailed(video) {
+  const {error} = video;
+  // Code 4 is an unknown format or a failed request. A read of the address shows which one.
+  const unreadable = error.code === MediaError.MEDIA_ERR_DECODE ||
+    (error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED &&
+     await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store'}).then(reply => reply.ok, () => false));
+  if (video.error !== error) return;
+  if (!unreadable) return video.pause();
   const player = video.parentElement;
   video.hidden = player.querySelector('.video-bar').hidden = true;
   player.querySelector('p').hidden = false;
 }
 function playVideo(video) {
-  video.play().catch(error => { if (error.name !== 'AbortError') videoFailed(video); });
+  if (video.error) {
+    const time = video.currentTime;
+    video.load();
+    video.currentTime = time;
+  }
+  // The error event reports a failed load.
+  video.play().catch(() => {});
 }
 function bindVideo(player) {
   const video = player.querySelector('video'), button = player.querySelector('button');
@@ -2297,7 +2310,7 @@ function bindVideo(player) {
 function replaceImages(fresh) {
   const players = new Map();
   for (const video of list.querySelectorAll('.video-slot video')) {
-    if (!video.hidden && !video.error) players.set(video.src, video);
+    if (!video.hidden) players.set(video.src, video);
   }
   const moves = [];
   for (const slot of fresh.querySelectorAll('.video-slot')) {

@@ -4203,9 +4203,55 @@ class ImagesServerTests(ImagesFixture):
  return errors;
 })()"""), [])
         self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ const text = player.querySelector('p'), original = window.fetch;
+ const fail = async code => {
+   Object.defineProperty(video, 'error', {value:{code}, configurable:true});
+   video.dispatchEvent(new Event('error'));
+   for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setTimeout(resolve, 0));
+ };
+ video.playbackRate = 0.25;
+ const seek = once('seeked');
+ bar.value = 0.5;
+ bar.dispatchEvent(new Event('input'));
+ await seek;
+ for (const code of [MediaError.MEDIA_ERR_NETWORK, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED]) {
+   if (video.paused) { const playing = once('playing'); button.click(); await playing; }
+   window.fetch = async () => { throw new TypeError('The server restarts.'); };
+   await fail(code);
+   window.fetch = original;
+   if (video.hidden || !text.hidden) return 'The text shows after a failed request: ' + code;
+   if (!video.paused || button.ariaLabel !== 'Play') return 'The player does not stop: ' + code;
+   const place = video.currentTime;
+   await refresh();
+   if (document.querySelector('video') !== video) return 'A refresh drops the place: ' + code;
+   const loaded = once('loadstart'), again = once('playing');
+   button.click();
+   delete video.error;
+   await loaded;
+   await again;
+   if (video.currentTime < place) return 'Play starts again: ' + code;
+ }
+ return [video.hidden, text.hidden];
+})()"""), [False, True])
+        self.assertEqual(run("""(async () => {
  const {video, player, refresh} = probe;
+ const text = player.querySelector('p'), original = window.fetch;
+ const shown = new Promise(resolve => new MutationObserver((_, observer) => {
+   observer.disconnect(); resolve();
+ }).observe(text, {attributes:true}));
+ let read;
+ window.fetch = (url, options) => { read = [url, options.headers.Range]; return original(url, options); };
+ Object.defineProperty(video, 'error', {value:{code:MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED}, configurable:true});
  video.dispatchEvent(new Event('error'));
- if (!video.hidden || player.querySelector('p').hidden) return 'failure';
+ await shown;
+ window.fetch = original;
+ if (read[0] !== video.src || read[1] !== 'bytes=0-0') return 'read';
+ if (!video.hidden || text.hidden) return 'unknown format';
+ video.hidden = !(text.hidden = true);
+ Object.defineProperty(video, 'error', {value:{code:MediaError.MEDIA_ERR_DECODE}, configurable:true});
+ video.dispatchEvent(new Event('error'));
+ if (!video.hidden || text.hidden) return 'failure';
  await refresh();
  const fresh = document.querySelector('video');
  if (fresh === video) return 'old player';
