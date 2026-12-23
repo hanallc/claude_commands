@@ -1039,6 +1039,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REQUEST_HEADER: key}
         start = the_list.work_on_now
         calls: list[str] = []
+        sent_before: list[int] = []
         replies: list[send_hold.HeldResponse] = []
         defer = send_hold.DirectSave.defer_reply
 
@@ -1049,8 +1050,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         def interrupt(keeper: staff.StaffId, identity: str, request: str, *,
                       check: Callable[[list_records.ListItem], None]) -> list_records.ListItem:
             calls.append(identity)
-            if identity == "L3" and calls.count(identity) == 1:
-                raise OSError("The item is busy.")
+            if identity == "L3":
+                sent_before.append(sent.call_count)
+                if calls.count(identity) < 3:
+                    raise OSError("The item is busy.")
             return start(keeper, identity, request, check=check)
 
         with capture_sender("send_to_staff") as sent, patch.object(the_list, "work_on_now", interrupt):
@@ -1067,7 +1070,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(pending.request, request)
             self.assertEqual([row.number for row in pending.lines], [2])
             self.assertTrue(self.list_posts.wait_until_none_run())
-            # The reply waits for the request handler, so the next pass sends this notice.
+            # The pass that completes the press sends this notice.
             first, = the_list.feedback_requests(list_records.load(keeper.id, "L2")).values()
             self.assertEqual(first.state, "pending")
             sent.assert_not_called()
@@ -1084,7 +1087,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             assert isinstance(done, plan_press.CompletePress)
             self.assertEqual(done.request, pending.request)
             self.assertEqual(done.texts, {2: "Started", 3: "Started"})
-        self.assertEqual(calls, ["L2", "L3", "L3"])
+        self.assertEqual((calls, sent_before), (["L2", "L3", "L3", "L3"], [0, 0, 0]))
         expected: list[tuple[staff.StaffId, str, str]] = []
         for identity, recipient in (("L2", keeper.id), ("L3", owner.id)):
             item = list_records.load(keeper.id, identity)

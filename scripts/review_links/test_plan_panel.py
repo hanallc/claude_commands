@@ -139,6 +139,15 @@ class PlanPanelTests(ListPageFixture):
                                    producer=MORTY.name)
         self.assertEqual(words[3], "Waiting")
 
+    def test_a_moved_item_that_its_owner_started_shows_its_present_state(self) -> None:
+        item = self.add("Review", ItemState.WORKING, item_type=ItemType.BUG)
+        moved = plan_approval.LineResult(item.number, item.title, True, plan_approval.Moved())
+        approval = plan_approval.PlanApprovalResult("c" * 64, (moved,), (), True)
+        rows = {row.number: row.summary for row in the_list.list_folder_projections(MORTY.id).rows}
+        words = plan_results.results(approval, rows, staff.snapshot(), lambda item: item.title,
+                                     complete=True, definition=workflow.read(), button="Work on now", producer=MORTY.name)
+        self.assertEqual(words, {item.number: "Working"})
+
     def test_both_buttons_explain_a_missing_owner_and_use_the_configured_words(self) -> None:
         config = conf.path("workflow")
         words = with_words(config.read_text(encoding="utf-8"), {
@@ -377,8 +386,21 @@ class PlanPanelTests(ListPageFixture):
  };
  checkPending();
  const form=detail().querySelector('[data-feedback-form]');
+ const running=form.querySelector('[data-plan-running]'),notice=form.querySelector('[data-send-status]');
+ const styles=element=>{const {color,fontSize,marginLeft}=getComputedStyle(element);return [color,fontSize,marginLeft].join();};
+ check(notice.hidden && !notice.textContent,'The send status must stay empty while only the approval runs.');
  form.elements.words.value='Check the release notes.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ const save=window.fetch;
+ window.fetch=async(path,options)=>options?.method==='POST' && new URLSearchParams(options.body).get('action')==='tell'
+  ? new Response(JSON.stringify({reason:'The words are refused.'}),{status:400,headers:{'Content-Type':'application/json'}})
+  : save(path,options);
+ form.querySelector('[value="tell"]').click();
+ await until(()=>!form.dataset.sending && !notice.hidden);
+ check(notice.innerText.startsWith('Not saved: The words are refused.'),'The refusal of Tell must stay visible.');
+ check(styles(running)===styles(notice),'Both texts must have one style.');
+ checkPending();
+ window.fetch=save;
  const post=window.fetch;
  let delivered=false;
  window.fetch=async(path,options)=>{
@@ -495,17 +517,31 @@ class PlanPanelTests(ListPageFixture):
             try:
                 with patch.object(send_hold, "result_wait", return_value=0.1):
                     self.studio_review_check(r"""
- const send=window.fetch.bind(window);
- let received;
+ const send=window.fetch.bind(window),now=Date.now;
+ let received,reads=0,lost=true;
  const reply=new Promise(resolve=>{received=resolve;});
  window.fetch=async(url,options={})=>{
+  const approval=options.method==='POST' && new URLSearchParams(options.body).get('action')==='approve-plan';
+  if(approval && lost) throw new TypeError('The request is lost.');
+  if(String(url).includes('/send-hold/')) reads++;
   const response=await send(url,options);
-  if(options.method==='POST' && new URLSearchParams(options.body).get('action')==='approve-plan')
-   received(response.status);
+  if(approval) received(response.status);
   return response;
  };
- recordDetails(row(1)).querySelector('[data-choice="Work on now"]').click();
- check(await reply===202,'The List stop must hold the approval.');
+ const button=()=>recordDetails(row(1)).querySelector('[data-choice="Work on now"]');
+ button().click();
+ await until(()=>recordDetails(row(1)).innerText.includes('Save not confirmed'));
+ check(!recordDetails(row(1)).innerText.includes('Work on now runs.'),'A lost press must not show a running approval.');
+ await until(()=>!button().disabled);
+ lost=false;
+ Date.now=()=>now()+121000;
+ button().click();
+ await until(()=>!button() || button().disabled);
+ check(await reply===202,'A later press must reach the server, and the List stop must hold it.');
+ Date.now=now;
+ reads=0;
+ await new Promise(resolve=>setTimeout(resolve,1500));
+ check(reads<=2,'A pending approval must read its result about one time each second, not '+reads+' times.');
 """)
             finally:
                 admission.write(admission.StopRecord("test", admission.StopState.RELEASED, self.root / "backup"))

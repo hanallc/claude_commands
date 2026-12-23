@@ -5629,7 +5629,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         ended = False
         if (direct or removed) and _new_model(keeper):
             numbers = {link.number for link in (*item.blocked_by, *changed.blocked_by)}
-            befores = _wait_befores(keeper, numbers)
+            befores = wait_befores(keeper, numbers)
             if isinstance(what, _FollowerStart):
                 ended = what.due(item, befores)
             else:
@@ -7574,7 +7574,7 @@ def before_done(item: ListItem | ListSummary) -> bool:
 def _done_before(keeper: staff.StaffId, number: int) -> bool:
     """Tell if the item before is done. A missing item is not done."""
     if _new_model(keeper):
-        return followers.link_done(number, _wait_befores(keeper, {number}))
+        return followers.link_done(number, wait_befores(keeper, {number}))
     try:
         return before_done(list_records.load(keeper, f"L{number}"))
     except (OSError, ListError):
@@ -7678,7 +7678,7 @@ def _plan_members(directory: Path, plans: set[int]) -> dict[int, int]:
         return members
 
 
-def _wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem]:
+def wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem]:
     rows = {row.number: row for row in _readable_sequence_members(keeper, numbers)}
     plans = {number for number, row in rows.items() if item_type(row) is ItemType.PLAN}
     if not plans:
@@ -7752,7 +7752,7 @@ def _start_follower(keeper: staff.StaffId, number: int, trigger: int | datetime,
         change = _FollowerStart(trigger)
         if isinstance(trigger, datetime):
             numbers = {link.number for link in follower.blocked_by}
-            if not change.due(follower, _wait_befores(keeper, numbers)):
+            if not change.due(follower, wait_befores(keeper, numbers)):
                 return
         elif new:
             for notice in followers.pending_notices(follower):
@@ -8172,11 +8172,18 @@ def wait_for_words(words: str, next_step: str = "", marks: frozenset[ItemMark] =
     return {"next_step": f"{next_step}\n{words}" if next_step else words, "marks": marks | {ItemMark.BLOCKED}}
 
 
-def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
-    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
+def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str,
+               hold: str = "") -> ListItem:
+    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing.
+
+    The links replace `hold`: the words in the next step, and the Blocked mark, that held the item before this write.
+    """
     def edit(item: ListItem) -> ListItem:
         if before_done(item):
             return item
+        before, held, rest = f"\n{item.next_step}\n".partition(f"\n{hold}\n") if hold else ("", "", "")
+        if held:
+            item = replace(item, next_step=f"{before}\n{rest}".strip("\n"), marks=item.marks - {ItemMark.BLOCKED})
         for number in befores:
             if number in after_numbers(item):
                 continue

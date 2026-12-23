@@ -151,7 +151,8 @@ class PlanActionTests(unittest.TestCase):
         with private_plan() as plan, deliveries() as attempts:
             _ = the_list.reserve_numbers(KEEPER, 2)
             body = urlencode(form(plan, line(3, "Busy") + line(2, "Draft"), "Add to queue"))
-            with (busy_item(3), patch.object(list_page, "action_state", side_effect=OSError("Cannot read the reply data."))):
+            # The pending reply uses no item detail, so the pass builds none.
+            with busy_item(3), patch.object(list_page, "action_state", side_effect=AssertionError("Unused item detail.")):
                 delivery, state = list_page.save_action(Path.home() / "reviews", body, include_detail=True)
             self.assertIsNone(state)
             assert isinstance(delivery, list_page.PlanApprovalDelivery)
@@ -225,7 +226,8 @@ class PlanActionTests(unittest.TestCase):
             self.assertEqual([recipient for recipient, _ in attempts], [OWNER.id])
 
     def test_an_error_in_a_repeat_keeps_the_press_open(self) -> None:
-        for module, name in ((list_records, "load"), (staff, "snapshot")):
+        for module, name in ((list_records, "load"), (staff, "snapshot"), (list_settings, "read_model"),
+                             (list_page, "_signed_list_request"), (list_page, "_mark_read_after_action")):
             with self.subTest(read=name), private_plan() as plan, deliveries() as attempts:
                 root = Path.home() / "reviews"
                 body = urlencode(form(plan, line(2, "Draft")))
@@ -246,7 +248,12 @@ class PlanActionTests(unittest.TestCase):
                     second, _ = list_page.save_action(root, body)
                 assert isinstance(second, list_page.PlanApprovalDelivery)
                 self.assertTrue(second.pending)
-                self.assertEqual(plan_press.read(KEEPER, plan.id), press)
+                if name == "_mark_read_after_action":
+                    # The press is complete, but its notices still wait for the repeat.
+                    self.assertIsInstance(plan_press.read(KEEPER, plan.id), plan_press.CompletePress)
+                else:
+                    self.assertEqual(plan_press.read(KEEPER, plan.id), press)
+                self.assertEqual(attempts, [])
                 third, _ = list_page.save_action(root, body)
                 assert isinstance(third, list_page.PlanApprovalDelivery)
                 self.assertFalse(third.pending)

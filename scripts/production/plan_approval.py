@@ -8,8 +8,10 @@ from dataclasses import replace
 from scripts.direct import plan_sequence
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_records, list_settings, list_workflows, queue_order, readiness, record_store, staff, the_list
-from scripts.production.list_records import PAGE_SOURCE, ItemState, ItemType, ListError, ListItem, PlanApproved, UnassignedOwner
+from scripts.production import list_records, list_settings, list_workflows, queue_order, readiness, record_store, staff, the_list, work_read
+from scripts.production.list_records import (
+    PAGE_SOURCE, FieldChange, ItemMark, ItemState, ItemType, ListError, ListItem, PlanApproved, UnassignedOwner,
+)
 from scripts.production import plan_press, plan_results
 from scripts.production.plan_press import (
     ApprovalButton as ApprovalButton, ButtonResult as ButtonResult, Failed as Failed, LineResult as LineResult,
@@ -20,6 +22,18 @@ from scripts.production.plan_press import (
 
 _LINE_FAULTS = (ValueError, OSError, staff.StaffRefused)
 type LineFault = Callable[[int, Exception], ButtonResult]
+
+# The last error text of each item, by request. A repeat prints an error only when its text changes.
+_printed: dict[str, dict[int, str]] = {}
+
+
+def _print_error(request: str, plan: ListItem, number: int, error: Exception) -> None:
+    texts = _printed.setdefault(request, {})
+    text = repr(error)
+    if texts.get(number) != text:
+        texts[number] = text
+        place = f"Plan item {plan.number}" + ("" if number == plan.number else f", item {number}")
+        print(f"review-links {place}: {text}", file=sys.stderr)
 
 
 def _can_end_by_itself(error: BaseException) -> bool:
@@ -61,6 +75,19 @@ def _maker(number: int, revision: str) -> str:
     return f"plan {number}, revision {revision}"
 
 
+def _after_words(line: plan_sequence.PlanLine) -> str:
+    return "\n".join(f"After item {entry}" if isinstance(entry, int) else f'After "{entry.title}"' for entry in line.after)
+
+
+def _hold(plan: ListItem, item: ListItem) -> str:
+    """Give the After words that hold an item of this Plan until the press writes its links."""
+    if ItemMark.BLOCKED not in item.marks or not item.log or not item.log[0].source.startswith(_maker(plan.number, "")):
+        return ""
+    added = item.log[0].what
+    words = added.fields.get("next_step", "") if isinstance(added, FieldChange) else ""
+    return words if words and f"\n{words}\n" in f"\n{item.next_step}\n" else ""
+
+
 def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequence.PlanLine, source: str,
           members: staff.StaffSnapshot, problems: list[ProducerLine]) -> bool:
     identity = f"L{number}"
@@ -81,14 +108,18 @@ def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequenc
         kind = the_list.likely_type(line.title)
         if kind not in list_workflows.QUEUE_BUTTON_TYPES or kind is ItemType.PROPOSAL:
             kind = ItemType.ENHANCEMENT
-        _ = the_list.add(keeper, line.title, owner=owner, source=source, number=the_list.ReservedNumber(number),
-                         changes={"state": ItemState.QUEUED, "part_of": plan.number,
-                                  "producer": plan.producer, "item_type": kind})
+        changes: the_list.ItemChanges = {"state": ItemState.QUEUED, "part_of": plan.number,
+                                         "producer": plan.producer, "item_type": kind}
+        if line.after:
+            # The owner cannot start the item before the press writes its links.
+            changes.update(the_list.wait_for_words(_after_words(line)))
+        _ = the_list.add(keeper, line.title, owner=owner, source=source, number=the_list.ReservedNumber(number), changes=changes)
     return True
 
 
 def _links(line: plan_sequence.PlanLine, titles: dict[str, list[int]],
-           problems: list[ProducerLine]) -> tuple[tuple[int, ...], str]:
+           problems: list[ProducerLine]) -> tuple[int, ...]:
+    """Give the After numbers, or none when a title has no item."""
     numbers: list[int] = []
     for entry in line.after:
         if isinstance(entry, int):
@@ -97,31 +128,25 @@ def _links(line: plan_sequence.PlanLine, titles: dict[str, list[int]],
             numbers.append(matches[0])
         elif entry.title in titles and not matches:
             problems.append(ProducerLine(line.title, f'After names "{entry.title}", which has no item number.'))
-    if len(numbers) != len(line.after):
-        # A completed link would clear Blocked even when a title still has no item.
-        words = (f"After item {entry}" if isinstance(entry, int) else f'After "{entry.title}"' for entry in line.after)
-        return (), "\n".join(words)
-    return tuple(numbers), ""
+    return tuple(numbers) if len(numbers) == len(line.after) else ()
 
 
 def _ready(keeper: staff.StaffId, item: ListItem) -> bool:
-    states = {item.number: item.state}
-    after = {item.number: the_list.after_numbers(item)}
-    pending = list(after[item.number])
+    """Apply the readiness rule of the owner's queue to the item and the items before it."""
+    records = {item.number: item}
+    work = work_read.prepare(records.values())
+    read = {item.number}
     store = list_records.item_store(keeper)
-    while pending:
-        number = pending.pop()
-        if number in after:
-            continue
-        identity = f"L{number}"
-        if not record_store.saved_path_exists(store.path(identity)):
-            after[number] = ()
-            continue
-        before = list_records.load(keeper, identity)
-        states[number] = before.state
-        after[number] = the_list.after_numbers(before)
-        pending.extend(after[number])
-    return isinstance(readiness.readiness(item, states, after, item.not_before, the_list.now(), user_zone()), readiness.Ready)
+    while pending := {link for number in read for link in work.after.get(number, ())} - read:
+        read |= pending
+        records = the_list.wait_befores(keeper, pending) | records
+        for number in pending - records.keys():
+            if record_store.saved_path_exists(store.path(f"L{number}")):
+                # An item that exists but does not load is a fault, not a wait.
+                _ = list_records.load(keeper, f"L{number}")
+        work = work_read.prepare(records.values())
+    return isinstance(readiness.readiness(item, work.states, work.after, item.not_before, the_list.now(), user_zone()),
+                      readiness.Ready)
 
 
 class _NotReady(ListError):
@@ -162,6 +187,14 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
             return Unchanged("No owner")
         queues.setdefault(current.owner, []).append(current.number)
         return Moved()
+    except _LINE_FAULTS as error:
+        if _can_end_by_itself(error):
+            raise
+        # The start is saved before the item leaves the queue. A fault in the queue does not undo the start.
+        notice = the_list.action_words_notice(list_records.load(keeper, item.id), nonce)
+        if isinstance(notice, list_records.PageFeedback):
+            return Started(notice.request)
+        raise
     notice = the_list.action_words_notice(started, nonce)
     if isinstance(notice, list_records.PageFeedback):
         return Started(notice.request)
@@ -296,6 +329,7 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
                                               previous.earlier)
                 return _apply(keeper, plan, previous, lines, titles, problems)
             replaced = (*previous.replaced, previous.request)
+            _ = _printed.pop(previous.request, None)
             earlier = tuple(row for row in (*previous.earlier, *previous.lines) if _start_notice_waits(keeper, row))
         atomic_file.write_text_atomic(approved_text(keeper, revision), text)
         press = plan_press.OpenPress(request, button, revision, (), replaced, tuple(problems), earlier=earlier)
@@ -312,10 +346,11 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
     members = staff.snapshot()
     made = {line.number for line in press.lines if line.made}
     results = {line.number: line.result for line in press.lines}
+
     def fault(number: int, error: Exception) -> ButtonResult:
+        _print_error(request, plan, number, error)
         if _can_end_by_itself(error):
             return Failed(str(error))
-        print(f"review-links Plan item {plan.number}, item {number}: {error!r}", file=sys.stderr)
         words = "Did not start." if button == "Work on now" else "Not added to the queue."
         problems.append(ProducerLine(lines[number].title, f"{words} {' '.join(str(error).split())}"))
         return Refused()
@@ -329,25 +364,18 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
         except _LINE_FAULTS as error:
             results[number] = fault(number, error)
 
-    linked = any(isinstance(entry.what, PlanApproved) and entry.what.revision == revision for entry in plan.log)
     for number, line in lines.items():
-        befores, words = _links(line, titles, problems)
-        if not linked and number not in saved and number in made and line.after:
-            try:
-                _ = the_list.wait_after(keeper, f"L{number}", befores, words, source=PAGE_SOURCE)
-            except _LINE_FAULTS as error:
-                if any(isinstance(results.get(before), Failed) for before in befores):
-                    # The next repeat can still make the item that the link needs.
-                    results[number] = Failed(str(error))
-                    continue
-                results[number] = fault(number, error)
-                if isinstance(results[number], Refused):
-                    # Keep the item Blocked until the producer repairs the link.
-                    words = "\n".join(f"After item {before}" for before in befores)
-                    try:
-                        _ = the_list.wait_after(keeper, f"L{number}", (), words, source=PAGE_SOURCE)
-                    except _LINE_FAULTS as failure:
-                        results[number] = fault(number, failure)
+        befores = _links(line, titles, problems)
+        if number in results or len(befores) != len(line.after):
+            continue
+        try:
+            # An earlier press can leave a link open too. The item stays Blocked until this write.
+            if hold := _hold(plan, list_records.load(keeper, f"L{number}")):
+                _ = the_list.wait_after(keeper, f"L{number}", befores, "", source=PAGE_SOURCE, hold=hold)
+        except _LINE_FAULTS as error:
+            # The next repeat can still make the item that the link needs.
+            waits = any(isinstance(results.get(before), Failed) for before in befores)
+            results[number] = Failed(str(error)) if waits else fault(number, error)
 
     def for_producer() -> tuple[ProducerLine, ...]:
         # A repeat finds some of the saved problems again.
@@ -387,6 +415,8 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
             _ = the_list.record_plan_approval(keeper, plan.id, PlanApproved(revision, button))
             plan_results.finish(keeper, plan.id, replace(press, for_producer=result.for_producer, lines=entries), result, members,
                                 plan.producer)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            _print_error(request, plan, plan.number, error)
             return replace(result, approved=False)
+        _ = _printed.pop(request, None)
     return result

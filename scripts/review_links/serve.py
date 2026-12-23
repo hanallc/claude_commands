@@ -1786,7 +1786,11 @@ class ReviewSaveAttempts:
     def expire(self, oldest: float, holds: Path) -> None:
         """Remove each receipt last written before `oldest`. A hold record and its references go together."""
         with self._lock:
-            written = {path: path.stat().st_mtime for path in self.folder.glob('??/*')}
+            written: dict[Path, float] = {}
+            for path in self.folder.glob('??/*'):
+                # A write can rename its temporary file at any time.
+                with suppress(FileNotFoundError):
+                    written[path] = path.stat().st_mtime
             if all(changed >= oldest for changed in written.values()):
                 return
             groups: dict[Path, list[Path]] = {}
@@ -6115,13 +6119,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.browser_failure(503, reason, error)
             return
         if isinstance(submission, list_page.PlanApprovalDelivery) and submission.pending:
-            direct = self.direct_save
-            try:
-                self.json_response(202, {"outcome": "pending"})
-            finally:
-                # The reply of a direct save waits for this handler. The next pass delivers the notices.
-                if direct is None or not direct.follow_hold:
-                    list_page.deliver(submission)
+            # The pass that completes the press delivers each notice.
+            self.json_response(202, {"outcome": "pending"})
             return
         server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold_id))
         saved_fields: dict[str, object] = {"detail_unavailable": True} if current is None else dict(current)

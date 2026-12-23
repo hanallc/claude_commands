@@ -176,6 +176,7 @@ def heading(button: str, definition: workflow.Definition, time: str) -> str:
 
 
 STYLE = """<style>
+.list-tell [data-plan-running]{font-size:13px;color:var(--ink-2)}
 .list-item-fields .plan-items{margin:18px 0 0;padding:12px 14px;border:1px solid var(--line);
 border-radius:10px;background:var(--card);min-width:0;overflow:auto}
 .list-item-fields .plan-items h3{margin:0;color:var(--ink-2);font-size:13px}
@@ -199,10 +200,15 @@ white-space:normal;vertical-align:middle;line-height:1.5;border:0;color:var(--in
 
 SCRIPT = r'''
 function showRunningPlan(controls){
- const status=controls.querySelector('[data-plan-running]');
- if(!status) return;
- showActionFailure(status,status.dataset.planRunning);
+ if(!controls.querySelector('[data-plan-running]')) return;
  controls.querySelectorAll('[value="approve-plan"]').forEach(button=>button.disabled=true);
+}
+function startRunningPlan(notice,label){
+ const status=document.createElement('span');
+ status.dataset.planRunning='';
+ status.setAttribute('role','status');
+ status.textContent=label+' runs.';
+ notice.before(status);
 }
 function showPlanCount(cell,count){
  let note=cell.querySelector('[data-plan-count]');

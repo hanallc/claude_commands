@@ -75,6 +75,31 @@ class HoldsTests(unittest.TestCase):
         self.assertIs(holds.undo(hold_id), UndoResult.MISSING)
         self.assertEqual(replays.sent, [])
 
+    def test_expiry_ignores_a_temporary_file_that_goes_away_during_the_check(self) -> None:
+        holds = Holds(self.folder, Replays())
+        self.folder.mkdir(parents=True, exist_ok=True)
+        gone, old = self.folder / ".a.tmp", self.folder / ".b.tmp"
+        is_file, status = Path.is_file, Path.stat
+
+        def is_file_then_remove(file: Path) -> bool:
+            found = is_file(file)
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return found
+
+        def stat_then_remove(file: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            found = status(file, follow_symlinks=follow_symlinks)
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return found
+
+        for path in (gone, old):
+            _ = path.write_text("part")
+        with (patch.object(send_hold, "result_keep_seconds", return_value=-1),
+              patch.object(Path, "is_file", is_file_then_remove), patch.object(Path, "stat", stat_then_remove)):
+            holds.expire()
+        self.assertEqual(list(self.folder.glob(".*.tmp")), [])
+
     def test_a_failed_undo_write_keeps_the_send_and_its_timer(self) -> None:
         replays = Replays()
         holds = Holds(self.folder, replays)

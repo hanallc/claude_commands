@@ -2898,8 +2898,10 @@ The page compares the document revision with the last `PlanApproved` event and s
 The labels come from `workflow.conf`. A label change keeps the action value.
 During approval, the page disables both Plan buttons. **Close item** and the text box stay available.
 The status shows the button label followed by “runs.” The Plan stays open and the text box keeps the draft.
+This status has its own element, so a message for Tell, Close or Park stays visible beside it.
+After a press without an answer, the next press sends the same request again.
 An open press returns HTTP 202 with `{"outcome": "pending"}` to the hold service.
-A direct save sends no notice in the pass that gives this reply. The next pass sends the pending notices. The hold service retries until the press and the producer notice save both complete.
+A pass that gives this reply sends no notice. The pass that completes the press sends them. The hold service retries until the press and the producer notice save both complete.
 The preview reports `plan_pending` after the approval returns a pending reply.
 The browser then releases the save count once so that the List can refresh.
 The status, disabled Plan buttons and draft survive a refresh. Tell and Undo preserve the status and disabled Plan buttons.
@@ -2910,7 +2912,7 @@ The server reads the press on each detail load, including a reload after a resta
 
 The Items table follows Description. When the press completes, the Result column names the button and the local completion time with its zone.
 Each item shows its saved result, including its queue rank and unfinished predecessors at completion when applicable.
-If the queue rank is unknown, the page shows the configured word for Queued.
+If the queue rank is unknown, the page shows the configured word for the present state of the item.
 An item that cannot start shows the reason. An item that already has the requested state shows **No change**.
 Each existing item has a link and a state pill, even when it belongs to another Plan.
 A missing item shows its saved title without a link or a state pill.

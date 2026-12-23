@@ -2060,7 +2060,11 @@ async function readHeldResult(hold,request,undo,resumable,
       nextRead=()=>AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
       signal=nextRead();
       if(typeof undo==='function') await undo(response,true);
-     }else if(nextRead) signal=nextRead();
+     }else{
+      if(nextRead) signal=nextRead();
+      // The server answers this read at once, so wait before the next one.
+      if(onPending) await pause(1000,window,signal);
+     }
      continue;
     }
     if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone'){

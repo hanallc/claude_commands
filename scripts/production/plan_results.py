@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 
-from scripts.production import list_records, plan_press, staff, the_list, workflow
+from scripts.production import list_records, plan_press, staff, the_list, work_read, workflow
 from scripts.production.list_records import ItemState, ListSummary
 
 
@@ -47,7 +47,12 @@ def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSum
                 word = "Started"
             case plan_press.Moved():
                 rank = ranks.get(line.number)
-                word = f"Rank {rank}" + after(items[line.number]) if rank is not None else definition.word(ItemState.QUEUED)
+                item = items.get(line.number)
+                if rank is not None and item is not None:
+                    word = f"Rank {rank}" + after(item)
+                else:
+                    # The owner can take the item before the press completes.
+                    word = definition.word(ItemState.QUEUED if item is None else item.state)
             case plan_press.Unchanged(reason):
                 word = _unchanged(reason, items.get(line.number), button, definition)
             case plan_press.Refused():
@@ -68,10 +73,11 @@ def finish(keeper: staff.StaffId, identity: str, press: plan_press.OpenPress,
            approval: plan_press.PlanApprovalResult, members: staff.StaffSnapshot, producer: staff.StaffId) -> None:
     scan = the_list.list_folder_projections(keeper)
     items = {row.number: row.summary for row in scan.rows}
+    work = work_read.prepare(items.values())
 
     def after(item: ListSummary) -> str:
-        numbers = tuple(number for number in the_list.after_numbers(item)
-                        if (before := items.get(number)) is None or not the_list.before_done(before))
+        numbers = tuple(number for number in work.after[item.number]
+                        if work.states.get(number) not in (ItemState.DELIVERED, ItemState.CLOSED))
         return ". After " + item_names(numbers) if numbers else ""
 
     texts = results(approval, items, members, after, complete=not (scan.unindexed or scan.unreadable),

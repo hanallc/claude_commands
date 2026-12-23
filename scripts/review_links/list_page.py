@@ -1752,9 +1752,9 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 picker_label, field="until", action="action", value="park", identity="park-" + key,
                 allow_delivery=not the_list.is_refusal_question(entry.item))
             + '</div></div></div>'
-            + '<div class="list-tell"><span role="status" data-send-status'
-            + (f' data-plan-running="{html.escape(approval_status)}">{html.escape(approval_status)}</span>'
-               if approval_status else ' hidden></span>')
+            + '<div class="list-tell">'
+            + (f'<span role="status" data-plan-running>{html.escape(approval_status)}</span>' if approval_status else '')
+            + '<span role="status" data-send-status hidden></span>'
             + ask + tell + menu + '</div></div></div>' + repair + schedule_editor + '</form>')
 
 
@@ -5190,10 +5190,38 @@ def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: p
     return PlanApprovalDelivery(tuple(notices))
 
 
+def _saved_plan_press(body: str) -> str:
+    """Name the Plan whose press file has this request."""
+    fields = parse_qs(body)
+    if fields.get("action") != ["approve-plan"]:
+        return ""
+    try:
+        keeper, identity, request, _ = _list_request(fields)
+        press = plan_press.read(keeper, identity)
+    except (KeyError, OSError, ValueError):
+        return ""
+    return identity if not isinstance(press, plan_press.NoPress) and press.request == request else ""
+
+
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
                 review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                 include_detail: bool = False, accepted_hold: bool = False,
                 top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
+    """Save an item action. An error keeps the request of a saved Plan press, so the server repeats it."""
+    try:
+        return _save_action(root, body, status, review_records=review_records, include_detail=include_detail,
+                            accepted_hold=accepted_hold, top_priority=top_priority)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        plan = _saved_plan_press(body)
+        if not plan:
+            raise
+        print(f"review-links Plan press {plan}: {error!r}", file=sys.stderr)
+        return PlanApprovalDelivery((), pending=True), None
+
+
+def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | None, *,
+                 review_records: ImmediateReviewRecords, include_detail: bool, accepted_hold: bool,
+                 top_priority: TopPriority) -> tuple[ListActionSubmission, SavedActionState | None]:
     """Save an item action after the server checks its token."""
     fields = list_action_fields(body, accepted_hold=accepted_hold)
     keeper, identity, request, prefix = _list_request(fields) if accepted_hold else _signed_list_request(root, fields)
@@ -5229,16 +5257,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if shown is not None and model is list_settings.Model.OLD:
             shown = None
         status = status or change_page.DeliveryStatus(root)
-        try:
-            delivery = _approve_plan(keeper, identity, fields["revision"][0],
-                                     cast(plan_approval.ApprovalButton, words), request, status, model)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            press = plan_press.read(keeper, identity)
-            if isinstance(press, plan_press.NoPress) or press.request != request:
-                raise
-            # The saved press has work left, so the server must repeat this request.
-            print(f"review-links Plan press {identity}: {error!r}", file=sys.stderr)
-            return PlanApprovalDelivery((), pending=True), None
+        delivery = _approve_plan(keeper, identity, fields["revision"][0],
+                                 cast(plan_approval.ApprovalButton, words), request, status, model)
     elif action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
@@ -5355,6 +5375,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if action == "top" and shown is not None and the_list.has_priority_start(list_records.load(keeper, identity), request):
         shown = None
     changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
+    if isinstance(delivery, PlanApprovalDelivery) and delivery.pending:
+        return delivery, None
     if (not include_detail and action != "approve-plan") or action == "delete-picture":
         return delivery, None
     try:
@@ -10719,7 +10741,7 @@ function bindFeedbackForm(form,view=tableView){
   const key=item.dataset.key;
   const notice=form.querySelector('[data-send-status]');
   const unpark=form.querySelector('[value="unpark"]'),parkedDetail=form.querySelector('[data-parked-detail]');
-  ''', WorkPreview(r'''if(!notice.hasAttribute('data-plan-running')) '''), r'''showActionFailure(notice,view.actionNotice(item));
+  showActionFailure(notice,view.actionNotice(item));
   showListReadFailure(notice,linkedReviewDrafts.get(key));
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
@@ -11294,7 +11316,7 @@ function bindFeedbackForm(form,view=tableView){
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
 ''', WorkPreview(r'''   if(action==='approve-plan'){
     if(view===tableView) keepInShow(item);
-    notice.dataset.planRunning=submitter.textContent+' runs.';
+    startRunningPlan(notice,submitter.textContent);
    }
    showRunningPlan(form);
 '''), r'''   const showAnswering=()=>{
@@ -11454,7 +11476,7 @@ function bindFeedbackForm(form,view=tableView){
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
     const response=await (''', WorkPreview(r'''action==='approve-plan'
-     ? hold.post(actionPath,{...options,requestTimeoutSeconds,allowUndo:false,onPending:pendingPlan},null)
+     ? hold.post(actionPath,{...options,requestTimeoutSeconds,allowUndo:false,repeatable:true,onPending:pendingPlan},null)
      : '''), r'''action==='works' || usesWords || heldSave
      ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
      : heldFetch(actionPath,{...options,signal:listRequestSignal(),keepalive:false,repeatable:true,requestTimeoutSeconds}));
@@ -11794,10 +11816,7 @@ function bindFeedbackForm(form,view=tableView){
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
 ''', WorkPreview(r'''
-     if(action==='approve-plan'){
-      delete notice.dataset.planRunning;
-      if(saved) showActionFailure(notice);
-     }
+     if(action==='approve-plan') form.querySelector('[data-plan-running]')?.remove();
      if(!saved || notApplied) for(const chip of chips) chip.setAttribute('aria-pressed',String(chip!==submitter));
 '''), r'''     priority?.finish(saved && !notApplied);
      if(!clearsAwaitingSnapshot.has(key)){

@@ -910,7 +910,9 @@ The SHA-256 of the document text identifies the revision.
 1. Save the text at `<state root>/<keeper>/approved-plans/<revision>.md`.
 2. Save the open press before the first item changes.
 3. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
-4. Write the After links for the items that this revision created.
+   An item with After entries also gets the Blocked mark and the After words in its next step.
+4. Write the After links. The same write removes the Blocked mark and the After words.
+   A new press also writes a link that an earlier press left open.
 5. Apply the button in document order.
 6. Save each successful result after the item or queue change.
 7. Record the revision and button in the Plan log when all items have results.
@@ -918,6 +920,9 @@ The SHA-256 of the document text identifies the revision.
 
 **Work on now** starts each ready Queued item of any type.
 The List checks the state, owner and readiness again under the write lock.
+The press and the owner's queue use one readiness rule, `work_read.prepare`.
+An approved Plan before the item counts by the state of its members.
+A Task waits for each of its links, whatever the condition of the link.
 The current owner receives the start notice.
 Items that must wait go first in each owner's queue, in document order.
 A retry inserts each missing item after the nearest earlier item that the press placed in the same queue.
@@ -937,7 +942,7 @@ The result lists each item and its outcome.
 
 - **Started** identifies an item that the press started.
 - **Rank** shows the queue position at completion and any unfinished After items.
-  If the queue has no rank for the item, the result uses the configured word for Queued.
+  If the queue has no rank for the item, the result uses the configured word for its present state.
 - **No change** identifies an item already Working or an existing Queued item that **Add to queue** leaves in place.
 - **Did not start:** or **Not added:** gives the state as the page shows it or says the item has no owner.
   For a New item that shows the button, the text also names the button to press on the item. For a Scheduled item, it says that the item starts at its time.
@@ -953,9 +958,12 @@ A file error, a lock or a time limit can end by itself. Such a fault on an item 
 Each other fault on an item ends its line, and the press can complete.
 The row then says "Did not start: morty must repair this item." or "Not added: morty must repair this item."
 It names the producer of the Plan. The reason goes to that producer and to the server log.
+A fault in the queue after a saved start gives the result **Started**.
+The server log gets an error of a repeat only when its text changes.
 An item with a refused After link stays Blocked with the After words as text.
 If the Plan log write fails, the press stays open.
 After `save.receipt_alert_minutes`, the producer of the Plan gets one alert about a press that is still open.
+If the press waits for a different save of the Plan, the alert names that save.
 The server retries the same request after `save.retry_seconds`, even after a restart.
 It skips items with saved results, so a later queue move stays in effect.
 If an attempt fails while its press file has this request, the server keeps the request and repeats it.
@@ -964,7 +972,7 @@ A repeat of a complete press returns its saved results.
 A new request replaces the previous press.
 It keeps each Started result of the replaced press whose start notice still waits, so that the notice goes out. A repeat of a replaced request ends without changes.
 
-The action sends each pending start notice to its item owner.
+The pass that completes the press sends each pending start notice to its item owner.
 When the press completes, it saves one message on the Plan for all lines that need a correction.
 It sends this message to the producer.
 If the server cannot save the producer notice, it retries the request even after the press completes.

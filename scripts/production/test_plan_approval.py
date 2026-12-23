@@ -592,6 +592,94 @@ class PlanApprovalTests(unittest.TestCase):
                     self.assertEqual(plan_approval.approve(KEEPER, plan.id, text, button, REQUEST), result)
                     self.assertEqual(log.getvalue(), logged)
 
+    def test_a_new_press_writes_the_link_that_the_replaced_press_left_open(self) -> None:
+        for case, after, links in (("same link", "item 2", (2,)), ("no link", "none", ())):
+            with self.subTest(case=case), private_plan() as plan:
+                _ = the_list.reserve_numbers(KEEPER, 2)
+                text = line(2, "Draft", after="item 99") + line(3, "Review", after="item 2")
+                with patch.object(the_list, "wait_after", side_effect=Stopped), self.assertRaises(Stopped):
+                    _ = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+                self.assertIn(ItemMark.BLOCKED, load(3).marks)
+                later = line(2, "Draft") + line(3, "Review", after=after)
+                result = plan_approval.approve(KEEPER, plan.id, later, "Work on now", "b" * 32)
+                self.assertTrue(result.approved)
+                self.assertEqual(result.for_producer, ())
+                draft, review = result.lines
+                self.assertIsInstance(draft.result, Started)
+                item = load(3)
+                self.assertEqual((item.next_step, the_list.after_numbers(item)), ("", links))
+                self.assertNotIn(ItemMark.BLOCKED, item.marks)
+                if links:
+                    self.assertEqual((review.result, item.state), (Moved(), ItemState.QUEUED))
+                else:
+                    self.assertIsInstance(review.result, Started)
+
+    def test_an_item_after_a_finished_plan_starts(self) -> None:
+        with private_plan() as plan:
+            before = the_list.add(KEEPER, "Earlier work", owner=OWNER.id, source="nate",
+                                  changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
+            _ = the_list.record_plan_approval(KEEPER, before.id, PlanApproved("b" * 64, "Add to queue"))
+            member = the_list.add(KEEPER, "Build", owner=RUNNER.id, source="nate",
+                                  changes={"item_type": ItemType.BUG, "state": ItemState.WORKING, "part_of": before.number})
+            open_item = the_list.add(KEEPER, "Proof", owner=RUNNER.id, source="nate",
+                                     changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+            _ = the_list.reserve_numbers(KEEPER, 2)
+            text = (line(5, "Draft", after=f"item {before.number}")
+                    + line(6, "Review", after=f"item {before.number}, item {open_item.number}"))
+            # The delivery comes after the links, as when the items wait in the queue.
+            _ = plan_approval.approve(KEEPER, plan.id, text, "Add to queue", REQUEST)
+            facts = the_list.DeliveryFacts("Read the build", "Studio", "I opened the build.")
+            _ = the_list.deliver(KEEPER, member.id, facts, source=RUNNER.name)
+            self.assertIs(load(before.number).state, ItemState.NEW)
+            result = plan_approval.approve(KEEPER, plan.id, text, "Work on now", "b" * 32)
+            self.assertTrue(result.approved)
+            draft, review = result.lines
+            self.assertIsInstance(draft.result, Started)
+            self.assertEqual(review.result, Moved())
+            press = plan_press.read(KEEPER, plan.id)
+            assert isinstance(press, plan_press.CompletePress)
+            self.assertEqual(press.texts, {5: "Started", 6: f"Rank 1. After item {open_item.number}"})
+
+    def test_a_task_that_waits_for_a_different_condition_goes_first_with_no_correction(self) -> None:
+        with private_plan() as plan:
+            before = the_list.add(KEEPER, "Proof", owner=RUNNER.id, source="nate",
+                                  changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+            other = queued("Other work")
+            task = the_list.add(KEEPER, "Draft", owner=OWNER.id, source="nate", from_unit_queue=True, changes={
+                "state": ItemState.QUEUED, "item_type": ItemType.TASK,
+                "blocked_by": (list_records.ItemDependency(before.number, "the proof is ready"),)})
+            result = plan_approval.approve(KEEPER, plan.id, line(task.number, task.title), "Work on now", REQUEST)
+            self.assertTrue(result.approved)
+            self.assertEqual((result.lines[0].result, result.for_producer), (Moved(), ()))
+            self.assertIs(load(task.number).state, ItemState.QUEUED)
+            self.assertEqual(queue_order.read(OWNER.id), (task.id, other.id))
+
+    def test_a_damaged_queue_keeps_the_result_of_a_saved_start(self) -> None:
+        with private_plan() as plan:
+            target = queued("Draft")
+            with queue_order.locked(OWNER.id):
+                _ = queue_order.path(OWNER.id).write_text('{"items": 42}', encoding="utf-8")
+            result = plan_approval.approve(KEEPER, plan.id, line(target.number, target.title), "Work on now", REQUEST)
+            self.assertTrue(result.approved)
+            item = load(target.number)
+            self.assertIs(item.state, ItemState.WORKING)
+            notice, = the_list.feedback_requests(item).values()
+            self.assertEqual((result.lines[0].result, result.for_producer), (Started(notice.request), ()))
+
+    def test_a_repeat_prints_an_error_only_when_its_text_changes(self) -> None:
+        with private_plan() as plan, redirect_stderr(io.StringIO()) as log:
+            _ = the_list.reserve_numbers(KEEPER, 1)
+            text = line(2, "Draft")
+            for words, count in (("The file is busy.", 1), ("The file is busy.", 1), ("The disk is full.", 2)):
+                with patch.object(the_list, "add", side_effect=OSError(words)):
+                    self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST).approved)
+                self.assertEqual(log.getvalue().count(f"Plan item {plan.number}, item 2: "), count)
+            for _ in range(2):
+                with patch.object(the_list, "record_plan_approval", side_effect=OSError("The log is busy.")):
+                    self.assertFalse(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST).approved)
+            self.assertEqual(log.getvalue().count("The log is busy."), 1)
+            self.assertTrue(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST).approved)
+
     def test_retry_after_each_write(self) -> None:
         text = line(3, "Review", after="item 4") + line(4, "Draft") + line(2, "Existing")
 
@@ -605,6 +693,8 @@ class PlanApprovalTests(unittest.TestCase):
             self.assertTrue(complete.approved)
             expected = saved_items()
             self.assertEqual(set(expected), {1, 2, 3, 4})
+            self.assertEqual((expected[3].next_step, expected[3].marks, the_list.after_numbers(expected[3])),
+                             ("", list_records.NO_ITEM_MARKS, (4,)))
             order = queue_order.read(OWNER.id)
             self.assertEqual(order, ("L3",))
 
@@ -625,6 +715,10 @@ class PlanApprovalTests(unittest.TestCase):
                 with interrupt, self.assertRaises(Stopped):
                     _ = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
                 self.assertEqual(plan_approval.approved_text(KEEPER, complete.revision).read_text(encoding="utf-8"), text)
+                if stage in ("first item", "last item"):
+                    held = load(3)
+                    self.assertEqual((held.next_step, held.blocked_by), ("After item 4", ()))
+                    self.assertIn(ItemMark.BLOCKED, held.marks)
                 if stage == "start":
                     self.assertIs(load(2).state, ItemState.WORKING)
                     self.assertIn("L2", queue_order.read(OWNER.id))

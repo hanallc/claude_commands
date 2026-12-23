@@ -11,11 +11,12 @@ import http.client
 import json
 import math
 import secrets
+import stat
 import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -601,7 +602,9 @@ class Holds:
     def first_saves(self) -> dict[str, tuple[float, PendingFile]]:
         """Return the oldest open save of each order group and the start of its alert time."""
         with self._lock:
-            keys = sorted((key for key in self._active if self._unfinished(key)), key=lambda key: self._active[key]["due"])
+            # As in `_ready`, a save that yields waits for each other save of its group.
+            keys = sorted((key for key in self._active if self._unfinished(key)),
+                          key=lambda key: (key in self._yielding, self._active[key]["due"]))
             first = [key for number, key in enumerate(keys)
                      if not any(self._shares_order(key, earlier) for earlier in keys[:number])]
             now = time.time()
@@ -1159,8 +1162,11 @@ class Holds:
             return
         for path in self._folder.iterdir():
             if path.suffix != ".json" or not valid_hold_id(path.stem):
-                if path.is_file() and path.stat().st_mtime < oldest:
-                    path.unlink(missing_ok=True)
+                # A write can rename its temporary file at any time.
+                with suppress(FileNotFoundError):
+                    details = path.stat()
+                    if stat.S_ISREG(details.st_mode) and details.st_mtime < oldest:
+                        path.unlink()
                 continue
             with self._lock:
                 if path.stem in self._active:
