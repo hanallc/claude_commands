@@ -2355,6 +2355,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                     state["last"][slot] = entry["time"]
                     save_key_handoff(state, slot, entry["time"], HandoffWait.QUEUED, text_hash(entry["text"]))
             write_key_states(states)
+            QUEUED_SLOTS[message.key, entry["time"]] = recipient.value
         if message.key is not None and isinstance(recipient, StableRecipient):
             for previous, entries in queues[1:]:
                 remaining = [old for old in entries
@@ -3611,6 +3612,18 @@ def result_wait(result: Result) -> HandoffWait | None:
     return None
 
 
+QUEUED_SLOTS: dict[tuple[str, str], str] = {}
+"""The slot of each keyed copy that this process put in a queue. The key is the message key and the send time."""
+
+
+def drained_copy(state: KeyState, key: str, at: str, wait: HandoffWait | None) -> bool:
+    """Tell if a drain took the copy of this send before the sender saved its wait."""
+    if wait is not HandoffWait.QUEUED or (slot := QUEUED_SLOTS.pop((key, at), None)) is None:
+        return False
+    last = state["last"].get(slot, "")
+    return last >= at and accepted_wait(state, slot, last) is not HandoffWait.QUEUED
+
+
 def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | None = None,
                       wait: HandoffWait | None = None, resume_key: str = "") -> None:
     """Save an acceptance or a temporary repeat guard hold."""
@@ -3619,6 +3632,9 @@ def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | No
             state = states.setdefault(message.key, {"last": {}})
             slot = message.to if push is None else migrate_push_slot(state, push)
             if drained_review(state, message.key, slot, wait):
+                return
+            if drained_copy(state, message.key, at.isoformat(), wait):
+                state["last"][slot] = max(state["last"].get(slot, ""), at.isoformat())
                 return
             state["last"][slot] = at.isoformat()
             save_key_handoff(state, slot, at.isoformat(), wait, text_hash(message.text) if wait else "", resume_key=resume_key)
@@ -4945,7 +4961,7 @@ def accept_sent(key: str, to: str, at: datetime, *, delivered: bool = True, push
             return
         if delivered and "clearing" in owned:
             state.setdefault("clearings", {})[slot] = owned["clearing"]
-        if not drained_review(state, key, slot, wait):
+        if not drained_review(state, key, slot, wait) and not drained_copy(state, key, owned["started"], wait):
             save_key_handoff(state, slot, owned["started"], wait, owned.get("text_hash", ""))
         del pending[slot]
         if not pending:
@@ -6027,6 +6043,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                                              (*stable_values, owner, native))
                     if isinstance(status, RepeatAccepted):
                         identified.append(row)
+                        sent_kept.append(entry)
                         continue
                     if isinstance(status, RepeatPending):
                         matches = False
