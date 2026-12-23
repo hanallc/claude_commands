@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from scripts.lib import atomic_file
 from scripts.list_stop import admission
-from scripts.production import list_records, list_settings, plan_approval, queue_order, record_store, test_the_list, the_list
+from scripts.production import list_records, list_settings, plan_approval, plan_press, queue_order, record_store, test_the_list, the_list
 from scripts.production.list_records import (
     ItemChange, ItemMark, ItemState, ItemType, ListItem, PageFeedback, PlanApproved, StepStarted, UnassignedOwner,
 )
@@ -100,6 +100,13 @@ class PlanApprovalTests(unittest.TestCase):
                 self.assertEqual([(row.number, row.made, row.result) for row in result.lines],
                                  [(item.number, False, Unchanged(item.state.value)) for item in items])
                 self.assertEqual([load(item.number) for item in items], items)
+                press = plan_press.read(KEEPER, plan.id)
+                assert isinstance(press, plan_press.CompletePress)
+                prefix = "Did not start: " if button == "Work on now" else "Not added: "
+                self.assertEqual([press.texts[item.number] for item in items], [
+                    prefix + "it is new.", "No change", prefix + "it is delivered.",
+                    prefix + "it is scheduled.", prefix + "it is answered.", prefix + "it is closed.",
+                ])
 
     def test_button_order_and_repeated_approval(self) -> None:
         for button in BUTTONS:
@@ -146,6 +153,9 @@ class PlanApprovalTests(unittest.TestCase):
                     self.assertEqual(queue_order.read(OWNER.id), (first.id, ready.id, paused.id, "L6", "L5", "L7"))
                     self.assertEqual(queue_order.read(RUNNER.id), ("L8",))
                     self.assertEqual(load(3), ready)
+                    press = plan_press.read(KEEPER, plan.id)
+                    assert isinstance(press, plan_press.CompletePress)
+                    self.assertEqual((press.texts[3], press.texts[4]), ("No change", "No change"))
                     self.assertEqual([r.result for r in result.lines],
                                      [Moved(), Moved(), Unchanged("Queued"), Unchanged("Queued"), Moved(), Moved()])
                 before = saved_items()
@@ -153,6 +163,88 @@ class PlanApprovalTests(unittest.TestCase):
                 self.assertEqual(plan_approval.approve(KEEPER, plan.id, text, button, REQUEST), result)
                 self.assertEqual(saved_items(), before)
                 self.assertEqual(queue_order.read(OWNER.id), order)
+
+    def test_repeat_preserves_a_queue_move_after_a_partial_approval(self) -> None:
+        with private_plan() as plan:
+            other = queued("Other work")
+            _ = the_list.reserve_numbers(KEEPER, 2)
+            text = line(3, "First", after="item 2") + line(4, "Second", after="item 2") + line(5, "Last")
+            first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            self.assertFalse(first.approved)
+            self.assertEqual(queue_order.read(OWNER.id), ("L3", "L4", other.id))
+            the_list.move_before(KEEPER, "L4", "L3")
+            _ = the_list.reserve_numbers(KEEPER, 1)
+            done = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            self.assertTrue(done.approved)
+            self.assertEqual(done.lines[:2], first.lines[:2])
+            self.assertEqual(queue_order.read(OWNER.id), ("L4", "L3", other.id))
+            self.assertEqual(load(5).working_count, 1)
+            the_list.move_before(KEEPER, other.id, "L4")
+            before = saved_items()
+            stamp = record_store.file_stamp(plan_press.path(KEEPER, plan.id))
+            self.assertEqual(plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST), done)
+            self.assertEqual(record_store.file_stamp(plan_press.path(KEEPER, plan.id)), stamp)
+            self.assertEqual(queue_order.read(OWNER.id), (other.id, "L4", "L3"))
+            self.assertEqual(saved_items(), before)
+
+    def test_work_on_now_inserts_the_second_waiting_item_after_the_first_on_retry(self) -> None:
+        for moved, expected in ((False, ("L3", "L4", "L2")), (True, ("L2", "L3", "L4"))):
+            with self.subTest(moved=moved), private_plan() as plan:
+                other = queued("Other work")
+                _ = the_list.reserve_numbers(KEEPER, 1)
+                text = line(3, "First", after="item 2") + line(4, "Second", after="item 2")
+                first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+                self.assertFalse(first.approved)
+                self.assertIsInstance(first.lines[1].result, Failed)
+                self.assertEqual(queue_order.read(OWNER.id), ("L3", other.id))
+                if moved:
+                    the_list.move_before(KEEPER, other.id, "L3")
+                _ = the_list.reserve_numbers(KEEPER, 1)
+                done = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+                self.assertTrue(done.approved)
+                self.assertEqual(queue_order.read(OWNER.id), expected)
+
+    def test_replaced_press_cannot_start_an_item_or_replace_the_new_result(self) -> None:
+        with private_plan() as plan:
+            _ = the_list.reserve_numbers(KEEPER, 1)
+            text = line(2, "Draft") + line(3, "Publish")
+            first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            self.assertFalse(first.approved)
+            _ = the_list.reserve_numbers(KEEPER, 1)
+            later = "b" * 32
+            self.assertTrue(plan_approval.approve(KEEPER, plan.id, text, "Add to queue", later).approved)
+            self.assertIs(load(3).state, ItemState.QUEUED)
+            saved = plan_press.read(KEEPER, plan.id)
+            assert isinstance(saved, plan_press.CompletePress)
+            self.assertEqual((saved.request, saved.replaced), (later, (REQUEST,)))
+            before = saved_items()
+            order = queue_order.read(OWNER.id)
+            retry = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+            self.assertTrue(retry.approved)
+            self.assertEqual(plan_press.read(KEEPER, plan.id), saved)
+            self.assertEqual(saved_items(), before)
+            self.assertEqual(queue_order.read(OWNER.id), order)
+
+    def test_approval_log_failure_leaves_the_press_open_without_a_second_start(self) -> None:
+        for error in (ValueError("Invalid log."), OSError("Write failed.")):
+            with self.subTest(error=error), private_plan() as plan:
+                _ = the_list.reserve_numbers(KEEPER, 1)
+                text = line(2, "Draft")
+                with patch.object(the_list, "record_plan_approval", side_effect=error):
+                    first = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+                self.assertFalse(first.approved)
+                pending = plan_press.read(KEEPER, plan.id)
+                assert isinstance(pending, plan_press.OpenPress)
+                self.assertEqual(pending.request, REQUEST)
+                self.assertEqual(load(plan.number), plan)
+                started = load(2)
+                self.assertEqual(started.working_count, 1)
+                done = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+                self.assertTrue(done.approved)
+                self.assertIsInstance(plan_press.read(KEEPER, plan.id), plan_press.CompletePress)
+                self.assertEqual(load(2), started)
+                self.assertEqual([entry.what for entry in load(plan.number).log if isinstance(entry.what, PlanApproved)],
+                                 [PlanApproved(done.revision, "Work on now")])
 
     def test_later_revision_keeps_removed_items_and_reservations(self) -> None:
         with private_plan() as plan:
@@ -340,6 +432,8 @@ class PlanApprovalTests(unittest.TestCase):
         # Two additions and one link precede the two starts. Stop before L2 leaves the queue.
         for stage, interrupt in (
             ("text", patch.object(atomic_file, "write_text_atomic", stop_after(atomic_file.write_text_atomic))),
+            ("open press", patch.object(plan_press, "write", stop_after(plan_press.write))),
+            ("first saved result", patch.object(plan_press, "write", stop_after(plan_press.write, 2))),
             ("first item", patch.object(the_list, "add", stop_after(the_list.add))),
             ("last item", patch.object(the_list, "add", stop_after(the_list.add, 2))),
             ("link", patch.object(the_list, "wait_after", stop_after(the_list.wait_after))),

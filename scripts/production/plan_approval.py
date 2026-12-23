@@ -1,68 +1,19 @@
 """Apply one Plan revision to the List in document order."""
 
 import hashlib
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal
+from dataclasses import replace
 
 from scripts.direct import plan_sequence
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, file_lock
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, list_settings, list_workflows, queue_order, readiness, record_store, staff, the_list
 from scripts.production.list_records import PAGE_SOURCE, ItemState, ItemType, ListError, ListItem, PlanApproved, UnassignedOwner
-
-type ApprovalButton = Literal["Work on now", "Add to queue"]
-
-
-@dataclass(frozen=True)
-class Started:
-    """The page delivers the saved notice to the owner."""
-
-    notice: str
-
-
-@dataclass(frozen=True)
-class Moved:
-    """The item has its place in the owner's queue."""
-
-
-@dataclass(frozen=True)
-class Unchanged:
-    reason: str
-
-
-@dataclass(frozen=True)
-class Failed:
-    error: str
-
-
-type ButtonResult = Started | Moved | Unchanged | Failed
-
-
-@dataclass(frozen=True)
-class LineResult:
-    number: int
-    title: str
-    made: bool
-    result: ButtonResult
-
-
-@dataclass(frozen=True)
-class ProducerLine:
-    title: str
-    reason: str
-
-
-@dataclass(frozen=True)
-class PlanApprovalResult:
-    revision: str
-    lines: tuple[LineResult, ...]
-    for_producer: tuple[ProducerLine, ...]
-    approved: bool
-
-
-def approved_text(keeper: staff.StaffId, revision: str) -> Path:
-    return record_store.state_root() / keeper / "approved-plans" / f"{revision}.md"
+from scripts.production import plan_press, plan_results
+from scripts.production.plan_press import (
+    ApprovalButton as ApprovalButton, ButtonResult as ButtonResult, Failed as Failed, LineResult as LineResult,
+    Moved as Moved, PlanApprovalResult as PlanApprovalResult, ProducerLine as ProducerLine, Started as Started,
+    Unchanged as Unchanged, approved_text as approved_text,
+)
 
 
 def save_producer_notice(keeper: staff.StaffId, identity: str, lines: tuple[ProducerLine, ...],
@@ -171,28 +122,33 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
     if not retry:
         if item.state is not ItemState.QUEUED:
             return Unchanged(item.state.value)
-        if isinstance(item.owner, UnassignedOwner):
-            return Unchanged("No owner")
         if button == "Add to queue" and not made:
             return Unchanged(item.state.value)
+        if isinstance(item.owner, UnassignedOwner):
+            return Unchanged("No owner")
+        if not the_list.allows_work_buttons(keeper, item):
+            return Unchanged(list_records.item_type(item).value)
         if button == "Add to queue" or not _ready(keeper, item):
             queues.setdefault(item.owner, []).append(item.number)
             return Moved()
-        if not the_list.allows_work_buttons(keeper, item):
-            return Unchanged("Work on now is unavailable for this item type.")
 
     def check(current: ListItem) -> None:
-        if current.state is not ItemState.QUEUED or isinstance(current.owner, UnassignedOwner) or not _ready(keeper, current):
+        if (current.owner != item.owner or current.state is not ItemState.QUEUED
+                or not the_list.allows_work_buttons(keeper, current) or not _ready(keeper, current)):
             raise _NotReady(current)
 
     try:
         started = the_list.work_on_now(keeper, item.id, nonce, check=check)
     except _NotReady as error:
         current = error.item
+        if current.owner != item.owner:
+            return Unchanged("Owner changed")
         if current.state is not ItemState.QUEUED:
             return Unchanged(current.state.value)
         if isinstance(current.owner, UnassignedOwner):
             return Unchanged("No owner")
+        if not the_list.allows_work_buttons(keeper, current):
+            return Unchanged(list_records.item_type(current).value)
         queues.setdefault(current.owner, []).append(current.number)
         return Moved()
     notice = the_list.action_words_notice(started, nonce)
@@ -202,7 +158,7 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
 
 
 def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], button: ApprovalButton,
-           results: dict[int, ButtonResult]) -> None:
+           results: dict[int, ButtonResult], order_in_plan: tuple[int, ...]) -> None:
     identities: list[str] = []
     try:
         with queue_order.locked(owner):
@@ -220,14 +176,39 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
                 return
             order = queue_order.read(owner)
             if button == "Work on now":
-                changed = queue_order.on_top(order, tuple(identities))
+                # Keep each saved item in place. Insert new items after the nearest earlier item in this queue.
+                moving = set(identities)
+                placed = set(order) - moving
+                top: list[str] = []
+                following: dict[str, list[str]] = {}
+                group = top
+                for number in order_in_plan:
+                    identity = f"L{number}"
+                    if identity in moving:
+                        group.append(identity)
+                    elif identity in placed and isinstance(results.get(number), Moved):
+                        group = []
+                        following[identity] = group
+                if following:
+                    entries = top.copy()
+                    for identity in order:
+                        if identity in placed:
+                            entries.append(identity)
+                            entries.extend(following.get(identity, ()))
+                    changed = tuple(entries)
+                else:
+                    changed = queue_order.on_top(order, tuple(top))
             else:
                 placed = set(order)
                 changed = order
                 missing: list[str] = []
-                for identity in identities:
+                for number in order_in_plan:
+                    identity = f"L{number}"
                     if identity not in placed:
-                        missing.append(identity)
+                        if identity in identities:
+                            missing.append(identity)
+                        continue
+                    if not isinstance(results.get(number), Moved):
                         continue
                     for earlier in missing:
                         changed = queue_order.before(changed, earlier, identity)
@@ -269,12 +250,37 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
         unchanged = tuple(LineResult(n, line.title, False, Unchanged("The new model is off.")) for n, line in lines.items())
         return PlanApprovalResult(revision, unchanged, tuple(problems), False)
 
-    atomic_file.write_text_atomic(approved_text(keeper, revision), text)
+    target = plan_press.path(keeper, identity)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(target.with_suffix(".lock")):
+        previous = plan_press.read(keeper, identity)
+        replaced: tuple[str, ...] = ()
+        if not isinstance(previous, plan_press.NoPress):
+            if request in previous.replaced:
+                return PlanApprovalResult(revision, (), (), True)
+            if previous.request == request:
+                if isinstance(previous, plan_press.CompletePress):
+                    return PlanApprovalResult(previous.revision, previous.lines, previous.for_producer, True)
+                return _apply(keeper, plan, previous, lines, titles, problems)
+            replaced = (*previous.replaced, previous.request)
+        atomic_file.write_text_atomic(approved_text(keeper, revision), text)
+        press = plan_press.OpenPress(request, button, revision, (), replaced, tuple(problems))
+        plan_press.write(keeper, identity, press)
+        return _apply(keeper, plan, press, lines, titles, problems)
+
+
+def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
+           lines: dict[int, plan_sequence.PlanLine], titles: dict[str, list[int]],
+           problems: list[ProducerLine]) -> PlanApprovalResult:
+    revision, request, button = press.revision, press.request, press.button
+    saved = {line.number: line for line in press.lines}
     source = _maker(plan.number, revision)
     members = staff.snapshot()
-    made: set[int] = set()
-    results: dict[int, ButtonResult] = {}
+    made = {line.number for line in press.lines if line.made}
+    results = {line.number: line.result for line in press.lines}
     for number, line in lines.items():
+        if number in saved:
+            continue
         try:
             if _make(keeper, plan, number, line, source, members, problems):
                 made.add(number)
@@ -284,11 +290,22 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
     linked = any(isinstance(entry.what, PlanApproved) and entry.what.revision == revision for entry in plan.log)
     for number, line in lines.items():
         befores, words = _links(line, titles, problems)
-        if not linked and number in made and line.after:
+        if not linked and number not in saved and number in made and line.after:
             try:
                 _ = the_list.wait_after(keeper, f"L{number}", befores, words, source=PAGE_SOURCE)
             except (ValueError, OSError) as error:
                 results[number] = Failed(str(error))
+
+    for issue in press.for_producer:
+        if issue not in problems:
+            problems.append(issue)
+    press = replace(press, for_producer=tuple(problems))
+
+    def checkpoint(numbers: list[int]) -> None:
+        for number in numbers:
+            if not isinstance(results[number], Failed):
+                saved[number] = LineResult(number, lines[number].title, number in made, results[number])
+        plan_press.write(keeper, plan.id, replace(press, lines=tuple(saved[n] for n in lines if n in saved)))
 
     queues: dict[staff.StaffId, list[int]] = {}
     for number in lines:
@@ -299,11 +316,18 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
             results[number] = _button(keeper, item, number in made, button, request, queues)
         except (ValueError, OSError) as error:
             results[number] = Failed(str(error))
+        if isinstance(results[number], (Started, Unchanged)):
+            checkpoint([number])
     for owner, numbers in queues.items():
-        _place(keeper, owner, numbers, button, results)
+        _place(keeper, owner, numbers, button, results, tuple(lines))
+        checkpoint(numbers)
 
-    approved = not any(isinstance(result, Failed) for result in results.values())
-    if approved:
-        _ = the_list.record_plan_approval(keeper, identity, PlanApproved(revision, button))
     entries = tuple(LineResult(n, line.title, n in made, results[n]) for n, line in lines.items())
-    return PlanApprovalResult(revision, entries, tuple(problems), approved)
+    result = PlanApprovalResult(revision, entries, tuple(problems), len(saved) == len(lines))
+    if result.approved:
+        try:
+            _ = the_list.record_plan_approval(keeper, plan.id, PlanApproved(revision, button))
+            plan_results.finish(keeper, plan.id, replace(press, lines=entries), result, members)
+        except (OSError, ValueError):
+            return replace(result, approved=False)
+    return result

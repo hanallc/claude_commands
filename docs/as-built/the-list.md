@@ -848,26 +848,33 @@ The Plan row shows no ETA or late reason.
 An unapproved New Plan shows New without a count. A Closed Plan keeps its saved state.
 The published page uses the member summaries from its scan.
 The open Plan lists each member by number with its title and state.
-The row version includes the member revisions and the size and modification time of the Plan document.
+The row version includes member revisions and the file stamps of the Plan document and the latest press.
 The page reads the document path from the Plan header and checks the file metadata.
 A member change or a document edit updates the page without a write to the Plan.
 
 The signed List action `approve-plan` respects the List stop. The page offers no Undo for approval.
 The `revision` field names the saved document. The `words` field selects **Work on now** or **Add to queue**.
-The action reads the saved text from `plan_approval.approved_text`. With the new model off, it changes nothing and sends nothing.
+The action reads the saved text from `plan_approval.approved_text`. With the new model off, the action changes nothing and sends nothing.
+An open press with the same request ID stays pending until the new model returns.
 
 The caller holds List admission while `plan_approval.approve` applies one button to a revision.
 The SHA-256 of the document text identifies the revision.
 
-1. Save the text on each attempt at `<state root>/<keeper>/approved-plans/<revision>.md`.
-2. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
-3. Write the After links for the items that this revision created.
-4. Apply the button in line order.
-5. Record the revision and button in the Plan log if no line failed.
+1. Save the text at `<state root>/<keeper>/approved-plans/<revision>.md`.
+2. Save the open press before the first item changes.
+3. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
+4. Write the After links for the items that this revision created.
+5. Apply the button in document order.
+6. Save each successful result after the item or queue change.
+7. Record the revision and button in the Plan log when all items have results.
+8. Save the final texts and the completion time.
 
 **Work on now** starts each ready Queued item that supports the button.
 The start checks readiness again under the List write lock.
-Items that must wait go first in each owner's queue, in line order.
+Items that must wait go first in each owner's queue, in document order.
+A retry inserts each missing item after the nearest earlier item that the press placed in the same queue.
+The retry uses that item's current position. Without an earlier item, the missing item goes first.
+
 **Add to queue** places only the items that this revision created.
 A retry inserts each missing item before the first later line that already has a queue position.
 If no later line has a position, the item goes last.
@@ -879,16 +886,18 @@ The first line with a repeated number controls its item.
 If any After title has no unique match, the approval saves all After entries as text without links.
 The item stays Blocked until the producer corrects the dependency.
 
-After a failure, repeat the request to finish the approval.
-The first log entry identifies items that this revision created.
-A retry keeps the saved start notice and repairs the queue order.
-After approval, a retry leaves the After links as they are.
+The server writes the latest press atomically to `<state root>/<keeper>/approved-plans/<identity>.json`.
+The file holds the request ID, button, revision, results by item number and IDs of requests that later presses replaced.
+If an item or the Plan log write fails, the press stays open.
+The server retries the same request after `save.retry_seconds`, even after a restart.
+It skips items with saved results, so a later queue move stays in effect.
+A repeat of a complete press returns its saved results.
+A new request replaces the previous press. A repeat of a replaced request ends without changes.
 
-The reply gives `plan_approved` and a `plan_lines` entry for each numbered result, including failures.
-Each entry gives the number, title, creation flag, result and reason.
 The action sends each pending start notice to its item owner.
 It saves one message on the Plan for all lines that need a correction and sends it to the producer.
-A retry uses the first message for that request and skips notices that the sender confirmed.
+If the server cannot save the producer notice, it retries the request even after the press completes.
+The retry uses the saved results and the same notice ID. It skips notices that the sender confirmed.
 Delivery continues after a failure and reports the first result without confirmation.
 
 ## Work queue

@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
-from scripts.review_links import go_ledger, page_frame, review_page, save_log, send_hold, serve
+from scripts.review_links import go_ledger, page_frame, review_page, save_log, send_hold, serve, studio_page
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.send_hold import HeldResponse, Holds, HoldState, UndoResult
 
@@ -494,6 +494,28 @@ holds.result("f"*24, wait=10)
             action.result = OK
         self.assertEqual(holds.result(go, wait=3), OK)
         self.assertEqual([body for _, _, body in replays.sent], [b"keeper=keeper&id=L8", b"keeper=keeper&id=L7"])
+
+    def test_an_approval_keeps_its_place_before_its_first_attempt(self) -> None:
+        class ManualTimers(serve.StudioSendHolds):
+            @override
+            def _start_timer(self, hold_id: str, seconds: float) -> None:
+                super()._start_timer(hold_id, 120)
+
+        replays = Replays()
+        holds = ManualTimers(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        path = studio_page.PAGE_PATH
+        approval = b"keeper=keeper&id=L7&action=approve-plan"
+        tell = b"keeper=keeper&id=L7&action=tell"
+        first = holds.hold(path, {}, approval, 0, immediate=True)["hold"]
+        with holds.direct(path, {}, tell, send_hold.new_hold_id()) as later:
+            assert isinstance(later, dict)
+            second = later["hold"]
+        self.assertTrue(holds.send_now(first))
+        self.assertEqual(holds.result(first, wait=3), OK)
+        self.assertTrue(holds.send_now(second))
+        self.assertEqual(holds.result(second, wait=3), OK)
+        self.assertEqual([body for _, _, body in replays.sent], [approval, tell])
 
     def test_image_actions_keep_order_and_log_a_refusal(self) -> None:
         replays = Replays()

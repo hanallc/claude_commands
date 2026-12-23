@@ -29,7 +29,7 @@ from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, new_item_answer, plan_approval, record_store
+from scripts.production import list_exchange, new_item_answer, plan_approval, plan_press, plan_results, record_store
 from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
@@ -1652,7 +1652,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[list_records.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '',
-                  definition: workflow.Definition, approval_buttons: str = '') -> str:
+                  definition: workflow.Definition, approval_buttons: str = '', approval_status: str = '') -> str:
     question = the_list.question_item(entry.item) is not list_records.NoQuestionItem.ORDINARY
     menu = work_item_menu(entry, members, definition=definition)
     unread = (bool(change_read or unread_answers) or list_records.ItemMark.NEW_ANSWER in entry.item.marks
@@ -1752,7 +1752,9 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 picker_label, field="until", action="action", value="park", identity="park-" + key,
                 allow_delivery=not the_list.is_refusal_question(entry.item))
             + '</div></div></div>'
-            + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
+            + '<div class="list-tell"><span role="status" data-send-status'
+            + (f' data-plan-running="{html.escape(approval_status)}">{html.escape(approval_status)}</span>'
+               if approval_status else ' hidden></span>')
             + ask + tell + menu + '</div></div></div>' + repair + schedule_editor + '</form>')
 
 
@@ -2739,10 +2741,7 @@ def waiting_befores(item: list_records.ListItem | list_records.ListSummary, link
                  if (before := links.read(number)) is None or not the_list.before_done(before))
 
 
-def item_names(numbers: Sequence[int]) -> str:
-    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
-    return (f"item {numbers[0]}" if len(numbers) == 1
-            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
+item_names = plan_results.item_names
 
 
 def queued_task(item: list_records.ListItem | list_records.ListSummary, model: list_settings.Model) -> bool:
@@ -3825,11 +3824,13 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
                              changes_html=changes_html, change_keys=change_keys, definition=definition)
-    approval_buttons = ""
+    approval_buttons = approval_status = ""
     panel = ""
     if isinstance(plan, plan_panel.PlanDetail):
-        approval_buttons = plan_panel.buttons(entry.keeper, item, definition)
-        panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition))
+        approval_buttons = plan_panel.buttons(entry.keeper, item, definition, plan.press)
+        approval_status = plan_panel.running(plan.press, definition)
+        panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition),
+                               definition, lambda moment: short_list_time(moment, user_zone()))
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -3860,7 +3861,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
                              today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read,
-                             definition=definition, approval_buttons=approval_buttons)
+                             definition=definition, approval_buttons=approval_buttons, approval_status=approval_status)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
         ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
@@ -4113,7 +4114,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               reviews: ReviewDisplay, *, model: list_settings.Model, pictures: PictureLinkStore,
               step: list_records.WorkStep | list_records.NoStep,
               plan: plan_panel.PlanView | plan_panel.NoPanel = plan_panel.NoPanel.ABSENT,
-              document_version: tuple[int, int] | tuple[()] = (),
+              document_version: tuple[int, ...] = (),
               owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_followup: bool, open_ask: bool, needs_me: bool, asked_after_park: bool = False,
               agent_question: bool = False,
@@ -4364,6 +4365,7 @@ class RefusedPriorityWords(Enum):
 @dataclass(frozen=True)
 class PlanApprovalDelivery:
     notices: tuple[ListFeedbackDelivery, ...]
+    pending: bool = False
 
 
 ListActionSubmission = ListActionNotice | ListActionWithWords | PriorityWordsDelivery | RefusedPriorityWords | PlanApprovalDelivery
@@ -4423,20 +4425,7 @@ class TaskRowAssignment(TypedDict):
     producer_sort: str
 
 
-class SavedPlanLine(TypedDict):
-    number: int
-    title: str
-    made: bool
-    result: Literal["started", "queued", "unchanged", "failed"]
-    reason: str
-    text: str
-
-
 class SavedActionState(TypedDict):
-    plan_lines: NotRequired[list[SavedPlanLine]]
-    plan_approved: NotRequired[bool]
-    plan_heading: NotRequired[str]
-    plan_rows: NotRequired[dict[int, str]]
     plan_count: NotRequired[str]
     task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
@@ -4523,7 +4512,6 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
                  include_top_band: bool = False,
                  model: list_settings.Model | Literal["read"] = "read",
-                 approval: plan_approval.PlanApprovalResult | Literal["none"] = "none",
                  read_closed_detail: bool = False, definition: workflow.Definition | Literal["read"] = "read") -> SavedActionState:
     if definition == "read":
         definition = workflow.read()
@@ -4588,23 +4576,6 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
         saved["step"] = step_word(list_records.shown_step(saved_item), definition)
         if list_records.item_type(saved_item) is list_records.ItemType.PLAN:
             saved["plan_count"] = plan.view.text if isinstance(plan, plan_panel.PlanDetail) else ""
-    if isinstance(approval, plan_approval.PlanApprovalResult):
-        summaries: dict[int, list_records.ListSummary] = {}
-        if isinstance(plan, plan_panel.PlanDetail):
-            summaries = {number: row.summary for number, row in plan.rows.items()}
-            outside = {line.number for line in approval.lines} - {member.number for member in plan.members}
-            saved["plan_rows"] = {number: plan_item_cells(plan.rows[number], local_today, members, definition)
-                                  for number in outside if number in plan.rows}
-        links = ListLinks(the_list.SequenceLinkIndex(()), summaries.get, {})
-
-        def after(member: list_records.ListSummary) -> str:
-            numbers = waiting_befores(member, links)
-            return ". After " + item_names(numbers) if numbers else ""
-
-        words = plan_panel.results(approval, summaries, members, after, definition=definition,
-                                   complete=isinstance(plan, plan_panel.PlanDetail) and plan.complete)
-        saved["plan_lines"] = [_saved_plan_line(line, words[line.number]) for line in approval.lines]
-        saved["plan_approved"] = approval.approved
     if item.conversation is not None:
         saved["conversation_chip"] = reply.chip.value if conversation_membership(item) is not None else ""
     if open_question and (item.question_kind is list_records.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
@@ -5097,25 +5068,22 @@ def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]
     raise refusal
 
 
-def _saved_plan_line(line: plan_approval.LineResult, text: str) -> SavedPlanLine:
-    match line.result:
-        case plan_approval.Started():
-            result, reason = "started", ""
-        case plan_approval.Moved():
-            result, reason = "queued", ""
-        case plan_approval.Unchanged(reason):
-            result = "unchanged"
-        case plan_approval.Failed(reason):
-            result = "failed"
-    return SavedPlanLine(number=line.number, title=line.title, made=line.made, result=result, reason=reason, text=text)
-
-
 def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: plan_approval.ApprovalButton,
-                  request: str, status: change_page.DeliveryStatus
-                  ) -> tuple[plan_approval.PlanApprovalResult, PlanApprovalDelivery | change_page.NoMessageDelivery]:
+                  request: str, status: change_page.DeliveryStatus, model: list_settings.Model
+                  ) -> PlanApprovalDelivery | change_page.NoMessageDelivery:
     text = plan_approval.approved_text(keeper, revision).read_bytes().decode("utf-8")
     result = plan_approval.approve(keeper, identity, text, button, request)
-    producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
+    if model is list_settings.Model.OLD:
+        press = plan_press.read(keeper, identity)
+        if isinstance(press, plan_press.OpenPress) and press.request == request:
+            return PlanApprovalDelivery((), pending=True)
+        return change_page.NoMessageDelivery()
+    needs_retry = not result.approved
+    try:
+        producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
+    except (list_records.ListError, OSError):
+        producer = the_list.NoPageRequest.ABSENT
+        needs_retry = True
     notices: list[ListFeedbackDelivery] = []
 
     def pending(item_id: str, key: str) -> None:
@@ -5134,9 +5102,11 @@ def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: p
             pending(f"L{line.number}", line.result.notice)
     if isinstance(producer, list_records.PageFeedback):
         pending(identity, producer.request)
+    if needs_retry:
+        return PlanApprovalDelivery(tuple(notices), pending=True)
     if not notices:
-        return result, change_page.NoMessageDelivery()
-    return result, PlanApprovalDelivery(tuple(notices))
+        return change_page.NoMessageDelivery()
+    return PlanApprovalDelivery(tuple(notices))
 
 
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
@@ -5170,7 +5140,6 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
-    approval = None
     # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
     shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
     delivery: ListActionSubmission
@@ -5179,8 +5148,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if shown is not None and model is list_settings.Model.OLD:
             shown = None
         status = status or change_page.DeliveryStatus(root)
-        approval, delivery = _approve_plan(keeper, identity, fields["revision"][0],
-                                           cast(plan_approval.ApprovalButton, words), request, status)
+        delivery = _approve_plan(keeper, identity, fields["revision"][0],
+                                 cast(plan_approval.ApprovalButton, words), request, status, model)
     elif action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
@@ -5297,7 +5266,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if action == "top" and shown is not None and the_list.has_priority_start(list_records.load(keeper, identity), request):
         shown = None
     changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
-    if (not include_detail and approval is None) or action == "delete-picture":
+    if (not include_detail and action != "approve-plan") or action == "delete-picture":
         return delivery, None
     try:
         item = changed_item if changed_item is not None else list_records.load(keeper, identity)
@@ -5309,10 +5278,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                              include_detail=include_detail and not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
-                             approval=approval if approval is not None else "none",
                              read_closed_detail=action == "read", definition=definition)
-        if approval is not None:
-            state["plan_heading"] = plan_panel.heading(words, definition, short_list_time(the_list.now(), user_zone()))
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -9105,8 +9071,7 @@ const answerNotices=new Map();
   }
   void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
-''', WorkPreview(r'''  showPlanResult(item,detail);
-'''), r'''  if(item.hasAttribute('data-focus-answer')){
+  if(item.hasAttribute('data-focus-answer')){
    const source=item.dataset.focusAnswer;
    const target=source && detail.querySelector('[data-studio-question-card="'+CSS.escape(source)+'"]');
    form?.querySelector('textarea[name=words]')?.focus();
@@ -10359,7 +10324,7 @@ function bindFeedbackForm(form,view=tableView){
   const key=item.dataset.key;
   const notice=form.querySelector('[data-send-status]');
   const unpark=form.querySelector('[value="unpark"]'),parkedDetail=form.querySelector('[data-parked-detail]');
-  showActionFailure(notice,view.actionNotice(item));
+  ''', WorkPreview(r'''if(!notice.hasAttribute('data-plan-running')) '''), r'''showActionFailure(notice,view.actionNotice(item));
   showListReadFailure(notice,linkedReviewDrafts.get(key));
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
@@ -10785,7 +10750,6 @@ function bindFeedbackForm(form,view=tableView){
     data.set('revision',submitter.dataset.revision);
     data.set('words',choice);
     data.set('until','');
-    attempt.planPending=true;
    }
 '''), r'''   let repair;
    if(rejectsRepair){
@@ -10832,7 +10796,18 @@ function bindFeedbackForm(form,view=tableView){
      tableView.showActionResult(tableRow,undefined,'Item '+tableRow.dataset.number,{kind:'success',message:''});
    }
    startListSave();
-   if(clearsPriority) clearsAwaitingSnapshot.add(key);
+''', WorkPreview(r'''   let planReleased=false;
+   const pendingPlan=result=>{
+    if(!result.plan_pending) return false;
+    if(!planReleased){
+     planReleased=true;
+     saving--;
+     pageRefresh.changed();
+     refreshAfterListSave(true);
+    }
+    return true;
+   };
+'''), r'''   if(clearsPriority) clearsAwaitingSnapshot.add(key);
    let priority=null;
    const hadFocus=asksQuestion && recordDetails(item).contains(document.activeElement);
    const focus=submitter===document.activeElement ? submitter : null;
@@ -10877,7 +10852,7 @@ function bindFeedbackForm(form,view=tableView){
    const chips=action==='choose-mockup' ? form.querySelectorAll('.mockup-setting button') : [];
    for(const chip of chips) chip.setAttribute('aria-pressed',String(chip===submitter));
 '''), r'''   const startSubmission=()=>{
-    setCardSubmitting(form,true,recordDetails(item));
+    ''', WorkPreview(r'''if(action!=='approve-plan') '''), r'''setCardSubmitting(form,true,recordDetails(item));
     if(closesItem) closingListForms.add(form);
     else if(changesPriority) priority=beginPrioritySave(item,action);
     else syncPriorityButton(item,form);
@@ -10912,8 +10887,9 @@ function bindFeedbackForm(form,view=tableView){
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
 ''', WorkPreview(r'''   if(action==='approve-plan'){
     if(view===tableView) keepInShow(item);
-    view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:'success',message:submitter.textContent+' runs.'});
+    notice.dataset.planRunning=submitter.textContent+' runs.';
    }
+   showRunningPlan(form);
 '''), r'''   const showAnswering=()=>{
     // Keep the row in the selected Show filter until the save result arrives.
     if(view===tableView) keepInShow(item);
@@ -11072,7 +11048,7 @@ function bindFeedbackForm(form,view=tableView){
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
     const response=await (''', WorkPreview(r'''action==='approve-plan'
-     ? hold.post(actionPath,{...options,requestTimeoutSeconds,allowUndo:false},null)
+     ? hold.post(actionPath,{...options,requestTimeoutSeconds,allowUndo:false,onPending:pendingPlan},null)
      : '''), r'''action==='works' || usesWords || heldSave
      ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
      : heldFetch(actionPath,{...options,signal:listRequestSignal(),keepalive:false,repeatable:true,requestTimeoutSeconds}));
@@ -11181,12 +11157,7 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-''', WorkPreview(r'''    if(action==='approve-plan'){
-     attempt.planPending=result.plan_approved!==true;
-     const message=result.plan_lines ? rememberPlanResult(key,result,submitter) : '';
-     view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:message ? 'failure' : 'success',message});
-    }
-'''), r'''    if(makesWorkItem){
+    if(makesWorkItem){
      closedKeys.delete(key);
      item.removeAttribute('data-closed-row');
      if(result.task_assignment){
@@ -11275,13 +11246,12 @@ function bindFeedbackForm(form,view=tableView){
       scheduleEditor?.retainDate();
      }
      if(hasDetail){
-      if(!rejectsRepair''', WorkPreview(r''' && !attempt.planPending'''), r''') unconfirmed.delete(attempt);
+      if(!rejectsRepair) unconfirmed.delete(attempt);
       retainDraft();
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-''', WorkPreview(r'''     if(action==='approve-plan' && !hasDetail) showPlanResult(item,recordDetails(item));
-'''), r'''     const show=item.dataset.keptShow;
+     const show=item.dataset.keptShow;
      keptByFilter=unparking && show!==undefined && show===item.dataset.keptMatch &&
       show===closedRowsSelection?.active.show && !listFilterChips(item.dataset).includes(show);
      if(wasVisible && (item.hidden || keptByFilter) && view.opened.has(key)){
@@ -11412,11 +11382,15 @@ function bindFeedbackForm(form,view=tableView){
    }
    finally{
     if(hold.restore()) view.applyAction();
-    if(!rejectsRepair''', WorkPreview(r''' && !attempt.planPending'''), r''' && (saved || refused)) unconfirmed.delete(attempt);
+    if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
 ''', WorkPreview(r'''
+     if(action==='approve-plan'){
+      delete notice.dataset.planRunning;
+      if(saved) showActionFailure(notice);
+     }
      if(!saved || notApplied) for(const chip of chips) chip.setAttribute('aria-pressed',String(chip!==submitter));
 '''), r'''     priority?.finish(saved && !notApplied);
      if(!clearsAwaitingSnapshot.has(key)){
@@ -11428,7 +11402,8 @@ function bindFeedbackForm(form,view=tableView){
        // A closed answered question keeps its "Make it a work item" menu (List 1677).
        controls.querySelectorAll('button').forEach(button=>button.disabled=!button.closest('[data-work-item-menu]'));
       }else setCardSubmitting(form,false,controls);
-      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
+''', WorkPreview(r'''      showRunningPlan(controls);
+'''), r'''      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
      if(!stale){
@@ -11472,7 +11447,11 @@ function bindFeedbackForm(form,view=tableView){
     if(!stale && hadFocus && !item.hidden && document.activeElement===document.body)
      await view.rowSettled(item);
     if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
-    saving--;pageRefresh.changed();
+    ''', WorkPreview(r'''if(planReleased){
+     listSaveVersion++;
+     pageRefresh.abandon();
+     refreshNeeded=true;
+    }else '''), r'''saving--;pageRefresh.changed();
     if(hadFocus || (notApplied && focus)){
      document.removeEventListener('focusin',trackFocus);
      if(!stale && listOwnsFocus()){
@@ -12258,7 +12237,8 @@ function replaceListRows(fresh){
   const form=detail?.querySelector('[data-feedback-form][data-sending]');
   if(!form) continue;
   setCardSubmitting(form,false,detail);
-  form.syncRepair?.();
+''', WorkPreview(r'''  showRunningPlan(detail);
+'''), r'''  form.syncRepair?.();
  }
  clearsAwaitingSnapshot.clear();
  if(overlaySnapshot && recordDetails(overlaySnapshot).firstElementChild){

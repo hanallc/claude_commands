@@ -3,12 +3,13 @@
 import html
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
 from scripts.direct import plan_sequence
 from scripts.lib import atomic_file
-from scripts.production import list_records, list_settings, new_records, plan_approval, plan_document, plan_state
+from scripts.production import list_records, list_settings, new_records, plan_press, plan_document, plan_state
 from scripts.production import record_store, staff, the_list, workflow
 from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, ListSummary, PlanApproved
 
@@ -36,6 +37,15 @@ class PlanView:
 
 
 def document_version(keeper: staff.StaffId, item: ListItem, *, published: bool,
+                     sources: dict[Path, record_store.FileStamp] | None) -> tuple[int, ...]:
+    path = plan_press.path(keeper, item.id)
+    stamp = record_store.file_stamp(path)
+    if sources is not None:
+        sources[path] = stamp
+    return (*_document_stamp(keeper, item, published=published, sources=sources), *stamp)
+
+
+def _document_stamp(keeper: staff.StaffId, item: ListItem, *, published: bool,
                      sources: dict[Path, record_store.FileStamp] | None) -> tuple[int, int] | tuple[()]:
     """The published row omits the document path. Read only the Plan header for that path."""
     try:
@@ -79,7 +89,7 @@ def page_views(rows: Iterable[tuple[str, staff.StaffId, ListItem | ListSummary, 
 @dataclass(frozen=True)
 class PlanDetail:
     rows: Mapping[int, the_list.ListProjection]
-    complete: bool
+    press: plan_press.Press
     view: PlanView
     members: tuple[the_list.ListProjection, ...]
 
@@ -95,11 +105,11 @@ def load(keeper: staff.StaffId, item: ListItem, model: list_settings.Model) -> P
     rows = scan.rows
     members = tuple(sorted((row for row in rows if row.summary.part_of == item.number), key=lambda row: row.number))
     count = plan_state.counted(item, (row.summary for row in members))
-    return PlanDetail({row.number: row for row in rows}, not (scan.unindexed or scan.unreadable),
+    return PlanDetail({row.number: row for row in rows}, plan_press.read(keeper, item.id),
                       PlanView(count, plan_state.approved(item), ()), members)
 
 
-def buttons(keeper: staff.StaffId, item: ListItem, definition: workflow.Definition) -> str:
+def _revision(keeper: staff.StaffId, item: ListItem) -> str:
     path = plan_document.document(item)
     if not isinstance(path, Path):
         return ""
@@ -111,11 +121,25 @@ def buttons(keeper: staff.StaffId, item: ListItem, definition: workflow.Definiti
     last = next((entry.what.revision for entry in reversed(item.log) if isinstance(entry.what, PlanApproved)), "")
     if revision == last:
         return ""
-    saved = plan_approval.approved_text(keeper, revision)
+    saved = plan_press.approved_text(keeper, revision)
     if not saved.exists():
         atomic_file.write_text_atomic(saved, text)
+    return revision
+
+
+def running(press: plan_press.Press, definition: workflow.Definition) -> str:
+    if isinstance(press, plan_press.OpenPress):
+        return definition.word(workflow.Button(press.button)) + " runs."
+    return ""
+
+
+def buttons(keeper: staff.StaffId, item: ListItem, definition: workflow.Definition, press: plan_press.Press) -> str:
+    revision = press.revision if isinstance(press, plan_press.OpenPress) else _revision(keeper, item)
+    if not revision:
+        return ""
+    disabled = "disabled " if isinstance(press, plan_press.OpenPress) else ""
     return "".join(f'<button name="action" value="approve-plan" data-revision="{revision}" '
-                   + f'data-choice="{button.value}">{html.escape(definition.word(button))}</button>'
+                   + f'{disabled}data-choice="{button.value}">{html.escape(definition.word(button))}</button>'
                    for button in workflow.Button)
 
 
@@ -125,40 +149,30 @@ def cells(item: ListSummary, badge: str, href: str) -> str:
             + f'<td>{badge}</td>')
 
 
-def box(detail: PlanDetail, render_cells: Callable[[the_list.ListProjection], str]) -> str:
-    rows = [f'<tr data-plan-number="{row.number}">{render_cells(row)}</tr>' for row in detail.members]
+def box(detail: PlanDetail, render_cells: Callable[[the_list.ListProjection], str],
+        definition: workflow.Definition, local_time: Callable[[datetime], str]) -> str:
+    press = detail.press
+    titles = {row.number: row.summary.title for row in detail.members}
+    column = ""
+    rows: list[str] = []
+    if isinstance(press, plan_press.CompletePress):
+        titles.update((line.number, line.title) for line in press.lines)
+        label = heading(press.button, definition, local_time(press.completed_at))
+        column = f"<th>{html.escape(label)}</th>"
+    for number in sorted(titles):
+        row = detail.rows.get(number)
+        content = render_cells(row) if row else f"<td>{html.escape(titles[number])}</td><td></td>"
+        if isinstance(press, plan_press.CompletePress):
+            content += f"<td>{html.escape(press.texts.get(number, ''))}</td>"
+        rows.append(f'<tr data-plan-number="{number}">{content}</tr>')
     hidden = "" if rows or detail.view.approved else " hidden"
     return (f'<section class="plan-items" data-plan-items{hidden}><h3>Items · {detail.view.count.text}</h3>'
-            + '<table><thead><tr><th>Item</th><th>State</th></tr></thead><tbody>'
+            + f'<table><thead><tr><th>Item</th><th>State</th>{column}</tr></thead><tbody>'
             + "".join(rows) + '</tbody></table></section>')
 
 
 def heading(button: str, definition: workflow.Definition, time: str) -> str:
     return f"Result of {definition.word(workflow.Button(button))}, {time}"
-
-
-def results(approval: plan_approval.PlanApprovalResult, items: Mapping[int, ListSummary],
-            members: staff.StaffSnapshot, after: Callable[[ListSummary], str], *,
-            complete: bool, definition: workflow.Definition) -> dict[int, str]:
-    moved = {line.number for line in approval.lines if isinstance(line.result, plan_approval.Moved)}
-    owners = {item.owner for item in items.values() if complete and item.number in moved
-              and not isinstance(item.owner, list_records.UnassignedOwner)}
-    ranks = {row.item.number: row.place for owner in owners
-             for row in the_list.owner_queue(owner, items.values(), members) if row.place is not None}
-    words: dict[int, str] = {}
-    for line in approval.lines:
-        match line.result:
-            case plan_approval.Started():
-                word = "Started"
-            case plan_approval.Moved():
-                rank = ranks.get(line.number)
-                word = f"Rank {rank}" + after(items[line.number]) if rank is not None else definition.word(ItemState.QUEUED)
-            case plan_approval.Unchanged(reason):
-                word = "No change" if reason in ItemState else reason
-            case plan_approval.Failed(error):
-                word = error
-        words[line.number] = word
-    return words
 
 
 STYLE = """<style>
@@ -184,42 +198,11 @@ white-space:normal;vertical-align:middle;line-height:1.5;border:0;color:var(--in
 
 
 SCRIPT = r'''
-const planResults=new Map();
-function rememberPlanResult(key,result,button){
- const failed=result.plan_lines.filter(line=>line.result==='failed').length;
- const message=failed ? failed+(failed===1 ? ' line failed. ' : ' lines failed. ')+'Press '+button.textContent+' again.' : '';
- planResults.set(key,{heading:result.plan_heading,lines:result.plan_lines,rows:result.plan_rows});
- return message;
-}
-function showPlanResult(item,detail){
- const result=planResults.get(item.dataset.key);
- if(!result) return;
- const box=detail.querySelector('[data-plan-items]');
- if(!box) return;
- box.hidden=false;
- const table=box.querySelector('table'),body=table.tBodies[0];
- const head=table.tHead.rows[0];
- if(head.cells.length===2) head.append(document.createElement('th'));
- head.cells[2].textContent=result.heading;
- const rows=new Map([...body.rows].map(row=>[Number(row.dataset.planNumber),row]));
- for(const line of result.lines){
-  if(rows.has(line.number)) continue;
-  const next=[...body.rows].find(row=>Number(row.dataset.planNumber)>line.number);
-  const row=body.insertRow(next?.sectionRowIndex ?? -1);
-  row.dataset.planNumber=line.number;
-  const cells=result.rows?.[line.number];
-  if(cells) row.innerHTML=cells;
-  else{
-   row.insertCell().textContent=line.title;
-   row.insertCell();
-  }
-  rows.set(line.number,row);
- }
- const words=new Map(result.lines.map(line=>[line.number,line.text]));
- for(const [number,row] of rows){
-  const cell=row.cells[2] ?? row.insertCell();
-  cell.textContent=words.get(number) ?? '';
- }
+function showRunningPlan(controls){
+ const status=controls.querySelector('[data-plan-running]');
+ if(!status) return;
+ showActionFailure(status,status.dataset.planRunning);
+ controls.querySelectorAll('[value="approve-plan"]').forEach(button=>button.disabled=true);
 }
 function showPlanCount(cell,count){
  let note=cell.querySelector('[data-plan-count]');

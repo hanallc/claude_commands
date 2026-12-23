@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.list_stop import admission
-from scripts.production import list_records, list_settings, plan_approval, staff, the_list
+from scripts.production import list_records, list_settings, plan_approval, plan_press, staff, the_list
 from scripts.production.list_records import ItemState, ListItem
 from scripts.production.staff_rows_test_support import OWNER, RUNNER
 from scripts.production.test_plan_approval import KEEPER, line, load, private_plan, saved_items
@@ -60,14 +60,14 @@ class PlanActionTests(unittest.TestCase):
             delivery, state = list_page.save_action(root, body)
             assert state is not None
             self.assertIs(load(plan.number).unread_at, list_records.NoTimestamp.UNSET)
-            self.assertIs(state.get("plan_approved"), True)
-            self.assertEqual(state.get("plan_lines"), [
-                {"number": 2, "title": "Draft", "made": True, "result": "started", "reason": "", "text": "Started"},
-                {"number": 3, "title": "Review", "made": True, "result": "queued", "reason": "",
-                 "text": "Rank 1. After item 2"},
-                {"number": 4, "title": "Proof", "made": True, "result": "unchanged", "reason": "No owner",
-                 "text": "No owner"},
-            ])
+            press = plan_press.read(KEEPER, plan.id)
+            assert isinstance(press, plan_press.CompletePress)
+            self.assertEqual([(row.number, row.title, row.made) for row in press.lines],
+                             [(2, "Draft", True), (3, "Review", True), (4, "Proof", True)])
+            self.assertEqual(press.texts, {2: "Started", 3: "Rank 1. After item 2", 4: "Did not start: it has no owner."})
+            self.assertIsInstance(press.lines[0].result, plan_approval.Started)
+            self.assertIsInstance(press.lines[1].result, plan_approval.Moved)
+            self.assertEqual(press.lines[2].result, plan_approval.Unchanged("No owner"))
             started = load(2)
             self.assertIs(started.state, ItemState.WORKING)
             start, = the_list.feedback_requests(started).values()
@@ -80,7 +80,7 @@ class PlanActionTests(unittest.TestCase):
             before = saved_items()
             retry, repeated = list_page.save_action(root, body)
             assert repeated is not None
-            self.assertEqual(repeated.get("plan_lines"), state.get("plan_lines"))
+            self.assertEqual(plan_press.read(KEEPER, plan.id), press)
             self.assertIsInstance(retry, change_page.NoMessageDelivery)
             list_page.deliver(retry)
             self.assertCountEqual(attempts, expected)
@@ -146,18 +146,18 @@ class PlanActionTests(unittest.TestCase):
             second, = the_list.feedback_requests(load(3)).values()
             self.assertEqual(second.state, "sent")
 
-    def test_queue_reply_keeps_a_failed_line(self) -> None:
+    def test_queue_keeps_the_passed_item_pending_without_reply_data(self) -> None:
         with private_plan() as plan, deliveries() as attempts:
             _ = the_list.reserve_numbers(KEEPER, 1)
             body = urlencode(form(plan, line(99, "Unreserved") + line(2, "Draft"), "Add to queue"))
-            delivery, state = list_page.save_action(Path.home() / "reviews", body)
-            assert state is not None
-            self.assertIs(state.get("plan_approved"), False)
-            self.assertEqual(state.get("plan_lines"), [
-                {"number": 99, "title": "Unreserved", "made": False, "result": "failed",
-                 "reason": "L99: the number is not reserved", "text": "L99: the number is not reserved"},
-                {"number": 2, "title": "Draft", "made": True, "result": "queued", "reason": "", "text": "Rank 1"},
-            ])
+            with patch.object(list_page, "action_state", side_effect=OSError("Cannot read the reply data.")):
+                delivery, state = list_page.save_action(Path.home() / "reviews", body, include_detail=True)
+            self.assertIsNone(state)
+            assert isinstance(delivery, list_page.PlanApprovalDelivery)
+            self.assertTrue(delivery.pending)
+            press = plan_press.read(KEEPER, plan.id)
+            assert isinstance(press, plan_press.OpenPress)
+            self.assertEqual(press.lines, (plan_approval.LineResult(2, "Draft", True, plan_approval.Moved()),))
             self.assertIs(load(2).state, ItemState.QUEUED)
             list_page.deliver(delivery)
             self.assertEqual(attempts, [])
@@ -172,8 +172,13 @@ class PlanActionTests(unittest.TestCase):
             assert state is not None
             rows = the_list.owner_queue(OWNER.id, saved_items().values(), staff.snapshot())
             ranks = {row.item.number: f"Rank {row.place}" for row in rows if row.place is not None}
-            self.assertEqual({entry["number"]: entry["text"] for entry in state.get("plan_lines", [])},
-                             {active.number: "No change", 4: ranks[4], 3: ranks[3]})
+            press = plan_press.read(KEEPER, plan.id)
+            assert isinstance(press, plan_press.CompletePress)
+            self.assertEqual(press.texts, {active.number: "No change", 4: ranks[4], 3: ranks[3]})
+            the_list.move_before(KEEPER, "L3", "L4")
+            current = the_list.owner_queue(OWNER.id, saved_items().values(), staff.snapshot())
+            self.assertEqual([row.item.number for row in current if row.place is not None], [3, 4])
+            self.assertEqual(plan_press.read(KEEPER, plan.id), press)
 
     def test_old_model_keeps_the_list_and_sends_nothing(self) -> None:
         with private_plan() as plan, deliveries() as attempts:
@@ -183,11 +188,65 @@ class PlanActionTests(unittest.TestCase):
             before = saved_items()
             delivery, state = list_page.save_action(Path.home() / "reviews", body)
             assert state is not None
-            self.assertIs(state.get("plan_approved"), False)
+            self.assertIs(plan_press.read(KEEPER, plan.id), plan_press.NoPress.ABSENT)
             self.assertIsInstance(delivery, change_page.NoMessageDelivery)
             list_page.deliver(delivery)
             self.assertEqual(attempts, [])
             self.assertEqual(saved_items(), before)
+
+    def test_the_old_model_pauses_an_open_approval_until_the_new_model_returns(self) -> None:
+        with private_plan() as plan, deliveries() as attempts:
+            root = Path.home() / "reviews"
+            body = urlencode(form(plan, line(2, "Draft")))
+            first, _ = list_page.save_action(root, body)
+            assert isinstance(first, list_page.PlanApprovalDelivery)
+            self.assertTrue(first.pending)
+            press = plan_press.read(KEEPER, plan.id)
+            assert isinstance(press, plan_press.OpenPress)
+            _ = the_list.reserve_numbers(KEEPER, 1)
+            list_settings.write_model(list_records.folder(KEEPER), list_settings.Model.OLD)
+            before = saved_items()
+            paused, _ = list_page.save_action(root, body)
+            assert isinstance(paused, list_page.PlanApprovalDelivery)
+            self.assertTrue(paused.pending)
+            list_page.deliver(paused)
+            self.assertEqual(attempts, [])
+            self.assertEqual(saved_items(), before)
+            self.assertEqual(plan_press.read(KEEPER, plan.id), press)
+            list_settings.write_model(list_records.folder(KEEPER), list_settings.Model.NEW)
+            done, _ = list_page.save_action(root, body)
+            assert isinstance(done, list_page.PlanApprovalDelivery)
+            self.assertFalse(done.pending)
+            list_page.deliver(done)
+            self.assertIsInstance(plan_press.read(KEEPER, plan.id), plan_press.CompletePress)
+            self.assertEqual(load(2).working_count, 1)
+            self.assertEqual([recipient for recipient, _ in attempts], [OWNER.id])
+
+    def test_a_failed_producer_notice_stays_pending_and_the_retry_sends_it_once(self) -> None:
+        with private_plan() as plan, deliveries() as attempts:
+            root = Path.home() / "reviews"
+            body = urlencode(form(plan, "### Item — Publish\n**After:** none\n"))
+            with patch.object(the_list, "save_feedback", side_effect=OSError("Cannot save the notice.")):
+                first, _ = list_page.save_action(root, body)
+            assert isinstance(first, list_page.PlanApprovalDelivery)
+            self.assertTrue(first.pending)
+            list_page.deliver(first)
+            self.assertEqual(attempts, [])
+            self.assertEqual(the_list.feedback_requests(load(plan.number)), {})
+            retry, _ = list_page.save_action(root, body)
+            assert isinstance(retry, list_page.PlanApprovalDelivery)
+            self.assertFalse(retry.pending)
+            list_page.deliver(retry)
+            repeated, _ = list_page.save_action(root, body)
+            list_page.deliver(repeated)
+            saved = load(plan.number)
+            notice, = the_list.feedback_requests(saved).values()
+            self.assertIn("- Publish: No item number.", notice.words)
+            self.assertEqual(notice.state, "sent")
+            self.assertEqual(attempts, [(plan.producer, notice.words)])
+            self.assertEqual([entry.what.request for entry in saved.log
+                              if isinstance(entry.what, list_records.PageFeedback) and entry.what.state == "pending"],
+                             [notice.request])
 
     def test_invalid_approval_form(self) -> None:
         with private_plan() as plan:
@@ -241,7 +300,7 @@ class PlanStopTests(ListPageFixture):
             response = connection.getresponse()
             result = response.read()
             self.assertEqual(response.status, 200, result)
-            self.assertIs(cast(dict[str, object], json.loads(result))["plan_approved"], True)
+            self.assertIsInstance(plan_press.read(keeper, plan.id), plan_press.CompletePress)
         expected: list[tuple[staff.StaffId, str]] = []
         for identity, owner in (("L2", PAGE_OWNER.id), ("L3", OTHER.id)):
             item = list_records.load(keeper, identity)

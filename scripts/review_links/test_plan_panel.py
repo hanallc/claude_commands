@@ -12,13 +12,14 @@ from typing import override
 from unittest.mock import patch
 
 from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
-from scripts.production import list_records, list_settings, plan_approval, plan_document, staff, the_list, workflow
+from scripts.production import list_records, list_settings, plan_approval, plan_document, plan_press, plan_results, staff, the_list, workflow
 from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
-from scripts.production.test_plan_approval import line
+from scripts.production.test_plan_approval import BUTTONS, line
 from scripts.production.test_workflow import with_words
-from scripts.review_links import change_page, list_page, plan_panel, send_hold
-from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, OTHER, OWNER, load_tests as load_tests
+from scripts.review_links import change_page, list_page, send_hold
+from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER, load_tests as load_tests
 from scripts.review_links.test_list_page_plan_approval import deliveries
 from scripts.review_links.test_list_page_step import row_html, state_cell
 
@@ -131,9 +132,63 @@ class PlanPanelTests(ListPageFixture):
         _ = path.write_text(with_words(path.read_text(encoding="utf-8"), {"states.queued": "Waiting"}), encoding="utf-8")
         moved = plan_approval.LineResult(3, "Review", True, plan_approval.Moved())
         approval = plan_approval.PlanApprovalResult("c" * 64, (moved,), (), True)
-        words = plan_panel.results(approval, {}, staff.snapshot(), lambda item: item.title,
-                                   complete=False, definition=workflow.read())
+        words = plan_results.results(approval, {}, staff.snapshot(), lambda item: item.title,
+                                   complete=False, definition=workflow.read(), button="Work on now")
         self.assertEqual(words[3], "Waiting")
+
+    def test_completed_press_explains_the_owner_and_type_for_each_button(self) -> None:
+        config = conf.path("workflow")
+        original = config.read_text(encoding="utf-8")
+        for task, article in (("Task", "a Task"), ("Errand", "an Errand")):
+            _ = config.write_text(with_words(original, {"types.task": task}), encoding="utf-8")
+            for button in BUTTONS:
+                with self.subTest(button=button, task=task):
+                    cases = [("No owner", "it has no owner."), ("Owner changed", "its owner changed."),
+                             ("Question", "it is a Question."), ("Task", f"it is {article}."), ("Plan", "it is a Plan.")]
+                    lines = tuple(plan_press.LineResult(number, reason, False, plan_press.Unchanged(reason))
+                                  for number, (reason, _) in enumerate(cases, 2))
+                    result = plan_press.PlanApprovalResult("b" * 64, lines, (), True)
+                    words = plan_results.results(result, {}, staff.snapshot(), lambda item: item.title,
+                                               complete=True, definition=workflow.read(), button=button)
+                    prefix = "Did not start: " if button == "Work on now" else "Not added: "
+                    self.assertEqual([words[row.number] for row in lines], [prefix + text for _, text in cases])
+
+    def test_only_the_press_changes_the_row_version_and_the_result_column(self) -> None:
+        plan = self.add("Package", ItemState.NEW, item_type=ItemType.PLAN)
+        outside = self.add("Existing work", item_type=ItemType.BUG)
+        text = line(outside.number, outside.title) + line(3, "Missing work")
+        _ = self.document(plan, text)
+        revision = hashlib.sha256(text.encode()).hexdigest()
+        rows = (plan_press.LineResult(outside.number, outside.title, False, plan_press.Unchanged("Working")),
+                plan_press.LineResult(3, "Missing work", True, plan_press.Started("notice")))
+        pending = plan_press.OpenPress("c" * 32, "Work on now", revision, rows[:1], (), ())
+        plan_press.write(MORTY.id, plan.id, pending)
+        before = row_html(self.page(), plan).split('data-list-card-version="', 1)[1].split('"', 1)[0]
+        detail = self.detail(plan)
+        buttons = [match[0] for match in re.finditer(r'<button[^>]*value="approve-plan"[^>]*>', detail)]
+        self.assertEqual(len(buttons), 2)
+        for button in buttons:
+            self.assertIn("disabled", button)
+        self.assertIn("Work on now runs.", detail)
+        done = plan_press.CompletePress(pending.request, pending.button, revision, rows, (), (),
+                                        {outside.number: "No change", 3: "Started"}, NOW)
+        plan_press.write(MORTY.id, plan.id, done)
+        after = row_html(self.page(), plan).split('data-list-card-version="', 1)[1].split('"', 1)[0]
+        self.assertNotEqual(before, after)
+        detail = self.detail(plan)
+        self.assertNotIn("Work on now runs.", detail)
+        table = detail.split("data-plan-items", 1)[1].split("</table>", 1)[0]
+        self.assertIn("<th>Result of Work on now, Nov 16 13:00 EST</th>", table)
+        existing, missing = [match[1] for match in re.finditer(r"<tr[^>]*>(.*?)</tr>", table)][1:]
+        self.assertRegex(existing, rf'<a [^>]*href="[^"]+">#{outside.number}</a>')
+        self.assertIn(">Working</span>", existing)
+        self.assertIn("<td>No change</td>", existing)
+        self.assertIn("<td>Missing work</td><td></td><td>Started</td>", missing)
+        self.assertNotIn("<a ", missing)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
+        self.assertNotIn("Result of Work on now", self.detail(plan))
+        plan_press.write(MORTY.id, plan.id, pending)
+        self.assertNotIn("Work on now runs.", self.detail(plan))
 
     def test_published_count_and_version_follow_members_without_a_plan_write(self) -> None:
         first = self.add("Build", item_type=ItemType.PLAN)
@@ -209,7 +264,8 @@ class PlanPanelTests(ListPageFixture):
         self.assertNotIn('value="approve-plan"', detail)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_approval_keeps_the_draft_and_results_and_retries_the_same_request(self) -> None:
+    def test_one_press_keeps_the_draft_and_results_across_reloads(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
         config = conf.path("workflow")
         labels = with_words(config.read_text(encoding="utf-8"), {"buttons.add_to_queue": "Queue these items"})
         _ = config.write_text(labels, encoding="utf-8")
@@ -261,47 +317,130 @@ class PlanPanelTests(ListPageFixture):
  check(panel().querySelector('th:nth-child(3)').textContent==='Result of Work on now, Nov 16 13:00 EST',
        'The result heading must show the action, local time and zone.');
  const results=()=>[...panel().querySelector('table').tBodies[0].rows].map(tr=>tr.cells[2]?.textContent).join('|');
- check(results()==='Started|Rank 1. After item 3|No owner|Started','The four results must match the items.');
+ check(results()==='Started|Rank 1. After item 3|Did not start: it has no owner.|Started','The four results must match the items.');
  check(recordIsOpen(row(1)) && recordDetails(row(1)).querySelector('[data-feedback-form] textarea').value===
        'Keep these notes.','Approval must keep the item open and preserve the words.');
 """)
             _ = the_list.update(MORTY.id, "L4", {"title": "Review the draft"}, source="morty")
-            self.studio_review_check(r"""
+            with patch.object(send_hold, "result_wait", return_value=0):
+                self.studio_review_check(r"""
  const panel=()=>recordDetails(row(1)).querySelector('[data-plan-items]');
  document.dispatchEvent(new Event('visibilitychange'));
  await until(()=>panel()?.textContent.includes('Review the draft'));
  check(recordIsOpen(row(1)) && panel().querySelector('table').tBodies[0].rows[1].cells[2]?.textContent===
        'Rank 1. After item 3','The result must stay after a member changes.');
- const detail=await openRow(row(2));
- const queue=()=>[...recordDetails(row(2)).querySelectorAll('button[value="approve-plan"]')]
-  .find(button=>button.textContent==='Queue these items');
- queue().click();
+ await openRow(row(2));
  const current=()=>recordDetails(row(2));
- await until(()=>current().innerText.includes('1 line failed. Press Queue these items again.'));
+ const buttons=()=>[...current().querySelectorAll('button[value="approve-plan"]')];
+ const post=window.fetch;
+ let received;
+ const reply=new Promise(resolve=>{received=resolve;});
+ window.fetch=async(path,options={})=>{
+  const response=await post(path,options);
+  if(options.method==='POST' && new URLSearchParams(options.body).get('action')==='approve-plan')
+   received(response.status);
+  return response;
+ };
+ buttons().find(button=>button.textContent==='Queue these items').click();
+ check(current().innerText.includes('Queue these items runs.'),'The status must use the new label.');
+ check(await reply===202,'The server must hold the unfinished approval.');
+ check(buttons().length===2 && buttons().every(button=>button.disabled),'Both buttons must stay disabled.');
+ check(!current().innerText.includes('Press Queue these items again.'),'The page must not request a second press.');
+ check(window.approvals[1].get('words')==='Add to queue','The new label must send the stored value.');
+""")
+            _ = the_list.update(MORTY.id, plan.id, {"title": "Prepare the final build"}, source="morty")
+            self.studio_review_check(r"""
+ document.dispatchEvent(new Event('visibilitychange'));
+ await until(()=>row(1).innerText.includes('Prepare the final build'));
+ const detail=()=>recordDetails(row(2));
+ const checkPending=()=>{
+  check(detail().innerText.includes('Queue these items runs.'),'The status must show the open approval.');
+  check(detail().querySelectorAll('[value="approve-plan"]:disabled').length===2,
+        'Both buttons must stay disabled.');
+ };
+ checkPending();
+ const form=detail().querySelector('[data-feedback-form]');
+ form.elements.words.value='Check the release notes.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]').click();
+ check(form.dataset.sending,'Tell must submit the words.');
+ await until(()=>!form.dataset.sending);
+ checkPending();
+""")
+            note, = the_list.feedback_requests(list_records.load(MORTY.id, retry.id)).values()
+            self.assertEqual((note.words, note.state), ("Check the release notes.", "sent"))
+            _ = the_list.reserve_numbers(MORTY.id, 1)
+            self.studio_review_check(r"""
+ const current=()=>recordDetails(row(2));
+ await until(()=>current().querySelector('[data-plan-number="8"] td:nth-child(3)')?.textContent==='Rank 2');
+ check(!current().innerText.includes('Queue these items runs.'),'The completed status must replace the pending status.');
  check(current().querySelector('[data-plan-items] th:nth-child(3)').textContent===
        'Result of Queue these items, Nov 16 13:00 EST','The heading must use the new label.');
- const lines=[...current().querySelector('[data-plan-items] table').tBodies[0].rows];
- check(lines.some(tr=>tr.textContent.includes('Prepare') && tr.cells[2]?.textContent==='Rank 1'),
-       'The successful line must keep its place.');
- check(lines.some(tr=>tr.textContent.includes('Publish') && tr.cells[2]?.textContent==='L8: the number is not reserved'),
-       'The failed line must show its title and the error.');
- check(current().querySelectorAll('button[value="approve-plan"]:enabled').length===2,
-       'Both buttons must allow a retry.');
- check(window.approvals[1].get('words')==='Add to queue','The new label must send the stored value.');
+ const items=[...current().querySelector('[data-plan-items] table').tBodies[0].rows];
+ check(items.some(tr=>tr.textContent.includes('Prepare') && tr.cells[2]?.textContent==='Rank 1'),
+       'The first item must keep its place.');
+ check(items.some(tr=>tr.textContent.includes('Publish') && tr.cells[2]?.textContent==='Rank 2'),
+       'The server must add the second item.');
+ check(window.approvals.length===2,'Each Plan needs only one press.');
+""")
+            pending = self.add("Check the build", ItemState.NEW, item_type=ItemType.PLAN)
+            _ = self.document(pending, line(10, "Check the package", owner=OWNER.name))
+            self.open_studio_review_fixture(origin, "?show=all")
+            with patch.object(send_hold, "result_wait", return_value=0):
+                self.studio_review_check(r"""
+ const detail=await openRow(row(9));
+ const send=window.fetch.bind(window);
+ let received;
+ const reply=new Promise(resolve=>{received=resolve;});
+ window.fetch=async(path,options={})=>{
+  const response=await send(path,options);
+  if(options.method==='POST' && new URLSearchParams(options.body).get('action')==='approve-plan'){
+   const held=await response.clone().json();
+   sessionStorage.setItem('plan-hold',held.hold);
+   received(response.status);
+  }
+  return response;
+ };
+ detail.querySelector('[data-choice="Work on now"]').click();
+ check(await reply===202,'The server keeps the press.');
+""")
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(r"""
+ const detail=await openRow(row(9));
+ const buttons=[...detail.querySelectorAll('[value="approve-plan"]')];
+ check(detail.innerText.includes('Work on now runs.'),'The reload must show the pending press.');
+ check(buttons.length===2 && buttons.every(button=>button.disabled),'A reload must keep both buttons disabled.');
+ check(detail.querySelector('[value="remove"]:enabled'),'Close item must stay available.');
+ check(detail.querySelector('[data-feedback-form] textarea:enabled'),'The text box must stay available.');
+""")
+            _ = the_list.update(MORTY.id, pending.id, {"title": "Check the finished build"}, source="morty")
+            self.studio_review_check(r"""
+ document.dispatchEvent(new Event('visibilitychange'));
+ await until(()=>row(9).innerText.includes('Check the finished build'));
+ const detail=await readyDetail(row(9));
+ check(detail.innerText.includes('Work on now runs.'),'A refresh must keep the pending status.');
+ check(detail.querySelectorAll('[value="approve-plan"]:disabled').length===2,
+       'A refresh must keep both buttons disabled.');
 """)
             _ = the_list.reserve_numbers(MORTY.id, 1)
             self.studio_review_check(r"""
- const detail=()=>recordDetails(row(2));
- detail().querySelector('[data-choice="Add to queue"]').click();
- await until(()=>[...detail().querySelector('[data-plan-items] table').tBodies[0].rows]
-  .some(tr=>tr.textContent.includes('Publish') && tr.cells[2]?.textContent==='Rank 2'));
- check(window.approvals.length===3 && window.approvals[1].toString()===window.approvals[2].toString(),
-       'The retry must send the same signed request.');
+ const answer=await fetch('/send-hold/'+sessionStorage.getItem('plan-hold'));
+ check(answer.status===200,'The stored press must complete.');
+ sessionStorage.removeItem('plan-hold');
+ document.dispatchEvent(new Event('visibilitychange'));
+ const detail=()=>recordDetails(row(9));
+ await until(()=>detail()?.querySelector('[data-plan-number="10"] td:nth-child(3)')?.textContent==='Started');
+ check(!detail().innerText.includes('Work on now runs.'),'The refresh must clear the pending status.');
 """)
             self.open_studio_review_fixture(origin, "?show=all")
             self.studio_review_check(r"""
  const detail=await openRow(row(1));
- check(detail.querySelectorAll('[data-plan-items] th').length===2,'A page load must clear the result column.');
+ check(detail.querySelectorAll('[data-plan-items] th').length===3,'The result column must survive a reload.');
+ check(detail.querySelector('[data-plan-number="4"] td:nth-child(3)').textContent==='Rank 1. After item 3',
+       'The page must keep the original rank.');
+ const done=await openRow(row(9));
+ check(done.querySelector('[data-plan-number="10"] td:nth-child(3)').textContent==='Started',
+       'The page must keep the result of the open press after it completes.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

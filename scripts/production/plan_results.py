@@ -1,0 +1,68 @@
+"""Say the result of each Plan item, and complete the Plan press with these words."""
+
+from collections.abc import Callable, Mapping, Sequence
+
+from scripts.production import list_records, plan_press, staff, the_list, workflow
+from scripts.production.list_records import ItemState, ItemType, ListSummary
+
+
+def _unchanged(reason: str, button: plan_press.ApprovalButton, definition: workflow.Definition) -> str:
+    if reason in (ItemState.WORKING, ItemState.QUEUED):
+        return "No change"
+    prefix = "Did not start" if button == "Work on now" else "Not added"
+    if reason == "No owner":
+        return f"{prefix}: it has no owner."
+    if reason == "Owner changed":
+        return f"{prefix}: its owner changed."
+    if reason in ItemState:
+        return f"{prefix}: it is {reason.lower()}."
+    word = definition.word(ItemType(reason))
+    article = "an" if word[:1].lower() in "aeiou" else "a"
+    return f"{prefix}: it is {article} {word}."
+
+
+def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSummary],
+            members: staff.StaffSnapshot, after: Callable[[ListSummary], str], *,
+            complete: bool, definition: workflow.Definition,
+            button: plan_press.ApprovalButton) -> dict[int, str]:
+    moved = {line.number for line in approval.lines if isinstance(line.result, plan_press.Moved)}
+    owners = {item.owner for item in items.values() if complete and item.number in moved
+              and not isinstance(item.owner, list_records.UnassignedOwner)}
+    ranks = {row.item.number: row.place for owner in owners
+             for row in the_list.owner_queue(owner, items.values(), members) if row.place is not None}
+    words: dict[int, str] = {}
+    for line in approval.lines:
+        match line.result:
+            case plan_press.Started():
+                word = "Started"
+            case plan_press.Moved():
+                rank = ranks.get(line.number)
+                word = f"Rank {rank}" + after(items[line.number]) if rank is not None else definition.word(ItemState.QUEUED)
+            case plan_press.Unchanged(reason):
+                word = _unchanged(reason, button, definition)
+            case plan_press.Failed():
+                continue
+        words[line.number] = word
+    return words
+
+
+def item_names(numbers: Sequence[int]) -> str:
+    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
+    return (f"item {numbers[0]}" if len(numbers) == 1
+            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
+
+
+def finish(keeper: staff.StaffId, identity: str, press: plan_press.OpenPress,
+           approval: plan_press.PlanApprovalResult, members: staff.StaffSnapshot) -> None:
+    scan = the_list.list_folder_projections(keeper)
+    items = {row.number: row.summary for row in scan.rows}
+
+    def after(item: ListSummary) -> str:
+        numbers = tuple(number for number in the_list.after_numbers(item)
+                        if (before := items.get(number)) is None or not the_list.before_done(before))
+        return ". After " + item_names(numbers) if numbers else ""
+
+    texts = results(approval, items, members, after, complete=not (scan.unindexed or scan.unreadable),
+                    definition=workflow.read(), button=press.button)
+    plan_press.write(keeper, identity, plan_press.CompletePress(
+        press.request, press.button, press.revision, press.lines, press.replaced, press.for_producer, texts, the_list.now()))

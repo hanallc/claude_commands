@@ -287,6 +287,7 @@ class Holds:
         self._recovering: set[str] = set()
         self._read_retries: set[str] = set()
         self._retrying: set[str] = set()
+        self._yielding: set[str] = set()
         self._retry_delays: dict[str, float] = {}
         self._targets: dict[str, save_log.Target] = {}
         self._order: dict[str, frozenset[str]] = {}
@@ -480,7 +481,10 @@ class Holds:
                     self._record_replay(key, action.result)
                 else:
                     with self._lock:
-                        self._retrying.add(key)
+                        if isinstance(action.result, HeldResponse) and action.result.status == 202:
+                            self.pending_retry(key)
+                        else:
+                            self._retrying.add(key)
             finally:
                 with self._lock:
                     del self._direct[key]
@@ -704,6 +708,10 @@ class Holds:
         with self._lock:
             return self._lock.wait_for(self.stop_if_idle, timeout)
 
+    def pending_retry(self, hold_id: str) -> None:
+        """Keep the request in order after a pending reply."""
+        self._retrying.add(hold_id)
+
     def _ready(self, hold_id: str) -> bool:
         """Give interrupted actions one attempt first within their admission group."""
         outside = self._outside_list(hold_id)
@@ -717,7 +725,15 @@ class Holds:
             return True
         group = (key for key in self._active if not keys.isdisjoint(self._order[key])
                  and self._outside_list(key) == outside)
-        return hold_id == min(group, key=lambda key: self._active[key]["due"])
+        first = ""
+        for key in group:
+            if key in self._yielding:
+                if key not in self._timers:
+                    return False
+                continue
+            if not first or self._active[key]["due"] < self._active[first]["due"]:
+                first = key
+        return not first or first == hold_id
 
     def wait_for_recovery(self) -> None:
         """Let other startup workers wait without blocking the HTTP listener."""
@@ -816,8 +832,14 @@ class Holds:
         with self._lock:
             if not after_stop and hold_id in self._waiting_for_list:
                 return
-            if self._stopping or self._timers.pop(hold_id, None) is None:
+            if self._stopping or hold_id not in self._timers:
                 return
+            # A new save can claim the item while a retry enters List admission.
+            if hold_id in self._yielding and not self._ready(hold_id):
+                self._waiting_for_list.discard(hold_id)
+                self._start_timer(hold_id, 0)
+                return
+            del self._timers[hold_id]
             self._releasing.add(hold_id)
             released = self._unwritten.get(hold_id)
         answered = False
@@ -863,6 +885,7 @@ class Holds:
         del self._active[hold_id]
         del self._targets[hold_id]
         del self._order[hold_id]
+        self._yielding.discard(hold_id)
 
     def _send(self, hold_id: str) -> bool:
         """Keep the request until its handler or its receipt supplies the result."""
@@ -923,7 +946,10 @@ class Holds:
             return False
         if self._check is not None and outcome.needs_retry():
             with self._lock:
-                self._retrying.add(hold_id)
+                if outcome.status == 202:
+                    self.pending_retry(hold_id)
+                else:
+                    self._retrying.add(hold_id)
             return True
         self._record_replay(hold_id, outcome)
         return True

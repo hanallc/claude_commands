@@ -5981,6 +5981,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     server.review_attempts.finish(attempt, RefusedReviewSave(503, reason, attempt))
                 self.browser_failure(503, reason, error)
             return
+        if isinstance(submission, list_page.PlanApprovalDelivery) and submission.pending:
+            try:
+                self.json_response(202, {"outcome": "pending"})
+            finally:
+                list_page.deliver(submission)
+            return
         server.review_attempts.finish(attempt, SavedReviewAttempt(True, hold_id))
         saved_fields: dict[str, object] = {"detail_unavailable": True} if current is None else dict(current)
         if fixture:
@@ -6943,6 +6949,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = server.send_holds.result(hold_id, wait=wait)
         if result is send_hold.HoldState.PENDING:
             saved = server.saved_repair(hold_id) if preview else {}
+            if preview and server.send_holds.plan_pending(hold_id):
+                saved = {"plan_pending": True}
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
         elif result is send_hold.HoldState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
@@ -7122,6 +7130,19 @@ class StudioSendHolds(send_hold.Holds):
         if action in org_chart.QUEUE_ACTIONS:
             return frozenset((f"queue/{item.owner}",))
         return frozenset((f"priority/{item.producer}",))
+
+    def plan_pending(self, hold_id: str) -> bool:
+        with self._lock:
+            return hold_id in self._yielding
+
+    @override
+    def pending_retry(self, hold_id: str) -> None:
+        super().pending_retry(hold_id)
+        saved = self._active[hold_id]
+        if urlsplit(saved["path"]).path in LIST_ACTION_PATHS:
+            fields = parse_qs(base64.b64decode(saved["body"]).decode(errors="replace"))
+            if fields.get("action") == ["approve-plan"]:
+                self._yielding.add(hold_id)
 
     @override
     def order_values(self, hold_id: str, saved: send_hold.PendingFile) -> frozenset[str]:
