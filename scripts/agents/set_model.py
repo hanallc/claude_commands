@@ -1338,7 +1338,7 @@ def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMembe
         # A worker of another role, or with its own setting, moves to the account and keeps its settings.
         inherits = {row.id for row in _live_role_rows(prepared.record, prepared.role, prepared.configuration)}
         restarts = {row: restart if row in inherits else "" for row, restart in restarts.items()}
-        outcomes = accounts.restart_workers(restarts, account, why=why)
+        outcomes = accounts.restart_workers(restarts, account, why=why) if restarts else {}
     else:
         for selected in sorted({results[row]["account"] for row in rows}):
             members = tuple(row for row in rows.values() if results[row.id]["account"] == selected)

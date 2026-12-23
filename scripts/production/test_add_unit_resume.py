@@ -689,8 +689,9 @@ class AddUnitResumeTests(AddUnitTestCase):
         identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
         prepared = add_unit.prepare_unit_profile
 
-        def other_profile(*args: object) -> add_unit.UnitProfilePreparation | None:
-            result = cast(Callable[..., add_unit.UnitProfilePreparation | None], prepared)(*args)
+        def other_profile(*args: object, family: models_registry.ProfileFamily) -> add_unit.UnitProfilePreparation | None:
+            self.assertEqual(family, "assigned")
+            result = cast(Callable[..., add_unit.UnitProfilePreparation | None], prepared)(*args, family=family)
             assert result is not None
             settings = models_registry.LaunchSettings("claude", "sonnet", "high", "")
             return result._replace(profile=result.profile._replace(settings=settings))

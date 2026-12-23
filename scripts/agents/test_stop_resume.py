@@ -13869,6 +13869,9 @@ class MoveNowTests(unittest.TestCase):
         signals: list[int] = []
         with ExitStack() as stack:
             sources = self._scheduled_sources(stack, (identity,), signals)
+            parent = fixture_member("showrunner", name="linus")
+            _ = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=identity,
+                               worktree=staff.PresentWorktree(remote.local_machine(), self.root))
             _ = cast(object, stack.enter_context(patch.dict(os.environ, {
                 "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": identity})))
             _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))

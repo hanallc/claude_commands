@@ -1273,6 +1273,7 @@ unit.director=flex
         routes = role_map.RoleMap(role_map.StoredGroupSelections(producers=label, units=label, showrunners=label), workers)
         choice = accounts.PickReason(ready, accounts.NoWindow(), accounts.NoWindow(), "ready")
         with (staff.supplied_snapshot(staff.StaffSnapshot(tuple(row for row, _ in members))),
+              patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(ready, (choice,))),
               patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(
@@ -3161,7 +3162,8 @@ unit.director=flex
                 self.assertEqual(claim.request.operation, pending.report.get("operation_id"))
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), workers[1].id), staff.OwnerFenced)
             refused = False
-            with redirect_stdout(io.StringIO()):
+            # The registry of the test workers holds the test defaults.
+            with redirect_stdout(io.StringIO()), patch.object(moves, "is_profile_pilot_registry", return_value=True):
                 code = set_model.run(scope.role, target.model, target.effort, account=target.account, request_id=request,
                                      preview_id=preview["preview_id"])
             self.assertEqual(code, 0)

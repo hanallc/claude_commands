@@ -340,7 +340,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with mock.patch.object(set_model, "apply_move", return_value=moves.ProfileMoveResult(report, 0)) as apply:
                 code, output, errors = self.invoke(command.split()[1:])
             self.assertEqual(code, 0, errors or output)
-            apply.assert_called_once_with("group-preview", "group-request", scope=scope, target=target, pilot=False)
+            apply.assert_called_once_with("group-preview", "group-request", scope=scope, target=target, pilot=True)
 
     def check_producer_switch(self, name: str, *options: str) -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
