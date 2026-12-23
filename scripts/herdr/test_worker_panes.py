@@ -123,6 +123,12 @@ def live_detached_run(run: Path, row: staff.StaffRow) -> Generator[None]:
 
 
 CODEX_EMPTY_INPUT_SCREEN = "› \n"
+CODEX_RECAP = """  Your 2026 Codex Recap
+
+› Watch now
+  Don’t ask again for 2026
+
+  ↑↓ choose · enter select · esc dismiss · type to continue"""
 
 
 @final
@@ -2449,6 +2455,7 @@ worker.{row.id}=320000
 
     def test_fresh_codex_publishes_the_first_turn_report_and_sends_no_second_turn(self) -> None:
         cases = (("current", "OpenWorker", "none", "yes"),
+                 ("recap", "OpenWorker", "none", "yes"),
                  ("cached", "OpenWorker", "none", "yes"),
                  ("starting", "ClosedWorker", "starting", "no"),
                  ("stopped", "StoppedWorker", "none", "yes"),
@@ -2513,6 +2520,9 @@ worker.{row.id}=320000
                     launched = launch(session, destination, prepared, kind, arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
                                       configured=configured)
+                    if mode == "recap":
+                        self.world.screens[launched.pane] = (
+                            CODEX_RECAP + "\n\n\n› Ask Codex to do anything\n\n  unassigned | ~/rust/project")
                     if mode == "cached":
                         _ = scope.enter_context(herdr.observation_snapshot())
                     return launched
@@ -2612,6 +2622,25 @@ worker.{row.id}=320000
         self.assertEqual(self.prompts()[:len(prompts)], prompts)
         self.assertEqual(len(self.prompts()), len(prompts) + 1)
         self.assertEqual(len(self.world.launches), 2)
+
+    def test_codex_recap_without_an_input_line_blocks_the_first_turn(self) -> None:
+        self.world.screens["w1:p1"] = CODEX_RECAP
+        path = self.root / "conf/direct.conf"
+        write_text_atomic(path, path.read_text().replace("worker_first_turn_seconds=120", "worker_first_turn_seconds=1"))
+        elapsed = 0.0
+
+        def advance(seconds: float) -> None:
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              patch.object(time, "sleep", side_effect=advance)):
+            result = self.start("reviewer", "review")
+        self.assertEqual(self.prompts(), [])
+        self.assertIsInstance(result, worker_panes.UnpublishedWorker)
+        assert isinstance(result, worker_panes.UnpublishedWorker)
+        self.assertIn(CODEX_RECAP, result.cause)
+        self.assertIn(f"{self.world.binary} --session agents pane list", result.cause)
 
     def test_first_turn_timeout_closes_the_unpublished_codex_pane(self) -> None:
         self.world.first_turn_timeout = True

@@ -34,7 +34,8 @@ required gate that cannot run, or worker/environment error. It never stops
 for add-ons: <ConsiderNextItems/> accumulates them, and <ReviewPendingAddOns/>
 walks them only at an interactive point — one of those stops once its decision
 is resolved, a verbose gate outside a window, a user instruction that is more
-than an authorization word, <RunSummary/>, or `/unit:add_ons`. The
+than an authorization word, <RunSummary/>, or `/unit:add_ons`.
+After the owner moves to the List, follow “Found work” in `~/.claude/docs/direct_plan_format.md` for add-ons. The
 findings ledger is not on this list and never joins it: a
 convergence advisory is reported and the round runs. Everything else
 auto-routes, resequences, or defers. Verbose adds only its authorization gates.

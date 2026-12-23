@@ -41,46 +41,29 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 ### Phase 1 — The workflow page (step 24)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`/console/workflow.html` shows the workflows of `config/workflow.conf` as tabs, boxes, a flow chart and one example item that moves step by step. The console menu shows it as Workflows, after Studio.
 
-**Goal:** `/console/workflow.html` shows the five workflows as in the approved picture `7f568467980f`, with each word of the model from `config/workflow.conf`.
-
-**Spec:**
-1. The source of the picture is `/home/natepiano/rust/hanadocs/morty/mockups/work-queue/workflow-2d.html`. Move its layout, style, animation, controls and scenario text into the new page. Do not make a new design.
-2. The page is 2D HTML, CSS and SVG. The mockup loads no library, so the page loads no library. three.js belongs to the older mockup `workflow-flow.html`; do not use that one.
-3. `workflow_page.py` has its own reader of the definition. It does not change `scripts/production/workflow.py`. Use `workflow.read()` for the words of states, marks and types. Read the other keys with `conf.read("workflow")`, inside `conf.one_read_per_file()`. A missing or blank key uses the repository value, as `workflow.read()` does.
-4. These parts come from the definition: the workflow tabs and their order in the file, the item types of each workflow (without the entries with `old=yes`), the steps of each workflow, the state, mark, step, type and button words, and the mark icons.
-5. The scenario text is data in the module. In it, write each word of the model as a placeholder with its fixed name, such as `{buttons.add_to_queue}` or `{states.queued}`. The page fills the placeholders. A sentence that uses a common word, such as "the work continues", has no placeholder.
-6. Each event of a scenario names its actor (`you`, `agent` or `list`), its place, its mark, and where needed the count, the sequence and the stopped lines. The mockup guesses the actor with a regular expression (`who`). Do not keep that guess. Store the actor that the pictures show.
-7. Keep these parts of the mockup: the tabs, the Show row, the moving dashed lines, the white card with the mark above it, the flow chart with one row for each actor that the scenario uses, "moves to", "stays in" and "mark gone", the count of a Plan, the sequence rows of a Plan, the Back, Play and Next buttons, the arrow keys, and the address part `#<workflow>/<scenario>/<step>`.
-8. The page has the fixed dark colors of the picture in each console theme. Below its width of 1400 pixels, the page scrolls sideways. A long word stays inside its flow chart box. With `prefers-reduced-motion`, the lines do not move.
-9. Escape each word of the file for HTML. In the script data, also escape `<`.
-10. The route is one branch in `do_GET` of `serve.py`, for `workflow_page.PAGE_PATH`. It has the same access check and Content-Security-Policy as the Settings route. Each request reads the file again. On a read error, the page answers 503 with one sentence, as the Settings route does.
-11. The console menu has the entry "Workflows" after "Studio", as in the approved picture `49a6df679bb4` (nate, Dec 22): http://100.103.14.30:8765/images/49a6df679bb4/image.png. The page has the shared heading of each console page: the owner name and the New item button.
-12. Add one operation to `Operations.pages` in `proof.py`: "browser: a renamed word shows on the workflow page". It stops the page server, copies the config folder to a writable folder of the box, starts the server with `CONF_DIR` on that folder, opens the page, renames `states.queued.shown`, opens the page again and reads the new word in the box, in the flow chart and in "moves to". Then it starts the server with the first config again. It saves one picture before and one after the rename.
+- `workflow_page.read()` returns a `Definition`. Each request reads the file again. A missing or blank key uses the repository value. A read error gives a 503 answer with one sentence.
+- Each `Scenario` holds `Event` rows. An event stores its actor (`you`, `agent` or `list`), its place and its mark. Model words are placeholders with fixed names, such as `{buttons.add_to_queue}`.
+- The page loads no library and has the same dark colors in each console theme. Below 1400 pixels it scrolls sideways.
+- The address part is `#<workflow>/<scenario>/<step>`. The first step is zero.
+- The page has the shared heading, with the owner and the New item button.
 
 **Files:**
-- `scripts/review_links/workflow_page.py` — new: the reader, the scenarios, the page
-- `scripts/review_links/test_workflow_page.py` — new: tests
-- `scripts/review_links/serve.py` — one route, with the shared owner control
-- `scripts/review_links/page_frame.py` — the page in `OWNER_PAGES`
+- `scripts/review_links/workflow_page.py`, `scripts/review_links/test_workflow_page.py` — the reader, the scenarios, the page and the tests
+- `scripts/review_links/serve.py`, `scripts/review_links/page_frame.py` — the route and the owner page
 - `config/console.conf`, `scripts/review_links/console.py`, `scripts/review_links/lucide/workflow.svg` — the menu entry
-- `scripts/review_links/test_console.py`, `scripts/review_links/test_serve_new_items.py` — one more console page
-- `scripts/list_copy/proof.py` — one operation
-- `scripts/list_copy/inside.py`, `config/list_copy.conf` — the reason of a failed tool; the documents of the new productions
+- `scripts/list_copy/proof.py` — the operation that renames a word and reads it on the page
+- `scripts/list_copy/inside.py` — `failure_detail`, the reason of a failed tool
 - `docs/as-built/review-links.md` — the page and its address
 
-**Workers:** 1 writer + 1 tester — the page is one new module.
-- `impl` — `scripts/review_links/workflow_page.py`, `scripts/review_links/serve.py`, `docs/as-built/review-links.md`
-- `test` — `scripts/review_links/test_workflow_page.py`, `scripts/list_copy/proof.py`: each scenario of the mockup is on the page; a rename of one word of each kind (state, mark, step, type, button, workflow) shows and the old word is gone; a missing key; a word with `<`; the route, its access check and its 503 answer
+**Binds later work:** a tool that fails in the sealed copy gives its own reason through `failure_detail`.
 
-**State:** none
+**Gotchas:** the page server sends a pending message again only at its start. A failed send check in the sealed copy restarts the server.
 
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `review_links/test_workflow_page.py` passes, the type check is clean and the affected gate passes. `list_copy.py prove` passes with the new operation. A browser opens the nine views of `7f568467980f` (`code/normal/3`, then the views named in `.review-link-image.json`) at 1500 pixels, and each one agrees with its picture. The page is on main before step 9A of grumpy, or this branch merges main again.
+**Ruled out:** three.js, because only the older mockup uses it; an actor that the page guesses from the text of an event.
 
 ### Phase 2 — The validation run and its four-part record (step 30a, frame)  · status: todo
 
@@ -206,16 +189,18 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 1. The copy of a validation run has the model switch on (`list_settings`). The switch is a setting of the copy only.
 2. Add one operation for each row of: the step events (late, repeated, equal time, old count), the readiness table, the result table of the work read, the take and the design take with two takers at once, the "not before" wake, the 11 cases of rule 12, each row of the approval buttons table with both buttons, the counted state table, and the counted states of decision 5.
 3. The operations of Phase 3 run again with the switch on. Part 3 of each result comes from the work read of sneezy.
-4. A repeating role, a restart and a failed send use the tools that `inside.py` has.
+4. A repeating role, a restart and a failed send use the tools that `inside.py` has. A failed send restarts the page server, because the server sends a pending message again only at its start.
+5. Connect the count of the Sequence heading ("14 of 31 closed") to the closed count that the unit happy makes. This is one line in `sequence_view.py`, with one test.
 
 **Files:**
 - `scripts/list_copy/validation_list.py` — the operations
 - `scripts/list_copy/validation.py` — the switch, the work read
 - `scripts/list_copy/test_validation.py` — the coverage
+- `scripts/review_links/sequence_view.py`, `scripts/review_links/test_sequence_view.py` — the closed count
 
 **Workers:** 1 writer + 1 tester — the operations are one table.
-- `impl` — `validation_list.py`, `validation.py`
-- `test` — `test_validation.py`
+- `impl` — `validation_list.py`, `validation.py`, `sequence_view.py`
+- `test` — `test_validation.py`, `test_sequence_view.py`
 
 **State:** only files in the sealed copy and the report folder
 
