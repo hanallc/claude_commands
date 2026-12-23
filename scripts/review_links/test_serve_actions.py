@@ -47,7 +47,7 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     accounts_page, go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
+    linked_review_reads, record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
     console_tune, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
@@ -4022,6 +4022,50 @@ const until=async(test,message)=>{
             self.assertEqual(response.headers.get("content-encoding"), "gzip")
             self.assertEqual(gzip.decompress(response.body), page_frame.complete_detail(footer.encode()))
             counts.assert_called_once()
+
+    def test_a_slow_linked_review_read_continues_after_202(self) -> None:
+        reads = self.server.linked_review_reads
+        path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
+        entered, release = threading.Event(), threading.Event()
+        queries: list[str] = []
+
+        def build(query: str) -> linked_review_reads.LinkedReviewAnswer:
+            queries.append(query)
+            entered.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise ValueError("The test did not release the read.")
+            return linked_review_reads.LinkedReviewAnswer(b"read %d" % len(queries))
+
+        limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        self.assertAlmostEqual(serve.ReviewLinksHandler.refresh_deadline(20), 20 + limit / 2)
+        with patch.object(reads, "build", build):
+            try:
+                with patch.object(serve.ReviewLinksHandler, "refresh_deadline", return_value=0):
+                    pending = self.request(path, headers={"X-Studio-Refresh": "new"})
+                self.assertEqual((pending.status, pending.body), (202, b""))
+                self.assertEqual(pending.headers["cache-control"], "no-store")
+            finally:
+                release.set()
+            ready = self.request(path, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
+            self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"read 1")))
+            # A client without the header cannot continue a 202, so it waits for its own read.
+            with patch.object(serve.ReviewLinksHandler, "refresh_deadline", return_value=0):
+                plain = self.request(path)
+            self.assertEqual((plain.status, plain.body), (200, page_frame.complete_detail(b"read 2")))
+            # An answer of the user during the read can be missing from it, so the same request reads again.
+            entered.clear()
+            release.clear()
+            try:
+                with patch.object(serve.ReviewLinksHandler, "refresh_deadline", return_value=0):
+                    pending = self.request(path, headers={"X-Studio-Refresh": "new"})
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                with self.server.studio_cache.saving():
+                    pass
+            finally:
+                release.set()
+            ready = self.request(path, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
+            self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"read 4")))
+        self.assertEqual(queries, [list_page.COUNTS_AND_LINKS_QUERY] * 4)
 
     def test_list_applies_address_filters_before_javascript_runs(self) -> None:
         _ = self.add_list_filter_items()
