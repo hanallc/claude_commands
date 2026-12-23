@@ -2702,7 +2702,17 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                 + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"
             )
 
-    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None,
+                           server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
+        """Post an Accounts move. For a submitted move, wait for its end and give its result."""
+        status, reply = self.accounts_move_start(fields, port=port)
+        if status != 202:
+            return status, reply
+        run = (server or self.server).profile_moves.find(str(fields["request_id"]))
+        assert run is not None
+        return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
+
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
@@ -2900,10 +2910,10 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                     self.assertEqual((member(recovered)["profile"], member(recovered)["revision"]), (new, member(state)["revision"]))
                     self.assertEqual(recovered["receipts"], [])
 
-                    status, refused = self.accounts_move_post(stale, port=port)
+                    status, refused = self.accounts_move_post(stale, port=port, server=reader)
                     self.assertEqual((status, refused["state"]), (409, "refused"), refused)
                     self.assertEqual(self.accounts_move_data(port)["receipts"], [])
-                    status, unconfirmed = self.accounts_move_post(submission, port=port)
+                    status, unconfirmed = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, unconfirmed["state"], unconfirmed["operation_id"]),
                                      (200, "pending", pending["operation_id"]), unconfirmed)
                     self.assertIn("the live profile does not match", str(unconfirmed["reason"]))
@@ -2920,14 +2930,14 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                     assert stored is not None
                     self.assertEqual(stored.operation_id, pending["operation_id"])
                     effort = "medium"
-                    status, saved = self.accounts_move_post(submission, port=port)
+                    status, saved = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, saved["state"], saved["operation_id"]),
                                      (200, "saved", unconfirmed["operation_id"]), saved)
                     [proved] = cast(list[dict[str, object]], self.accounts_move_data(port)["receipts"])
                     expected_profile = "codex:gpt-6.2-sol:medium" if family_switch else new
                     self.assertEqual((proved["state"], proved["proof"]), ("proved", {
                         "profile": expected_profile, "account": destination, "revision": member(recovered)["revision"]}))
-                    self.assertEqual(self.accounts_move_post(submission, port=port), (200, saved))
+                    self.assertEqual(self.accounts_move_post(submission, port=port, server=reader), (200, saved))
                     if family_switch:
                         self.assertEqual(switched, [destination])
                         update.assert_not_called()
