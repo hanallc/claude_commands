@@ -1105,7 +1105,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
 
     def test_direct_not_fixed_keeps_both_action_ids(self) -> None:
         _, fields, first = self.held_repair()
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         headers = {send_hold.REQUEST_HEADER: first, "Content-Type": "application/x-www-form-urlencoded"}
         body = urlencode({**fields, "words": "The second choice is missing."}).encode()
         status, _, held = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
