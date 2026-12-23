@@ -1374,6 +1374,9 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         if (review_submissions.stored_investigation(saved.record)
                 and not change_routing.delivery_path(status.root, saved.original_path, saved.request_id).is_file()):
             recover_moved_submission(status.root, saved)
+            if review_submissions.first_message_pending(saved):
+                # A send that is not confirmed gives no error here. The next check repeats it.
+                status.keep_first_message(review_submissions.initial_marker(address))
             return SubmissionDeliveries()
 
     with status.locked(), review_submissions.submission_for_delivery(address) as located:
