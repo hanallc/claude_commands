@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
-from scripts.production import staff
+from scripts.production import staff, staff_rows_test_support
 from scripts.production.list_records import (
     DesignNeeded, DesignReady, DesignStarted, EtaStatus, ItemChange, ItemDependency, ItemMark,
     ItemState, ItemType, ListItem, NoStep, NoTimestamp, PlanApproved, RequestedBy, ScheduledRun,
@@ -103,7 +103,7 @@ class WorkReadTests(unittest.TestCase):
         held = replace(TASK, number=8, marks=frozenset({ItemMark.PAUSED}), blocked_by=(after(99),))
         top = replace(TASK, number=7)
         style = replace(TASK, number=6)
-        ordinary = replace(TASK, blocked_by=(ItemDependency(99, "Review"),))
+        ordinary = TASK
         feature = replace(TASK, number=2, item_type=ItemType.FEATURE, blocked_by=(after(5),))
         last = replace(TASK, number=3, blocked_by=(after(5),))
         items = (last, feature, ordinary, style, top, held, replace(CLOSED, number=5))
@@ -117,6 +117,16 @@ class WorkReadTests(unittest.TestCase):
         self.check_row(fifth, feature, WorkCase.READY, WorkAction.NOTHING, 5)
         self.check_row(sixth, last, WorkCase.READY, WorkAction.TAKE, 6)
 
+    def test_task_waits_for_any_link_condition(self) -> None:
+        open_item = replace(WORKING, number=4, owner=OTHER)
+        for target, reason in ((4, "After item 4"), (99, "After item 99: no such item")):
+            with self.subTest(target=target):
+                task = replace(TASK, blocked_by=(ItemDependency(target, "Review"),))
+                bug = replace(task, number=2, item_type=ItemType.BUG)
+                first, second = work_read(OWNER, (task, bug, open_item), order=(), now=NOW, zone=ZONE)
+                self.check_row(first, task, WorkCase.NOT_READY, WorkAction.NOTHING, 1, (reason,))
+                self.check_row(second, bug, WorkCase.READY, WorkAction.TAKE, 2)
+
     def test_other_owner_cycle_and_time(self) -> None:
         linked = replace(TASK, blocked_by=(after(4),))
         other = replace(TASK, number=4, owner=OTHER, blocked_by=(after(1),))
@@ -126,7 +136,7 @@ class WorkReadTests(unittest.TestCase):
         first, second, third = rows
         self.check_row(first, linked, WorkCase.NOT_READY, WorkAction.NOTHING, 1,
                        ("After item 4", "After links make a circle"))
-        self.check_row(second, later, WorkCase.NOT_READY, WorkAction.NOTHING, 2, ("Not before 10:30",))
+        self.check_row(second, later, WorkCase.NOT_READY, WorkAction.NOTHING, 2, ("Not before 10:30 UTC-05:00",))
         self.check_row(third, ready, WorkCase.READY, WorkAction.TAKE, 3)
 
     def test_plan_counts_and_queue_priority(self) -> None:
@@ -173,8 +183,15 @@ class WorkReadTests(unittest.TestCase):
 
     def test_owner_move(self) -> None:
         moved = replace(TASK, owner=OTHER)
-        for item, current, absent in ((TASK, OWNER, OTHER), (moved, OTHER, OWNER)):
-            with self.subTest(owner=current):
+        unit = staff_rows_test_support.OWNER
+        runner = staff_rows_test_support.RUNNER
+        for item, current, absent in (
+            (TASK, OWNER, OTHER), (moved, OTHER, OWNER),
+            (replace(TASK, owner=runner.id, unit=unit.name), runner.id, unit.id),
+            (replace(TASK, owner=runner.id, unit="unknown-unit"), runner.id, unit.id),
+            (replace(TASK, owner=runner.id, unit=""), runner.id, unit.id),
+        ):
+            with self.subTest(owner=current, unit=item.unit):
                 self.assertEqual(work_read(absent, (item,), order=(item.id,), now=NOW, zone=ZONE), ())
                 row, = work_read(current, (item,), order=(), now=NOW, zone=ZONE)
                 self.check_row(row, item, WorkCase.READY, WorkAction.TAKE, 1)
