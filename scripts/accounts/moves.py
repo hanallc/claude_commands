@@ -41,6 +41,7 @@ class FollowMemberGroup:
 class MemberPinAction(Enum):
     MOVE = "move"
     ROLLBACK = "rollback"
+    UNPIN = "unpin"
     PROFILE = "profile"
 
 
@@ -124,22 +125,34 @@ def test_pin_members() -> frozenset[staff.StaffId]:
                      _member_pins(path, _member_pin_document(path), role_map.TEST_MEMBER_PINS))
 
 
-def remove_retired_test_pins(members: Collection[staff.StaffId]) -> None:
-    """Remove both families of test pins for absent members."""
-    if not members:
+def remove_retired_test_pins(members: Collection[staff.StaffId], *,
+                             live_members: Collection[staff.StaffId] = ()) -> None:
+    """Remove the pins of absent test members and selected absent live members."""
+    if not members and not live_members:
         return
     if not role_map.is_role_map_host():
         raise ValueError("remove test pins on the account authority")
+    if not members:
+        path = role_map.groups_file()
+        document = _member_pin_document(path)
+        if not any(_member_pins(path, document, key).keys() & live_members
+                   for key in (role_map.LIVE_MEMBER_PINS, role_map.TEST_MEMBER_PINS, _PAUSED_PROFILE_PINS)):
+            return
     with _member_selection_lock() as path:
         record = staff.authority_snapshot()
         if record.completeness is not staff.StaffCompleteness.COMPLETE:
             raise ValueError("the staff record is incomplete")
         enrolled = {member.id for member in record.all_rows} | {member.current_session for member in record.all_rows}
         document = _member_pin_document(path)
-        pins = _member_pins(path, document, role_map.TEST_MEMBER_PINS)
-        removed = (pins.keys() & set(members)) - enrolled
-        if removed:
-            document[role_map.TEST_MEMBER_PINS] = {member: pin for member, pin in pins.items() if member not in removed}
+        changed = False
+        selected = set(members) | set(live_members)
+        for key, ids in ((role_map.TEST_MEMBER_PINS, selected), (role_map.LIVE_MEMBER_PINS, set(live_members)),
+                         (_PAUSED_PROFILE_PINS, selected)):
+            pins = _member_pins(path, document, key)
+            for member in (pins.keys() & ids) - enrolled:
+                del pins[member]
+                changed = True
+        if changed:
             write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
 
 
@@ -232,11 +245,10 @@ def _local_member_pin(staff_id: staff.StaffId, group: role_map.Role, *,
                       test_member: bool) -> NumberedAccountLabel | FollowMemberGroup:
     path = role_map.groups_file()
     group_map = _member_pin_document(path)
+    if staff_id in _member_pins(path, group_map, _PAUSED_PROFILE_PINS):
+        raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
     if test_member:
-        account = role_map.test_accounts(group_map).account(_pin_family(group))
-        if staff_id in _member_pins(path, group_map, _PAUSED_PROFILE_PINS):
-            raise ValueError(PAUSED_PROFILE_PUBLICATION_PENDING)
-        return account
+        return role_map.test_accounts(group_map).account(_pin_family(group))
     pins = _member_pins(path, group_map, role_map.LIVE_MEMBER_PINS)
     entry = pins.get(staff_id)
     legacy_profile = entry is None and group == "workers"
@@ -350,15 +362,20 @@ def write_base_member_pin(member: staff.StaffId, group: role_map.Role, target: s
     _ = role_map.ssh_role_map((*arguments, action.value) if action is MemberPinAction.ROLLBACK else arguments)
 
 
+def worker_account_refusal(label: str, workers: str) -> str:
+    return (f"{label} is not the configured worker account {workers}. "
+            f"To move all live workers, run accounts.py move workers {label}.")
+
+
 def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, test_member: bool,
                action: MemberPinAction = MemberPinAction.MOVE, expected_revision: str = "",
                paused_profile: PausedProfilePin | None = None) -> bool:
     """Save a pin and report whether its expected selection was current."""
     label = _pin_label(target, group).label
-    if paused_profile is not None and (not test_member or action is MemberPinAction.ROLLBACK):
-        raise ValueError("Only a paused test member can stage a profile move.")
+    if paused_profile is not None and action is MemberPinAction.ROLLBACK:
+        raise ValueError("A rollback cannot stage a profile move.")
     if not role_map.is_role_map_host():
-        if test_member:
+        if test_member and (paused_profile is None or paused_profile.stage):
             _ = test_member_account(group, requested=label)
         arguments = ("member-pin-write", staff_id, group, label)
         if paused_profile is not None:
@@ -374,22 +391,24 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         try:
             return role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip() != "changed"
         except role_map.RemoteCommandRefused as error:
-            if test_member or not development_pin_command_unsupported(error):
+            if test_member or action is MemberPinAction.UNPIN or not development_pin_command_unsupported(error):
                 raise
             write_base_member_pin(staff_id, group, label, action=action)
             return True
     with _member_selection_lock() as path:
         group_map = _member_pin_document(path)
         live_pins = _member_pins(path, group_map, role_map.LIVE_MEMBER_PINS)
-        selection = (_test_pin_selection(group_map, group, requested=label) if test_member
+        publishing = paused_profile is not None and not paused_profile.stage
+        selection = (_test_pin_selection(group_map, group, requested="" if publishing else label) if test_member
                      else _pin_selection(path, group_map, group))
         if expected_revision and _pin_revision(selection) != expected_revision:
             return False
         clear = not test_member and group == "workers" and action is MemberPinAction.MOVE
-        if clear and label != selection.label:
-            raise ValueError(f"{label} is not the configured worker account {selection.label}")
-        if test_member and _stage_or_publish_paused_pin(path, group_map, staff_id, group, label, action, paused_profile):
+        if _stage_or_publish_paused_pin(path, group_map, staff_id, group, label, action, paused_profile,
+                                        selection, clear=clear):
             return True
+        if clear and label != selection.label:
+            raise ValueError(worker_account_refusal(label, selection.label))
         pin = role_map.StoredMemberPin(group=selection.role, selection=selection.revision, label=label)
         if test_member:
             test_pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
@@ -405,7 +424,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         else:
             family_pins = role_map.member_family_pins(live_pins.get(staff_id))
             family = _pin_family(group)
-            if clear:
+            if clear or (group == "workers" and action is MemberPinAction.UNPIN):
                 legacy = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
                 profiles = role_map.member_family_pins(legacy.get(staff_id))
                 old = profiles.get(family)
@@ -416,7 +435,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
                     else:
                         del legacy[staff_id]
                     group_map[role_map.TEST_MEMBER_PINS] = legacy
-                elif family not in family_pins:
+                elif family not in family_pins and paused_profile is None:
                     return True
                 _ = family_pins.pop(family, None)
                 remaining = family_pins.get("claude")
@@ -427,7 +446,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
             else:
                 family_pins[family] = pin
                 entry = {**pin, "families": family_pins}
-                if live_pins.get(staff_id) == entry:
+                if live_pins.get(staff_id) == entry and paused_profile is None:
                     return True
                 live_pins[staff_id] = entry
             group_map[role_map.LIVE_MEMBER_PINS] = live_pins
@@ -436,7 +455,8 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
 
 
 def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member: staff.StaffId, group: role_map.Role,
-                                 label: str, action: MemberPinAction, paused: PausedProfilePin | None) -> bool:
+                                 label: str, action: MemberPinAction, paused: PausedProfilePin | None,
+                                 selection: MemberPinSelection, *, clear: bool) -> bool:
     pending = _member_pins(path, document, _PAUSED_PROFILE_PINS)
     if paused is None:
         if member in pending:
@@ -449,6 +469,9 @@ def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member
     if paused.stage:
         if saved is not None:
             return True
+        if clear and label != selection.label:
+            raise ValueError(worker_account_refusal(label, selection.label))
+        requested["selection"] = _pin_revision(selection)
         requested["registry_host"] = role_map.ROLE_MAP_HOST if paused.registry_host is None else paused.registry_host
         pending[member] = requested
         document[_PAUSED_PROFILE_PINS] = pending
@@ -457,6 +480,10 @@ def _stage_or_publish_paused_pin(path: Path, document: dict[str, object], member
     if saved is None:
         raise ValueError("The paused profile move was not staged.")
     del pending[member]
+    revision = _pin_revision(selection)
+    if _json_object(saved).get("selection", revision) != revision:
+        write_text_atomic(path, json.dumps(document, sort_keys=True) + "\n")
+        return True
     return False
 
 
@@ -545,20 +572,12 @@ def member_move_revision(group: role_map.Role, *, member: str, target: str = "",
         group_map = _member_pin_document(path)
         selection = _test_pin_selection(group_map, group) if test_member else _pin_selection(path, group_map, group)
         if target and selection.label != target and (test_member or group == "workers"):
-            if test_member or not _test_member_pin_matches(path, group_map, member, selection, target):
+            if test_member:
+                return ""
+            current = _local_member_pin(staff.StaffId(member), group, test_member=False)
+            if not isinstance(current, NumberedAccountLabel) or current.label != target:
                 return ""
         return _pin_revision(selection)
-
-
-def _test_member_pin_matches(path: Path, group_map: dict[str, object], member: str,
-                             selection: MemberPinSelection, target: str) -> bool:
-    pins = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
-    raw = role_map.member_family_pins(pins.get(member)).get(_pin_family(selection.role))
-    if not isinstance(raw, dict):
-        return False
-    pin = cast(dict[str, object], raw)
-    return (pin.get("profile") is True
-            and (pin.get("group"), pin.get("selection"), pin.get("label")) == (selection.role, selection.revision, target))
 
 
 def _profile_switch_owns_account(member: staff.StaffId, target: str) -> bool:
@@ -1131,7 +1150,13 @@ def profile_submission_inputs(scope: ProfileMoveScope, target: ProfileMoveTarget
 
 def is_test_profile_member(row: staff.StaffRow, kind: str) -> bool:
     """Identify a continuing test member of a role."""
-    if row.awaits_legacy_removal or not development_roles.is_test_kind(row.kind):
+    return development_roles.is_test_kind(row.kind) and is_profile_member(row, kind)
+
+
+def is_profile_member(row: staff.StaffRow, kind: str) -> bool:
+    """Identify a continuing member of a role. Document jobs keep their saved profile."""
+    if row.awaits_legacy_removal or (not development_roles.is_test_kind(row.kind) and
+                                    (isinstance(row.worktree, staff.RemovedWorktree) or isinstance(row.doc, staff.WrappedDoc))):
         return False
     if base_kind(row.kind) != "worker":
         return base_kind(row.kind) == kind
@@ -1760,7 +1785,11 @@ class MoveStep(Enum):
     WORKER_RECOVERY = "worker_recovery"
     CODE_MODE = "code_mode"
     TRANSCRIPT_OFFSETS = "transcript_offsets"
+    RESUME_SETUP = "resume_setup"
+    PANE_OPEN = "pane_open"
+    COMMAND_BUILD = "command_build"
     EXIT_TO_SUBMIT = "exit_to_submit"
+    EXIT_TO_SUBMIT_GAP = "exit_to_submit_gap"
     LAUNCH_NAMES = "launch_names"
     PROMPT_RETIRE = "prompt_retire"
     PANE_PROOF = "pane_proof"

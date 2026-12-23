@@ -292,6 +292,8 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertIn("Cleanup journal retained.", output)
         self.assertIn(f"agents retire {row.id}", output)
         self.assertTrue(shutdown.retirement_journal(row).exists())
+        names = build_folders.publication_names((self.worktree,))
+        self.assertEqual(shutdown.unit_workspace_use(self.worktree, names), "an open retirement holds this folder")
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIsNone(staff.by_id(row.id))

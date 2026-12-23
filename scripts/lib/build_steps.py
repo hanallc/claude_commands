@@ -388,6 +388,16 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     return StepJob("integrate", unit=_option(arguments, "--unit"), branch=branch)
 
 
+def runs_tests(command: Sequence[str]) -> bool:
+    """Identify test steps in a direct command or a copy."""
+    copied = copies_run_command(command)
+    inner = copied.arguments if isinstance(copied, CopiesRunCommand) else command
+    job = command_job(inner)
+    return isinstance(job, StepJob) and any(
+        part in ("test", "test-all", "test-modules", "test-affected", "final", "example-test")
+        for part in job.step.split(","))
+
+
 def gate_job_for_command(argv: Sequence[str]) -> StepJob | GateJobNotRecorded:
     job = command_job(argv)
     return job if isinstance(job, StepJob) else GATE_JOB_NOT_RECORDED

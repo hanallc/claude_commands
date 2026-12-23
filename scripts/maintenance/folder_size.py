@@ -125,7 +125,7 @@ def _notify(folder: MeasuredProducerFolder, limit_mb: int, crossing: LimitCrossi
                 "--to", address, "--from", "agent-notes", "--text", message, "--key", crossing.message_key,
                 "--recipient-key", address, "--repeat-minutes", str(RETRY_WINDOW_MINUTES),
                 "--timeout", str(DELIVERY_SECONDS), urgent=False,
-                send_script=SCRIPTS / "message/send.py", python_interpreter=SCRIPTS / "lib/py",
+                python_interpreter=SCRIPTS / "lib/py",
             ),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=SEND_SECONDS,
         )

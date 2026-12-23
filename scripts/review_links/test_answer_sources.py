@@ -16,7 +16,7 @@ from collections.abc import Collection, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, current_thread
 from typing import override
@@ -25,7 +25,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, settled_as_given
 from scripts.lib import atomic_file
@@ -445,6 +445,192 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native(name, fields)
         path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
         return update_registration.read_question_record(path)
+
+    def test_moved_question_uses_the_open_time_when_since_has_no_zone(self) -> None:
+        record = self.cut_native_question("old-zone", answered=True)
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Taipei"}):
+            moved = answer_sources.moved_question(record, replace(item, opened=START), destination, MEMBERS, was_open=False)
+        exchange, = moved.exchanges
+        self.assertEqual(exchange.asked_at, START)
+        self.assertIsInstance(exchange.answer, list_exchange.ExchangeAnswer)
+        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual((exchange.answer.text, exchange.answer.time), ("Use the local runner.", FIRST_REPLY))
+
+        wrong = replace(exchange, asked_at=START.replace(tzinfo=ZoneInfo("Asia/Taipei")))
+        held = replace(item, filed_exchanges=(wrong,))
+        for log, previous, expected in ((record.item.get("review_log", ""), held, wrong.asked_at),
+                                        ("", held, wrong.asked_at), ("", item, list_exchange.TimeNotRecorded.ABSENT)):
+            record.item["review_log"] = log
+            result = answer_sources.moved_question(record, previous, destination, MEMBERS, was_open=False)
+            self.assertEqual(result.exchanges[0].asked_at, expected)
+
+    def test_move_keeps_a_closed_submission_without_a_reply(self) -> None:
+        request = origin("request-1234567890")
+        key = self.native("unanswered", {
+            "since": FILED, "text": "Choose a runner", "question": "Which runner should we use?",
+            "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(request),
+            "review_log": encode((ReviewLog(FIRST_REPLY, "nate", "feedback sent: Cancel this request."),)),
+        }, status="closed")
+        record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
+        item = replace(the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={}), opened=START)
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        exchange, feedback = moved.exchanges
+        self.assertEqual((feedback.question, feedback.asked_at), ("Cancel this request.", FIRST_REPLY))
+        self.assertEqual(exchange.source_key, "submission/question/" + request.request_id)
+        self.assertEqual(exchange.question, "Which runner should we use?")
+        self.assertEqual((exchange.asker, exchange.asked_at), (list_exchange.Nate.USER, START))
+        self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        self.assertIsNone(moved.registration)
+
+        record.item["followups"] = [{"followup": "Which host?", "reply": "The local host."}]
+        record.item["followup"] = {"text": "How long?", "sent": FILED}
+        result = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        first, pair, pending, again = result.exchanges
+        self.assertEqual(feedback, again)
+        self.assertEqual(first.question, exchange.question)
+        self.assertEqual(pair.answerer, list_exchange.UNRECORDED_ANSWERER)
+        self.assertEqual((pending.question, pending.answer), ("How long?", list_exchange.QuestionWithoutAnswer.CLOSED))
+
+        record.item["followups"] = [{"followup": exchange.question, "reply": "Yes."},
+                                     {"followup": "Which host?", "reply": "Yes."}]
+        record.item["reply_log_positions"] = {"1": 2}
+        record.item["review_log"] = encode((ReviewLog(FIRST_REPLY, "nate", "question: How long?"),
+                                            ReviewLog(SECOND_ASK, "nate", "question: Which host?"),
+                                            ReviewLog(SECOND_REPLY, OWNER.id, "Answer: Yes.")))
+        result = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        first, second, pending, earlier = result.exchanges
+        self.assertEqual((first.answerer, second.answerer), (list_exchange.UNRECORDED_ANSWERER, OWNER.id))
+        self.assertEqual((pending.asked_at, earlier.asked_at), (list_exchange.TimeNotRecorded.ABSENT, FIRST_REPLY))
+        record.item["review_log"] = encode((ReviewLog(FIRST_REPLY, "nate", "question: " + exchange.question),
+                                            ReviewLog(SECOND_ASK, "nate", "question: Which host?"),
+                                            ReviewLog(SECOND_REPLY, OWNER.id, "Answer: Yes.")))
+        result = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        self.assertEqual([entry.asked_at for entry in result.exchanges[:2]], [START, FIRST_REPLY])
+        record.item["review_log"] = encode((ReviewLog(SECOND_ASK, "nate", "question: Which host?"),
+                                            ReviewLog(READ, "nate", "read"), ReviewLog(FIRST_REPLY, OWNER.id, "Answer: Yes.")))
+        with self.assertRaisesRegex(list_records.ListError, record.path.name):
+            _ = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+
+    def test_an_answer_in_a_submission_is_a_message_of_nate(self) -> None:
+        request = origin("request-1234567890")
+        key = self.native("submission-answer", {
+            "since": FILED, "text": "Choose a runner", "question": "Which runner should we use?",
+            "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(request),
+            "followups": [{"followup": "Which runner should we use?", "reply": "The local one. Do you want it now?"}],
+            "reply_log_positions": {"0": 0},
+            "review_log": encode((ReviewLog(FIRST_REPLY, ASKER.id, "Answer: The local one. Do you want it now?"),
+                                  ReviewLog(SECOND_ASK, "nate", "answer: Do it."))),
+        }, status="closed")
+        record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
+        item = replace(the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={}), opened=START)
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        self.assertEqual([(row.asker, row.question, row.asked_at, row.answerer) for row in moved.exchanges], [
+            (list_exchange.Nate.USER, "Which runner should we use?", START, ASKER.id),
+            (list_exchange.Nate.USER, "Do it.", SECOND_ASK, OWNER.id)])
+        self.assertEqual(moved.exchanges[1].exchange_id, "log:1")
+        self.assertIs(moved.exchanges[1].answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        history = answer_sources.source_messages(record, MEMBERS, (), item.opened)
+        self.assertEqual((history.prompts, history.replies, history.answers), (2, 1, 0))
+
+    def test_a_question_time_with_no_zone_gets_its_zone_by_the_four_steps(self) -> None:
+        """List items 2711 and 2569: a program wrote the first event in UTC, or the item kept a wrong zone."""
+        local = "2026-12-11T19:23"
+        east, wrong = timezone(timedelta(hours=8)), timezone(timedelta(hours=7))
+        moment = datetime.fromisoformat(local)
+        opened = datetime(2026, 12, 11, 11, 23, 38, tzinfo=UTC)
+        late = opened + timedelta(hours=5, minutes=30)
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        cases = (
+            ("the open time wins over an event in UTC", UTC, opened, None, moment.replace(tzinfo=east)),
+            ("the open time wins over the time on the item", None, opened, wrong, moment.replace(tzinfo=east)),
+            ("the zone of the first event", wrong, late, None, moment.replace(tzinfo=wrong)),
+            ("the time on the item", UTC, late, wrong, moment.replace(tzinfo=wrong)),
+            ("not recorded", UTC, late, None, list_exchange.TimeNotRecorded.ABSENT),
+        )
+        for number, (name, log_zone, item_opened, held, expected) in enumerate(cases):
+            with self.subTest(name):
+                answered = datetime(2026, 12, 12, 3, tzinfo=log_zone or UTC)
+                log = (ReviewLog(answered, "nate", "answer: The local one"),) if log_zone else ()
+                key = self.native(f"zone-{number}", {
+                    "since": local, "text": "Which runner?", "question": "Which runner?", "review_id": f"Q{number + 1}",
+                    "review_log": encode(log)}, status="closed" if log else "open")
+                record = update_registration.read_question_record(
+                    record_store.default_question_folder(OWNER.id) / Path(key).name)
+                previous = (list_exchange.FiledExchange(
+                    list_exchange.Source.STAFF_QUESTION, key, "initial", list_exchange.Direction.QUESTION_TO_NATE,
+                    "Which runner?", moment.replace(tzinfo=held), ASKER.id, list_exchange.Nate.USER,
+                    list_exchange.QuestionWithoutAnswer.OPEN),) if held else ()
+                current = replace(item, opened=item_opened, filed_exchanges=previous)
+                moved = answer_sources.moved_question(record, current, destination, MEMBERS, was_open=not log)
+                self.assertEqual([str(row.asked_at) for row in moved.exchanges], [str(expected)])
+
+    def test_a_followup_time_does_not_get_the_zone_of_the_open_time(self) -> None:
+        log = (ReviewLog(datetime(2026, 12, 12, 3, tzinfo=UTC), "nate", "answer: The local one"),)
+        key = self.native("zone-followup", {
+            "since": "2026-12-11T19:23", "text": "Which runner?", "question": "Which runner?", "review_id": "Q1",
+            "review_log": encode(log),
+            "followup": {"text": "Is it free?", "sent": "2026-12-11T18:23", "recipient": OWNER.id},
+        })
+        record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
+        history = answer_sources.source_messages(record, MEMBERS, (), datetime(2026, 12, 11, 11, 23, 38, tzinfo=UTC))
+        self.assertEqual({turn.identity: str(turn.asked_at) for turn in history.turns}, {
+            "initial": "2026-12-11 19:23:00+08:00", "followup:1": str(list_exchange.TimeNotRecorded.ABSENT)})
+
+    def test_moved_registration_preserves_slots_authors_and_closed_prompts(self) -> None:
+        record = self.cut_native_question("slots")
+        record.item["review_id"] = "Q39"
+        answer_sources.file_saved_question(record, MEMBERS, required=True)
+        item, = the_list.records(KEEPER.id)
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        record.item["followups"] = [{"followup": "Which host?", "reply": "Local.", "question_id": "first"},
+                                     {"followup": "How long?", "reply": "One hour.", "replied_at": SECOND_REPLY.isoformat()}]
+        record.item["review_log"] = encode((ReviewLog(START + timedelta(minutes=1), "nate", "question: Which host?", "first"),
+                                            ReviewLog(FIRST_REPLY, ASKER.id, "Answer: Local.", "answer:first"),
+                                            ReviewLog(READ, "nate", "question: Cancelled?"),
+                                            ReviewLog(SECOND_ASK, "nate", "question: How long?")))
+        moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=True)
+        assert moved.registration is not None
+        conversation = moved.registration.conversation
+        self.assertIs(conversation.turn, list_exchange.ConversationTurn.NATE)
+        self.assertEqual(conversation.cancelled, {list_exchange.exchange_message_id(moved.exchanges[-1])})
+        link = update_registration.question_link(record)
+        path = list_records.item_store(KEEPER.id).path(item.id)
+        with patch.object(record_store.NumberedRecords, "write", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                the_list.save_moved_history(KEEPER.id, item.id, moved)
+        self.assertFalse(link.exists(), "A reader must never see a link to an unpublished registration.")
+        the_list.save_moved_history(KEEPER.id, item.id, moved)
+        saved = update_registration.read_question_record(path)
+        first, second = saved.item.get("followups", [])
+        self.assertEqual((first.get("question_id"), second["reply"]), ("first", "One hour."))
+        log = decode(saved.item.get("review_log", ""))
+        positions = saved.item.get("reply_log_positions", {})
+        self.assertEqual(log[positions["0"]].who, ASKER.id)
+        self.assertEqual(log[positions["1"]].who, list_exchange.UNRECORDED_ANSWERER.name)
+        self.assertNotIn("followup", saved.item)
+
+    def test_moved_route_keeps_the_planned_state_of_an_unanswered_question(self) -> None:
+        record = self.cut_native_question("planned-state")
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        list_settings.write_routes(list_records.folder(KEEPER.id), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        stored = update_registration.read_question_record(record.path)
+        self.assertEqual(stored.status, "closed")
+        moved = answer_sources.moved_question(stored, item, destination, MEMBERS, was_open=True)
+        exchange, = moved.exchanges
+        self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+        stored.item["review_log"] = encode((ReviewLog(FIRST_REPLY, "nate", "answer: First."),
+                                             ReviewLog(SECOND_ASK, "nate", "answer: Second.")))
+        result = answer_sources.moved_question(stored, item, destination, MEMBERS, was_open=False)
+        self.assertEqual([(row.exchange_id, row.answer.text) for row in result.exchanges
+                          if isinstance(row.answer, list_exchange.ExchangeAnswer)],
+                         [("initial:answer:0", "First."), ("initial", "Second.")])
 
     def test_studio_question_keeps_its_answer_box_after_a_zone_change(self) -> None:
         record = self.cut_native_question("zone-change")

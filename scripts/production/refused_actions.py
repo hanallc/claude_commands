@@ -929,7 +929,7 @@ def _job() -> RefusalScan:
     command_limits = RefusalCommandLimits(settings.whole("refusal_command_chars"), settings.whole("refusal_command_lines"))
     projects = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
     folder = _state_folder()
-    send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
+    send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.default_send_script())
     return RefusalScan(projects, folder, send, local_machine(), time.time(), time.monotonic() + seconds, seconds, command_limits)
 
 

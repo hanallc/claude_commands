@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 from typing import Literal, TextIO, cast, override
 
 from scripts.mac_test import command_capture
@@ -59,7 +60,7 @@ from scripts.production import gate as production_gate
 from scripts.production import staff
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
-from scripts.lib import atomic_file, conf, free_space, process_start
+from scripts.lib import atomic_file, conf, free_space, process_start, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
@@ -133,6 +134,93 @@ class HanaGpuPlacementTests(unittest.TestCase):
             started, = fixture.server.handle_request(step)
             assert isinstance(started, wire.LocalPlacementGranted), started
             self.assertEqual((started.assignment.destination, started.assignment.since), (local.destination, step.since))
+
+    def test_a_hana_step_asks_aws_again_when_the_limit_has_room(self) -> None:
+        wait_seconds = 180
+        limited, room = placement.TemporaryExclusion("daily_limit"), placement.AllowedHost()
+        # An older service saved the refusal as final. Its rows ask again too.
+        for target, reason, saved_as_final in (("hana-gpu", "daily_limit", False), ("cargo-aws", "daily_limit", False),
+                                               ("hana-gpu", "monthly_limit", True)):
+            with self.subTest(target=target, reason=reason), PlacementFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.cargo-aws=on\nlanes.cargo-aws.hana=2\n")
+                fixture.configure(remote_decline_wait_seconds=wait_seconds)
+                fixture.free(0)
+                box = placement.PlacementCandidate(placement.PlacementDestination("ssh", target, target,
+                    RepositoryScope("hana", HANA_REPOSITORY), 1))
+                local = local_candidate(fixture)
+                answers = [limited, room]
+                asked: list[placement.SpendingRun] = []
+
+                def spending(_bindings: object, _now: int, _wake: object, _daily_limit: object,
+                             run: placement.SpendingRun) -> Future[service.ScalerEligibility]:
+                    asked.append(run)
+                    answer: Future[service.ScalerEligibility] = Future()
+                    answer.set_result(answers.pop(0))
+                    return answer
+
+                def publish(step: wire.PlacementRequest) -> None:
+                    _ = publish_candidate(fixture, step)
+                    _ = publish_candidate(fixture, replace(step, constraints=replace(step.constraints, candidates=(local,))))
+
+                def refuse(step: wire.PlacementRequest) -> None:
+                    publish(step)
+                    remote = assignment_for(fixture, step)
+                    self.assertEqual(remote.destination, box.destination)
+                    claim = adopt_assignment(fixture, step, remote)
+                    authorized, = fixture.server.handle_request(consume_permission(f"start-{step.episode}", remote, claim))
+                    self.assertIsInstance(authorized, wire.FirstAuthorization)
+                    _ = fixture.server.handle_request(wire.ExecutionReport(f"refused-{step.episode}", remote, claim,
+                        execution_identity.ExecutionEvidenceUnavailable(reason, fixture.clock.now()),
+                        placement.AttemptDeclined(reason), placement.DispatchPathSettled()))
+                    fixture.clock.advance(1)
+                    publish(step)
+                    _ = fixture.run_pass()
+
+                def wait(steps: list[wire.PlacementRequest]) -> None:
+                    for step in steps:
+                        publish(step)
+                        waiting, = fixture.server.handle_request(step)
+                        assert isinstance(waiting, wire.PlacementWait), waiting
+                        self.assertEqual(waiting.since, step.since)
+                    self.assertEqual(fixture.queue_pids(), [step.owner.pid for step in steps])
+                    self.assertEqual(fixture.server.current_assignments, {})
+
+                with mock.patch.object(fixture.server.scaler_reader, "spending", side_effect=spending):
+                    steps: list[wire.PlacementRequest] = []
+                    for _index in range(2):
+                        step = placement_request(fixture)
+                        steps.append(replace(step, constraints=replace(step.constraints, candidates=(box, local))))
+                        refuse(steps[-1])
+                    if saved_as_final:
+                        for key, saved in fixture.server.assignments.items():
+                            fixture.server.assignments[key] = replace(saved, retry=placement.DoNotRetry(reason))
+                    # Before the decline wait ends, AWS gets no question.
+                    wait(steps)
+                    self.assertEqual(asked, [])
+                    # The limit is still reached. The two rows share one check, and each keeps its place.
+                    fixture.clock.advance(wait_seconds)
+                    wait(steps)
+                    self.assertEqual(asked, [placement.SpendingRun.HANA])
+                    # A new cost day gives room.
+                    fixture.clock.advance(wait_seconds)
+                    publish(steps[0])
+                    again = assignment_for(fixture, steps[0])
+                    self.assertEqual((again.destination, again.since), (box.destination, steps[0].since))
+                    self.assertEqual(asked, [placement.SpendingRun.HANA] * 2)
+
+    def test_only_a_spending_limit_lets_a_hana_step_ask_aws_again(self) -> None:
+        for target in ("hana-gpu", "cargo-aws"):
+            destination = placement.PlacementDestination("ssh", target, target, RepositoryScope("hana", HANA_REPOSITORY), 1)
+            for reason in ("daily_limit", "monthly_limit"):
+                with self.subTest(target=target, reason=reason):
+                    self.assertEqual(placement.retry_decision(destination, reason, 10, 180), placement.RetryAt(190))
+                    self.assertEqual(placement.retry_decision(destination, reason, 10, 180, pinned_host=True),
+                                     placement.DoNotRetry(reason))
+                    self.assertEqual(placement.retry_decision(destination, reason, 10, 180, "run_ends"),
+                                     placement.DoNotRetry(reason))
+            for reason in ("The Hana command is not supported", "The settings changed", "no tests to run"):
+                with self.subTest(target=target, reason=reason):
+                    self.assertEqual(placement.retry_decision(destination, reason, 10, 180), placement.DoNotRetry(reason))
 
     def test_hana_gpu_waits_for_both_assignment_limits(self) -> None:
         with PlacementFixture() as fixture:
@@ -656,8 +744,9 @@ class ManualSpendingReader(service.InProcessScalerReader):
 
     @override
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
-                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[service.ScalerEligibility]:
-        _ = daily_limit
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                 run: placement.SpendingRun = placement.SpendingRun.GATE) -> Future[service.ScalerEligibility]:
+        _ = daily_limit, run
         check: Future[service.ScalerEligibility] = Future()
         check.add_done_callback(lambda _done: wake())
         self.checks.append((bindings, check))
@@ -8297,6 +8386,60 @@ class MacOrderTests(unittest.TestCase):
             row = next(row for row in view.reading.view.waiting if row.pid == younger.owner.pid)
             self.assertEqual(row.placement_candidates, (placement.CandidateEligibility(destination,
                 placement.TemporaryExclusion("the target is busy")),))
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_waiter_names_the_lost_run_that_holds_the_mac_and_the_reason(self) -> None:
+        with PlacementFixture() as fixture:
+            hana = RepositoryScope("hana", HANA_REPOSITORY)
+            paths = claim_state.state_paths("mac")
+            mirror = claim_state.MacMirrorIdentity(HANA_REPOSITORY, "hana", "hana.json", "hana", fence_generation="a" * 32)
+            identity = claim_state.ClaimIdentity("lost-claim", "lost-episode", "lost-attempt")
+            fence = claim_state.lost_mac_fence_path(paths, identity, mirror.claim_file)
+            fence.parent.mkdir(parents=True)
+            record: claim_state.RemoteJobClaim = {
+                "claim_id": identity.claim_id, "episode": identity.episode, "attempt": identity.attempt,
+                "remote_host": "fixture-mac", "submitting_session": "lost-session", "pid": os.getpid(),
+                "proc_start": "ended-start", "what": "clippy hana", "worktree": str(fixture.root),
+                "since": "2026-12-22T10:05:00+00:00", "repo_name": "hana", "repo_key": HANA_REPOSITORY,
+                "mac_repository": mirror.record(),
+                "mac_watch_origin": {"mirror_root": "mirror", "machine_id": "11111111-2222-3333-4444-555555555555"},
+            }
+            mac_test.write_json(fence, record)
+            claims = claim_state.read_lost_mac_fences(paths)
+
+            waiter, other = (placement_request(fixture, session=OwningSession(f"{scope.name}-session"), scope=scope)
+                             for scope in (hana, RepositoryScope("other", "https://github.com/fixture/other")))
+
+            def shown() -> dict[str, tuple[str, str]]:
+                """Read the wait reason of each request from its own reply and from the queue view."""
+                fixture.clock.advance(1)
+                reasons: dict[str, tuple[str, str]] = {}
+                for request in (waiter, other):
+                    _ = publish_candidate(fixture, request, placement.TemporaryExclusion("busy"))
+                    reply, = fixture.server.handle_request(request)
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    view, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(view, wire.ViewReply)
+                    row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
+                    states = [entry[0].eligibility for entry in (reply.eligibility, row.placement_candidates)]
+                    own, listed = (state.reason for state in states if isinstance(state, placement.TemporaryExclusion))
+                    reasons[request.episode] = own, listed
+                return reasons
+
+            # The watcher gave no reason yet, so the present text stays.
+            busy = ("busy", "the target is busy")
+            self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
+            key = claim_state.pending_start_key(identity)
+            with (mock.patch.object(gate, "priority_labels", return_value={"lost-session": UnitLabels("director", unit="organon")}),
+                  mock.patch.object(user_zone, "user_zone", return_value=ZoneInfo("Asia/Ho_Chi_Minh"))):
+                mac_test.save_lost_claim_reasons(paths, claims, {key: "the Mac does not answer"})
+                line = "Mac held by a lost run of organon since 17:05: the Mac does not answer"
+                self.assertEqual(shown(), {waiter.episode: (line, line), other.episode: busy})
+            self.assertTrue(placement.waits_for_capacity(line))
+
+            mac_test.save_lost_claim_reasons(paths, claims, {})
+            self.assertFalse((paths.directory / mac_test.LOST_CLAIM_REASONS).exists())
+            self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_mac_only_waiter_names_the_ended_run_until_cleanup_settles(self) -> None:

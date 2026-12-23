@@ -67,7 +67,8 @@ def fixture_box(repo: Path, *, mode: gate.SuiteMode, type_dirs: Sequence[str],
 
 
 def spending_allowed(_bindings: tuple[gate_dispatch.GateDispatchBinding, ...], _now: int,
-                     _wake: Callable[[], None], _daily_limit: DailyLimitScope) -> Future[admission_service.ScalerEligibility]:
+                     _wake: Callable[[], None], _daily_limit: DailyLimitScope,
+                     _run: placement.SpendingRun) -> Future[admission_service.ScalerEligibility]:
     answer: Future[admission_service.ScalerEligibility] = Future()
     answer.set_result(placement.AllowedHost())
     return answer

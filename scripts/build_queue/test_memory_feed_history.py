@@ -48,7 +48,7 @@ from scripts.buildlog.mac_idle_test_support import (
     UNRECORDED_WORDS, write_idle_alert, write_idle_config, write_live_mac_state,
 )
 from scripts.build_queue import (
-    admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator,
+    admission_client, admission_protocol as wire, approved_moves, cloud_progress, memory_feed, person_actions, step_estimator,
     progress_profile, queue_lines, queue_view, queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -82,7 +82,7 @@ from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.build_queue.memory_feed_test_support import (
     AWS_COST_TIME, FIXTURE_MACHINE, FeedStopped, MemoryFeedFixture, UNIT_LABELS_FOR, captured_reading,
-    fixture_published_view, icons_as_names, leftover_step, queued_reading, report_fixture, reservation_reading,
+    fixture_published_view, gate_candidates, icons_as_names, leftover_step, queued_reading, report_fixture, reservation_reading,
     setUpModule as setUpModule, with_queue_priority, with_wait_reason,
 )
 
@@ -1671,6 +1671,86 @@ class MemoryFeedTests(MemoryFeedFixture):
             moved, = [row for row in running if row["pid"] == 201]
             self.assertNotIn("last_move", moved)
 
+    def move_fixture(self) -> AdmissionFixture:
+        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
+        fixture.free(0)
+        fixture.hold_starts()
+        fixture.clock.epoch = datetime(2026, 11, 23, 16, 30, tzinfo=UTC).timestamp()
+        request = fixture.request(owner=fixture.fixture_owner(200, "200"))
+        request = replace(request, identity=replace(request.identity, unit="report"))
+        _ = self.enterContext(mock.patch.object(unit_labels, "unit_labels_for",
+            return_value={request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report")}))
+        _ = fixture.server.handle_request(request)
+        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("gone",
+            approved_moves.MoveRun("departed-step", 3, approved_moves.WordsApproval(), 1), "queue",
+            admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
+        _ = fixture.server.run_pass()
+        step_key = fixture.server.waiters[request.episode].row.get("move_id", "")
+        assert step_key
+        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("waiting",
+            approved_moves.MoveRun(step_key, 1, approved_moves.WordsApproval(), 1), "report",
+            admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
+        return fixture
+
+    def test_move_notices_show_saved_time_and_refusal_until_the_pass(self) -> None:
+        fixture = self.move_fixture()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            waiting = memory_feed.reading()["move_notices"]
+            self.assertEqual(waiting, [
+                {"unit": "queue", "detail": "Not applied: the run left the queue"},
+                {"unit": "report", "detail": "Move saved at 08:30 PST, waiting for the queue"},
+            ])
+        _ = fixture.server.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            applied = memory_feed.reading()
+        # An applied record of the same actor clears that actor's earlier refusal.
+        self.assertEqual(applied["move_notices"], [])
+        first = applied["waiters"][0]
+        self.assertEqual(first.get("approved_move"), {"from_place": 1, "to_place": 1, "at": "08:30 PST", "by": "nate in a plain shell",
+                                                      "words": "urgent", "grant": False})
+
+    def test_an_approved_move_orders_the_rows_after_restart_and_the_rows_carry_no_last_move(self) -> None:
+        # nate, 11-30 (List 919): the Moved column is removed, so no row carries last_move.
+        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
+        fixture.free(0)
+        fixture.hold_starts()
+        fixture.clock.epoch = datetime(2026, 11, 23, 20, 22, tzinfo=UTC).timestamp()
+        plain = fixture.request(owner=fixture.fixture_owner(200, "200"))
+        request = fixture.request(owner=fixture.fixture_owner(201, "201"), since=fixture.clock.now() + 1)
+        request = replace(request, identity=replace(request.identity, unit="report"),
+                          sidecar=str(fixture.scope(request.owner)))
+        _ = fixture.server.handle_request(plain)
+        _ = fixture.server.handle_request(request)
+        _ = self.enterContext(mock.patch.object(unit_labels, "unit_labels_for", return_value={
+            plain.identity.session_id: unit_labels.UnitLabels("phases", "fixture-runner", "phases"),
+            request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report"),
+        }))
+        key = fixture.server.waiters[request.episode].row.get("move_id", "")
+        assert key
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        nate = fixture_member("showrunner", name="nate")
+        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("move-201",
+            approved_moves.MoveRun(key, 2, approved_moves.WordsApproval(), 1), "report", str(nate.id), str(nate.id),
+            fixture.clock.now(), "urgent"))
+        _ = fixture.server.run_pass()
+        fixture.restart()
+        _ = fixture.server.handle_request(plain)
+        _ = fixture.server.handle_request(request)
+        _ = fixture.server.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            waiting = memory_feed.reading()["waiters"]
+            self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
+            self.assertEqual(waiting[0].get("approved_move"), {"from_place": 2, "to_place": 1, "at": "12:22 PST", "by": "nate",
+                                                               "words": "urgent", "grant": False})
+        fixture.free(60 * admission_records.GIB)
+        write_pressure_reading(fixture.root / "pressure")
+        _ = fixture.server.handle_request(request)
+        _ = fixture.server.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            running = memory_feed.reading()["walk"]
+            moved, = [row for row in running if row["pid"] == 201]
+            self.assertNotIn("last_move", moved)
+
     def test_queue_priority_reaches_the_feed_and_clears_when_removed(self) -> None:
         base = captured_reading()
         first = with_queue_priority(base)
@@ -1999,19 +2079,57 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(named)} · mac: busy")
 
     def test_verify_wait_row_names_the_local_pressure_and_busy_mac(self) -> None:
-        page = self.mac_wait_during_local_pressure_page()
-        expected = "natedev: memory pressure · mac: busy"
-        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
-        row, = cast(list[dict[str, object]], payload["waiters"])
-        order_note = "Newest eligible copy starts first"
-        row["order_note"] = order_note
-        tips, table = self.render_assignment_table(payload)
-        # nate, 12-16 (L2918): the row shows each machine as its icon, not its name in words.
-        shown = "[natedev] memory pressure · [mac] busy"
-        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{shown}</span>', icons_as_names(table))
-        self.assertEqual(icons_as_names(table).count(shown), 1)
-        self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
-        self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
+        for token_first in (False, True):
+            with self.subTest(token_first=token_first):
+                page = self.mac_wait_during_local_pressure_page(token_first=token_first)
+                place = 2 if token_first else 1
+                self.assertEqual(len(page["waiters"]), place)
+                if token_first:
+                    self.assertEqual(page["waiters"][0].get("why"), "Cargo token")
+                self.assertIn(memory_feed.MachineWait(machine="natedev", place=place, reason="memory pressure"),
+                              page["waiters"][-1]["machine_waits"])
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                row = cast(list[dict[str, object]], payload["waiters"])[-1]
+                order_note = "Newest eligible copy starts first"
+                row["order_note"] = order_note
+                tips, table = self.render_assignment_table(payload)
+                shown = icons_as_names(table)
+                self.assertIn('<span class="wait-note" data-inline-wait-reason="">[natedev] memory pressure</span>', shown)
+                self.assertEqual(shown.count("memory pressure"), 1)
+                self.assertIn('<span class="wait-note" data-candidate-reasons="">[mac] busy</span>', shown)
+                self.assertEqual(shown.count("[mac] busy"), 1)
+                self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
+                tip = "\n".join(tips["waiters"][-1])
+                self.assertIn("natedev: memory pressure · mac: busy", tip)
+                self.assertEqual(tip.count("memory pressure"), 1)
+                self.assertEqual(tip.count("mac: busy"), 1)
+
+        host, guest, scaler = gate_candidates(placement.AllowedHost())
+        local = replace(host, eligibility=placement.TemporaryExclusion("memory pressure on natedev"))
+        mac = replace(guest, destination=replace(guest.destination, target="mac", host="mac"),
+                      eligibility=placement.TemporaryExclusion("busy"))
+        local_only = placement.GateTargets(("natedev",), (("mac-linux", "off"), ("aws", "off")))
+        for candidates, selection in (((local, mac, guest, scaler), None), ((local,), local_only)):
+            page = self.placement_wait_page("/fixture/claude_commands", candidates, selection=selection,
+                                            reason=admission_records.MemoryPressure(30.0))
+            self.assertIn(memory_feed.MachineWait(machine="natedev", place=1, reason="memory pressure"),
+                          page["waiters"][0]["machine_waits"])
+            for unavailable in (False, True):
+                with self.subTest(selection=selection, unavailable=unavailable):
+                    payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                    row, = cast(list[dict[str, object]], payload["waiters"])
+                    if unavailable:
+                        row["head_room"] = {"unavailable": True}
+                    tips, table = self.render_assignment_table(payload)
+                    tip = "\n".join(tips["waiters"][0])
+                    self.assertIn("Waits for", tip)
+                    self.assertEqual(tip.count("natedev: memory pressure"), 1)
+                    self.assertEqual(icons_as_names(table).count("[natedev] memory pressure"), 1)
+                    if selection is None:
+                        self.assertEqual(tip.count("mac: busy"), 1)
+                        self.assertNotIn("Because", tip)
+                    else:
+                        self.assertIn("mac-linux: the target is off · aws: the target is off", tip)
 
     def test_placed_mac_build_shows_the_verify_call_without_process_evidence(self) -> None:
         page = self.mac_verify_call_page()
