@@ -203,6 +203,15 @@ class NoticeStates(ReviewLinksServerFixture):
             with change_page.retry_saved_words():
                 _ = list_page.deliver_go(self.root, go_id, retry_words=True)
             self.assertEqual((copies.call_count, send.review_copies(key, worker.id)), (8, 1))
+            # The session changes during a queue send. The copy counts for the session that got it.
+            row = replace(worker, current_session=staff.StaffId(str(uuid4())))
+            route.return_value = send.PaneWorkerRecipient(row)
+            _ = send.deliver_kept(worker.id)
+            fixture.staff_rows[worker.id] = row
+            for _ in range(4):
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                _ = send.deliver_kept(worker.id)
+            self.assertEqual(copies.call_count, 11)
 
     @staticmethod
     def accept_alert(failures: int = 0) -> Callable[[str, str, send.QueuedMessage, str], send.DirectorHandoff]:

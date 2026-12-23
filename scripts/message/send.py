@@ -3433,14 +3433,14 @@ def drained_review(state: KeyState, key: str, slot: str, wait: HandoffWait | Non
 
 
 def record_worker_session(key: str, person: str, session: str) -> None:
-    """Count a direct worker copy for its session, so a new session of this worker gets its own copies."""
+    """Count a worker copy for the session that got it, so a new session of this worker gets its own copies."""
     with key_states() as states:
         copies = states.setdefault(key, {"last": {}}).setdefault("worker_sessions", {}).setdefault(person, {})
         copies[session] = copies.get(session, 0) + 1
 
 
-def worker_review_copies(member: KeptMember, entries: list[QueuedMessage], *, submitted: bool) -> None:
-    """Continue the copy count of the current worker session. A submitted copy saves the new count."""
+def continue_worker_copies(member: KeptMember, entries: list[QueuedMessage]) -> None:
+    """Give each notice the copy count of the current worker session."""
     if not (isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker" and member.current_session):
         return
     session, owner = str(member.current_session), kept_owner(member)
@@ -3449,13 +3449,13 @@ def worker_review_copies(member: KeptMember, entries: list[QueuedMessage], *, su
             key, person = entry["key"], entry.get("review_recipient")
             if not key or not person or "review_notice" not in entry:
                 continue
-            state = states.setdefault(key, {"last": {}})
-            if submitted:
-                copies = states.get(kept_attempt_key(entry), {"last": {}}).get("delivery_copies", {}).get(owner, 0)
-                state.setdefault("worker_sessions", {}).setdefault(person, {})[session] = copies
-            elif sessions := state.get("worker_sessions", {}).get(person):
-                attempt = states.setdefault(kept_attempt_key(entry), {"last": {}})
-                attempt.setdefault("delivery_copies", {})[owner] = sessions.get(session, 0)
+            attempt = states.get(kept_attempt_key(entry), {"last": {}}).get("delivery_copies", {})
+            sessions = states.get(key, {"last": {}}).get("worker_sessions", {}).get(person)
+            if sessions:
+                states.setdefault(kept_attempt_key(entry), {"last": {}}).setdefault("delivery_copies", {})[owner] = sessions.get(session, 0)
+            elif copies := attempt.get(owner, 0):
+                # A row of an older sender has only the count of the queue.
+                states.setdefault(key, {"last": {}}).setdefault("worker_sessions", {})[person] = {session: copies}
 
 
 def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
@@ -13917,7 +13917,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     notice = is_delivery_notice(entries[0]["key"] or "")
     handoff = (entries[0]["key"] or "").startswith("kept-handoff:")
     limit = 1 if handoff else delivery_copy_limit()
-    worker_review_copies(member, entries, submitted=False)
+    continue_worker_copies(member, entries)
     copies = delivery_copies(keys, owner)
     entry: QueuedMessage = entries[0]
     if result_transport(entry):
@@ -14213,8 +14213,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             copies = prior_copies
         elif isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
-            if isinstance(result, WorkerMessageUnconfirmed):
-                worker_review_copies(member, entries, submitted=True)
         if isinstance(result, DeliveryLimitReached):
             copies = limit
         if copies >= limit and keys[0].startswith("producer-batch:") and isinstance(result, UncertainRelayDelivery):
@@ -15966,8 +15964,13 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                          retry_worker=(keep_review or options.kept_entry is not None
                                                        and options.kept_entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)))
             submitted = isinstance(result, WorkerMessageUnconfirmed)
-            if submitted and route.row.current_session and options.kept_entry is None and keep_review and key:
-                record_worker_session(key, stable.value, str(route.row.current_session))
+            if submitted and route.row.current_session:
+                kept = options.kept_entry
+                if kept is None:
+                    if keep_review and key:
+                        record_worker_session(key, stable.value, str(route.row.current_session))
+                elif "review_notice" in kept and kept["key"] and (person := kept.get("review_recipient")):
+                    record_worker_session(kept["key"], person, str(route.row.current_session))
             if (submitted and _can_keep_transport(options, message, pause_delivery)
                     or keep_review and result.outcome == "retry"):
                 if (no_notice := reply_without_notice(message, started, membership)) is not None:
