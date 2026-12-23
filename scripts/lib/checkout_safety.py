@@ -10,7 +10,7 @@ import platform
 import subprocess
 
 from scripts.buildlog.repository import checkout_git_environment, repository_git_timeout
-from scripts.lib import git_files, process_start
+from scripts.lib import folder_publication, git_files, process_start
 
 
 MAC_SCAN_SECONDS = 1
@@ -19,6 +19,7 @@ MAC_SCAN_SECONDS = 1
 @dataclass(frozen=True)
 class ProcessDirectoriesRead:
     paths: tuple[Path, ...]
+    sealed_folders: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,8 +48,54 @@ def thread_in_exit(stat: Path) -> bool:
     return fields[0] in (b"Z", b"X", b"x") or bool(int(fields[6]) & PF_EXITING)
 
 
+def _sealed_folders(host: tuple[folder_publication.LinuxMount, ...],
+                    mounts: tuple[folder_publication.LinuxMount, ...]) -> set[Path]:
+    """Find host folders that a sealed program mounts at a different path."""
+    folders: set[Path] = set()
+    for mount in mounts:
+        if mount.root == Path("/"):
+            continue
+        names = {local.point / mount.root.relative_to(local.root) for local in host
+                 if local.device == mount.device and mount.root.is_relative_to(local.root)}
+        if mount.point not in names:
+            folders.update(names)
+    return folders
+
+
+class SealedFolderScan:
+    """Share one mount table read across all processes in each Linux mount namespace."""
+
+    def __init__(self, proc: Path) -> None:
+        self.proc: Path = proc
+        self.host: tuple[folder_publication.LinuxMount, ...] = ()
+        self.folders: dict[str, tuple[Path, ...]] = {}
+
+    def for_process(self, process: Path) -> tuple[Path, ...]:
+        try:
+            namespace = os.readlink(process / "ns/mnt")
+            if namespace in self.folders:
+                return self.folders[namespace]
+            if not self.host:
+                caller = os.readlink(self.proc / "self/ns/mnt")
+                self.folders[caller] = ()
+                if namespace == caller:
+                    return ()
+                self.host = folder_publication.parse_linux_mounts((self.proc / "self/mountinfo").read_bytes())
+            mounts = folder_publication.parse_linux_mounts((process / "mountinfo").read_bytes())
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # Another process can still supply this namespace's table.
+            return ()
+        if not self.host or not mounts:
+            raise ValueError("empty Linux mount table")
+        folders = tuple(sorted(_sealed_folders(self.host, mounts)))
+        self.folders[namespace] = folders
+        return folders
+
+
 def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
     paths: list[Path] = []
+    sealed: set[Path] = set()
+    mounts = SealedFolderScan(proc)
     uid = os.getuid()
     try:
         for process in proc.iterdir():
@@ -59,6 +106,7 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                     continue
             except (FileNotFoundError, ProcessLookupError):
                 continue
+            sealed.update(mounts.for_process(process))
             tasks = process / "task"
             try:
                 threads = [thread for thread in tasks.iterdir() if thread.name.isdecimal()]
@@ -94,9 +142,9 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                 state = process_start.proc_table_start(int(process.name), proc)
                 if not isinstance(state, (process_start.Gone, process_start.Zombie)):
                     return ProcessDirectoriesUnreadable()
-    except OSError:
+    except (OSError, ValueError):
         return ProcessDirectoriesUnreadable()
-    return ProcessDirectoriesRead(tuple(paths)) if paths else ProcessDirectoriesUnreadable()
+    return ProcessDirectoriesRead(tuple(paths), tuple(sealed)) if paths else ProcessDirectoriesUnreadable()
 
 
 def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
@@ -164,7 +212,7 @@ def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
     """Tell if a process works in the checkout; a removed working folder reads "<path> (deleted)"."""
     deleted_paths = tuple(Path(str(cwd).removesuffix(" (deleted)"))
                           for cwd in directories.paths if cwd.name.endswith(" (deleted)"))
-    return any(cwd.is_relative_to(path) for cwd in (*directories.paths, *deleted_paths))
+    return any(folder.is_relative_to(path) for folder in (*directories.paths, *deleted_paths, *directories.sealed_folders))
 
 
 def checkout_keep_reason(path: Path, *,

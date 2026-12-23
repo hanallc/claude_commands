@@ -127,7 +127,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
-from scripts.lib import build_folders, conf, copy_record, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
+from scripts.lib import build_folders, checkout_safety, conf, copy_record, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
 from scripts.lib.scratch import delete_sweep_tree
@@ -181,6 +181,7 @@ LSOF_TIMEOUT_SECONDS = 120
 LSOF_CWD = "cwd"
 LSOF_MAPPED = ("txt", "mem")
 WORKS_IN = "works in it"
+SEALED_MOUNT = "has it mounted in a sealed program"
 ROOTS_IN = "has its root in it"
 MAPS_FILE = "maps a file in it"
 HOLDS_FILE = "holds a file open in it"
@@ -1016,6 +1017,8 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
         return ProcessUsesIncomplete()
     found: list[tuple[str, int, str]] = []
     path_prefix = tuple(map(os.fsencode, (prefix,) if isinstance(prefix, str) else prefix))
+    mount_roots = tuple(Path(os.fsdecode(root)) for root in path_prefix)
+    mounts = checkout_safety.SealedFolderScan(Path(proc))
     stop_after_first_use = stop_after_first_use and strict and len(path_prefix) == 1
     unreadable: set[int] = set()
     incomplete: set[int] = set()
@@ -1064,8 +1067,20 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                     keep_incomplete(pid, thread_path, "a thread status cannot be read")
             if not isinstance(task, UserTask) or task.exited or (owned_only and not task.owned_by_user):
                 continue
+            before_mounts = len(found)
+            if read_shared_paths:
+                try:
+                    for folder in mounts.for_process(Path(task.path)):
+                        if any(folder.is_relative_to(root) for root in mount_roots):
+                            found.append((str(folder), pid, SEALED_MOUNT))
+                            if stop_after_first_use:
+                                break
+                except (OSError, ValueError):
+                    keep_incomplete(pid, task.path, "its mount table cannot be read")
+                if stop_after_first_use and len(found) > before_mounts:
+                    break
             start_ticks = -1
-            if strict and not threaded and not stop_after_first_use:
+            if strict and not threaded and not stop_after_first_use and len(found) == before_mounts:
                 with suppress(OSError, ValueError, IndexError):
                     start_ticks = linux_process_stat(task.path).start_ticks
             first_path = len(found)

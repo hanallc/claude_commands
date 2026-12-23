@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import select
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Collection
@@ -14,6 +18,7 @@ from unittest import mock
 
 from scripts.copies import copies
 from scripts.lib import build_copies, pass_end
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class PassEndListTests(unittest.TestCase):
@@ -64,6 +69,45 @@ class PassEndListTests(unittest.TestCase):
         checkout = run / "review"
         (checkout / ".git").mkdir(parents=True)
         self.assertEqual(self.listed(run, directories=(checkout.resolve() / "src",)), [])
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux and Bubblewrap")
+    def test_a_sealed_checkout_stays_off_the_list_until_the_box_exits(self) -> None:
+        from scripts.lint import tmp_sweep
+
+        _, run, _ = self.folders()
+        home = run / "copy/root/home"
+        active = home / "repo"
+        idle = run / "idle"
+        for checkout in (active, idle):
+            (checkout / ".git").mkdir(parents=True)
+
+        def listed_paths() -> set[str]:
+            with redirect_stdout(io.StringIO()):
+                report = pass_end.list_pass_end_folders("unit", run)
+            self.assertIsNotNone(report)
+            assert report is not None
+            return {cast(dict[str, str], json.loads(line))["path"] for line in report.read_text().splitlines()}
+
+        def removal_uses() -> set[tuple[str, str]]:
+            uses = tmp_sweep.removal_process_paths(str(run))
+            self.assertEqual(tmp_sweep.process_scan_failure(uses), "")
+            assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+            return {(path, how) for path, _, how in uses.paths}
+
+        command = ["bwrap", "--ro-bind", "/", "/", "--ro-bind", str(home), "/tmp",
+                   "--chdir", "/tmp/repo", "--", "/bin/sh", "-c", "pwd; read -r done"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as box:
+            assert box.stdout is not None
+            self.assertTrue(select.select([box.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+            self.assertEqual(box.stdout.readline(), "/tmp/repo\n")
+            during = listed_paths()
+            mounted = removal_uses()
+            _ = box.communicate("done\n", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(box.returncode, 0)
+        self.assertEqual(during, {str(idle)})
+        self.assertEqual(listed_paths(), {str(active), str(idle)})
+        self.assertIn((str(home), "has it mounted in a sealed program"), mounted)
+        self.assertEqual(removal_uses(), set())
 
     def test_no_list_is_written_when_nothing_is_idle(self) -> None:
         home, run, _ = self.folders()

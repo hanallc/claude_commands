@@ -1140,12 +1140,12 @@ def linux_mounts() -> tuple[LinuxMount, ...]:
     table = Path("/proc/self/mountinfo").read_bytes()
     if table and table == _last_mount_table[0]:
         return _last_mount_table[1]
-    parsed = _parse_linux_mounts(table)
+    parsed = parse_linux_mounts(table)
     _last_mount_table = (table, parsed)
     return parsed
 
 
-def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
+def parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
     mounts: list[LinuxMount] = []
     for line in table.splitlines():
         fields = line.split()
