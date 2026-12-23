@@ -531,7 +531,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/family_move.py` | read | snapshot gives the staff names for the moved question history; StaffId names the keeper of the List. |
 | `scripts/production/family_move_proof.py` | read | StaffId names the keeper of the List in the sealed copy. |
 | `scripts/production/cull_report.py` | read | `snapshot` supplies owner names for the cull report and the New list. |
-| `scripts/production/fast_track.py` | read | copies.source_owner |
+| `scripts/production/fast_track.py` | read | copies.source_owner. `record_command` runs the record steps on the machine that owns the List. |
 | `scripts/production/waiting.py` | read | `snapshot` supplies staff rows. `Production.owner.id` identifies the owner. |
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
 | `scripts/production/land_runs.py` | read | local_snapshot, by_current_session, parent_of; `resolve_member_reference` resolves `lanes.exempt_unit` (a staff ID or a unique name) for `merge_unit` |
@@ -563,7 +563,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
 | `scripts/production/session_staff.py` | read | active, snapshot |
-| `scripts/production/session_work.py` | read | The pane hook supplies the StaffRow. The work text checks the role and pause state. |
+| `scripts/production/session_work.py` | read | The pane hook supplies the StaffRow. The work text checks the role and pause state. `snapshot` and `by_id` find the row for a read from the Mac. |
 | `scripts/production/refused_actions.py` | write | `snapshot` finds the unit and its showrunner. The scan removes handoff markers after it saves outgoing sessions. |
 | `scripts/production/retired_units.py` | read | `retain_local_staff_read` and `authority_snapshot` supply current staff data. `by_id` checks retirement. `all_rows` and `retirement_cleanup` protect names that staff or open retirements hold. |
 | `scripts/production/showrunner_parent.py` | write | cli_result, move, operation, snapshot |
@@ -580,7 +580,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/stranded_checkpoints.py` | read | active, StaffRow, StaffSnapshot; finds the active showrunner of a checkpoint's unit |
 | `scripts/production/style_units.py` | read | snapshot |
 | `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners, Go teams, and Go targets. `set_producer_top_item`, `clear_producer_top_item`, and `settle_priority_request` save priority changes. |
-| `scripts/production/tidy_wrapped.py` | read | initial_snapshot |
+| `scripts/production/tidy_wrapped.py` | read | initial_snapshot. `record_command` closes the records on the machine that owns the List. |
 | `scripts/production/transfer_unit.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/unit_command.py` | read | snapshot |
 | `scripts/production/unit_config.py` | read | snapshot |

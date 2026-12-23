@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shlex
 import subprocess
 import unittest
 from contextlib import redirect_stderr
@@ -17,7 +18,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.list_stop import admission
 from scripts.production.staff_rows_test_support import RUNNER
 from scripts.production import change_review, test_change_review
-from scripts.production import list_records, list_settings, test_the_list, the_list
+from scripts.production import list_records, list_settings, staff, test_the_list, the_list
 from scripts.production.list_records import ItemState, ItemType, StepStarted, WorkStep, shown_step
 
 KEEPER = test_the_list.MORTY.id
@@ -76,6 +77,44 @@ class ItemStepTests(unittest.TestCase):
                               and entry.what.event_id == tool]
                     self.assertEqual([(e.step, e.working_count, e.started) for e in events],
                                      [(step, item.working_count, datetime.fromtimestamp(started, UTC))])
+
+    def test_mac_step_goes_to_natedev(self) -> None:
+        item = self.working_item()
+        store = list_records.item_store(KEEPER)
+        before = store.path(item.id).read_bytes()
+        started = test_the_list.START.timestamp() + 0.25
+        self.save_run(item.id, started=started)
+        calls, fake = self.session / "calls", self.session / "ssh"
+        _ = fake.write_text("""#!/bin/sh
+if [ "$OFFLINE" = yes ]; then echo "natedev unavailable" >&2; exit 255; fi
+printf '%s\\n' "$4" >> "$CALLS"
+""")
+        fake.chmod(0o700)
+        with patch.object(staff, "is_owner", return_value=False), patch.dict(os.environ, {
+                "ZONE_SSH": str(fake), "CALLS": str(calls), "OFFLINE": "yes"}):
+            with redirect_stderr(io.StringIO()) as errors:
+                pass_record.record_pass_step(self.session, "review")
+            self.assertEqual(errors.getvalue(), "natedev unavailable\n")
+            os.environ["OFFLINE"] = "no"
+            with redirect_stderr(io.StringIO()) as errors:
+                pass_record.record_pass_step(self.session, "review")
+                self.assertEqual(item_steps.proving({self.session: {"1"}}, lambda _: [
+                    {"#": "1", "Item": item.id, "Merged": "today · abc", "Producer": "change maker"}]), set())
+            self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(store.path(item.id).read_bytes(), before)
+
+        sent = [shlex.split(line) for line in calls.read_text().splitlines()]
+        when = datetime.fromtimestamp(started, UTC)
+        self.assertEqual([line[line.index("$HOME/.claude/scripts/direct/item_steps.py") + 1:] for line in sent],
+                         [[item.id, "reviewing", "review", when.isoformat(), "pass_record", "worker"],
+                          [item.id, "proving", "change:abc:1", sent[1][-3], "change_review", "change maker"]])
+        # natedev gets the same step again after a lost reply.
+        for _ in range(2):
+            self.assertEqual(item_steps.main(sent[0][-6:]), 0)
+        saved = list_records.read_item(store, item.id, *store.read(item.id))
+        self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, StepStarted)
+                          and entry.what.event_id == "review"],
+                         [StepStarted("review", item.working_count, "pass_record", "worker", WorkStep.REVIEWING, when)])
 
     def test_gate_uses_the_named_phase_then_a_unique_matching_head(self) -> None:
         first, second = self.working_item(), self.working_item()

@@ -512,6 +512,12 @@ class DirectorStopTests(unittest.TestCase):
         _ = queue_order.path(OWNER.id).write_text("{}")
         self.assertIn("queue order", str(read(root, OWNER)))
 
+        # The Mac holds an old queue and no map. Without natedev, neither the old queue nor the plan is work.
+        unit_queue_map.map_path(OWNER.id).unlink()
+        with test_session_work.mac(root, ""), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(read(root, OWNER), idle())
+        self.assertEqual(errors.getvalue(), "")
+
     def test_direct_unit_with_a_pending_plan_phase_still_wakes(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("direct")

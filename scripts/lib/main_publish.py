@@ -17,7 +17,7 @@ import sys
 import tempfile
 from typing import NamedTuple, TypedDict, cast
 
-from scripts.lib import conf, land_main, main_push_lock, ssh_command, waiting_rows
+from scripts.lib import conf, land_main, main_push_lock, peer_reach, ssh_command, waiting_rows
 from scripts.lib.land_main import CommandTimeLimit as CommandTimeLimit, NoTimeLimit as NoTimeLimit, UNLIMITED_GIT
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -423,8 +423,7 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
     return ssh_command.run(remote, ssh_program=ssh_program, host=host, timeout=time_limit.seconds)
 
 
-def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
-    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
+def _natedev_command(script: str, arguments: list[str], *, record: bool) -> str:
     command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" '
     if record:
         # Each value stays in its own variable, because the name tells the session family.
@@ -432,15 +431,40 @@ def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, 
                           for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")) + command
         # A relative path must not find a file of the natedev home folder.
         command = "cd / && " + command
-    command += shlex.join(arguments)
-    limit = CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
-    done = ssh(command, ssh_program=ssh_program, host="natedev", time_limit=limit)
+    return command + shlex.join(arguments)
+
+
+def _natedev_limit() -> CommandTimeLimit:
+    return CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
+
+
+def read(script: str, arguments: list[str], *, ssh_program: str) -> subprocess.CompletedProcess[str]:
+    """Return the answer of natedev to a read that carries its caller. Raise NatedevSilent without an answer.
+
+    A failed connection ends after the short limit of peer_reach, and its record answers the next reads at once.
+    """
+    limit = _natedev_limit()
+
+    def call(command: list[str]) -> peer_reach.Reply:
+        done = ssh_command.run_command([ssh_program, *command[1:]], limit.seconds)
+        return (None, "", done) if isinstance(done, str) else (done.returncode, done.stdout, done.stderr)
+
+    remote = _natedev_command(script, arguments, record=True)
+    code, output, errors = peer_reach.run("natedev", [remote], call)
+    if code is None or code == peer_reach.SSH_NOT_CONNECTED:
+        raise ssh_command.NatedevSilent(f"natedev does not answer ({' '.join(errors.split())})")
+    return subprocess.CompletedProcess(remote, code, output, errors)
+
+
+def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
+    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
+    done = ssh(_natedev_command(script, arguments, record=record), ssh_program=ssh_program, host="natedev",
+               time_limit=_natedev_limit())
     if isinstance(done, str):
         unknown = " The result is not known. Read the record before you repeat the command." if record else ""
         print(f"{label}: natedev: {done}{unknown}", file=sys.stderr)
         return 1
-    print(done.stdout, end="")
-    print(done.stderr, end="", file=sys.stderr)
+    _ = ssh_command.show(done)
     if record and done.returncode and any(os.path.isfile(part) for arg in arguments for part in (arg, arg.partition("=")[2])):
         print("natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.", file=sys.stderr)
     return done.returncode

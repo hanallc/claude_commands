@@ -254,9 +254,24 @@ A unit rename skips the map and the old queue of that owner.
 
 With a map, these programs read the List.
 
-1. `session-start-pane-record.py` calls `session_work.py` at start, resume and compaction. It shows the rows from `owner_work.read`.
-2. `stop-direct-continue.py` checks `owner_work.read` for an action other than `nothing`. It skips rows in Merging or Proving.
+1. `session-start-pane-record.py` calls `session_work.text` at start, resume and compaction. It shows the rows from `owner_work.read`.
+2. `stop-direct-continue.py` calls `session_work.queue`. It finds an action other than `nothing` and skips rows in Merging or Proving.
 3. `unit_phases.py` calls `owner_work.read_many` for the units table.
+
+The queues, the maps and the List are on natedev, so the Mac cannot see which owner has a map.
+On the Mac, these reads run on natedev and carry the caller's session ID.
+
+1. `session_work.py text <staff id>` gives the session start text. `session_work.py queue <staff id>` gives the queue result to the stop hook.
+2. `unit_phases.py` makes the full units table on natedev. The Mac sends its pane width with `--columns`.
+3. `plan_tool.py format` gives the plan format of the caller.
+4. `style_plan.next_phase` sends the ticket count before it returns a repair phase. natedev finds if the owner has a map.
+
+Without an answer, the session start text and the stop hook show nothing. Reads 2 and 3 say `natedev does not answer` with the cause.
+They never use the old queue or the plan of the Mac.
+`main_publish.read` sends them through `peer_reach.run`. A failed connection ends after `peer.connect_seconds`.
+Its record answers the next reads at once for `peer.not_reached_seconds`.
+`natedev_forward_seconds` limits an answer after the connection.
+The stop hook then permits the stop. It reports no anomaly.
 
 The take sets the first step. `scripts/direct/item_steps.py` links each tool event to the Working item.
 It uses the event ID and start time for `the_list.record_step` on each retry.

@@ -483,6 +483,25 @@ class ProposalIssueTests(unittest.TestCase):
     def text(self) -> str:
         return self.issue.read_text(encoding="utf-8")
 
+    def test_mac_decision_commands_write_the_note(self) -> None:
+        _ = self.issue.write_text("---\nstatus: open\nstage: backlog\nstyle_count: 1\n---\n# Decision\n\nProposed ranking: \n")
+        issue = str(self.issue)
+        self.assertEqual(self.run_cli("fill-ranking", issue, "--proposed-ranking=2 of 5")[:2],
+                         (0, f"fill-ranking {self.issue.name}: set the ranking\n"))
+        self.assertIn("Proposed ranking: 2 of 5", self.text())
+        self.assertEqual(self.run_cli("fill-ranking", issue, "--proposed-ranking=3 of 5")[:2],
+                         (0, f"fill-ranking {self.issue.name}: unchanged\n"))
+        with (mock.patch.object(proposal_issue, "refresh_decision", return_value=["style_count"]) as refresh,
+              mock.patch.object(proposal_issue, "approve_unanswered", return_value=[]) as ruled,
+              mock.patch.object(proposal_issue, "ensure_decision_list_report") as report):
+            self.assertEqual(self.run_cli("refresh", issue, "--count", "3", "--body=- One\n- Two", "--proposed-ranking=")[0], 0)
+            self.assertEqual(refresh.call_args.args[:4], (self.issue, 3, "- One\n- Two", ""))
+            self.assertEqual(self.run_cli("approve-unanswered", issue, "--unit", "names", "--by", "showrunner",
+                                          "--approved-in", "sample")[1], f"approve-unanswered {self.issue.name}: unchanged\n")
+            self.assertEqual(ruled.call_args.args[:4], (self.issue, {"unit": "names"}, "showrunner", "sample"))
+            self.assertEqual(self.run_cli("list-report", issue, "--folder", str(self.root))[0], 0)
+            report.assert_called_once_with(self.issue, self.root, owner=None)
+
     def test_create_fills_template_and_protects_the_decision_key(self) -> None:
         template = self.root / "issue.yaml"
         _ = template.write_text("---\narea: \"[[{{AREA}}]]\"\nproject: \"[[{{PROJECT}}]]\"\n"

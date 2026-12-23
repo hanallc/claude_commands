@@ -4366,7 +4366,8 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
     unit_id = str(row.staff_id)
     repair = any("repair" in line.lower() and re.search(r"status:\s*todo", line)
                  for line in original.splitlines() if line.startswith("### Phase "))
-    if repair and not unit_queue_map.moved(row.staff_id):
+    # The Mac cannot see the map, so its count goes to natedev.
+    if repair and staff.is_owner() and not unit_queue_map.moved(row.staff_id):
         return RepairFirst()
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
         ledger.style_counts.refresh(row.staff_id, start=True)

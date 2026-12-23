@@ -1401,6 +1401,20 @@ def main(argv: list[str] | None = None) -> int:
     if arguments[:1] == ["_retire-production"] and (
             len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
         return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
+    if arguments[:1] == [RENAME_UNIT_RECORDS] and len(arguments) == 4:
+        try:
+            rename_unit_records(staff.native_id(arguments[1]), arguments[2], arguments[3], staff.snapshot())
+            return 0
+        except (Refusal, staff.StaffRefused, staff.StaffUnreadable, OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
+    if arguments[:1] == [RENAME_REVIEW_LIST] and (len(arguments) == 3 or arguments[3:] == ["--check"]):
+        try:
+            _ = rename_review_list(arguments[1], arguments[2], check=len(arguments) == 4)
+            return 0
+        except (Refusal, OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
     if arguments[:1] == ["_retire-list-owner"] and (len(arguments) == 3 or arguments[3:] == ["--check"]):
         try:
             identity, owner = map(staff.native_id, arguments[1:3])
@@ -1635,6 +1649,9 @@ def main(argv: list[str] | None = None) -> int:
 SCRIPTS = Path(__file__).resolve().parent.parent
 
 DETACHED_RUNS = "detached_runs"
+# The commands that the Mac runs on natedev during a rename.
+RENAME_UNIT_RECORDS = "_rename-unit-records"
+RENAME_REVIEW_LIST = "_rename-review-list"
 
 MAC_CLAIMS = Path.home() / ".local/state/mac-test/claims"
 
@@ -5638,50 +5655,61 @@ def _test_profile_rename(row: staff.StaffRow, record: staff.StaffSnapshot) -> bo
                                                 if base_kind(child.kind) == "unit" and child.parent == staff.ReportsTo(row.id))))
 
 
+def rename_review_list(old: str, new: str, *, check: bool = False) -> bool:
+    """Rename the change list on natedev, or check that it can have the new name. Return false when a check finds no list."""
+    if not staff.is_owner():
+        if staff.record_command(__file__, [RENAME_REVIEW_LIST, old, new, *(["--check"] if check else [])], main):
+            raise RenameRefused(f"natedev did not {'check' if check else 'rename'} the change list of {old}. "
+                                + "Run the rename again.")
+        return True
+    from scripts.production import change_review, change_routing
+
+    try:
+        if not check:
+            change_review.rename_list(old, new, lambda: None)
+            return True
+        folder = change_routing.lists_directory_if_configured()
+        if folder is None or not folder.is_dir():
+            return False
+        source = change_review.list_file(old)
+        if not source.exists() and not source.is_symlink():
+            return False
+        _ = change_review.join_lists(old, new, dry_run=True)
+        return True
+    except change_review.ChangeReviewError as error:
+        raise RenameRefused(str(error)) from error
+
+
 def _review_rename_path(identity: staff.StaffId) -> Path:
     return rename_notice_path(identity).with_name("rename-review.json")
 
 
 @admitted
-def _finish_test_review_rename(row: staff.StaffRow) -> bool:
-    from scripts.production import change_review
-
+def _finish_review_rename(row: staff.StaffRow) -> bool:
     receipt = _review_rename_path(row.id)
     if not receipt.exists():
         return False
     saved = unit_move.json_object(read_json(receipt))
     old, new = saved.get("old"), saved.get("new")
-    if row.kind != "test_showrunner" or not isinstance(old, str) or not isinstance(new, str):
+    if staff.is_owner() and row.kind != "test_showrunner" or not isinstance(old, str) or not isinstance(new, str):
         raise RenameRefused(f"{receipt}: expected a test showrunner and a valid new name")
     staff.validate_name(row.kind, new)
     if row.name == old:
         return False
     if row.name != new:
         raise RenameRefused(f"{receipt}: the review rename does not match {row.name}")
-    try:
-        change_review.rename_list(old, new, lambda: None)
-    except change_review.ChangeReviewError as error:
-        raise RenameRefused(str(error)) from error
+    _ = rename_review_list(old, new)
     receipt.unlink()
     sync_folder(receipt.parent)
     return True
 
 
-def _prepare_test_review_rename(row: staff.StaffRow, new: str) -> None:
+def _prepare_review_rename(row: staff.StaffRow, new: str) -> None:
     """Save the review list names before the staff name changes."""
-    from scripts.production import change_review, change_routing
-
-    folder = change_routing.lists_directory_if_configured()
-    if folder is not None and folder.is_dir():
-        source = change_review.list_file(row.name)
-        if source.exists() or source.is_symlink():
-            try:
-                _ = change_review.join_lists(row.name, new, dry_run=True)
-            except change_review.ChangeReviewError as error:
-                raise RenameRefused(str(error)) from error
-            receipt = _review_rename_path(row.id)
-            receipt.parent.mkdir(parents=True, exist_ok=True)
-            write_json(receipt, {"old": row.name, "new": new})
+    if rename_review_list(row.name, new, check=True):
+        receipt = _review_rename_path(row.id)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        write_json(receipt, {"old": row.name, "new": new})
 
 
 def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
@@ -5696,12 +5724,12 @@ def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
         raise RenameRefused(f"{previous.name}: run rename on {previous.doc.machine}")
 
     with staff.operation():
-        _prepare_test_review_rename(previous, new)
+        _prepare_review_rename(previous, new)
         recovered = staff.recover_profile_rename(identity, new)
         current = staff.by_id(identity)
         if current is not None and current.name == new:
             _finish_renamed_log(previous, current)
-            _ = _finish_test_review_rename(current)
+            _ = _finish_review_rename(current)
         return recovered
 
 
@@ -5735,17 +5763,19 @@ def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -
         changed = row.name != request.name or recovered is not None
         if not changed:
             changed = rename_qualified_workers(row)
-        if move_profile:
-            changed = _finish_test_review_rename(row) or changed
+        # The staff rename and the change list rename are two steps when natedev holds the list.
+        two_steps = move_profile or not staff.is_owner()
+        if two_steps:
+            changed = _finish_review_rename(row) or changed
         if row.name != request.name:
             from scripts.production import change_review
 
             previous = row
             try:
-                if move_profile:
-                    _prepare_test_review_rename(row, request.name)
+                if two_steps:
+                    _prepare_review_rename(row, request.name)
                     row = rename_owner(row, request.name)
-                    _ = _finish_test_review_rename(row)
+                    _ = _finish_review_rename(row)
                 else:
                     row = change_review.rename_list(previous.name, request.name, lambda: rename_owner(previous, request.name))
             except change_review.ChangeReviewError as error:
@@ -5896,8 +5926,6 @@ def rename_prepare_notice(row: staff.StaffRow, name: str) -> None:
 
 def repair_unit_name_references(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
     """Repair saved unit names before clearing the rename notice."""
-    from scripts.production import the_list, unit_queue
-
     path = rename_notice_path(row.id)
     if not path.exists():
         return False
@@ -5905,18 +5933,34 @@ def repair_unit_name_references(row: staff.StaffRow, record: staff.StaffSnapshot
     old = fields.get("old_name")
     if not isinstance(old, str) or fields.get("name") != row.name:
         return False
-    unique = not any(member.id != row.id and member.name == old for member in record.rows)
+    unique = _only_named(row.id, old, record)
     parent = record.parent_of(row)
     names: set[str] = {f"{parent.name}/{old}"} if parent is not None else set()
     if unique:
         names.add(old)
     rename_queued_unit_addresses(row.id, names, old)
-    _ = the_list.rename_unit_references(row.id, old, row.name, unique=unique)
-    if unique:
-        _ = unit_queue.rename_dependencies(row.id, old, row.name)
+    # The notice keeps the old name until natedev has the new one, so the next rename run can finish.
+    if staff.is_owner():
+        rename_unit_records(row.id, old, row.name, record)
+    elif staff.record_command(__file__, [RENAME_UNIT_RECORDS, row.id, old, row.name], main):
+        raise RenameRefused(f"natedev did not rename {old} in the List and the queues. Run the rename again.")
     del fields["old_name"], fields["name"]
     write_json(path, fields)
     return True
+
+
+def _only_named(identity: staff.StaffId, name: str, record: staff.StaffSnapshot) -> bool:
+    return not any(member.id != identity and member.name == name for member in record.rows)
+
+
+def rename_unit_records(identity: staff.StaffId, old: str, new: str, record: staff.StaffSnapshot) -> None:
+    """Change the unit name in the List and in the old queues of natedev."""
+    from scripts.production import the_list, unit_queue
+
+    unique = _only_named(identity, old, record)
+    _ = the_list.rename_unit_references(identity, old, new, unique=unique)
+    if unique:
+        _ = unit_queue.rename_dependencies(identity, old, new)
 
 
 def rename_queued_unit_addresses(identity: staff.StaffId, names: set[str], old: str) -> None:
