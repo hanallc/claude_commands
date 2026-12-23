@@ -2611,7 +2611,8 @@ def main() -> int:
             return 1
         undo_stop(family, f"move of the {family}")
         assert verdict
-        http_forms(plan, proof, claim, keys, sent_before, [], forms, RESERVED_CHANGES | {verdict.key, *(q.key for q in asked)})
+        http_forms(plan, proof, claim, keys, sent_before, [], forms,
+                   {*RESERVED_CHANGES, verdict.key, *(q.key for q in asked)})
         if not proof.passed:
             return 1
         recover_answer(plan.keeper, moved_parent, claim, proof)

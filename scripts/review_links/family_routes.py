@@ -1,9 +1,12 @@
 """Find the record family of an old key and the route of that family in the List."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
 import re
 from threading import Lock
+from typing import cast
 
 from scripts.production import list_settings
 from scripts.review_links import review_keys
@@ -23,21 +26,21 @@ _plan_lock = Lock()
 
 
 def _change_items(path: Path, revision: tuple[int, int, int]) -> dict[str, tuple[str, str]]:
-    from scripts.production import family_move
-
+    # family_move imports review_page, which imports this module.
+    planned_items = cast(Callable[[list_settings.Family], PlannedChanges],
+                         import_module("scripts.production.family_move").planned_items)
     with _plan_lock:
         if (path, revision) not in _plans:
-            plan = family_move.read_plan(list_settings.Family.CHANGES)
+            planned = planned_items(list_settings.Family.CHANGES)
             _plans.clear()
-            _plans[path, revision] = {row["key"]: (plan.keeper, row["item"]) for row in plan.records}
+            _plans[path, revision] = planned
         return _plans[path, revision]
 
 
 def change_items() -> dict[str, tuple[str, str]]:
     """Index each old key by its planned keeper and item, including stored rows."""
-    from scripts.production import family_move
-
-    path = family_move.plan_path(list_settings.Family.CHANGES)
+    plan_path = cast(Callable[[list_settings.Family], Path], import_module("scripts.production.family_move").plan_path)
+    path = plan_path(list_settings.Family.CHANGES)
     try:
         info = path.stat()
     except FileNotFoundError:

@@ -3940,7 +3940,8 @@ def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.St
         yield item
         return
     # change_move imports list_page, which imports this module.
-    from scripts.production import change_move
+    holds_only_the_move = cast(Callable[[list_records.ListItem, str, Path, staff.StaffSnapshot], bool],
+                               import_module("scripts.production.change_move").holds_only_the_move)
 
     index = item_changes.index()
     if item.key not in index.holders:
@@ -3950,8 +3951,7 @@ def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.St
     def old_row() -> ReviewItem:
         # The item now holds the change, so a check of the List would hide the old row.
         old = review_items.read_current(root, item, members, include_filed=True)
-        if change_move.missing(holder, change_move.read(
-                item.key, review_items.source_path(old), holder, members)) is not change_move.HistoryPresent.MATCH:
+        if not holds_only_the_move(holder, item.key, review_items.source_path(old), members):
             raise list_records.ListError(f'{item.key}: the item holds more than the move wrote.')
         return old
 

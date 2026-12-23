@@ -560,6 +560,11 @@ def missing(item: ListItem, history: ChangeHistory) -> ChangeHistory | HistoryPr
     return ChangeHistory(pending) if pending else HistoryPresent.MATCH
 
 
+def holds_only_the_move(item: ListItem, key: str, path: Path, members: staff.StaffSnapshot) -> bool:
+    """Tell if the item holds one change as the move wrote it from its old row."""
+    return missing(item, read(key, path, item, members)) is HistoryPresent.MATCH
+
+
 def _age(key: str, details: new_records.ChangeDetails) -> tuple[str, int]:
     date = re.match(r"^\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d)?", details["live"])
     return date[0].replace("T", " ") if date else "", int(key.rsplit("/", 1)[1][1:])

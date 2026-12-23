@@ -5276,10 +5276,10 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         store = list_records.item_store(row.keeper)
         with store.locked():
             item = list_records.load(row.keeper, row.item.id)
-            assert item.conversation is not None
             asked = list_exchange.Message(change + "/1", list_exchange.Nate.USER, "Which switch?", item.log[-1].time,
                                           recipient=staff.StaffId(row.item.owner), source_slot="1")
             item = list_records.with_report(item, list_records.ListReport(list_records.ReportKind.CHANGE, change, "New switch."))
+            assert item.conversation is not None
             the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING, closed=list_records.NoTimestamp.UNSET, closing_words="",
                                               record_details={**item.record_details, change: details},
                                               conversation=item.conversation.append(asked)))

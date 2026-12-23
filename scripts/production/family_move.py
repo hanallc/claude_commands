@@ -273,6 +273,12 @@ def read_plan(family: Family) -> Plan:
     return _read_map(family, plan_path(family))
 
 
+def planned_items(family: Family) -> dict[str, tuple[str, str]]:
+    """Index each old key of the saved map by its keeper and item, including stored rows."""
+    plan = read_plan(family)
+    return {row["key"]: (plan.keeper, row["item"]) for row in plan.records}
+
+
 def _private_file(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     write_bytes_atomic(path, (json.dumps(value, ensure_ascii=False, indent=1) + "\n").encode(), mode=0o600)
