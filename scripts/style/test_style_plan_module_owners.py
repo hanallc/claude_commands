@@ -44,7 +44,7 @@ class StylePlanTests(StylePlanFixture):
                                      (first, *counts))
         self.assertEqual(footprints[0], footprints[1])
         # A footprint calculated inside a selection commits its queued writes when it ends.
-        with ledger.finding_reads():
+        with ledger._refill_publication():  # pyright: ignore[reportPrivateUsage]
             _ = style_plan.EditedFiles(self.repo, ledger, style_plan.NoUnitBranch()).of(replace(held, finding_id="third-finding"))
             self.assertEqual(ledger._refill_write_batches[-1].operations, [])  # pyright: ignore[reportPrivateUsage]
             # A later reader in the same selection does not check the objects that the selection checked again.

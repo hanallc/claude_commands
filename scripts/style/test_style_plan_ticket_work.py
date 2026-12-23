@@ -11,17 +11,14 @@ from typing import final
 from unittest import mock
 
 from scripts.direct import phase_reservation
-from scripts.style import _rule_request, style_config, style_ledger, style_plan
+from scripts.style import _rule_request, style_ledger, style_plan
 from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
 
 
 @contextmanager
 def _simulated_planner() -> Generator[mock.Mock]:
-    """Simulate the Rust reader session and keep the fixture ledger in Python."""
-    config = mock.Mock(wraps=style_config, ReaderSource=style_config.ReaderSource,
-                       ticket_source=mock.Mock(return_value=style_config.ReaderSource.RUST))
-    with (mock.patch.object(style_plan, "style_config", config),
-          mock.patch.object(_rule_request, "session", side_effect=nullcontext),
+    """Simulate the planner and use the installed ledger extension."""
+    with (mock.patch.object(_rule_request, "session", side_effect=nullcontext),
           mock.patch.object(style_plan, "_ticket_work") as plan):
         yield plan
 
@@ -31,7 +28,7 @@ class TicketWorkTests(StylePlanFixture):
     def test_proposal_widen_gate_verify_and_checkpoint_match(self) -> None:
         require_installed_selector()
         results: list[object] = []
-        for source in style_config.ReaderSource:
+        for _ in ("first", "repeat"):
             case = TicketWorkTests()
             root = Path(case.enterContext(tempfile.TemporaryDirectory())) / "case"
             _ = case.enterContext(mock.patch.object(TicketWorkTests, "fixture_root", root))
@@ -39,8 +36,7 @@ class TicketWorkTests(StylePlanFixture):
                 case.setUp()
                 ticket = case.approved_reference_ticket()
                 destination = case.sources[1]
-                with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                      mock.patch.object(style_plan, "run_verification_step",
+                with (mock.patch.object(style_plan, "run_verification_step",
                                         return_value=subprocess.CompletedProcess([], 0)) as runner,
                       case.ledger() as ledger):
                     ledger.ticket_assign(ticket, "main")
@@ -70,9 +66,8 @@ class TicketWorkTests(StylePlanFixture):
         for packages in (("alpha", "beta"), ("",)):
             if packages == ("",):
                 _ = (self.unit / "Cargo.lock").write_text("version = 4\n")
-            for source in style_config.ReaderSource:
+            for source in ("first", "repeat"):
                 with (self.subTest(source=source, packages=packages),
-                      mock.patch.object(style_config, "ticket_source", return_value=source),
                       mock.patch.object(style_plan, "run_verification_step",
                                         return_value=subprocess.CompletedProcess([], 0)) as runner):
                     self.assertEqual(style_plan.verify_ticket(self.unit, ticket), 0)
@@ -97,10 +92,9 @@ class TicketWorkTests(StylePlanFixture):
         for judged in (False, True):
             if judged:
                 self.record(rule, path, self.tip, ticket)
-            for source in style_config.ReaderSource:
+            for source in ("first", "repeat"):
                 output = io.StringIO()
-                with (self.subTest(source=source, judged=judged), redirect_stdout(output),
-                      mock.patch.object(style_config, "ticket_source", return_value=source)):
+                with (self.subTest(source=source, judged=judged), redirect_stdout(output)):
                     status = style_plan.gate(self.unit, ticket)
                     self.assertEqual((status, output.getvalue()), (0, "mechanical\n") if judged else
                                      (1, f"unjudged: {rule} {path}\n"))
@@ -113,9 +107,8 @@ class TicketWorkTests(StylePlanFixture):
         ticket = self.approved_reference_ticket()
         for extra in ("", "fn unrelated() {}\n"):
             self.write(path, "fn read() { Outcome::NewName; }\n" + extra)
-            for source in style_config.ReaderSource:
-                with (self.subTest(source=source, extra=extra),
-                      mock.patch.object(style_config, "ticket_source", return_value=source)):
+            for source in ("first", "repeat"):
+                with (self.subTest(source=source, extra=extra)):
                     expected = (1, f"review: files outside approved findings: {path} "
                                 + "(change is not an approved rename reference)\n") if extra else (0, "approved proposal\n")
                     self.assertEqual(self.reference_gate(ticket), expected)
@@ -125,11 +118,10 @@ class TicketWorkTests(StylePlanFixture):
         publication = style_ledger.PendingPublication("1", "refs/heads/main", "base", "saved",
                                                       (self.sources[0],), str(self.root), "17")
         with self.ledger() as ledger:
-            for source in style_config.ReaderSource:
+            for source in ("first", "repeat"):
                 for head in ("base", "saved", "other"):
                     for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING, ""):
                         with (self.subTest(source=source, head=head, kind=kind),
-                              mock.patch.object(style_config, "ticket_source", return_value=source),
                               mock.patch.object(style_plan, "git", return_value=head) as git,
                               mock.patch.object(style_plan, "update_ticket_index") as index,
                               mock.patch.object(phase_reservation, "read_state", side_effect=[{"kind": kind}, {}]),
@@ -157,7 +149,6 @@ class TicketWorkTests(StylePlanFixture):
         publication = style_ledger.PendingPublication("1", "refs/heads/main", "base", "saved",
                                                       (self.sources[0],), str(self.root), "17")
         with (self.ledger() as ledger,
-              mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
               mock.patch.object(style_plan, "git", return_value="base") as git,
               mock.patch.object(style_plan, "_ticket_work", return_value={"next": "resume", "operations": ["move_head"]})):
             with self.assertRaisesRegex(style_ledger.CheckCouldNotRun, "invalid publication plan"):
@@ -171,10 +162,9 @@ class TicketWorkTests(StylePlanFixture):
             ledger.ticket_assign(ticket, "main")
         worker = "impl2"
         destination = "crates/alpha/src/extra.rs"
-        for source in style_config.ReaderSource:
-            with (self.subTest(source=source), redirect_stdout(io.StringIO()),
-                  mock.patch.object(style_config, "ticket_source", return_value=source)):
-                run = self.root / source.value
+        for source in ("first", "repeat"):
+            with (self.subTest(source=source), redirect_stdout(io.StringIO())):
+                run = self.root / source
                 phase = run / "phases" / "17"
                 phase.mkdir(parents=True)
                 with mock.patch.object(style_plan, "_ticket_work") as planner:
@@ -225,8 +215,8 @@ class TicketWorkTests(StylePlanFixture):
         source = "fn label(count: usize) {\n    map(|g| g + 1);\n}\n"
         ticket, ids = self.approved_binding_ticket(source, ((2, "g", "count"),), save_base=True)
         self.write(self.sources[0], source.replace("|g| g", "|count| count"))
-        for reader in style_config.ReaderSource:
-            with self.subTest(reader=reader), mock.patch.object(style_config, "ticket_source", return_value=reader):
+        for reader in ("first", "repeat"):
+            with self.subTest(reader=reader):
                 status, output = self.reference_gate(ticket)
                 self.assertEqual(status, 1, output)
                 self.assertIn(f"{ids[0]}: rename blocked by outer binding 'count' at line 1", output)

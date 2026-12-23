@@ -242,11 +242,16 @@ class StylePlanTests(StylePlanFixture):
         self.write(self.sources[3], "enum Shape { Round }\n")
         self.assertEqual(self.reference_gate(replacement), (1, f"review: {freed.finding_id}: Shape::Round -> Shape::Square "
                                                                   + f"not applied in {self.sources[3]}\n"))
-        self.assertEqual(style_plan._unbuilt_findings(ledger, origin.issue), ())  # pyright: ignore[reportPrivateUsage]
+
+        def unbuilt() -> tuple[style_ledger.HeldFinding, ...]:
+            return tuple(item for item in ledger.proposal_findings(origin.issue)
+                         if isinstance(item.build_ticket, style_ledger.NoBuildTicket))
+
+        self.assertEqual(unbuilt(), ())
         self.assertEqual(ledger.ticket_yield(replacement, self.sources[3]), (freed.finding_id,))
         _ = subprocess.run(["git", "-C", str(self.repo), "checkout", "--", self.sources[3]], check=True)
         self.assertEqual(self.reference_gate(replacement), (0, "approved proposal\n"))
-        self.assertEqual([finding.finding_id for finding in style_plan._unbuilt_findings(ledger, origin.issue)],  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([finding.finding_id for finding in unbuilt()],
                          [freed.finding_id])
 
     def test_no_magic_decision_tickets_take_every_file_and_all_its_findings(self) -> None:

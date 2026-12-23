@@ -35,8 +35,9 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.style import fake_fmt
 from scripts.style.style_child_test_support import style_cli_command, unqueued_style_children
-from scripts.style.style_reader_test_support import python_reader
 from scripts.style import mechanical_classes
+from dataclasses import dataclass
+from scripts.style.unit_plans import AllCrates
 from scripts.style import rules
 from scripts.style import style_ledger
 from scripts.style import style_rules
@@ -80,7 +81,7 @@ def unit_staff_id(name: str) -> str:
 
 def configure_selector_fixture(environment: dict[str, str]) -> None:
     """Set the selector and protocol for a private fixture."""
-    _ = write_config_fixture(Path(environment["CONF_DIR"]) / "style_reader.conf", "selection=rust\nprotocol=1\n")
+    _ = write_config_fixture(Path(environment["CONF_DIR"]) / "style_reader.conf", "protocol=1\n")
 
 
 def require_installed_selector() -> None:
@@ -152,6 +153,28 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
     if check and result.returncode:
         raise subprocess.CalledProcessError(result.returncode, command, result.stdout, result.stderr)
     return result
+
+
+@dataclass(frozen=True)
+class QueueTicket:
+    kind: str
+    family: str
+    crate: str
+    files: tuple[str, ...]
+    rules: tuple[str, ...]
+    sites: tuple[style_ledger.ListedSite, ...] = ()
+    cells: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def read(cls, row: dict[str, object]) -> QueueTicket:
+        text = style_reader.json_text
+        crate = text(row["crate"])
+        sites = tuple(style_ledger.ListedSite(text(site.get("rule", row["rule"])), text(site["path"]), crate,
+                                             style_reader.json_integer(site["line"]), text(site["text"]))
+                      for site in map(style_reader.json_object, style_reader.json_list(row["sites"])))
+        cells = tuple((text(rule), text(path)) for rule, path in map(style_reader.json_list, style_reader.json_list(row["cells"])))
+        return cls(text(row["kind"]), text(row["family"]), crate, tuple(map(text, style_reader.json_list(row["files"]))),
+                   tuple(map(text, style_reader.json_list(row["rules"]))), sites, cells)
 
 
 class StylePlanFixture(unittest.TestCase):
@@ -235,7 +258,6 @@ class StylePlanFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
 
     def configure_fixture(self) -> None:
-        _ = self.enterContext(python_reader())
         _ = self.enterContext(mock.patch.object(style_next_adapter, "reader_binary", new=installed_selector))
         _ = self.enterContext(unqueued_style_children())
         _ = self.enterContext(mock.patch.object(mechanical_classes, "classes", return_value=self.fixture_classes))
@@ -366,6 +388,30 @@ class StylePlanFixture(unittest.TestCase):
         ledger = style_ledger.open_ledger(self.repo)
         self.addCleanup(ledger.close)
         return ledger
+
+    def queue_tickets(self, families: tuple[rules.Family, ...] = ("names",)) -> tuple[QueueTicket, ...]:
+        self.finish_judging()
+        unit = unit_staff_id("names")
+        state = style_next_adapter.SelectionState(
+            unit=style_next_adapter.UnitIdentity(unit, "names", "demo-style-names"),
+            branch_point="main", families=families, first_files=frozenset(),
+            family_pilot_scopes={family: AllCrates() for family in families}, board=self.board(),
+            unit_file_holders={}, open_tickets=1, worktree=self.unit, pending_sync=None,
+            proposals_folder=None, production_id="", mechanical_rules=frozenset())
+        with self.ledger() as ledger:
+            reply = style_next_adapter.run_cargo_style("queue", self.repo, ledger.database, unit, state)
+        return tuple(QueueTicket.read(row) for row in style_next_adapter.reply_list(reply, "tickets"))
+
+    def read_slices(self, paths: list[str]) -> tuple[tuple[str, ...], ...]:
+        rule = self.rule("slice")
+        self.tip = self.commit()
+        self.sync()
+        self.unit_takes_tip()
+        for path in self.sources:
+            self.record(rule, path, self.tip)
+        slices = tuple(ticket.files for ticket in self.queue_tickets())
+        self.assertCountEqual([path for group in slices for path in group], paths)
+        return slices
 
     def sync(self) -> None:
         with style_ledger.open_ledger(self.repo) as ledger:

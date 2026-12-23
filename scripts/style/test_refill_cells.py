@@ -180,11 +180,11 @@ class JudgmentCellsTests(LedgerTestCase):
         self.set_tip(tip)
         with self.ledger() as cold:
             expected = self.coverage(cold)
-        code = cast(Callable[[bytes], object], vars(style_ledger)["_rust_code"])
+        code = cast(Callable[[bytes], object], vars(style_ledger)["_read_rust_code"])
         with self.ledger() as warm, self.tip_builds() as tips:
             judgments = cast(Callable[..., object], getattr(warm, "_judgments"))
             with mock.patch.object(warm, "_judgments", wraps=judgments) as histories:
-                with mock.patch.object(style_ledger, "_rust_code", wraps=code) as sources:
+                with mock.patch.object(style_ledger, "_read_rust_code", wraps=code) as sources:
                     self.assertEqual(self.coverage(warm), expected)
                     histories.assert_not_called()
                     sources.assert_not_called()

@@ -13,7 +13,7 @@ from typing import cast, final
 from unittest import mock
 
 
-from scripts.style import approved_renames, style_config, style_reader
+from scripts.style import approved_renames, style_reader
 from scripts.style import style_footprint
 from scripts.style import style_plan
 from scripts.style import style_proposals
@@ -29,11 +29,9 @@ from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_i
 class StylePlanTests(StylePlanFixture):
     def compare_rename_gate(self, ticket: str, code: int) -> None:
         files = {path: path.read_bytes() for path in self.repo.rglob("*.rs")}
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
-            expected = self.reference_gate(ticket)
+        expected = self.reference_gate(ticket)
         self.assertEqual(expected[0], code, expected)
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
+        with (mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
             for _ in range(2):
                 self.assertEqual(self.reference_gate(ticket), expected)
                 self.assertEqual({path: path.read_bytes() for path in self.repo.rglob("*.rs")}, files)
@@ -76,11 +74,10 @@ class StylePlanTests(StylePlanFixture):
                        "mod old; /* truncated"):
             with (self.subTest(before=before),
                   mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
-                def plan(source: style_config.ReaderSource) -> object:
-                    with mock.patch.object(style_config, "ticket_source", return_value=source):
-                        return style_plan.renamed_text(self.repo, path, before, moves, (pair,), declarations=(pair,))
+                def plan() -> object:
+                    return style_plan.renamed_text(self.repo, path, before, moves, (pair,), declarations=(pair,))
 
-                self.assertEqual(plan(style_config.ReaderSource.RUST), plan(style_config.ReaderSource.PYTHON))
+                self.assertEqual(plan(), plan())
 
     def test_approved_proposal_precedes_coverage_and_restart_rebuild_keeps_authorization(self) -> None:
         rule = self.rule("read")

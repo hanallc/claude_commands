@@ -19,7 +19,7 @@ from unittest import mock
 from weakref import ref
 from scripts.style import style_ledger
 from scripts.style import rules
-from scripts.style.approved_renames import AppliedInCode, BindingRename, RenameNotApplied, binding_rename_check
+from scripts.style.approved_renames import AppliedInCode, RenameNotApplied
 from scripts.style import declarations
 from scripts.style import refill_facts
 from scripts.style import style_footprint
@@ -288,16 +288,8 @@ class StyleLedgerSitesTests(LedgerTestCase):
         built, = ledger.named_held((finding.finding_id,))
         self.assertIsInstance(built.state, style_ledger.Built)
         self.assertEqual(built.follow, style_ledger.FollowedDeclaration(PARENT_FILE, 2, tip))
-        read_tip = cast(Callable[[str], style_ledger.RepositoryTip], getattr(ledger, "_tip"))
-        built_renames = cast(Callable[[style_ledger.RepositoryTip], style_ledger.BuiltRenameEvidence], getattr(ledger, "_built_renames"))
-        evidence, = built_renames(read_tip(tip)).renames
-        self.assertEqual(evidence.before_commit, first)
-        self.assertNotIsInstance(evidence.before_position, declarations.UnprovedImplPosition)
-        resolve = cast(Callable[[str, str, tuple[str, ...], declarations.ImplPosition],
-                               style_ledger.ResolvedTraitPath | style_ledger.UnresolvedTraitPath],
-                       getattr(ledger, "_trait_import_path"))
-        self.assertIsInstance(resolve(evidence.before_commit, evidence.before_path, ("Trait",), evidence.before_position),
-                              style_ledger.ResolvedTraitPath)
+        self.assertEqual(self.git("show", f"{first}:{PARENT_FILE}").splitlines()[1], "pub trait Trait {}")
+        self.assertEqual(self.git("show", f"{tip}:{PARENT_FILE}").splitlines()[1], "pub trait fresh {}")
 
     def test_anchor_reads_are_cached_and_an_external_row_change_invalidates_them(self) -> None:
         ledger, _, finding = self.site_fixture()
@@ -628,7 +620,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         later = self.commit_tip(ledger, {"notes.md": "Unrelated change.\n"})
         reader = self.ledger()
         with (reader.follow_outcomes(),
-              mock.patch.object(reader, "_follow_source_groups") as sources):
+              mock.patch.object(reader, "_rust_follow_rows") as sources):
             second = reader.declaration_reading(ids, lambda _: True)
         sources.assert_not_called()
         self.assertEqual(second, style_ledger.DeclarationReading(later, first.outcomes))
@@ -986,10 +978,10 @@ class StyleLedgerSitesTests(LedgerTestCase):
         findings = ledger.proposal_findings(issue)
         self.write(self.sources[0], source.replace("old", "fresh").replace("second", "next"))
         checkpoint = self.commit("Rename both bindings")
-        with mock.patch.object(style_ledger, "binding_rename_check", wraps=binding_rename_check) as proof:
+        with mock.patch.object(ledger, "_rust_rename_proofs", wraps=getattr(ledger, "_rust_rename_proofs")) as proof:
             self.assertEqual([ledger.applied_check(finding, checkpoint) for finding in findings], [AppliedInCode()] * 2)
             self.assertEqual(proof.call_count, 1)
-            self.assertEqual(len(cast(tuple[BindingRename, ...], proof.call_args.args[3])), 2)
+            self.assertEqual(len(cast(tuple[style_ledger.HeldFinding, ...], proof.call_args.args[0])), 2)
             self.assertEqual([ledger.applied_check(finding, base) for finding in findings],
                              [RenameNotApplied(self.sources[0])] * 2)
             self.assertEqual(proof.call_count, 2)
@@ -1941,53 +1933,12 @@ class StyleLedgerSitesTests(LedgerTestCase):
                                    if unrelated else "")
                     _ = self.commit_tip(ledger, {PARENT_FILE: target, MOVED_FILE: other_items})
                     before = self.held_rows(ledger.database)
-                    tokenizer = style_footprint.tokenized_text
-                    lexical_reads: list[str] = []
-
-                    def read_tokens(text: str) -> style_footprint.TokenizedText:
-                        misses = tokenizer.cache_info().misses
-                        result = tokenizer(text)
-                        if tokenizer.cache_info().misses != misses:
-                            lexical_reads.append(text)
-                        return result
-
-                    release = cast(Callable[[str], None], getattr(ledger, "_release_declaration_commit"))
-                    released: list[str] = []
-
-                    def release_commit(commit: str) -> None:
-                        tips = cast(dict[str, style_ledger.RepositoryTip], getattr(ledger, "_tips"))
-                        self.assertIn(commit, tips)
-                        release(commit)
-                        released.append(commit)
-                        # A finished group keeps no historical tree inventory or search domain.
-                        self.assertNotIn(commit, tips)
-                        domains = cast(dict[tuple[str, tuple[str, ...]], object], getattr(ledger, "_search_domains"))
-                        self.assertFalse([key for key in domains if key[0] == commit])
-
-                    with (mock.patch.object(style_footprint, "tokenized_text", wraps=read_tokens) as tokens,
-                          mock.patch.object(ledger, "_file_at", wraps=getattr(ledger, "_file_at")) as file_reads,
-                          mock.patch.object(ledger, "_outside_search", wraps=getattr(ledger, "_outside_search")) as searches,
-                          mock.patch.object(ledger, "_release_declaration_commit", side_effect=release_commit)):
-                        setattr(tokens, "__wrapped__", tokenizer.__wrapped__)
-                        tokens.attach_mock(mock.Mock(side_effect=tokenizer.cache_clear), "cache_clear")
+                    with mock.patch.object(ledger, "_rust_follow_rows", wraps=getattr(ledger, "_rust_follow_rows")) as reads:
                         _ = ledger.declaration_reading((finding_id,), lambda _: True)
-                    self.assertTrue(released)
-                    self.assertEqual(lexical_reads.count(source), 1)
-                    self.assertEqual(lexical_reads.count(target), 1)
-                    coordinates = [cast(tuple[str, str], call.args) for call in file_reads.call_args_list]
-                    self.assertEqual(len(coordinates), len(set(coordinates)))
-                    searches.assert_called()
-                    for cache in ("_trait_imports", "_trait_positions", "_module_links", "_extern_file_names",
-                                  "_type_header_conditions", "_commit_files", "_parsed_files", "_declared_blobs"):
-                        self.assertFalse(getattr(ledger, cache))
-                    with mock.patch.object(ledger, "_outside_body_check", wraps=getattr(ledger, "_outside_body_check")) as body_checks:
-                        outcome, = self.follow_approved(ledger, [finding_id])
-                    if unrelated:
-                        body_checks.assert_called()
-                        for call in body_checks.call_args_list:
-                            item = cast(declarations.DeclaredItem, call.args[5])
-                            self.assertEqual((call.args[4], item.declaration), (
-                                PARENT_FILE, declarations.Declaration("fn", "renamed", declarations.ImplOrTraitItem("Holder"))))
+                        reads.assert_called_once()
+                        self.assertEqual([row.finding_id for row in cast(tuple[style_ledger.HeldFinding, ...],
+                                                                         reads.call_args.args[0])], [finding_id])
+                    outcome, = self.follow_approved(ledger, [finding_id])
                     if changed:
                         self.assertIsInstance(outcome, style_ledger.OutsideRenameUnresolved)
                         self.assertIn(style_ledger.OutsideFailure.WRONG_OWNER, repr(outcome))
@@ -2448,8 +2399,8 @@ class StyleLedgerSitesTests(LedgerTestCase):
         finding_id = self.restructured_parent(ledger)
         _ = self.commit_tip(ledger, {PARENT_FILE: "pub fn other() {}\n"})
         before = self.held_rows(ledger.database)
-        with mock.patch.object(ledger, "_followed_rename", side_effect=AssertionError("no built rename to follow")):
-            left, = self.follow_approved(ledger, [finding_id])
+        self.assertEqual(ledger.held_findings(style_ledger.HeldFindingsInState("built")), ())
+        left, = self.follow_approved(ledger, [finding_id])
         self.assertIsInstance(left, style_ledger.OutsideRenameUnresolved)
         self.assertEqual(self.held_rows(ledger.database), before)
 

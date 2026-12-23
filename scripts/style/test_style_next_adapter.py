@@ -16,7 +16,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Iterable
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -510,8 +510,7 @@ class FollowEffectTests(LedgerTestCase):
         tip = style_reader.json_text(effect["tip"])
         expected = {self.git("rev-parse", f"{commit}:{finding.path}") for commit in (anchor.commit, tip)}
         client = style_reader.ReaderClient(fixed_reader(self.root, "follow"))
-        with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
-              mock.patch.dict(os.environ, {"LC_ALL": "C"}),
+        with (mock.patch.dict(os.environ, {"LC_ALL": "C"}),
               style_reader.use_client(client),
               mock.patch.object(style_reader, "read_blob_facts", wraps=style_reader.read_blob_facts) as facts,
               style_ledger.Ledger(self.repo, ledger.database) as cold):
@@ -612,22 +611,6 @@ class RefusedAssignmentTests(StylePlanFixture):
         assert isinstance(revision, PresentLedgerRevision)
         return {"main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
                 "rule_pins": dict(observed.rule_pins), "ledger_revision": revision.value}
-
-    def test_refill_and_queue_refuse_python_before_opening_the_ledger(self) -> None:
-        original = self.plan.read_bytes()
-        with (mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "python"}),
-              mock.patch.object(berth_board, "read_board") as board,
-              mock.patch.object(style_ledger, "open_ledger") as ledger):
-            for arguments in (["queue"], ["next-phase", "--unit", "names", "--plan", str(self.plan)]):
-                with self.subTest(command=arguments[0]):
-                    errors = io.StringIO()
-                    with redirect_stderr(errors):
-                        code = style_plan.main([*arguments, "--repo", str(self.repo)])
-                    self.assertEqual(code, 2)
-                    self.assertIn("selection=python is no longer supported", errors.getvalue())
-        self.assertEqual(self.plan.read_bytes(), original)
-        board.assert_not_called()
-        ledger.assert_not_called()
 
     def test_resume_at_capacity_with_unread_decisions(self) -> None:
         rule = self.rule("read")
@@ -952,7 +935,8 @@ class InstalledBinaryTests(StylePlanFixture):
             _ = ledger.follow_declarations((removed_id,), self.tip, style_proposals.approved_decision)
             withdrawn, = ledger.proposal_findings(issue)
             self.assertIsInstance(withdrawn.state, style_ledger.Withdrawn)
-            close, = style_proposals.plan_withdrawal(ledger, {}).closes
+            revision = {"revision": ledger.selection_revision()}
+            close, = style_proposals._withdrawal_plan(ledger, {}, revision).closes  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(close.issue, issue)
 
         old_text = issue.read_text().replace("status: open\n", "status: open\nreason: earlier reason\n", 1)

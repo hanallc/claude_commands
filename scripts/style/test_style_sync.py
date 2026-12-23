@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
+from collections.abc import Mapping
+from typing import NamedTuple
+from scripts.style import _rule_request
 from scripts.lib.process_supervisor import launch as launch_process
 import fcntl
 import io
@@ -29,7 +33,7 @@ from unittest import mock
 
 from scripts.lib.process_group import fixture_process_cleanup, signal_descendant
 from scripts.style import style_sync
-from scripts.style import _rule_request, lint_dir, lint_keeper, style_config, style_plan, style_reader
+from scripts.style import lint_dir, lint_keeper, style_plan, style_reader
 from scripts.style.worker_group import StyleWorkerGroup
 from scripts.style.style_child_test_support import unqueued_style_children
 from scripts.style.add_style import NoStyleProduction, standing_style_production
@@ -55,12 +59,6 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
-
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 INITIAL_FILES = {
@@ -159,6 +157,18 @@ def ended_pid() -> int:
     process = subprocess.Popen(["true"])
     _ = process.wait()
     return process.pid
+
+
+class LintRecord(NamedTuple):
+    tool: str
+    passed: bool
+    diagnostics: Mapping[str, int]
+
+
+def lint_records(output: str, checkout: Path) -> tuple[LintRecord, ...]:
+    result = _rule_request.read("lint_records", scope="output", output=output, checkout=str(checkout))
+    return tuple(LintRecord(str(row["tool"]), row["passed"] is True, MappingProxyType(cast(dict[str, int], row["diagnostics"])))
+                 for row in cast(list[dict[str, object]], result["records"]))
 
 
 @final
@@ -883,16 +893,16 @@ class StyleSyncTests(unittest.TestCase):
         self.assertFalse((self.root / "sent.json").exists())
 
     def test_recorded_workspace_output_is_counted_by_tool_and_by_file(self) -> None:
-        records = {record.tool: record for record in style_sync.lint_records(RECORDED_LINT, self.repo)}
+        records = {record.tool: record for record in lint_records(RECORDED_LINT, self.repo)}
         self.assertEqual({tool: record.diagnostics for tool, record in records.items()},
                          {"mend": {"src/lib.rs": 1}, "rustfmt": {"src/lib.rs": 1}, "clippy": {"src/lib.rs": 2}})
         self.assertTrue(all(not record.passed for record in records.values()))
         with self.assertRaises(TypeError):
             cast(dict[str, int], records["mend"].diagnostics)["src/lib.rs"] = 99
         self.assertEqual(records["mend"].diagnostics["src/lib.rs"], 1)
-        incomplete = style_sync.lint_records(CLEAN_LINT.removesuffix("style-lint: clippy passed\n"), self.repo)
+        incomplete = lint_records(CLEAN_LINT.removesuffix("style-lint: clippy passed\n"), self.repo)
         self.assertFalse(next(record.passed for record in incomplete if record.tool == "clippy"))
-        self.assertTrue(all(not record.passed for record in style_sync.lint_records("checks skipped\n", self.repo)))
+        self.assertTrue(all(not record.passed for record in lint_records("checks skipped\n", self.repo)))
 
     def test_workspace_verify_covers_all_members_and_reports_completed_tools(self) -> None:
         fixture = verify_fixture.VerifyLintScopeTests()
@@ -906,7 +916,7 @@ class StyleSyncTests(unittest.TestCase):
             ["--workspace", "--all-targets", "--all-features", "--keep-going", "--", "-D", "warnings"],
         ])
         self.assertEqual(fixture.calls("mend"), [["--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
-        self.assertTrue(all(record.passed for record in style_sync.lint_records(result.stdout, fixture.root)))
+        self.assertTrue(all(record.passed for record in lint_records(result.stdout, fixture.root)))
 
     def test_workspace_check_reports_without_fixing_and_continues_after_a_tool_fails(self) -> None:
         fixture = verify_fixture.VerifyLintScopeTests()
@@ -936,7 +946,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertEqual(fixture.calls("clippy"), [[
             "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings",
         ]])
-        records = {record.tool: record for record in style_sync.lint_records(result.stdout, fixture.root)}
+        records = {record.tool: record for record in lint_records(result.stdout, fixture.root)}
         self.assertEqual(records["mend"].diagnostics, {"src/lib.rs": 1})
         self.assertEqual(records["rustfmt"].diagnostics, {"src/lib.rs": 1})
         self.assertFalse(records["mend"].passed)
@@ -945,16 +955,14 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
 
     def compare_lint(self, read: Callable[[], object]) -> None:
         binary = Path(os.environ["STYLE_TEST_FINDING_BINARY"])
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
-            expected = read()
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(style_reader, "reader_binary", return_value=binary)):
+        expected = read()
+        with (mock.patch.object(style_reader, "reader_binary", return_value=binary)):
             self.assertEqual(read(), expected)
 
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_workspace_lint_results_match(self) -> None:
         def run() -> object:
-            records = style_sync.lint_records(output, self.repo)
+            records = lint_records(output, self.repo)
             reply = json.dumps(dict(output=output, checkout=str(self.repo), rewritten=rewritten, status=status))
             start = mock.Mock()
             session = style_sync.LintSession(start, iter(["ready\n", reply]).__next__)
@@ -969,8 +977,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                   redirect_stdout(out)):
                 code = style_sync.lint(self.repo, self.repo, self.tip)
             start.assert_called_once_with()
-            if lint_dir.use_supervisor():
-                self.assertEqual(starts.call_count, 1)
+            self.assertEqual(starts.call_count, 1)
             with closing(sqlite3.connect(database)) as connection:
                 rows = cast(list[tuple[object, ...]], connection.execute(
                     "SELECT tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json "
@@ -1033,8 +1040,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
     def test_lint_stop_with_a_broken_reader(self) -> None:
         _ = (self.root / lint_dir.VERIFIER_FILE).write_text("456")
         worker = StyleWorkerGroup(321, io.BytesIO())
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(style_reader, "reader_binary", side_effect=OSError("reader failed")) as reader,
+        with (mock.patch.object(style_reader, "reader_binary", side_effect=OSError("reader failed")) as reader,
               mock.patch.object(select, "select", return_value=([], [], [])),
               mock.patch.object(os, "waitid"),
               mock.patch.object(StyleWorkerGroup, "send") as send,
@@ -1178,8 +1184,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                     _ = reader.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nsys.stdin.readline()\n"
                                           + (f"print({payload!r}, flush=True)\n" if case == "early" else "sys.exit(1)\n"))
                     reader.chmod(0o700)
-                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-                      mock.patch.object(style_reader, "reader_binary", side_effect=[reader, binary]),
+                with (mock.patch.object(style_reader, "reader_binary", side_effect=[reader, binary]),
                       mock.patch.object(style_sync, "probe", return_value=False),
                       redirect_stdout(io.StringIO()) as report):
                     style_sync.sweep_stale_lint_dirs()
@@ -1188,8 +1193,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                 self.assertEqual(len(report.getvalue().splitlines()), 2, report.getvalue())
                 self.assertIn(str(directory), report.getvalue().splitlines()[0])
                 self.assertIn(f"removed stale lint checkout {other}", report.getvalue())
-                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-                      mock.patch.object(style_reader, "reader_binary", return_value=reader),
+                with (mock.patch.object(style_reader, "reader_binary", return_value=reader),
                       redirect_stdout(io.StringIO()) as report):
                     self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
                 self.assertEqual(len(report.getvalue().splitlines()), 1)
@@ -1201,8 +1205,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         reader = self.root / "closed"
         _ = reader.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nsys.stdin.readline()\n")
         reader.chmod(0o700)
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(style_reader, "reader_binary", return_value=reader),
+        with (mock.patch.object(style_reader, "reader_binary", return_value=reader),
               _rule_request.session(), redirect_stdout(io.StringIO()) as report):
             self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
         self.assertTrue(directory.exists())

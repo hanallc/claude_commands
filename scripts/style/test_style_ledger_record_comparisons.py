@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import cast, final
 from unittest import mock
 
+from scripts.style.style_reader_test_support import listed_sites, latest_held
 from scripts.production import style_units
 from scripts.style import rules, style_ledger, style_plan, style_proposals, style_reader, unit_plans
 from scripts.style.ledger_test_support import LedgerTestCase, WriterComparisonCase, ticket_owner_id
@@ -306,11 +307,11 @@ class RecordComparisons(LedgerTestCase):
         _ = seed.ticket_merge("1")
 
         def correct(copy: style_ledger.Ledger) -> object:
-            before = copy.latest_held_judgments()
+            before = latest_held(copy)
             with self.assertRaises(style_ledger.LedgerError) as missing:
                 _ = copy.correct_clean_to_held("1", rule, "missing.rs")
             changed = copy.correct_clean_to_held("1", rule, path)
-            return before, str(missing.exception), changed, copy.latest_held_judgments()
+            return before, str(missing.exception), changed, latest_held(copy)
 
         self.compare_ticket_writers(seed, ("correct",), correct,
                                     proves=("decide-record-correctable", "decide-record-latest-held"))
@@ -323,7 +324,7 @@ class RecordComparisons(LedgerTestCase):
         def sites(copy: style_ledger.Ledger) -> object:
             copy.set_tip(self.initial_tip)
             with copy.selection_write():
-                return copy.listed_sites(rule), copy.listed_sites(rule, "absent")
+                return listed_sites(copy, rule), listed_sites(copy, rule, "absent")
 
         def compare() -> None:
             self.compare_ticket_writers(seed, ("listed-sites", "set-tip"), sites,

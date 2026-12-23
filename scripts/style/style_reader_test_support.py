@@ -1,24 +1,12 @@
-"""Select the Python reader for fixtures and serve fixed reader replies."""
+"""Serve fixed reader replies."""
 
-from collections.abc import Generator
-from contextlib import contextmanager
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import cast
-from unittest.mock import patch
 
-from scripts.style import style_config, style_reader
-
-
-@contextmanager
-def python_reader() -> Generator[None]:
-    """Select the Python reader for the test and its child processes."""
-    with (patch.dict(os.environ, {"STYLE_TEST_READER_SOURCE": style_config.ReaderSource.PYTHON.value}),
-          patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.PYTHON)):
-        yield
+from scripts.style import style_ledger, style_reader
 
 
 def fixed_reader(root: Path, fixture: str, *, version: str = "", calls: Path | None = None) -> Path:
@@ -63,3 +51,26 @@ def replay_reply(fixture: str, version: str) -> None:
                 print(json.dumps(row))
             return
     raise ValueError(f"No fixed reader reply for {request!r}.")
+
+
+def listed_sites(ledger: style_ledger.Ledger, rule: str, crate: str | None = None) -> tuple[style_ledger.ListedSite, ...]:
+    """Read the sites that the Rust writer stored at the current tip."""
+    tip = ledger._synced_tip()  # pyright: ignore[reportPrivateUsage]
+    writer = ledger._ticket_writer  # pyright: ignore[reportPrivateUsage]
+    rows = style_ledger._decision(writer, "listed-sites", rule, tip.commit)  # pyright: ignore[reportPrivateUsage]
+    return tuple(style_ledger.ListedSite(rule, path, tip.crate(path), line, text)
+                 for path, line, text in cast(list[tuple[str, int, str]], rows) if crate is None or tip.crate(path) == crate)
+
+
+def candidates(ledger: style_ledger.Ledger) -> tuple[style_ledger.RuleCandidate, ...]:
+    connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+    rows = cast(list[tuple[str, str, str, int, str, str]], connection.execute(
+        "SELECT ticket,unit,path,line,idea,created_at FROM rule_candidates ORDER BY created_at,ticket,path,line,idea"
+    ).fetchall())
+    return tuple(style_ledger.RuleCandidate(*row) for row in rows)
+
+
+def latest_held(ledger: style_ledger.Ledger) -> dict[tuple[str, str], str]:
+    writer = ledger._ticket_writer  # pyright: ignore[reportPrivateUsage]
+    rows = style_ledger._decision(writer, "record-latest-held")  # pyright: ignore[reportPrivateUsage]
+    return {(rule, path): commit for rule, path, commit in cast(list[tuple[str, str, str]], rows)}

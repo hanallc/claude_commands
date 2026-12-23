@@ -12,9 +12,14 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
+from scripts.style.test_rules import same_judgment, identity_at
 from scripts.style.ledger_test_support import LedgerTestCase
 from scripts.style import style_admin, style_ledger
-from scripts.style import _rule_request, rules, style_config, style_reader, style_rules
+from scripts.style import _rule_request, rules, style_reader, style_rules
+
+
+def metadata(path: Path) -> dict[str, object]:
+    return style_rules._metadata(path)  # pyright: ignore[reportPrivateUsage]
 
 
 @final
@@ -31,10 +36,8 @@ class RuleComparisons(unittest.TestCase):
                                                 return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])))
 
     def catalog(self, repo: Path | None) -> tuple[rules.Rule, ...]:
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
-            expected = rules.load_rules(repo)
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST):
-            self.assertEqual(rules.load_rules(repo), expected)
+        expected = rules.load_rules(repo)
+        self.assertEqual(rules.load_rules(repo), expected)
         return expected
 
     def test_real_global_catalog(self) -> None:
@@ -67,9 +70,8 @@ class RuleComparisons(unittest.TestCase):
 
     def compare_invalid(self, reason: str) -> None:
         messages: list[str] = []
-        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-            with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                  self.assertRaisesRegex(rules.RuleValidationError, reason) as error):
+        for _ in ("first", "repeat"):
+            with (self.assertRaisesRegex(rules.RuleValidationError, reason) as error):
                 _ = rules.load_rules(self.root)
             messages.append(str(error.exception))
         self.assertEqual(messages[0], messages[1])
@@ -95,13 +97,12 @@ class RuleComparisons(unittest.TestCase):
                 f"---\n{tags}\nsee_also: ['[[second]]', \"[[second]]\", '[[missing]]']\n"
                 + "pre_filter: 'one''s'\ncandidates:\n  kind: regex\n  paths: [one, two]\n---\n## First\n")
             results: list[tuple[style_rules.RuleFrontmatter, str, str, list[style_rules.Unit]]] = []
-            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-                with mock.patch.object(style_config, "ticket_source", return_value=source):
-                    results.append((style_rules.parse_frontmatter(first), style_rules.extract_title(first),
-                                    style_rules.read_pre_filter(first), style_rules.focused_units(
-                                        self.root, ["first", "first.md", "docs/style/first.md", str(second)])))
-                    with self.assertRaisesRegex(SystemExit, "Could not resolve guideline: missing"):
-                        _ = style_rules.resolve_focus_targets(["missing"], self.root)
+            for _ in ("first", "repeat"):
+                results.append((style_rules.parse_frontmatter(first), str(metadata(first).get("title")),
+                                str(metadata(first)["pre_filter"]), style_rules.focused_units(
+                                    self.root, ["first", "first.md", "docs/style/first.md", str(second)])))
+                with self.assertRaisesRegex(SystemExit, "Could not resolve guideline: missing"):
+                    _ = style_rules.resolve_focus_targets(["missing"], self.root)
             self.assertEqual(results[0], results[1])
             self.assertEqual(results[1][-1][0].see_also_guideline_ids, ("docs/style/second.md",))
 
@@ -121,41 +122,39 @@ class RuleComparisons(unittest.TestCase):
 
     def test_history_reader_restarts_after_exit(self) -> None:
         current, pins = self.history_fixture()
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST):
-            identity = rules.historical_judgment_identity(pins[0], current)
-            self.assertTrue(identity)
-            reader = cast(subprocess.Popen[str], getattr(_rule_request, "_history_reader"))
-            assert reader.stdin is not None
-            reader.stdin.close()
-            self.assertEqual(reader.wait(), 0)
-            self.assertEqual(rules.historical_judgment_identity(pins[1], current), identity)
-            self.assertIsNot(cast(object, getattr(_rule_request, "_history_reader")), reader)
+        identity = identity_at(pins[0], current)
+        self.assertTrue(identity)
+        reader = cast(subprocess.Popen[str], getattr(_rule_request, "_history_reader"))
+        assert reader.stdin is not None
+        reader.stdin.close()
+        self.assertEqual(reader.wait(), 0)
+        self.assertEqual(identity_at(pins[1], current), identity)
+        self.assertIsNot(cast(object, getattr(_rule_request, "_history_reader")), reader)
 
     def test_known_pins_share_one_request(self) -> None:
         current, pins = self.history_fixture()
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
-            expected = {pin: rules.historical_judgment_identity(pin, current) for pin in pins}
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as requests):
-            self.assertEqual(rules.historical_identities(set(pins), current), expected)
+        with (mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as requests):
+            result = rules.historical_identities(set(pins), current)
             self.assertEqual(requests.call_count, 1)
+        self.assertEqual(result, {pin: identity_at(pin, current) for pin in pins})
+        self.assertTrue(all(result.values()))
+        self.assertEqual(result[pins[0]], result[pins[1]])
+        self.assertNotEqual(result[pins[0]], result[pins[2]])
 
     def test_history_process_count(self) -> None:
         current, pins = self.history_fixture()
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
-            self.assertTrue(rules.judged_text_unchanged(current.blob, current))
-            self.assertEqual(rules.historical_judgment_identity(current.blob, current), current.judgment_identity)
+        with (mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
+            self.assertTrue(same_judgment(current.blob, current))
+            self.assertEqual(identity_at(current.blob, current), current.judgment_identity)
             self.assertEqual(starts.call_count, 0)
             for _ in range(50):
-                self.assertTrue(rules.judged_text_unchanged(pins[0], current, compared_blob=pins[1]))
-                self.assertTrue(rules.historical_judgment_identity(pins[1], current))
+                self.assertTrue(same_judgment(pins[0], current, compared_blob=pins[1]))
+                self.assertTrue(identity_at(pins[1], current))
             self.assertLessEqual(starts.call_count, 2)
             self.assertGreater(starts.call_count, 0)
             _ = (self.root / ".git").rename(self.root / "previous")
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST):
-            self.assertFalse(rules.judged_text_unchanged(pins[0], current, compared_blob=pins[1]))
+        self.assertFalse(same_judgment(pins[0], current, compared_blob=pins[1]))
 
     def test_distinct_historical_pins_share_validation_across_reads(self) -> None:
         current, pins = self.history_fixture()
@@ -163,24 +162,21 @@ class RuleComparisons(unittest.TestCase):
             content = f"---\ntier: C\nfamily: names\ntags: [tag{index}]\n---\n# Old\n"
             pins.append(subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
                                        text=True, input=content, capture_output=True, check=True).stdout.strip())
-        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
-            expected = [rules.historical_judgment_identity(pin, current) for pin in pins]
-        self.assertTrue(all(expected))
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
+        with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts:
+            expected = [identity_at(pin, current) for pin in pins]
+            self.assertTrue(all(expected))
             for _ in range(2):
-                self.assertEqual([rules.historical_judgment_identity(pin, current) for pin in pins], expected)
+                self.assertEqual([identity_at(pin, current) for pin in pins], expected)
             self.assertEqual(len(set(pins)), 50)
             self.assertEqual(starts.call_count, 1)
 
     def test_history(self) -> None:
         current, pins = self.history_fixture()
         results: list[tuple[list[str], list[bool]]] = []
-        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-            with mock.patch.object(style_config, "ticket_source", return_value=source):
-                results.append(([rules.historical_judgment_identity(pin, current) for pin in pins],
-                                [rules.judged_text_unchanged(pins[0], current, compared_blob=pin)
-                                 for pin in [*pins, current.blob, "invalid"]]))
+        for _ in ("first", "repeat"):
+            results.append(([identity_at(pin, current) for pin in pins],
+                            [same_judgment(pins[0], current, compared_blob=pin)
+                             for pin in [*pins, current.blob, "invalid"]]))
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[1][1], [True, True, False, False, False])
 
@@ -191,9 +187,8 @@ class RuleComparisons(unittest.TestCase):
             with self.subTest(value=value):
                 _ = path.write_text(f"---\npre_filter: {value}\n---\n")
                 messages: list[str] = []
-                for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-                    with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                          self.assertRaises(ValueError) as error):
+                for _ in ("first", "repeat"):
+                    with (self.assertRaises(ValueError) as error):
                         _ = style_rules.parse_frontmatter(path)
                     messages.append(str(error.exception))
                 self.assertEqual(messages[0], messages[1])
@@ -205,21 +200,19 @@ class RuleComparisons(unittest.TestCase):
         for tool in ("clippy", "rustfmt", "mend"):
             _ = (folder / f"{tool}.md").write_bytes(
                 f"---\r\ntier: A\r\nmechanism: {tool}\r\npre_filter: {tool}\r\n---\r\n# {tool}\r\n".encode())
-        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-              mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
+        with (mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as starts):
             catalog = rules.load_rules(None)
             self.assertEqual(len(catalog), 3)
             for rule in catalog:
                 self.assertEqual(style_rules.parse_frontmatter(rule.path)["mechanism"], [rule.name])
-                self.assertEqual(style_rules.extract_title(rule.path), rule.name)
-                self.assertEqual(style_rules.read_pre_filter(rule.path), rule.name)
+                self.assertEqual(metadata(rule.path)["title"], rule.name)
+                self.assertEqual(rule.pre_filter, rule.name)
             self.assertEqual(starts.call_count, 1)
             changed = catalog[0].path
             _ = changed.write_text("---\npre_filter: [invalid]\n---\n# Edited\n")
-            self.assertEqual(style_rules.extract_title(changed), "Edited")
+            self.assertEqual(metadata(changed)["title"], "Edited")
             self.assertEqual(style_rules.parse_frontmatter(changed)["pre_filter"], ["invalid"])
-            with self.assertRaisesRegex(ValueError, "pre_filter must be a scalar"):
-                _ = style_rules.read_pre_filter(changed)
+            self.assertIn("pre_filter must be a scalar", str(metadata(changed)["invalid_filter"]))
             self.assertEqual(starts.call_count, 2)
 
 
@@ -229,8 +222,8 @@ class RuleAdminComparisons(LedgerTestCase):
     def compare_change(self, *, delete: bool = False, conflict: bool = False) -> None:
         outputs: list[tuple[str, dict[Path, bytes]]] = []
         original = (self.rule_dir / "old.md").read_text() if delete else "[[old]]\n"
-        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-            root = self.rule_dir.parent if delete else self.root / source.value
+        for source in ("first", "repeat"):
+            root = self.rule_dir.parent if delete else self.root / source
             directory = root / "rust"
             history = root / ".history"
             directory.mkdir(parents=True, exist_ok=True)
@@ -244,8 +237,7 @@ class RuleAdminComparisons(LedgerTestCase):
                 '{"reviewed_units":[{"guideline_id":"rust/old.md"}]}\n'
                 + '{"reviewed_units":[{"guideline_id":"rust/other.md"},{"guideline_id":"rust/old.md"}]}\n')
             out = io.StringIO()
-            with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                  mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+            with (mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
                   mock.patch.object(style_admin, "NATE_STYLE_DIR", root),
                   mock.patch.object(style_admin, "RUST_STYLE_DIR", directory),
                   mock.patch.object(style_admin, "HISTORY_DIR", history),

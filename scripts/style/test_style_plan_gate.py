@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from scripts.style.style_reader_test_support import listed_sites
 from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 from scripts.production.cli_fixture import process_boundary
 
@@ -32,8 +34,7 @@ from scripts.style import rules
 from scripts.style import style_ledger, style_next_adapter
 from scripts.style.approved_renames import NoAppliedCheck
 
-from scripts.style.unit_plans import AllCrates
-from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
+from scripts.style.style_plan_test_support import QueueTicket, StylePlanFixture, unit_staff_id
 
 
 @final
@@ -49,16 +50,14 @@ class StylePlanTests(StylePlanFixture):
         self.write("crates/alpha/src/nested/a.rs", "pub fn second() {}\npub fn first() {}\n")
         self.tip = self.commit()
         self.sync()
-        ledger = self.ledger()
-        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-        cells = tuple(ledger.cells())
-        scope = AllCrates()
-        with mock.patch.object(ledger, "listed_sites", wraps=ledger.listed_sites) as listed_sites:
-            tickets = style_plan.ranked_candidates(
-                self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), ("modules",),
-                scope, {"modules": scope}, self.base("modules"), frozenset(), definitions, cells)
+        self.unit_takes_tip()
+        with self.ledger() as ledger:
+            owners = {(site.path, site.line, site.text): rule for rule in (first, second) for site in listed_sites(ledger, rule)}
+        # Queue replies omit the rule for structure sites. Check the coordinates against the stored listing.
+        tickets = tuple(replace(ticket, sites=tuple(replace(site, rule=site.rule or owners[site.path, site.line, site.text])
+                                                   for site in ticket.sites)) for ticket in self.queue_tickets(("modules",)))
         self.assertEqual(tickets, (
-            style_plan.TicketSelection("structure", "modules", "crates/alpha",
+            QueueTicket("structure", "modules", "crates/alpha",
                 ("crates/alpha/src/lib.rs", "crates/alpha/src/other.rs"), (first, second), sites=(
                     style_ledger.ListedSite(first, "crates/alpha/src/lib.rs", "crates/alpha", 1, "pub fn first() {}"),
                     style_ledger.ListedSite(second, "crates/alpha/src/lib.rs", "crates/alpha", 2, "pub fn second() {}"),
@@ -66,7 +65,7 @@ class StylePlanTests(StylePlanFixture):
                     (first, "crates/alpha/src/lib.rs"), (first, "crates/alpha/src/other.rs"),
                     (second, "crates/alpha/src/lib.rs"), (second, "crates/alpha/src/other.rs"),
                 )),
-            style_plan.TicketSelection("structure", "modules", "crates/alpha", (
+            QueueTicket("structure", "modules", "crates/alpha", (
                 "crates/alpha/src/nested/a.rs", "crates/alpha/src/nested/b.rs", "crates/alpha/src/nested/c.rs",
                 "crates/alpha/src/nested/d.rs", "crates/alpha/src/nested/e.rs", "crates/alpha/src/nested/f.rs",
             ), (first, second), sites=(
@@ -80,16 +79,12 @@ class StylePlanTests(StylePlanFixture):
                 (second, "crates/alpha/src/nested/c.rs"), (second, "crates/alpha/src/nested/d.rs"),
                 (second, "crates/alpha/src/nested/e.rs"), (second, "crates/alpha/src/nested/f.rs"),
             )),
-            style_plan.TicketSelection("structure", "modules", "crates/beta",
+            QueueTicket("structure", "modules", "crates/beta",
                 ("crates/beta/src/lib.rs", "crates/beta/src/other.rs"), (first, second), cells=(
                     (first, "crates/beta/src/lib.rs"), (first, "crates/beta/src/other.rs"),
                     (second, "crates/beta/src/lib.rs"), (second, "crates/beta/src/other.rs"),
                 )),
         ))
-        self.assertEqual(listed_sites.call_args_list, [
-            mock.call(first, "crates/alpha"), mock.call(second, "crates/alpha"),
-            mock.call(first, "crates/beta"), mock.call(second, "crates/beta"),
-        ])
 
     def test_gate_accepts_a_rename_in_a_wrapped_signature(self) -> None:
         original = "\npub(crate) fn normalize_lint_commands(g: &[String]) -> usize {\n    g.len()\n}\n"
@@ -1207,8 +1202,7 @@ fn lint_commands_parse() {
             path = f"crates/alpha/src/module{index:02}/file.rs"
             self.write(path, "// source\n" * 200)
             paths.append(path)
-        tip = self.commit()
-        slices = style_plan.read_slices(self.repo, tip, tuple(paths))
+        slices = self.read_slices(paths)
         self.assertEqual({path for group in slices for path in group}, set(paths))
         self.assertEqual(len(slices), 2)
         for group in slices:
@@ -1223,7 +1217,7 @@ fn lint_commands_parse() {
                 path = f"crates/alpha/src/{directory}/file{index:02}.rs"
                 self.write(path, "// source\n" * 200)
                 paths.append(path)
-        slices = style_plan.read_slices(self.repo, self.commit(), tuple(paths))
+        slices = self.read_slices(paths)
         self.assertEqual({path for group in slices for path in group}, set(paths))
         self.assertEqual(len(slices), 2)
         for group in slices:

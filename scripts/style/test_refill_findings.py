@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import cast, final
 from unittest import mock
 
-from scripts.style import refill_facts, refill_findings, style_ledger, style_plan
+from scripts.style import style_reader
+from scripts.style import refill_facts, style_ledger, style_plan
 from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.refill_findings import encode_proof
 
@@ -124,7 +125,7 @@ class FindingResultsTests(LedgerTestCase):
         with self.ledger() as reopened:
             with (mock.patch.object(reopened, "_compute_declaration_groups", wraps=getattr(reopened, "_compute_declaration_groups")) as groups,
                   mock.patch.object(reopened, "_commit_file", wraps=getattr(reopened, "_commit_file")) as sources,
-                  mock.patch.object(reopened, "_prepare_sites", wraps=getattr(reopened, "_prepare_sites")) as preparation):
+                  mock.patch.object(reopened, "_site_source", wraps=getattr(reopened, "_site_source")) as preparation):
                 self.assertEqual(reopened.declaration_reading(ids, lambda _: True), expected)
                 self.assertEqual(reopened.finding_site(finding, tip), ledger.finding_site(finding, tip))
                 groups.assert_not_called()
@@ -133,7 +134,7 @@ class FindingResultsTests(LedgerTestCase):
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE judgments SET verdict_detail='new detail' WHERE rule=?", (finding.rule,))
         with self.ledger() as changed:
-            with mock.patch.object(changed, "_built_rename_for", wraps=getattr(changed, "_built_rename_for")) as endpoints:
+            with mock.patch.object(changed, "_rust_follow_rows", wraps=getattr(changed, "_rust_follow_rows")) as endpoints:
                 self.assertEqual(changed.declaration_reading(ids, lambda _: True), expected)
                 endpoints.assert_not_called()
         source_blob = self.git("rev-parse", f"{base}:{PARENT_FILE}")
@@ -239,7 +240,7 @@ class FindingResultsTests(LedgerTestCase):
                         _ = connection.execute("DELETE FROM refill_findings WHERE finding_id IN "
                                                + "(SELECT value FROM json_each(?))", (json.dumps(group_ids),))
                     # The event comes after the group's last calculation and before the group commits its results.
-                    outcome_of = cast(Callable[..., style_ledger.DeclarationOutcome], getattr(reader, "_declaration_outcome"))
+                    outcome_of = cast(Callable[..., style_ledger.DeclarationOutcome], getattr(style_ledger, "_rust_declaration_outcome"))
                     calculated: list[style_ledger.DeclarationOutcome] = []
                     def after_calculation(*args: object) -> style_ledger.DeclarationOutcome:
                         outcome = outcome_of(*args)
@@ -251,7 +252,7 @@ class FindingResultsTests(LedgerTestCase):
                         with closing(sqlite3.connect(reader.database)) as writer, writer:
                             _ = writer.execute("UPDATE tickets SET updated_at='changed source' WHERE id='4200'")
                         return outcome
-                    with mock.patch.object(reader, "_declaration_outcome", side_effect=after_calculation):
+                    with mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=after_calculation):
                         if event == "refused proof":
                             with self.assertRaises(style_ledger.LedgerError):
                                 _ = reader.declaration_reading(group_ids, lambda _: True)
@@ -336,11 +337,11 @@ class FindingResultsTests(LedgerTestCase):
             _ = self.commit_tip(ledger, added)
             full = expected()
             with self.subTest(files=files), self.ledger() as maintained:
-                with mock.patch.object(refill_findings.FindingResults, "word_index",
-                                       autospec=True, side_effect=refill_findings.FindingResults.word_index) as visits:
+                with mock.patch.object(style_reader, "read_names", wraps=style_reader.read_names) as visits:
                     self.assertEqual(footprints(maintained), full)
                     blobs = {self.git("rev-parse", f"HEAD:{path}") for path in added}
-                    self.assertLessEqual(sum(call.args[1] in blobs for call in visits.call_args_list), len(blobs))
+                    requested = [blob for call in visits.call_args_list for blob in cast(tuple[str, ...], call.args[1]) if blob in blobs]
+                    self.assertEqual(len(requested), len(set(requested)))
             with self.ledger() as warm:
                 edits = style_plan.EditedFiles(self.repo, warm, base)
                 with mock.patch.object(edits, "_computed_files", wraps=getattr(edits, "_computed_files")) as calculation:

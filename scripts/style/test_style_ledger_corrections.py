@@ -10,10 +10,8 @@ from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import cast, final, override
-from unittest.mock import patch
 
 from scripts.style import rules
-from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style.ledger_test_support import LedgerTestCase
@@ -164,8 +162,7 @@ class HeldCellCorrectionTests(LedgerTestCase):
         ledger.set_tip(tip)
         requests: list[dict[str, object]] = []
         reader = WithdrawalReader(fixed_reader(self.root, "withdrawal"), requests)
-        with (patch.object(style_config, "refill_reader", lambda: style_config.ReaderSource.RUST),
-              style_reader.use_client(reader)):
+        with (style_reader.use_client(reader)):
             with self.ledger() as eager:
                 verdict = eager.judged_again_without(finding, definitions[finding.rule])
             assert isinstance(verdict, style_ledger.SupersedingJudgment)

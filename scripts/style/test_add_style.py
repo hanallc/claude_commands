@@ -39,12 +39,8 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file, recorded_showrunner
 
-from scripts.style.style_reader_test_support import python_reader
 from scripts.worktree import worktree_records, worktrees
 
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 _COMPARISON_BINARY = Path(os.environ.get("STYLE_TEST_FINDING_BINARY", ""))
 SCRIPT = Path(add_style.__file__)
@@ -666,13 +662,12 @@ class AddStyleTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_setup_and_second_setup_match(self) -> None:
         observations: list[list[str]] = []
-        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+        for _ in ("first", "repeat"):
             case = AddStyleTests()
             try:
                 case.setUp()
                 case.add_workspace_packages()
-                with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                      mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY) as starts):
+                with (mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY) as starts):
                     invalid = case.run_bootstrap("--pilot", "types=unknown", success=False)
                     self.assertEqual(invalid.returncode, 2)
                     pilot = ("--pilot", "names=cargo-handler", "--pilot", "types")
@@ -683,7 +678,7 @@ class AddStyleTests(unittest.TestCase):
                     second = case.run_bootstrap()
                     self.assertEqual(original, case.sync())
                     self.assertEqual(case.calls()[-1], case.resume_call())
-                    self.assertEqual(starts.call_count, 5 if source is style_config.ReaderSource.RUST else 0)
+                    self.assertEqual(starts.call_count, 5)
                     plans = sorted((case.checkout / add_style.PLAN_DIRECTORY).glob("*.md"))
                     self.assertEqual(len(plans), len(add_style.FAMILIES))
                     evidence = [invalid.stderr, preview.stdout, first.stdout, second_preview.stdout, second.stdout,
@@ -1118,9 +1113,8 @@ class AddStyleTests(unittest.TestCase):
             if state == "no log":
                 live_log.unlink()
             results: list[tuple[int, str, str]] = []
-            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
-                with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                      mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY),
+            for _ in ("first", "repeat"):
+                with (mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY),
                       mock.patch.object(showrunners, "timer_names",
                                         return_value={"sample-style"} if state == "timer" else set())):
                     result = self.run_bootstrap("--check", success=False)

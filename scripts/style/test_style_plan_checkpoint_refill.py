@@ -27,11 +27,6 @@ from scripts.whoami import quota_state
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 @final

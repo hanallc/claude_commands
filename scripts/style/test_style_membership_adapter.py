@@ -1,16 +1,17 @@
-"""Take the listed sites from `cargo style sites --all` when the membership source is Rust."""
+"""Check the sites that cargo style sites --all sends to the ledger."""
 
 from __future__ import annotations
 
+from unittest import mock
 import json
 import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
 from typing import cast, override
-from unittest import mock
 
-from scripts.style import style_config, style_ledger, style_reader
+from scripts.style.style_reader_test_support import listed_sites
+from scripts.style import style_ledger, style_reader
 from scripts.style.ledger_test_support import LedgerTestCase
 
 SiteRow = tuple[str, str, str, str, int, str]
@@ -39,9 +40,9 @@ class RustMembershipTests(LedgerTestCase):
             + f"sys.stdout.write(pathlib.Path({str(self.reply_path)!r}).read_text())\n"
         )
         binary.chmod(0o755)
-        _ = self.enterContext(mock.patch.object(style_config, "refill_membership",
-                                                return_value=style_config.ReaderSource.RUST))
-        _ = self.enterContext(style_reader.use_client(style_reader.ReaderClient(binary)))
+        client = style_reader.ReaderClient(binary)
+        _ = self.enterContext(mock.patch.object(style_reader, "read_listed_rules", client.read_listed_rules))
+        _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "_ticket_snapshot_available", return_value=False))
 
     def reply(self, *, schema: int = 2, tip: str = "", pins: dict[str, str] | None = None) -> None:
         rule_pins = {self.rule_id: self.blob(self.rule_id)} if pins is None else pins
@@ -69,7 +70,7 @@ class RustMembershipTests(LedgerTestCase):
 
         self.assertEqual(self.stored_sites(ledger),
                          [(self.rule_id, self.blob(self.rule_id), self.tip, self.sources[0], 7, "the Rust row")])
-        self.assertEqual([(site.path, site.crate, site.line, site.text) for site in ledger.listed_sites(self.rule_id)],
+        self.assertEqual([(site.path, site.crate, site.line, site.text) for site in listed_sites(ledger, self.rule_id)],
                          [(self.sources[0], "crates/alpha", 7, "the Rust row")])
         call, = self.calls()
         self.assertEqual(call[0], "sites")
