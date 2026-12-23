@@ -1360,13 +1360,15 @@ def _restore_owner_access(directory: int) -> None:
     device = os.fstat(directory).st_dev
     try:
         mount = removal_guard.mount_id(directory)
-        for path, _, _, folder in os.fwalk(".", dir_fd=directory, follow_symlinks=False):
-            info = os.fstat(folder)
-            if info.st_dev != device or removal_guard.mount_id(folder) != mount:
-                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), path)
-            mode = stat.S_IMODE(info.st_mode)
-            if info.st_uid == os.geteuid() and mode & 0o700 != 0o700:
-                os.fchmod(folder, mode | 0o700)
+        with cancellation.deferred_stops():
+            for path, _, _, folder in os.fwalk(".", dir_fd=directory, follow_symlinks=False):
+                cancellation.check()
+                info = os.fstat(folder)
+                if info.st_dev != device or removal_guard.mount_id(folder) != mount:
+                    raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), path)
+                mode = stat.S_IMODE(info.st_mode)
+                if info.st_uid == os.geteuid() and mode & 0o700 != 0o700:
+                    os.fchmod(folder, mode | 0o700)
     except removal_guard.Refused as error:
         raise OSError(str(error)) from error
 
