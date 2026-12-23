@@ -64,10 +64,14 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 8 entry with the current record stamp needs no record read.
-For version 6, version 7 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
-The reader can reuse a matching version 6 or 7 entry if the item is not a Plan and the record contains no `part_of:`, `Step started` or `Plan approved`.
-Version 6 also requires a record header without `design` or `later_reports`.
+The reader skips the record for a version 10 entry with the current record stamp.
+For versions 6 through 9 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The first scan reads each older record once.
+It rebuilds rows with asks, feedback or possible escaped fields.
+It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
+Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
+Version 6 also requires a header without `later_reports`.
+The row stores delivery IDs for answers. Studio checks the Go ledger for their current status when it displays an open item.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
 The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
@@ -335,10 +339,15 @@ A record without a verified message order stays in the archive if the writer can
 See the history move instructions in `review-links.md`.
 
 Staff, Studio and refusal cards use the List writer when they create a question.
-The item stores the Q number and the first message together.
-If the system cannot assign a Q number, the refusal command reports the error and stops.
-The refusal stays pending. Retry the command after you correct the error.
-The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+The question route determines the number.
+
+- On the `source` route, the item stores a Q number with the first message.
+  If the system cannot assign a Q number, the refusal command reports the error and stops.
+  The refusal stays pending. Retry the command after you correct the error.
+- On the `moved` route, a new question uses its List number (`L<number>`) for the registration, saved submissions and replies.
+  The writer does not use the Q sequence. Each old Q number still identifies its original question.
+
+The owner index at `list-question-links/<owner>/<question number>` contains the store owner and filename.
 Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
 The same writer records replies there. Review gives no public List receipt while the keeper is absent.
 When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
@@ -444,7 +453,43 @@ It keeps the other live words.
 
 ## Workflow scan
 
-No command or page uses the scan.
+The daily scan stays off until the cutover.
+Only the cutover runs `scripts/lib/py scripts/production/workflow_scan_job.py start` on the real List.
+The old model leaves the scan due and sends no start notice.
+With the new model, the first start creates one Scheduled item.
+It runs first at the start time and repeats daily in nate's time zone.
+Another start returns the same item.
+
+The List folder holds `.workflow-scan.json`.
+It records the Scheduled item number, first date, daily counts, affected items, Bug numbers, question, removal Task and end status.
+The scheduler identifies the scan item by the source and title of its first log entry and by its repeat.
+It loads the scan code only for this item, after all other Scheduled items and reminders, and holds no List lock.
+A fault of the scan code or of the file goes to standard error. The scan stays due, and other Scheduled items still run.
+If nate removes the repeat, the item becomes an ordinary Scheduled item and starts one time for its owner.
+The job takes its own lock and sends no start notice.
+`workflow_scan.limit_seconds` in `config/the_list.conf` allows 15 seconds for the whole job, including writes.
+An earlier scheduler deadline takes priority.
+If a lock is busy or time expires, the run stays due.
+The job checks the time before each record and each write. It uses no signal.
+An interrupted scan saves no result.
+
+The job saves the scan result before it files items.
+It saves each reserved List number before the item write.
+After an interruption, the job reuses the reserved number for a Bug or Task.
+If the question is missing, the job reserves a new number to avoid the previous exchange key.
+The job resumes a saved result only for the same run number and day.
+It settles all due dates through the scan date without counting missed days as clean.
+It restores one run to the series allowance for each run it settles.
+
+`workflow_scan.owner` in `config/the_list.conf` holds the staff ID of the owner of the scan, its Bugs and the removal Task.
+Each cause gets one Bug with the affected item numbers.
+The job adds new numbers to the Bug log.
+If the cause returns after closure, the job reopens the same Bug.
+The job records each completed cause so a retry skips it.
+If a Bug read or write fails, the job reports the error and continues with other causes.
+The run stays due, without an end decision, until each cause has its Bug.
+A new day or a new run keeps the item numbers of each cause that has no Bug yet.
+
 `scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
 `scan(keeper)` takes no List lock and writes no files.
 It continues after a damaged record.
@@ -487,7 +532,10 @@ The caller supplies the dates and the limits from `config/the_list.conf`.
 2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
 3. Return `CONTINUE` otherwise.
 
-After the question, the scan continues until the count reaches the clean day limit.
+On `ASK`, the job files one question for nate through the staff question process.
+The scan continues after the question.
+On `REMOVE`, the job creates one Task to remove only the scan and report the result to nate.
+It closes the Scheduled item with the Task number.
 
 ## Owner report
 
@@ -581,6 +629,13 @@ No command changes these settings in this release.
 - `.model.json` selects old or new. The default is old.
   A switch to new saves the UTC time in `since`. Another write of new keeps that time.
 - `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
+  The server reads the route for each save, including a send after Undo.
+  If a receipt proves an earlier save, the server completes any pending delivery and returns the original result.
+  An open List question or refusal uses its usual action if the action still applies.
+  Otherwise, the server saves nate's words, the button name and the old link as a message on the item.
+  The owner receives the message. A closed item stays closed.
+  For a closed record without an item, the server files a New item and sends it to the usual recipient.
+  The reply links to the item. A repeat with the same request ID saves and sends nothing twice.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.
@@ -904,15 +959,30 @@ It raises `ListError` for other states. The work read calls it for Queued items.
 The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
 The function reads no file or clock and takes no lock.
 With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
-It supplies no style item numbers yet. The org chart keeps the old read.
+It takes the style item numbers from `scripts/style/style_item.py`.
+The work read uses saved List summaries. It reads a full record for a missing or pending index entry.
+It skips unreadable records. An unreadable root or List folder stops the read.
+Each summary includes the step, Plan membership, delivery within a Plan, Plan approval, design, earliest start time and tags.
+It identifies Questions even when an older item has no recorded type.
+One read for several owners groups items by owner and calculates the links and counted Plan states once.
 
-`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action` and `reasons`.
+With the new model, the org chart uses the same rows for each count and the open queue.
+It shows Working, Queued, Scheduled and New in order. A Plan has no queue place.
+A unit with only open Questions stays visible with a work count of zero.
+If an order file is unreadable, the chart counts the rows without that order.
+Only the open queue of that owner reports the error.
+With the old model, the org chart uses the original queue and its three parts.
+
+`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action`, `reasons` and `step`.
 The action uses lower case and hyphens. The reasons give the text of each reason in order.
-Without `--json`, the last two columns show the action and reasons.
+The `step` field gives the current step or `null` when the item has no step.
+Without `--json`, the last three columns show the action, reasons and step.
+The last column stays empty when the item has no step.
 
-`the_list.py take <item>` reads the caller's work before it takes the List write lock.
+`the_list.py take <item>` reads the full item before it reads the saved rows.
+Under the List write lock, the start compares the saved item with the full item from the first read.
 The take uses only records in the List folder of the keeper. Two names can refer to the same folder.
-Only TAKE permits a start. The command checks the item again under the lock.
+Only TAKE permits a start.
 If the item changed or a Task dependency opened again, it releases the lock and reads the work again.
 One write saves Working, the ETA, the first step, the Working count, the caller and the time.
 The start removes the item from the queue order.
@@ -987,6 +1057,82 @@ Each holder corrects its Owner and State cells. The producer of each item settle
 - It changes no producer field. The producer of an item changes it with `the_list.py update --producer`.
 - A rerun changes nothing.
 
+### Owner mapping
+
+Use `scripts/production/owner_mapping.py` before the owner moves work to the List.
+Use the staff name or ID for `<owner>`.
+
+1. Run `owner_mapping.py read <owner>`.
+2. Run `owner_mapping.py mark <owner> <key>... keep` for one or more entries to move.
+3. Run `owner_mapping.py mark <owner> <key>... drop --reason "<reason>"` for entries to omit.
+4. Run `owner_mapping.py show <owner>` to see the counts, reviews and results.
+
+The command reads the unit queue and plans with unfinished phases from the staff document and run history.
+It reads each `-next.md` file once and reads `next_items_pending.md` in the open run folder.
+It finds standing plans in `docs/style-production/units/` in the owner’s worktree.
+Only a standing plan uses the style item.
+If several phases name the same item in one read, each phase gets a new item unless you specify `--item`.
+Each later read includes the saved plan paths and add-on paths.
+The `mark` command applies the same options to all keys and uses the List facts from the last read.
+An unknown key stops the command before it saves any review.
+Use `--plan <path>` or `--add-ons <path>` with `read` for other files.
+The report lists missing files and open List items whose Unit names this owner while another role owns the item.
+
+- Use `--item <number>` for existing work or the item that holds a plan.
+- Use `--proof` for unfinished proof or `--approval "<sentence>"` for work that needs approval from nate.
+- Use `--working` for a phase in the merge line.
+- For an add-on, give the action, answer and target with `--action`, `--answer` and `--target`.
+  Use `--target L17` with `--answer current` to select the phase that uses L17.
+  A missing entry or an unavailable phase needs a new review.
+  Use `--same-as` for duplicate work and `--finished` for completed work.
+  Use `--ask-on`, `--recommend` and `--done-when` for a question.
+
+The mapping stores each source, order, text, After reference, review and result in `~/.local/state/owner-move/<staff ID>.json`.
+`OWNER_MOVE_STATE_DIR` selects another folder.
+A List restore keeps the mapping. These commands change no old source or List record.
+A second read keeps reviews for unchanged entries and reports new and missing keys.
+A change to the words or After reference replaces the old key with a new one.
+
+### Owner transfer
+
+1. Run `scripts/production/owner_transfer.py run <owner>` after the review.
+2. Review any entries that the command lists for review.
+3. Repeat the command after you mark those entries.
+4. Let simone read `<staff ID>-report.md` in the mapping folder.
+5. Use `release <owner>` to keep the move or `restore <owner>` to reverse it.
+
+The command locks the unit queue and stops the List.
+It reads the sources again and applies the mapping rules.
+Each queue entry needs a mark, even when a removal names it.
+Choose an open container for each Plan and an item with an owner for each question.
+If an entry needs review, the command releases the stop without a move.
+Otherwise, the command saves a backup before it changes the List.
+Each Plan gets a new `<plan stem>-list.md` document beside the old plan.
+The command preserves existing files and reports a name conflict for review.
+It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
+The List calculates the displayed state from the lines.
+Each new Working line starts without an ETA.
+A Working Task stays Working. The Blocked mark and the next step identify open work that it needs.
+A queue entry with a question title becomes an Enhancement.
+Existing items keep their order, including items without a saved place.
+New Queued Plan lines precede new queue entries.
+The tool saves the queue map last.
+A second run reports the stop or gives the report path after release.
+
+The tool checks the items, queue map and work of the owner.
+It prints the report and saves Markdown and JSON copies.
+The List stays stopped until release or restore.
+Neither command takes the queue lock. A queue command can hold that lock while it waits for the List.
+A restore returns the old records and removes new documents and the new map.
+If the tool stops unexpectedly, use `scripts/list_stop/list_stop.py recover` before you try again.
+
+Use `owner_transfer.py answer <owner> <entry> --text "<answer>"` for a late answer.
+The command saves the full answer in `<staff ID>-answers.json` before it writes one line in the item log.
+A retry completes missing writes without duplicates.
+The log names the author and any open question. Nate decides the question.
+The item that holds the work receives the note, including a duplicate entry or work that Nate queued.
+An answer starts no work.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
@@ -1020,14 +1166,44 @@ Only `done` and `refused` store `result` and `result_at`.
 
 - `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
   The owner, the item producer and the List producer can open a choice.
+  The List checks open choices on the item while it holds the write lock.
+  A repeat question ignores extra spaces and returns the open ask ID with exit code 0.
+  The command prints `L5 A1, already open` and leaves the item and log unchanged.
+  If the target differs, the command names the original target, as in `L5 A1, already open to Sam, Keep / Undo`.
+  If the target, answers or next step differ, the line also shows the original answers.
+  An answer or withdrawal lets you ask the same question again.
   `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
   Give each label and the next action on one line.
   The first label names the primary button.
   `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
   The current owner can withdraw any choice on the item.
   The State column shows each open choice with its answers. The item log keeps the selected answer.
-  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
-  A different sentence keeps the Needs me mark after a choice.
+  Only a choice that nate can answer covers a matching Needs me sentence. The comparison ignores extra spaces.
+  If no open choice covers the sentence, use the same words in `--what`.
+  Only the item producer or List keeper can change the sentence with `update`.
+  Other callers can ask the named item producer to change it.
+  The List refuses a different question until the sentence changes.
+  If the owner changes the sentence after the choice opens, both questions appear.
+  An answer or withdrawal clears only the matching sentence. A different sentence keeps the Needs me mark.
+  On an unparked item, the mark clears when no sentence, question or answerable ask remains.
+  A parked item keeps its mark after Go, a choice answer, No or withdrawal.
+  When parking ends, the mark appears again. The List sends no next-step notice for this change.
+  The List checks the order of the log entries.
+  A sentence that matches a choice stays hidden after an answer or withdrawal.
+  If the owner sets the sentence again, the same words start a new question.
+  Feedback in words leaves the choice open unless nate closes the item.
+  With **Close item** or **Works**, the message includes the typed words and says that nate closed the item.
+  It gives no withdrawal instruction.
+  The usual recipient, the item owner and each open choice target receive one message per staff member.
+  The List saves the recipients with the words. A later choice or withdrawal does not change the recipients.
+  Without a choice, Studio sends the words to the usual recipients only. It adds no withdrawal instruction.
+  Each failure stays on the row and open card through later updates.
+  **Retry words** and server startup retry only recipients who still need the words.
+  A closed card also offers **Retry answer delivery** for words that an answer recipient still needs.
+  The Tell note uses the time of delivery confirmation when the record includes it.
+  The owner, item producer or List keeper can withdraw the choice if the words answer it.
+  Other recipients must ask the item producer to withdraw it.
+  For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.
@@ -1059,6 +1235,84 @@ The hook has no delivery implementation yet.
 Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
 
 The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
+
+## Move old questions to List items
+
+Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts five commands for questions.
+
+- `plan questions` reads the old files and finds their items. It lists the items that need exchanges or a registration.
+- `map questions --out FILE` writes the map for approval. Each source key occurs once.
+- `move questions --map FILE` compares the approved map with a fresh map before the stop, and again under the stop. A difference before the stop starts no stop. Each difference prevents the move.
+- `check questions` compares the old files and the items with the saved plan. It reads the route and prints sample links.
+- `release questions` repeats the check, sets the route to `moved`, reads it back and releases the stop.
+
+The plan includes every `issues/question-*.md` file in hanadocs and every Markdown file in each owner's `questions` folder.
+A file without a Review number still counts. A closed question without an item stays in its old file.
+An open question without an item stops the move.
+
+The tool saves the keeper and each file's key, path, checksum, destination and open state in `family-moves/questions.json` under the showrunner state folder.
+The map includes the registration group and the items that need writes.
+The keeper must match the active List producer.
+It adds missing exchanges to existing items. A closed submission without a reply keeps its question as closed.
+The old record key identifies the file. A submission uses the exchange key `submission/question/<id>` on the item.
+Different questions or different replies at the same exchange stop the move before the first write.
+The move keeps an item-only reply with its time, author and evidence.
+The source supplies the asker and time. A time with a zone keeps its zone.
+For a question time without a zone, the move first uses the open time of the item, when the item was opened 0 to 3 minutes later.
+For each time without a zone, it then uses the first log entry's zone when that zone is not UTC, then a saved time with the same clock reading.
+A later answer of nate to a question that nate filed is one more message of nate.
+If neither gives a zone, the time stays unrecorded.
+
+An open question that still needs an answer on its question item gets a conversation, a registration and a link by question number.
+The move keeps each item's state, type, owner, queue position, marks and update time. It sends no messages.
+The old files stay unchanged.
+
+The tool backs up the stores and saves a private inventory beside the plan before it writes items.
+It compares item fields, bodies, queue files, queue positions, marks and staff top priorities during this stop.
+Only the declared fields on planned items can change.
+The private report shows the values before and after each item write. The tool prints its path.
+The tool checks the sources, destinations, history, links and inventory before it writes the route.
+The move leaves the stop in `switched` with the `source` route.
+Only the family release command changes `.routes.json`. A plain `list_stop.py release` leaves the original route in place.
+The history check uses the original inventory for saved times and replies.
+It compares each exchange, direction, binding, registration field and conversation message.
+A log entry that repeats a paired question or reply supplies evidence for that exchange.
+The move keeps other prompts, earlier answers and closed pending questions. An unknown reply author stays unknown.
+The number link check reads `list-question-links/<owner>/Q<n>` for each registered question in the plan.
+Each link must name the planned item as `<keeper>/L<n>.md`.
+A successful move leaves the List stopped.
+The unit that moves the family operates the stop.
+Run `scripts/lib/py scripts/list_stop/list_stop.py status` before and after each step, including each recovery attempt.
+
+1. Check that the move ends in `switched`.
+2. Run `scripts/lib/py scripts/production/family_move.py check questions`.
+3. Give the report to simone for the release or restore decision.
+4. After approval to release, run `scripts/lib/py scripts/production/family_move.py release questions`.
+5. Confirm that the state is `released`.
+
+A failed release check leaves the List stopped.
+If release stops after the route write, repeat the family release command or recover the old route.
+If the check fails or simone selects restore, run `scripts/lib/py scripts/list_stop/list_stop.py recover` instead of releasing.
+If recovery stops before it finishes, run `scripts/lib/py scripts/list_stop/list_stop.py recover` again.
+Confirm that the state is `released`. Recovery after release keeps the new data.
+
+Run `scripts/production/family_move_proof.py questions` only inside a sealed List copy.
+The proof stops the move after the first item and the last item.
+It also stops before the switch, after the route write and before release.
+It checks recovery at each point and after a failed route check. Recovery after release leaves the new data intact.
+It checks that each simulated fault causes the expected check to fail.
+The server accepts a direct form and two forms that wait in Undo during a stop.
+The proof checks each save after release or recovery. It also answers a registered question in Studio.
+
+### Add a record family
+
+1. Add one `FamilyMove` row to `FAMILY_MOVES` in `family_move.py`.
+2. Give `records` a key, path and open state for each record. Make `digest` cover only that record.
+3. Use one history type for `read`, `compare`, `join`, `save` and `describe`.
+4. Return a `Comparison` with missing history or `HistoryComplete.MATCH`. Omit the link for a family without registration.
+5. Declare `moved_fields`. Supply `change_source` and `change_history` for the proof.
+6. Test the plan, combined history, recovery and fault checks in `test_family_move.py`.
+7. Run `scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move_proof.py FAMILY`.
 
 ## Closed imports
 

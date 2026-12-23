@@ -4928,7 +4928,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
             queue = send.queue_path(send.staff_queue_key(row.id))
             if case in ("write-error", "parked-queue"):
                 original = queue.read_bytes()
-                with (patch.object(review_hold, "request_kept_delivery", self.real_request),
+                # Keep the timer retry after the simulated write failure ends.
+                with (patch.object(send, "now", return_value=send.now()),
+                      patch.object(review_hold, "arm_kept_timer", return_value=True),
+                      patch.object(review_hold, "request_kept_delivery", self.real_request),
                       patch.object(review_hold, "start_kept_delivery", self.real_start),
                       patch.object(review_hold, "release_inbox", return_value=self.fixture.root / "failed-inbox"),
                       patch.object(review_hold, "write_text_atomic", side_effect=OSError("request write failed"))):

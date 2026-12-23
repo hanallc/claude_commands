@@ -16,6 +16,7 @@ Admission and rename refuse a new name that matches another row's former name.
 This comparison ignores case.
 The staff row records the previous name even if another row still uses it.
 A `send.py` send to a name that matches only a former name fails with "<old> is now <new>; send to <new>".
+This also applies when the other machine does not answer; see `message-clarity.md`.
 
 For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <staff id> --name=<former name>`.
 The staff id names a unit, producer, or showrunner.

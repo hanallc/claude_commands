@@ -2,15 +2,17 @@
 
 import json
 import os
+import re
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Barrier
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts.production import list_records as r
-from scripts.production import list_settings, owner_work, queue_order, staff, test_the_list, the_list
+from scripts.production import list_settings, owner_work, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_the_list import MORTY, START
 from scripts.production.work_read import WorkAction, WorkRow
@@ -43,9 +45,9 @@ class OwnerWorkTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(cast(object, json.loads(output)), {"owner": RUNNER.id, "items": [
             {"id": held.id, "title": held.title, "state": "Queued", "place": 1, "work_group": None,
-             "mark": "Paused", "top": False, "action": "nothing", "reasons": ["Paused"]},
+             "mark": "Paused", "top": False, "action": "nothing", "reasons": ["Paused"], "step": None},
             {"id": ready.id, "title": ready.title, "state": "Queued", "place": 2, "work_group": None,
-             "mark": None, "top": False, "action": "take", "reasons": []},
+             "mark": None, "top": False, "action": "take", "reasons": [], "step": None},
         ]})
         code, output, errors = self.fixture.command(*args)
         self.assertEqual((code, errors), (0, ""))
@@ -58,12 +60,86 @@ class OwnerWorkTests(unittest.TestCase):
             self.assertEqual(self.fixture.command("take", ready.id), (0, f"{ready.id} Working\n", ""))
         self.assertEqual(queue_order.read(RUNNER.id), (held.id,))
 
+        code, output, errors = self.fixture.command(*args, "--json")
+        self.assertEqual((code, errors), (0, ""))
+        rows = cast(dict[str, list[dict[str, object]]], json.loads(output))["items"]
+        self.assertEqual([(row["id"], row["step"]) for row in rows], [(ready.id, "writing"), (held.id, None)])
+        code, output, errors = self.fixture.command(*args)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(output.splitlines(), [
+            f"Working\t\t{ready.id}\t\t\tFix the chart\tcontinue\t\twriting",
+            f"Queued\t1\t{held.id}\tPaused\t\tCheck the chart\tnothing\tPaused\t"])
+
+    def test_missing_index_keeps_the_item_in_the_read(self) -> None:
+        indexed = self.queued("First check")
+        missing = self.queued("Second check")
+        folder = r.folder(KEEPER)
+        entry, = folder.parent.glob(f".*-projection/{missing.id}.json.z")
+        entry.unlink()
+        with patch.object(the_list, "_load", wraps=r.load_from_store) as load:
+            rows = owner_work.read(RUNNER.id)
+        self.assertEqual([row.item for row in rows], [the_list.list_summary(KEEPER, item) for item in (indexed, missing)])
+        self.assertEqual([call.args[1] for call in load.call_args_list], [missing.id])
+
+    def test_read_reports_an_unreadable_folder_and_skips_an_unreadable_item(self) -> None:
+        item = self.queued("Check the chart")
+        folder = r.folder(KEEPER)
+        _ = (folder / "L999.md").write_text("broken")
+        iterdir = Path.iterdir
+        for keeper in (r.AllItems.INCLUDED, KEEPER):
+            with self.subTest(keeper=keeper):
+                rows = owner_work.read(RUNNER.id, keeper=keeper)
+                self.assertEqual([row.item.id for row in rows], [item.id])
+                for blocked in (folder, record_store.state_root()) if keeper is r.AllItems.INCLUDED else (folder,):
+                    def deny(path: Path) -> object:
+                        if path == blocked:
+                            raise PermissionError(str(path))
+                        return iterdir(path)
+
+                    with patch.object(Path, "iterdir", new=deny), self.assertRaises(r.IncompleteListScan):
+                        _ = owner_work.read(RUNNER.id, keeper=keeper)
+
+    def test_unreadable_order_keeps_rows_and_open_owners(self) -> None:
+        item = self.queued("Check the chart")
+        _ = self.fixture.add("Ask the owner", changes={"item_type": r.ItemType.QUESTION, "owner": OTHER.id})
+        _ = queue_order.path(RUNNER.id).write_text("{}")
+        work = owner_work.read_many((RUNNER.id,))
+        self.assertEqual(work.open_owners, frozenset({str(RUNNER.id), str(OTHER.id)}))
+        result = work.by_owner[RUNNER.id]
+        if not isinstance(result, owner_work.UnreadableOrder):
+            self.fail("The order must report a read error.")
+        self.assertEqual([row.item.id for row in result.rows], [item.id])
+        with self.assertRaises(ValueError):
+            _ = owner_work.read(RUNNER.id)
+
+    def test_take_rechecks_the_full_item_before_start(self) -> None:
+        item = self.queued("First title")
+        read = owner_work.read
+        changed = item
+
+        def change_before_rows(owner: staff.StaffId, *, keeper: staff.StaffId) -> tuple[WorkRow[r.ListSummary], ...]:
+            nonlocal changed
+            if changed == item:
+                changed = the_list.update(keeper, item.id, {"title": "Second title"}, source="nate")
+            return read(owner, keeper=keeper)
+
+        with (patch.object(owner_work, "read", side_effect=change_before_rows) as reads,
+              patch.object(the_list, "start_item", wraps=the_list.start_item) as start):
+            result = owner_work.take(KEEPER, item.id, RUNNER.id, source=RUNNER.name)
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(start.call_args_list, [
+            call(KEEPER, item.id, {}, source=RUNNER.name, expected=item),
+            call(KEEPER, item.id, {}, source=RUNNER.name, expected=changed),
+        ])
+        self.assertEqual(result, owner_work.Taken(r.load(KEEPER, item.id)))
+        self.fixture.check_working(item.id, 1, r.WorkStep.WRITING)
+
     def test_two_takers_start_once(self) -> None:
         item = self.queued("Fix the chart")
         read = owner_work.read
         both_read = Barrier(2, timeout=15)
 
-        def together(owner: staff.StaffId, *, keeper: staff.StaffId) -> tuple[WorkRow, ...]:
+        def together(owner: staff.StaffId, *, keeper: staff.StaffId) -> tuple[WorkRow[r.ListSummary], ...]:
             rows = read(owner, keeper=keeper)
             if rows[0].action is WorkAction.TAKE:
                 _ = both_read.wait()
@@ -96,23 +172,42 @@ class OwnerWorkTests(unittest.TestCase):
         self.assertEqual(result, owner_work.Taken(r.load(KEEPER, item.id)))
         self.assertEqual(r.load(RUNNER.id, item.id), old)
 
+    def test_take_through_an_alias_without_a_producer(self) -> None:
+        item = self.queued("Fix the chart")
+        path = r.folder(KEEPER) / f"{item.id}.md"
+        _ = path.write_text(re.sub(r"^producer: .*\n", "", path.read_text(), flags=re.MULTILINE))
+        _ = the_list.refresh_list_projections()
+        alias = r.folder(OTHER.id)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.symlink_to(path.parent, target_is_directory=True)
+        self.assertEqual(r.load(OTHER.id, item.id).producer, OTHER.id)
+        rows = owner_work.read(RUNNER.id, keeper=OTHER.id)
+        self.assertEqual(rows[0].item.producer, KEEPER)
+        with patch.object(owner_work, "read", side_effect=[rows, AssertionError("Repeated a stable read")]):
+            result = owner_work.take(OTHER.id, item.id, RUNNER.id, source=RUNNER.name)
+        self.assertEqual(result, owner_work.Taken(r.load(OTHER.id, item.id)))
+        self.fixture.check_working(item.id, 1, r.WorkStep.WRITING)
+
     def test_changed_item_requires_a_fresh_read(self) -> None:
         item = self.queued("Check the chart")
         read = owner_work.read
-        snapshots: list[WorkRow] = []
+        snapshots: list[WorkRow[r.ListSummary]] = []
+        saved = item
 
-        def pause_after_read(owner: staff.StaffId, *, keeper: staff.StaffId) -> tuple[WorkRow, ...]:
+        def pause_after_read(owner: staff.StaffId, *, keeper: staff.StaffId) -> tuple[WorkRow[r.ListSummary], ...]:
+            nonlocal saved
             rows = read(owner, keeper=keeper)
             snapshots.append(rows[0])
             if len(snapshots) == 1:
-                _ = the_list.update(KEEPER, item.id, {"marks": frozenset({r.ItemMark.PAUSED})}, source="nate")
+                saved = the_list.update(KEEPER, item.id, {"marks": frozenset({r.ItemMark.PAUSED})}, source="nate")
             return rows
 
         with patch.object(owner_work, "read", new=pause_after_read):
             result = owner_work.take(KEEPER, item.id, RUNNER.id, source=RUNNER.name)
         self.assertEqual([row.action for row in snapshots], [WorkAction.TAKE, WorkAction.NOTHING])
         self.assertEqual(result, owner_work.NotTaken(snapshots[-1]))
-        self.assertEqual(r.load(KEEPER, item.id), snapshots[-1].item)
+        self.assertEqual(r.load(KEEPER, item.id), saved)
+        self.assertEqual(the_list.list_summary(KEEPER, saved), snapshots[-1].item)
         self.assertEqual(owner_work.take(KEEPER, item.id, OTHER.id, source=OTHER.name),
                          owner_work.NotTaken(owner_work.NoWork.NOT_IN_WORK))
         self.assertEqual(queue_order.read(RUNNER.id), (item.id,))

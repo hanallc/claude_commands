@@ -6,7 +6,7 @@ from typing import TypedDict, overload
 
 from scripts.production.list_records import (
     FieldChange, ItemState, ItemType, ListItem, ListSummary, NoTimestamp, PlanApproved, Timestamp, WorkStep,
-    item_type, shown_step,
+    is_question_type, item_type, shown_step, time_text,
 )
 
 
@@ -62,6 +62,8 @@ class SavedWorkFacts(TypedDict):
     part_of: int | None
     delivered_in_plan: bool
     plan_approved: bool
+    not_before: str
+    is_question: bool
 
 
 def saved_work_facts(item: ListItem) -> SavedWorkFacts:
@@ -69,7 +71,8 @@ def saved_work_facts(item: ListItem) -> SavedWorkFacts:
     return SavedWorkFacts(step=step.value if isinstance(step, WorkStep) else None,
                           part_of=item.part_of if isinstance(item.part_of, int) else None,
                           delivered_in_plan=isinstance(item.part_of, int) and was_delivered(item),
-                          plan_approved=item_type(item) is ItemType.PLAN and approved(item))
+                          plan_approved=item_type(item) is ItemType.PLAN and approved(item),
+                          not_before=time_text(item.not_before), is_question=is_question_type(item))
 
 
 def counted(plan: ListItem | ListSummary, items: Iterable[ListItem | ListSummary]) -> PlanCount:

@@ -141,6 +141,14 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          ("WaitingForMergeGate", phase["phase_instance_id"], "alpha", director.current_session))
         self.assertEqual(started["wait_id"], finished["wait_id"])
         self.assertEqual(cast(dict[str, object], finished["wait_end"])["state"], "Finished")
+
+        (self.state / "fail-checkpoint-test").unlink()
+        refusal = SystemExit("wait refused " + chr(0xD800))
+        with patch.object(progress_history, "start_checkpoint_wait", side_effect=refusal):
+            merged = self.run_checkpoint(checkpoint)
+        self.assertEqual(merged.process.returncode, 0, merged.process.stdout + merged.process.stderr)
+        self.assertIn(r"wait: NotRecorded — wait refused \ud800", merged.process.stdout)
+
     def test_merge_after_phase_finish_records_the_checkpoint_instances_gate_wait(self) -> None:
         checkpoint = self.checkpoint()
         session = self.root / "unit-runs" / "finished-alpha"

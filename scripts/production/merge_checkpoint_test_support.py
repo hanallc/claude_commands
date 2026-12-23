@@ -40,12 +40,11 @@ from scripts.lib.git_test_support import fixture_git_environment
 
 from scripts.production import merge_checkpoint, showrunners
 from scripts.production import change_review
-from scripts.direct import progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import fake_unit_host, production_doc, staff, unit_lookup
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
 from scripts.message import sessions
@@ -112,8 +111,6 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
                 return 0
 
             return invoke_cli(fake, main, args, child_environment(env), child_directory(cwd))
-        if script == Path(progress_history.__file__):
-            return invoke_recorder(args, child_environment(env), child_directory(cwd))
         if script == Path(showrunners.__file__):
             return invoke_cli(showrunners, lambda: showrunners.main(args), args, child_environment(env),
                               child_directory(cwd), production_state=True)
@@ -664,7 +661,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         records = self.root / "sessions"
         records.mkdir()
         self.env["NOTIFIER_SESSIONS_DIR"] = str(records)
-        sockets = Path(self.enterContext(short_socket_directory()))
+        sockets = Path(self.enterContext(shared_socket_directory()))
         for name, pid in (("alpha", os.getpid()), ("showrunner", fake_unit_host.live_pid(self))):
             address = sockets / (name + ".sock")
             held = socket.socket(socket.AF_UNIX)

@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode, urlsplit
 from scripts.production import list_records
 from scripts.review_links import console_paths
@@ -152,7 +152,7 @@ class ListPageFirefoxTests(ListPageFixture):
   const hold='a'.repeat(24);
   view.fetch=async(url)=>{
    if(url.endsWith('/undo')) return view.Response.json({outcome:'undone'});
-   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:503});
+   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:400});
    return view.Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   };
   const words='Keep these words.';
@@ -378,6 +378,7 @@ class ListPageFirefoxTests(ListPageFixture):
         list_place = studio_page.PAGE_PATH + '#' + urlencode({"show": "working", "item": f"{MORTY.id}/{item.id}"})
         review_place = review_page.PAGE_PATH + '#' + urlencode({"show": "Done", "type": "question", "q": "keep"})
         destination = "/proof" + console_paths.console_place_query("studio", list_place) + "&" + urlencode({"at.review": review_place})
+        kept_words = "Keep these words of the old form."
         probe = r'''<script>
 const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
 const params=new URLSearchParams(location.search);
@@ -440,6 +441,22 @@ async function inspect(){
   check(foot.getBoundingClientRect().height===height,'The calendar keeps the footer height.');
   later.click();
   await animationFrames(cardWin);
+ }
+ async function checkKeptAction(card){
+  const reply=await pressOldReviewForm(card,KEPT_WORDS,advance);
+  check(reply.status===200 && reply.kept===true && reply.applied===false && reply.words_saved===true,
+   'The server keeps the words of the old form and does not apply Works. '+JSON.stringify(reply));
+  const note=()=>win.recordDetails(row()).querySelector('.unapplied-save')?.textContent ?? '';
+  await changed(doc.body,()=>note() && !dialog.open && !dialog.querySelector('iframe'),
+   'the card closes and the item shows the action that was not applied');
+  check(note().includes('Your Works at') && note().includes('was not applied.') && note().includes(reply.reason) &&
+   note().includes(KEPT_WORDS),'The item shows the action, the reason and the words. '+note());
+  check(doc.querySelector('[data-review-refresh-error]').hidden,'The List shows no error for the kept action.');
+  const again=await readCard(link('sdlc/C1')),form=again.querySelector('[data-review-form]');
+  check(form?.querySelector('[value="works"]') && !again.querySelector('[data-state="Done"]'),
+   'The change stays open for a new action.');
+  check(form?.elements.feedback.value==='' && again.querySelector('[data-review-body]').textContent.includes('The source changed again.'),
+   'The card shows the current text and no unsent words.');
  }
  check(!dialog.querySelector('iframe'),'List loads no card before a click.');
  for(const cell of doc.querySelectorAll('.record-id')){
@@ -598,6 +615,7 @@ async function inspect(){
  }
  if(!short && (direct || params.has('cap'))){
   await checkReviewCardConflict(ready,direct ? 'phone' : 'cap',check,advance);
+  await checkKeptAction(ready);
   await report();return;
  }
  if(short){await report();return;}
@@ -753,7 +771,7 @@ async function inspect(){
    }
    if(url===hold){
     sendReads++;
-    return cardWin.Response.json({reason:'The test save failed.'},{status:503});
+    return cardWin.Response.json({reason:'The test save failed.'},{status:400});
    }
    if(url===cardWin.location.pathname && options?.method==='POST' && ++reviewPosts<=2){
     return cardWin.Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -821,7 +839,7 @@ async function inspect(){
   check(listReads===1 && !dialog.open && button('works').disabled,
    'A refused List action starts one refresh and keeps the saved form disabled.');
   submit('works');
-  check(reviewPosts===4,'The saving form sends no second POST during the refresh.');
+  check(reviewPosts===3,'The saving form sends no second POST during the refresh.');
   releaseRefresh();
  }
  await refreshed;
@@ -846,20 +864,38 @@ const inspectPage=()=>{void inspect().catch(error=>{failures.push(String(error))
 if(direct) inspectPage();
 else listFrame.addEventListener('load',inspectPage,{once:true});
 if(direct || shot){const image=new Image();image.hidden=true;image.src='/complete';document.body.append(image);}
-</script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
+</script>'''.replace('WAITING_KEY', json.dumps(waiting_key)).replace('KEPT_WORDS', json.dumps(kept_words)).replace('CONFLICT_CHECK', REVIEW_CARD_CONFLICT_CHECK).replace(
             'REVIEW_TITLE', json.dumps(title)).replace('TALL_TITLE', json.dumps("\n".join(tall_title)))
         standalone_probe = '<script>' + REVIEW_CARD_CONFLICT_CHECK + r'''
 document.addEventListener('DOMContentLoaded',async()=>{
- const failures=[];
+ const pressed=JSON.parse(sessionStorage.getItem('pressed-old-form') ?? 'null'),failures=pressed?.failures ?? [];
+ const check=(ok,text)=>{if(!ok) failures.push(text);};
  try{
-  if(!document.querySelector('.review-box [data-review-form]')) throw new Error('The checked Review card has no form.');
-  await checkReviewCardConflict(document,'standalone',(ok,text)=>{if(!ok) failures.push(text);},async()=>{
-   if(!(await fetch('/advance-overlay',{method:'POST'})).ok) throw new Error('The source change could not be updated.');
-  });
+  const form=document.querySelector('.review-box [data-review-form]');
+  if(!form) throw new Error('The checked Review card has no form.');
+  if(!pressed){
+   const advance=async()=>{
+    if(!(await fetch('/advance-overlay',{method:'POST'})).ok) throw new Error('The source change could not be updated.');
+   };
+   await checkReviewCardConflict(document,'standalone',check,advance);
+   // The card loads again after the reply. The next load of this script reads the result.
+   sessionStorage.setItem('pressed-old-form','{}');
+   const reply=await pressOldReviewForm(document,KEPT_WORDS,advance);
+   sessionStorage.setItem('pressed-old-form',JSON.stringify({failures,reply}));
+   return;
+  }
+  const {reply}=pressed,shown=document.querySelector('.review-box').textContent;
+  check(reply?.status===200 && reply.kept===true && reply.applied===false && reply.words_saved===true,
+   'The server keeps the words of the old form and does not apply Works. '+JSON.stringify(reply));
+  check(form.querySelector('[value="works"]') && form.elements.feedback.value==='' && shown.includes('The source changed again.'),
+   'The change stays open with its current text and no unsent words.');
+  check(shown.includes('Works') && shown.includes('was not applied') && shown.includes(KEPT_WORDS),
+   'The card shows the action that was not applied and its words. '+shown);
+  check(shown.includes(reply?.reason),'The card shows the reason. '+shown);
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
-</script>'''
+</script>'''.replace('KEPT_WORDS', json.dumps(kept_words))
         shell = shell.replace('</body>', probe + '</body>')
         proof = os.environ.get("LIST_OVERLAY_SCREENSHOT")
         _ = (self.root / "config/scratch.conf").write_text(
@@ -883,6 +919,16 @@ document.addEventListener('DOMContentLoaded',async()=>{
                 browser_root = root / size.replace(",", "x")
                 results: list[list[str]] = []
                 complete = threading.Event()
+                build_allowed = threading.Event()
+                build_allowed.set()
+                build = review_page.ReviewSnapshotCache._build_from_stores  # pyright: ignore[reportPrivateUsage]
+
+                def delayed_build(cache: review_page.ReviewSnapshotCache) -> review_page.ReviewSnapshot:
+                    _ = build_allowed.wait(30)
+                    return build(cache)
+
+                send = Mock(return_value=change_page.DeliveryConfirmed())
+                source_texts = iter(("The source changed while the card was open.", "The source changed again."))
 
                 class Probe(serve.ReviewLinksHandler):
                     @override
@@ -915,25 +961,29 @@ document.addEventListener('DOMContentLoaded',async()=>{
                     @override
                     def do_POST(self) -> None:
                         if self.path == "/advance-overlay":
-                            _ = listing.write_text(initial.replace('Open the linked change.',
-                                'The source changed while the card was open.'))
+                            _ = listing.write_text(initial.replace('Open the linked change.', next(source_texts)))
                             self.json_response(200, {})
                             return
                         if self.path == "/results":
                             results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
                             self.json_response(200, {})
+                            build_allowed.set()
                             complete.set()
                             return
+                        if size == "standalone":
+                            # The card must show its own save before the next Review build ends.
+                            build_allowed.clear()
                         super().do_POST()
 
                 with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(browser_root)}),
+                      patch.object(review_page.ReviewSnapshotCache, "_build_from_stores", delayed_build),
                       patch.object(time, "time", return_value=now.timestamp()),
                       patch.object(serve, "ReviewLinksHandler", Probe),
                       patch.object(serve, "loaded_module_stamps", return_value={}),
                       patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                      patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
-                      patch.object(change_page, "deliver"), patch.object(change_review, "_commit"),
-                      patch.object(change_page, "feature_review_id", return_value=""),
+                      patch.multiple(change_page, recover_pending=Mock(), deliver=Mock(), send_to_staff=send,
+                                     feature_review_id=Mock(return_value="")),
+                      patch.object(list_page, "recover_pending"), patch.object(change_review, "_commit"),
                       patch.object(change_review, "lists_directory", return_value=self.root),
                       patch.object(staff, "snapshot", return_value=members),
                       patch.object(list_page, "counts_strip", return_value=""),
@@ -976,13 +1026,17 @@ document.addEventListener('DOMContentLoaded',async()=>{
                                 if not complete.wait(35):
                                     self.fail(firefox.probe_failure("The browser must report the overlay results."))
                     finally:
+                        build_allowed.set()
                         complete.set()
                         server.shutdown()
                         thread.join(5)
                 self.assertEqual(results, [[]])
+                reviewed = {row["#"]: row["Verdict"] for row in change_review.review_snapshot(listing).reviewed}
                 if size in ("1440,1000", "600,900"):
-                    reviewed = {row["#"]: row["Verdict"] for row in change_review.review_snapshot(listing).reviewed}
                     self.assertIn("works", reviewed["C1"].casefold())
+                elif size in ("1440,620", "390,900", "standalone"):
+                    self.assertEqual(reviewed.keys(), {"C2"})
+                    self.assertEqual(sum(kept_words in str(call) for call in send.call_args_list), 1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_list_links_show_the_target_inside_the_console(self) -> None:

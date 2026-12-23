@@ -4,6 +4,9 @@ Read these contracts at their named steps in `/unit:style`.
 `docs/direct/phase_reservation.md` remains authoritative for reservation states and ticket release.
 
 <StandingPlanRefill>
+For a team that uses the List, `next-phase` creates one Working Task named `Style tickets`.
+It shows the counts of open, merged and dropped tickets. Each ticket stays in the ledger and has no List item.
+
 Apply at startup, after restart or compaction, and at each ticket boundary, including an empty plan.
 
 1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_paths.py "${SESSION_DIR}"` to list the work folders.

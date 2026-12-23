@@ -21,6 +21,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
 from scripts.review_links import send_hold, setting_controls
+from scripts.review_links.console_paths import console_place_url
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
@@ -916,7 +917,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
  if(first){const navigation=performance.getEntriesByType('navigation')[0];
   void present(first,navigation?.requestStart || started,request,true);}
- return {restart,refresh,changed,abandon,setBusy,setStatusLimits};
+ return {restart,refresh,changed,abandon,setBusy,setStatusLimits,pageHidden};
 }
 '''
 
@@ -1826,6 +1827,19 @@ function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
 const SEND_MESSAGE_MS=3000;
+let undoSeconds=0;
+function showMovedItem(result){
+ if(!result?.studio_url) return;
+ const address=new URL(result.studio_url,location.href);
+ const key=new URLSearchParams(address.hash.slice(1)).get('item');
+ const {host,toast,text}=createSendToast();
+ const link=host.createElement('a');
+ link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
+ link.textContent=key.split('/').pop().slice(1);
+ text.append('Saved on List item ',link,'.');
+ toast.dataset.reportReceipt='';
+ fadeSendToast(toast,undoSeconds*1000 || SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
+}
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
@@ -1955,7 +1969,8 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
+// repeatable: a late repeat is safe, because the body names its own action. It has no Undo and no retry limit.
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,repeatable=false,allowUndo=!repeatable,onPending,onRequestId,
                           undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
@@ -1966,9 +1981,9 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnPageHide);
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
- const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
+ const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
-  if(request.expired()) throw new Error('The retry time ended. The send may have left.');
+  if(!repeatable && request.expired()) throw new Error('The retry time ended. The send may have left.');
   postSignal?.throwIfAborted();
   return fetch(url,{...init,headers,keepalive,signal:postSignal});
  };
@@ -1978,11 +1993,13 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  });
  const holdStatus=first.headers.get('X-Send-Hold');
  if(holdStatus!=='held'){
+  undoSeconds=0;
   if(first.status<500 || holdStatus==='refused') request.finish();
   if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
   return first;
  }
  const {hold,seconds}=await first.json();
+ undoSeconds=seconds;
  const resumable=Boolean(holdId);
  if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
@@ -2018,7 +2035,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
 }
 async function readHeldResult(hold,request,undo,resumable,
                               {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
- let signal=resumable ? undoRequestSignal() : undefined,nextRead;
+ let nextRead=resumable ? undoRequestSignal : undefined,signal=nextRead?.();
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
   const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
@@ -2028,9 +2045,8 @@ async function readHeldResult(hold,request,undo,resumable,
   if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
   const releaseMs=undoExpired ? 0 : remainingReleaseMs;
   signal=AbortSignal.timeout(requestTimeoutSeconds*1000+releaseMs);
-  // A pending answer shows that the server still sends. The next read gets a new time limit until the replay limit.
-  const replayEnds=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000+releaseMs);
-  nextRead=()=>AbortSignal.any([AbortSignal.timeout(requestTimeoutSeconds*1000),replayEnds]);
+  // Each pending answer gives the next read a new time limit.
+  nextRead=()=>AbortSignal.timeout(requestTimeoutSeconds*1000);
  }
  try{
   for(let failures=0;;){
@@ -2041,8 +2057,8 @@ async function readHeldResult(hold,request,undo,resumable,
     if(response.headers.get('X-Send-Hold')==='pending'){
      if(onPending && onPending(await response.json())){
       onPending=undefined;
-      signal=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
-      nextRead=undefined;
+      nextRead=()=>AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
+      signal=nextRead();
       if(typeof undo==='function') await undo(response,true);
      }else if(nextRead) signal=nextRead();
      continue;
@@ -2104,6 +2120,7 @@ function updateSendLabel(button){
  if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
  else button.removeAttribute('aria-label');
 }
+window.showMovedItem=showMovedItem;
 window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
 window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();

@@ -875,7 +875,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                           change_page.DeliveryConfirmed)
                 done = list_records.load(MORTY.id, identity)
                 notices = [entry.what for entry in done.log if isinstance(entry.what, list_records.PageFeedback)]
-                self.assertEqual(notices, [replace(feedback, state="sent", alerted_to="")])
+                self.assertEqual(notices, [replace(feedback, state="sent", alerted_to="", failed_recipients=(),
+                                                   confirmed_recipients=(DWIGHT.id, OWNER.id), delivered_at=NOW)])
                 self.assertCountEqual([target for target, _ in accepted], [DWIGHT.id, OWNER.id])
                 self.assertEqual(len({key for _, key in accepted}), 1)
                 _ = the_list.close(MORTY.id, identity, "Test finished.", source="nate")
@@ -1724,6 +1725,37 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  check(!copy() && words()?.value===expected,'The editable panel uses the draft after the reply.');
 """, add_item=False, reduced_motion=True, markup=markup)
 
+        _ = the_list.add_ask(MORTY.id, "L1", kind=list_records.AskKind.CHOICE, target=OWNER.id,
+            what="Which total?", why="Select a total.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("First", "Last"), "The team updates the totals."))
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        self.browser_action_sequence(r"""
+ const words=form.elements.words;
+ words.value='Keep the first total.';
+ words.dispatchEvent(new Event('input'));
+ const original=submit('tell');
+ check(words.getClientRects().length>0,'Keep the draft visible during Send.');
+ finishPost({words_receipt:true,delivery:'check'});
+ await flush();
+ check(words.value==='Keep the first total.','Keep the draft until delivery.');
+ finishWordsStatus({words_receipt:true,words_delivery:'unconfirmed',send_failure:'The sender has not confirmed delivery.'});
+ await flush();
+ check(!row.querySelector('[data-choice-failure]') && words.value==='Keep the first total.','A held message has no failure.');
+ const again=submit('tell');
+ check(again.id===original.id && requests.at(-1).get('action')==='retry-words','Send retries the saved words.');
+ finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Delivery failed: sdlc',
+  words_retry_preview:{words:words.value,recipients:['sdlc']}});
+ await flush();
+ const lines=()=>[...document.querySelectorAll('[data-choice-failure],[data-choice-alert]')].filter(line=>line.getClientRects().length);
+ check(words.value==='Keep the first total.' && lines().length===1 && lines()[0].textContent.includes('sdlc'),
+  'Keep the words and name the missing recipient once.');
+ const retry=submit('tell');
+ check(retry.id===original.id && requests.at(-1).get('action')==='retry-words','Send reuses the failed request.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});
+ await flush();
+ check(!words.value && !lines().length,'Delivery clears the draft and the failure.');
+""", add_item=False, reduced_motion=True, markup=markup)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
         item = self.add("Own actions", number=1)
@@ -1789,6 +1821,49 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 script = steps.replace("ACTION", json.dumps(action))
                 self.browser_action_sequence(script, reduced_motion=True, add_item=False, open_number=item.number)
 
+    def test_typed_words_name_the_alert_recipient_once_on_open_and_closed_rows(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Delivery notice")
+        submission = list_page.submit(root, urlencode(self.fields(item, "tell", words="Check totals.")))
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")),
+              patch.object(list_page, "delivery_alert_targets", return_value=(DWIGHT.id,)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            list_page.deliver(submission)
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    _ = the_list.close(MORTY.id, item.id, "Done.", source=MORTY.name)
+                    page = list_page.render_closed_rows(root)
+                else:
+                    page = self.render_card_fixture(root)
+                cell = without_role_colors(page.decode().split('<td data-label="State">', 1)[1].split('</td>', 1)[0])
+                self.assertEqual(cell.count(f"{DWIGHT.name} told"), 1, cell)
+                self.assertEqual(cell.lower().count("not sent to "), 1, cell)
+                self.assertIn(f"Not sent to {MORTY.name}.", cell)
+
+    def test_newer_park_alert_precedes_a_typed_tell_on_open_and_closed_rows(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Delivery notice")
+        tell = list_records.PageFeedback("a" * 32, "Check totals.", "alerted", DWIGHT.name,
+                                         typed_words=True, failed_recipients=(MORTY.id,))
+        park = list_records.PageFeedback("b" * 32, "Park until delivery.", "alerted", "sdlc", action="park")
+        entries = tuple(list_records.ItemChange(NOW, notice, list_records.PAGE_SOURCE) for notice in (tell, park))
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(item, log=(*item.log, *entries)))
+        for closed in (False, True):
+            with self.subTest(closed=closed), patch.object(the_list, "feedback_notice_time", return_value=NOW):
+                if closed:
+                    _ = the_list.close(MORTY.id, item.id, "Done.", source=MORTY.name)
+                    page = list_page.render_closed_rows(root)
+                else:
+                    page = self.render_card_fixture(root)
+                cell = without_role_colors(page.decode().split('<td data-label="State">', 1)[1].split('</td>', 1)[0])
+                self.assertEqual(cell.count(f"not sent to {MORTY.name}; sdlc told, "), 1, cell)
+                self.assertIn("13:00 EST", cell)
+                self.assertNotIn(f"{DWIGHT.name} told", cell)
+                self.assertEqual(cell.count(f"Not sent to {MORTY.name}."), 1, cell)
+
     def test_delivery_notices_color_staff_names_and_keep_the_recorded_words(self) -> None:
         item = self.add("Delivery notice")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
@@ -1820,6 +1895,20 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         item = self.add("Words for the producer", marks=frozenset({list_records.ItemMark.BLOCKED}))
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
 
+        conversation = list_exchange.Conversation(
+            list_exchange.ConversationOrigin.FROM_NATE, "first", list_exchange.ConversationTurn.NATE,
+            (list_exchange.Message("first", list_exchange.Nate.USER, "Which job?", NOW, recipient=DWIGHT.id),
+             list_exchange.Message("reply", DWIGHT.id, "The build.", NOW, reply_to="first",
+                                   action=list_exchange.ConversationAction.REPLY)))
+
+        def moved_chip() -> the_list.ReplyChip:
+            moved = replace(list_records.load(MORTY.id, item.id), state=list_records.ItemState.ANSWERED,
+                            marks=list_records.NO_ITEM_MARKS, conversation=conversation,
+                            native_question=list_records.NativeQuestionItem(list_records.QuestionItemKind.FROM_NATE,
+                                                                           "submission/question/build"))
+            return list_page.item_reply(moved, parked=False, unread_reply=False, open_question=False,
+                                        open_ask=False, agent_question=False).chip
+
         def row() -> tuple[str, str]:
             body = self.render_card_fixture(self.root / "reviews").decode()
             chip = re.findall(r'data-reply-chip="([^"]*)"', body)
@@ -1830,9 +1919,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "Words that wait for delivery show no note.")
         self.assertNotEqual(chip, "answering")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
         the_list.deliver_feedback(MORTY.id, item.id, "tell-680", lambda _, feedback: replace(feedback, state="sent"))
         chip, cell = row()
         self.assertEqual(chip, "answering")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERING)
         note = ElementTree.fromstring('<small>' + cell.split('<small data-words-note>', 1)[1].split('</small>', 1)[0]
                                       + '</small>')
         self.assertRegex(''.join(note.itertext()), r"^dwight has your words since \S")
@@ -1842,6 +1933,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "The note ends when the producer writes.")
         self.assertNotEqual(chip, "answering")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
 
     def test_list_question_delivery_accepts_a_keeper_folder_symlink(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
@@ -2360,6 +2452,59 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     closed, = list_records.load(MORTY.id, item.id).asks
                     self.assertEqual((closed.is_open, closed.go_id), (False, go_id))
 
+        retired = staff.StaffSnapshot((MORTY,), retired_producers=(OWNER,))
+        legacy = staff.StaffId("old producer")
+        self.assertEqual(list_page.missing_names((legacy,), retired, ((legacy, "Sam"),)), "Sam")
+        with patch.object(change_page, "send_to_staff") as sender:
+            self.assertTrue(list_page.send_to_recipients((OWNER.id,), "Words", "test", retired))
+            sender.assert_not_called()
+        for words in ("", "Keep the notes."):
+            item = self.add("A held Go")
+            self.assertEqual(list_page.delivery_alert_targets(MORTY.id, replace(item, producer=OWNER.id), retired, []),
+                             (MORTY.id,))
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                                   what="Run it.", why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+            token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+            body = urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token,
+                                  page="/console/list.html", words=words))
+            go_id, _ = list_page.save_go(root, root, body, "192.0.2.2")
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(held=True, kept=True)) as held:
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryUnconfirmed)
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryUnconfirmed)
+                self.assertEqual(held.call_count, 2)
+            self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryUnconfirmed)
+            self.assertEqual(list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id],
+                             list_page.NO_DELIVERY_UNCONFIRMED)
+            if words:
+                with (patch.object(staff, "snapshot", return_value=retired),
+                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                      patch.object(change_page, "alert_delivery_failures") as alert):
+                    for _ in range(2):
+                        self.assertIsInstance(list_page.deliver_go(root, go_id, retry_words=True), change_page.FailedDelivery)
+                    alert.assert_called_once()
+                self.assertIn(OWNER.name, list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id])
+                self.assertTrue(go_ledger.read(root, go_id)["reported"][OWNER.id])
+                log = list_records.load(MORTY.id, item.id).log
+                self.assertEqual([line.what.recipient for line in log if isinstance(line.what, list_records.GoNotDelivered)],
+                                 [OWNER.id])
+
+        with self.subTest("The Go target leaves staff after the save"):
+            item = self.add("The last Go")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                                   what="Run it.", why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+            token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+            body = urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token,
+                                  page="/console/list.html", words="Keep the notes."))
+            go_id, _ = list_page.save_go(root, root, body, "192.0.2.2")
+            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, OTHER, DWIGHT))),
+                  patch.object(change_page, "send_to_staff") as send, patch.object(change_page, "alert_delivery_failures")):
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.FailedDelivery)
+                self.assertEqual([call.args[0] for call in send.call_args_list], [MORTY.id])
+            self.assertFalse(go_ledger.read(root, go_id)["sent"][OWNER.id])
+            with patch.object(change_page, "send_to_staff") as retry:
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed)
+                self.assertEqual([call.args[0] for call in retry.call_args_list], [OWNER.id])
+
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"
         item = self.add("The feedback row", number=106)
@@ -2435,7 +2580,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         request = fields["request"]
         pending = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request]
         self.assertEqual((pending.state, pending.recipient), ("pending", producer))
-        with patch.object(change_page, "send_to_staff") as send:
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((replace(MORTY, id=producer),))),
+              patch.object(change_page, "send_to_staff") as send):
             list_page.deliver(delivery)
             send.assert_called_once()
             self.assertEqual(send.call_args.args,
