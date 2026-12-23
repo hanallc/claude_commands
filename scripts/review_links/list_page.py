@@ -9428,6 +9428,21 @@ function setChangeSaving(card,saving){
 const changeCards=key=>document.querySelectorAll('[data-studio-change="'+CSS.escape(key)+'"]');
 ''' + page_frame.DETAIL_END_SCRIPT + r'''
 const studioDetailFailure='The item could not load. Close and open it to try again.';
+// A 202 means that the server still reads. Its header continues the same read in the next request.
+async function continuedFetch(url,headers,wanted,whileWaiting=()=>{}){
+ headers={...headers,'X-Studio-Refresh':'new'};
+ while(true){
+  const signal=listRequestSignal();
+  const response=await fetch(url,{cache:'no-store',signal,headers});
+  if(response.status!==202) return {response,signal};
+  if(!wanted()) return null;
+  const continuation=response.headers?.get('X-Studio-Refresh');
+  if(continuation) headers={...headers,'X-Studio-Refresh':continuation};
+  await whileWaiting(response);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  if(!wanted()) return null;
+ }
+}
 async function readStudioDetail(url,unavailable='The item is unavailable.'){
  const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
  if(!response.ok) throw new Error(unavailable);
@@ -12269,7 +12284,8 @@ function loadListCounts(){
 }
 async function readListCounts(source){
  try{
-  return await readStudioDetail(source.dataset.listCountsUrl);
+  const answer=await continuedFetch(source.dataset.listCountsUrl,{},()=>!pageRefresh.pageHidden());
+  if(answer?.response.ok) return await readCompleteDetail(answer.response,'The counts are unavailable.');
  }catch(_){}
  return undefined;
 }
@@ -12283,15 +12299,17 @@ async function refreshListCounts(source){
   const markup=await readListCounts(source);
   await waitForStudioPointerHold();
   // A failed read keeps the rows on Checking; the next page refresh reads them again.
-  if(source!==listCountsSource() || markup===undefined) return;
+  if(markup===undefined) return;
+  // A refresh during a slow read replaces the source. Show the status that the read found and read again.
+  const latest=source===listCountsSource();
   const rows=pendingRows().filter(wasRequested);
   const failure=content.querySelector('[data-list-linked-read-failure]');
   tableView.preserveRecordRowTop(()=>{
    const updates=fillListCounts(source,markup);
-   if(failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
-   updateLinkedRows(rows,updates);
+   if(latest && failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
+   updateLinkedRows(rows,updates,latest);
   });
-  return true;
+  return latest;
  }catch(_){}finally{
   listCounts=null;
   if(source!==listCountsSource() || pendingRows().some(row=>!wasRequested(row))) await loadListCounts();
@@ -12308,29 +12326,29 @@ function fillListCounts(footer,markup){
  }
  return updates;
 }
-function updateLinkedRows(rows,updates){
+function updateLinkedRows(rows,updates,latest){
  const overlay=activeListCard()?.item;
  for(const row of rows){
   const version=row.dataset.listReviewVersion;
   if(!version) continue;
   const update=updates.get(row.dataset.key);
-  applyLinkedReviewUpdate(row,update,tableView);
+  applyLinkedReviewUpdate(row,update,tableView,latest);
   if(overlay?.dataset.key===row.dataset.key && overlay.dataset.listReviewVersion===version)
-   applyLinkedReviewUpdate(overlay,update,activeListCard().view);
+   applyLinkedReviewUpdate(overlay,update,activeListCard().view,latest);
  }
 }
-function applyLinkedReviewUpdate(row,update,view){
+function applyLinkedReviewUpdate(row,update,view,latest){
  const summary=row.querySelector('[data-list-review-summary]');
  if(!update || update.dataset.listReviewVersion!==row.dataset.listReviewVersion){
-  if(summary) summary.textContent=summary.dataset.listReviewSummary;
+  if(latest && summary) summary.textContent=summary.dataset.listReviewSummary;
   return;
  }
  if(summary){
   summary.replaceChildren(...update.content.querySelector('[data-list-review-summary]').cloneNode(true).childNodes);
-  summary.dataset.listReviewSummary='';
+  if(latest) summary.dataset.listReviewSummary='';
  }
  presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);
- if(!update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
+ if(latest && !update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
 }
 function keepRowBelowHeader(update){
  if(!tableView.openItem) return update();
@@ -12434,7 +12452,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeDialogCard &&
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
- let headers={'X-Studio-Refresh':'new',...(etag ? {'If-None-Match':etag} : {})};
+ const headers=etag ? {'If-None-Match':etag} : {};
  if(shown?.rows && !pendingStudioRows.size) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
  async function applyDelivery(response){
@@ -12450,18 +12468,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    if(current() && !pageRefresh.pageHidden()) tableView.finishDeliveryWindow(delivery);
   }
  }
- let response,signal;
- do{
-  signal=listRequestSignal();
-  response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
-  if(response.status!==202) break;
-  if(!current() || pageRefresh.pageHidden()) return;
-  const continuation=response.headers?.get('X-Studio-Refresh');
-  if(continuation) headers={...headers,'X-Studio-Refresh':continuation};
-  await applyDelivery(response);
-  await new Promise(resolve=>setTimeout(resolve,0));
-  if(!current() || pageRefresh.pageHidden()) return;
- }while(true);
+ const answer=await continuedFetch(location.pathname+query,headers,()=>current() && !pageRefresh.pageHidden(),applyDelivery);
+ if(!answer) return;
+ const {response,signal}=answer;
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;

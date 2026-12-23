@@ -18,6 +18,22 @@ The program sees each of these folders empty, so it reaches no live socket in th
 A socket in a different folder stays reachable. A read-only file system does not close a socket.
 When a program starts to keep a socket in a new folder, add that folder to `socket_folders()`.
 
+## Code from a worktree
+
+Only the installed code in `~/.claude` writes phase state to a live run folder.
+`phase_reservation.py` from another worktree refuses the call before it changes a file or starts a program (`require_installed_code`).
+The refusal names the run folder, the code folder, the same command with the installed code, and the closed copy for a probe.
+
+These calls continue:
+
+- a call in the closed copy, because its run folder is a mount that ends with the program
+- a call in the List copy (`scripts/list_copy`)
+- a call from a script pin of the installed code
+- a call for the `tmp` folder of a run or for a private session root
+
+`migrate-work-names` without `--apply` reads only, so it continues too.
+`session_folder.live_run()` finds the run folder from `roots.session` in the `config/build_folders.conf` of the code.
+
 ## Tests
 
 Each test process and its Python children load one write guard (`scripts/lib/python_startup/message_guard_test_support.py`).

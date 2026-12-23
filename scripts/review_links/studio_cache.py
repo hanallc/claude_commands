@@ -778,6 +778,26 @@ class PendingRefresh:
     header: str
 
 
+@dataclass(frozen=True)
+class ReadClock:
+    """Put the start of a read in a header that only this server accepts again."""
+    _identity: str = field(default_factory=lambda: uuid4().hex, init=False)
+
+    def pending(self, started: float) -> PendingRefresh:
+        return PendingRefresh(f"{self._identity}:{started}")
+
+    def first_start(self, header: str, started: float) -> float:
+        """Return the start of the first request, or this start for a new read."""
+        server, _, value = header.partition(":")
+        if server != self._identity:
+            return started
+        try:
+            original = float(value)
+        except ValueError:
+            return started
+        return original if math.isfinite(original) and 0 <= original <= started else started
+
+
 class DiscardedQuery(Enum):
     EXPIRED = auto()
 
@@ -936,7 +956,7 @@ class StudioPageCache:
     normalize_query: Callable[[str], str] = field(default=str, kw_only=True)
     _recent_times: deque[float] = field(default_factory=page_frame.recent_render_times, init=False)
     _renders: int = field(default=0, init=False)
-    _identity: str = field(default_factory=lambda: uuid4().hex, init=False)
+    _clock: ReadClock = field(default_factory=ReadClock, init=False)
     _read_sequence: int = field(default=0, init=False)
     _slots: dict[str, _QuerySlot] = field(default_factory=dict, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -978,15 +998,7 @@ class StudioPageCache:
         """Leave the render running if the browser needs another request."""
         self.readers.read_studio()
         query = self.normalize_query(query)
-        server, _, value = continuation.partition(":")
-        if server == self._identity:
-            try:
-                original = float(value)
-            except ValueError:
-                pass
-            else:
-                if math.isfinite(original) and 0 <= original <= started:
-                    started = original
+        started = self._clock.first_start(continuation, started)
         with self._lock:
             slot = self._read_slot(query)
         page = self._page(query, slot, "read", started=started, deadline=deadline)
@@ -1222,12 +1234,12 @@ class StudioPageCache:
             if bounded:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not wait((pending,), timeout=remaining).done:
-                    return PendingRefresh(f"{self._identity}:{started}")
+                    return self._clock.pending(started)
             candidate = pending.result()
             if candidate is not checked and acceptable(candidate):
                 return candidate
             if time.monotonic() >= deadline:
-                return PendingRefresh(f"{self._identity}:{started}")
+                return self._clock.pending(started)
             checked = candidate
 
     def _publish_refresh(self, slot: _QuerySlot, query: str, owned: Future[StudioPage]) -> None:

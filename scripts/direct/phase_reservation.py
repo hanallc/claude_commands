@@ -65,6 +65,7 @@ import argparse
 import json
 import mmap
 import os
+import pwd
 import shlex
 import subprocess
 import sys
@@ -87,6 +88,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_ato
 from scripts.lib import berth_board, build_folders, copy_record, git_files, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.verify_script_pin import VerifyScriptPin, from_code_root
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import worker_lifecycle
@@ -313,6 +315,8 @@ def _read_kept_folder(directory: Path, reservation: str) -> _KeptFolder:
 
 def _keep_folder(directory: Path, reservation: str, kept: _KeptFolder) -> None:
     # Without a kept answer the next edit reads the full journal again.
+    if _live_run_refusal(directory):
+        return
     with suppress(OSError):
         write_text_atomic(directory / RESERVATION_FOLDER_FILE,
                           json.dumps({"reservation_id": reservation, **kept._asdict()}) + "\n")
@@ -845,6 +849,7 @@ def bind_phase_handoff(fenced: staff.StaffRow, destination: staff.StaffId, opera
     path = _binding_path(Path(handoff["run"]), destination, generation)
     binding = PhaseOwnerBinding(member=fenced.id, native_session=destination, generation=generation,
                                 operation=operation, work=handoff)
+    require_installed_code(path)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     if not create_text_atomic(path, json.dumps(binding, sort_keys=True)) and _read_release_state(path) != binding:
         raise StateRefused(f"{destination}: the Berth owner binding belongs to another switch")
@@ -903,6 +908,7 @@ def _instance_name_directory(directory: Path, instance: str) -> Path:
 def _save_instance_name(directory: Path, instance: str, key: str) -> None:
     from scripts.berth import work_name
 
+    require_installed_code(directory)
     target = _instance_name_directory(directory, instance)
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     if (not create_text_atomic(target / work_name.WORK_NAME_FILE, key + "\n")
@@ -1041,6 +1047,7 @@ def _adopt_session_level_files(session_dir: Path) -> None:
     target = phase_directory(session_dir, phase)
     if (target / STATE_FILE).exists():
         return
+    require_installed_code(session_dir)
     target.mkdir(parents=True, exist_ok=True)
     for name in (BASELINE_FILE, BASELINE_STATUS_FILE, STATE_FILE):
         if (session_dir / name).exists():
@@ -1401,6 +1408,45 @@ def _recorded(state: dict[str, object]) -> str:
     return _string(held.get("reservation_id")) if _string(state.get("kind")) == ACTIVE else ""
 
 
+def _code_root() -> Path:
+    """The checkout of this code. A script pin gives the checkout that it is a copy of."""
+    root = Path(__file__).resolve().parents[2]
+    pin = from_code_root(root)
+    return pin.repository.resolve() if isinstance(pin, VerifyScriptPin) else root
+
+
+def _live_run_refusal(path: Path) -> str:
+    """Tell why this code must not write to the path, or give an empty text.
+
+    Only the installed code writes to a live run folder. Code from another worktree can hold a fault (List 6018).
+    """
+    root = _code_root()
+    installed = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude"
+    if root == installed.resolve():
+        return ""
+    run = session_folder.live_run(path)
+    # The closed copy puts a layer on the run folder, and the layer ends with the program.
+    if run is None or run.is_mount():
+        return ""
+    from scripts.list_copy.box import REAL_CODE
+
+    if root == REAL_CODE:
+        return ""
+    python = str(installed / "scripts/lib/py")
+    script = Path(sys.argv[0]).resolve()
+    command = (f"Run `{shlex.join([python, str(installed / script.relative_to(root)), *sys.argv[1:]])}`."
+               if script.is_file() and script.is_relative_to(root) else f"Run the program from {installed}.")
+    probe = shlex.join([python, str(installed / "scripts/direct/closed_copy.py"), "--session-dir", str(run)])
+    return (f"{run} is a live run folder, and the code in {root} must not write there. {command}"
+            + f" To test this code, use `{probe} --repo <repository> -- <program>`.")
+
+
+def require_installed_code(path: Path) -> None:
+    """Refuse a write to a live run folder by code that is not installed."""
+    if refusal := _live_run_refusal(path):
+        raise StateRefused(refusal)
+
+
 @contextmanager
 def phase_lock(phase_dir: Path) -> Generator[None]:
     """Hold the phase's one lock across a read of its state or baseline and the write that follows."""
@@ -1410,6 +1456,7 @@ def phase_lock(phase_dir: Path) -> Generator[None]:
 
 def _open_phase_lock(phase_dir: Path) -> TextIO:
     """Lock the phase folder. The release of an edit claim can remove the folder during the wait, so lock its new one."""
+    require_installed_code(phase_dir)
     path = phase_dir / (BASELINE_FILE + ".lock")
     while True:
         phase_dir.mkdir(parents=True, exist_ok=True)
@@ -1435,6 +1482,7 @@ def _remove_released_edit(directory: Path) -> None:
 
 def _write_state(phase_dir: Path, state: dict[str, object]) -> None:
     """Replace the phase's state file atomically."""
+    require_installed_code(phase_dir)
     phase_dir.mkdir(parents=True, exist_ok=True)
     write_text_atomic(phase_dir / STATE_FILE, json.dumps(state, separators=(",", ":")) + "\n")
 
@@ -3928,6 +3976,12 @@ def main(argv: list[str]) -> int:
     _ = release.add_argument("--phase", required=True)
     args = parser.parse_args(argv)
     command = cast(str, args.command)
+    if command != "migrate-work-names" and command != "release-checkpoint":
+        try:
+            require_installed_code(Path(cast(str, args.session_dir)))
+        except StateRefused as refused:
+            print(f"phase_reservation: {refused}", file=sys.stderr)
+            return 2
     if command == "release-checkpoint":
         try:
             owner = staff.local_snapshot().by_current_session(staff.caller_identity())

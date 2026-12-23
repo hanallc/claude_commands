@@ -1691,6 +1691,247 @@ sys.exit(1)
         with patch("shutil.which", return_value=None):
             self.assertEqual(detached_runs.scope_prefix(log, on), [])
 
+    def test_only_queue_entry_points_skip_the_command_limit(self) -> None:
+        _ = write_config_fixture(self.root / "config/detached_runs.conf", "command.memory_max_gib=8\n")
+        scripts = Path(__file__).resolve().parents[1]
+        python = str(scripts / "lib/py")
+        verify = str(scripts / "direct/verify.sh")
+        copies = str(scripts / "copies/copies.py")
+        hand = str(scripts / "production/hand_made.py")
+        limit = 8 << 30
+        legacy = detached_run_record.read_detached_record(self.record(["true"]))
+        with patch.object(process_stop, "user_scope_available", return_value=True):
+            self.assertIs(detached_runs.command_scope(legacy, {}), detached_runs.UnrestrictedCommand.QUEUE_SCOPE)
+        with patch.object(process_stop, "user_scope_available", return_value=False):
+            self.assertIs(detached_runs.command_scope(legacy, {}), detached_runs.UnrestrictedCommand.NO_SCOPE)
+        for command, expected in (
+            (["bash", verify, "check"], 0),
+            ([python, copies, "run", "--", "true"], 0),
+            (["python3", copies, "run"], 0),
+            (["/usr/bin/python3.13", hand], 0),
+            (["python3", copies, "list"], limit),
+            ([python, hand, "--why", "fixture", "--", "true"], 0),
+            (["bash", str(self.root / "verify.sh")], limit),
+            ([python, str(self.root / "copies.py"), "run"], limit),
+            ([python, str(self.root / "hand_made.py")], limit),
+            (["bash", "-c", f"bash {verify} check"], limit),
+            ([python, copies, "list"], limit),
+            (["systemd-run", "--scope", "-p", "MemoryMax=2G", "--", "true"], 2 << 30),
+            (["systemd-run", "--scope", "--property=MemoryMax=16G", "true"], limit),
+        ):
+            with self.subTest(command=command), patch.object(process_stop, "user_scope_available", return_value=True):
+                maximum = detached_runs.command_memory_max(command)
+                self.assertEqual(maximum, expected)
+                path = self.record(command)
+                self.update_record(path, command_memory_max=maximum)
+                policy = detached_runs.command_scope(detached_run_record.read_detached_record(path), {})
+                prefix = detached_runs.scope_prefix(self.root / "test.log", policy)
+                properties = [word for word in prefix if word.startswith("--property=")]
+                self.assertEqual(properties, [f"--property=MemoryMax={expected}", "--property=MemorySwapMax=0",
+                                              "--property=OOMPolicy=kill"] if expected else [])
+
+        for options, expected in (
+            (["--description", "--"], limit),
+            (["--description", "MemoryMax=2"], limit),
+            (["--property=MemoryMax=3G"], 3 << 30),
+            (["--property", "MemoryMax=1.5M"], 1536 << 10),
+            (["-p", "MemoryMax=128K"], 128 << 10),
+            (["-pMemoryMax=512"], 512),
+            (["-qpMemoryMax=2.5G"], 5 << 29),
+            (["-pMemoryMax=0.001953125T"], 2 << 30),
+            (["-pMemoryMax=1G", "-pMemoryMax=4G"], 4 << 30),
+            (["-pMemoryMax=1G", "-pMemoryMax=infinity"], limit),
+            (["-pMemoryMax=25%"], limit),
+            (["-pMemoryMax=wrong"], limit),
+        ):
+            for separator in ([], ["--"]):
+                with self.subTest(options=options, separator=separator):
+                    command = ["systemd-run", "--scope", *options, *separator, "true", "-pMemoryMax=1"]
+                    path = self.record(command)
+                    record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                    record["command_memory_max"] = detached_runs.command_memory_max(command)
+                    self.assertEqual(detached_runs.command_to_exec(record, path, {}, ["outer"]),
+                                     ["outer", "systemd-run", "--user", "--scope", "--slice-inherit", *options,
+                                      f"--property=MemoryMax={expected}", "--property=MemorySwapMax=0",
+                                      "--property=OOMPolicy=kill", *separator, "true", "-pMemoryMax=1"])
+
+    def test_command_scope_stops_the_group_without_swap(self) -> None:
+        environment = {**os.environ, "BUILDLOG_SCOPE": "1"}
+        if not process_stop.user_scope_available(environment):
+            self.skipTest("The host has no systemd user scope.")
+        probe = """
+from pathlib import Path
+import os, subprocess, sys
+group = Path('/sys/fs/cgroup' + Path('/proc/self/cgroup').read_text().split('::')[1].strip())
+if sys.argv[1] == 'step':
+    print('step parent', group.parent.name, flush=True)
+else:
+    pressure = bytearray(40 << 20)
+print(*(group.joinpath('memory.' + name).read_text().strip()
+        for name in ('max', 'swap.max', 'swap.current', 'oom.group')), flush=True)
+if sys.argv[1] == 'queue':
+    subprocess.run(['systemd-run', '--user', '--scope', '--collect', '-q',
+                    '--slice=' + os.environ['DETACHED_RUN_SLICE'], '--', sys.executable,
+                    '-IS', '-c', sys.argv[2], 'step'], check=True)
+elif sys.argv[1] == 'over':
+    subprocess.run([sys.executable, '-IS', '-c', 'data = bytearray(96 << 20)'])
+    print('parent survived')
+"""
+        for mode in ("queue", "over", "wrapper"):
+            with self.subTest(mode=mode):
+                limit = (256 if mode == "queue" else 64) << 20
+                command = [sys.executable, "-IS", "-c", probe, "queue" if mode == "queue" else "over", probe]
+                if mode == "wrapper":
+                    command = ["systemd-run", "--user", "--scope", "--collect", "-q",
+                               "-p", "MemoryMax=infinity", "--", *command]
+                path = self.record(command, run_id=f"memory{os.getpid()}{mode}")
+                self.update_record(path, command_memory_max=limit, completion_after_slice_cleanup=True)
+                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                log = Path(record["log"])
+                prefix = detached_runs.scope_prefix(log, detached_runs.command_scope(record, environment))
+                arguments = detached_runs.command_to_exec(record, path, environment, prefix)
+                status = waiter_fixture.run_command(arguments, environment, log)
+                output = log.read_text()
+                self.assertEqual(finish(path, status), 0, output)
+                saved = detached_run_record.read_detached_record(path)
+                text = detached_result_input(path)
+                self.assertIn(f"{limit} 0 0 1", output)
+                self.assertNotIn("parent survived", output)
+                if mode == "queue":
+                    self.assertIn(f"step parent builds-detached-{path.stem}.slice", output)
+                    self.assertIn("max max 0 0", output)
+                    self.assertIn("Result: PASS (exit 0)", text)
+                else:
+                    self.assertEqual(status, 137, output)
+                    self.assertIn("Result: FAIL (stopped at the memory limit of 0.0625 GiB)\n"
+                                  + "A command that needs more memory goes through the build queue: /build:hand_made.", text)
+                    self.assertNotIn("PASS", detached_runs.result_message(saved, detached_runs.CompletedCommand(0)))
+
+    def test_limited_waiter_cannot_retry_the_workload_without_a_scope(self) -> None:
+        _ = write_config_fixture(self.root / "config/detached_runs.conf", "command.memory_max_gib=8\n")
+        with patch.object(process_stop, "user_scope_available", return_value=True) as manager:
+            marker = self.root / "workload"
+            spawn, _ = self.start(["sh", "-c", f"echo workload > {marker}"])
+        manager.assert_called_once()
+        environment = cast(dict[str, str], spawn.call_args.kwargs["env"])
+        scoped = environment["DETACHED_SCOPED_COMMAND"]
+        self.assertIn("--property=MemoryMax=8589934592", scoped)
+        self.assertIn("echo workload", scoped)
+        direct = environment["DETACHED_WAIT_COMMAND"]
+        self.assertNotIn("workload", direct)
+        self.assertIn("exit 125", direct)
+        refused = self.root / "refused"
+        runner = self.root / "systemd-run"
+        _ = runner.write_text('#!/bin/sh\necho refused > "$REFUSED"\nexit 1\n')
+        runner.chmod(0o755)
+        waiter = cast(list[str], spawn.call_args.args[0])
+        path = Path(waiter[1])
+        with ForkChildren() as pipes:
+            _, report = pipes.pipe()
+            release, admit = pipes.pipe()
+            watch, done = pipes.pipe()
+            _ = os.write(done, b"finish\n")
+            _ = os.write(admit, b"go\n")
+            environment.update(PATH=f"{self.root}:{os.environ['PATH']}", REFUSED=str(refused),
+                               DETACHED_FINISH_COMMAND="true", DETACHED_WAIT_REPORT=str(report),
+                               DETACHED_WAIT_RELEASE=str(release), DETACHED_WAIT_WATCH=str(watch),
+                               DETACHED_WAIT_DONE=str(done))
+            result = subprocess.run(waiter, env=environment, capture_output=True,
+                                    pass_fds=(report, release, watch, done), timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(refused.exists())
+        self.assertFalse(marker.exists())
+        self.assertIn("cannot start the limited scope", path.with_suffix(".log").read_text())
+        self.assertEqual(path.with_suffix(".exit").read_text(), "125\n")
+
+    def test_memory_kill_overrides_a_successful_exit_and_done_file(self) -> None:
+        hit = "oom 1\noom_group_kill 1\n"
+        for case, counters in (
+            ("queue", "oom 1\noom_kill 1\noom_group_kill 0\n"),
+            ("host", "oom 0\noom_group_kill 1\n"),
+            ("missing", ""), ("invalid", "oom invalid\noom_group_kill 1\n"),
+            ("unreadable", hit), ("stopped", hit), ("late", hit), ("retry", hit),
+            ("superseded", hit), ("cancelled", hit),
+        ):
+            for reap in (False, True):
+                with self.subTest(case=case, reap=reap), contextlib.ExitStack() as stack:
+                    name = f"{case}{int(reap)}"
+                    status = {"superseded": 76, "cancelled": 77}.get(case, 0)
+                    done = self.root / "done"
+                    _ = done.write_text("Success")
+                    path = self.record(["true"], run_id=name, done=str(done) if case in ("late", "retry") else "")
+                    root = self.root / "groups"
+                    group = root / "builds.slice/builds-detached.slice" / f"builds-detached-{name}.slice"
+                    group.mkdir(parents=True)
+                    def open_group(scope: process_stop.RunSliceIdentity) -> int:
+                        return os.open(root / scope["path"].lstrip("/"), os.O_RDONLY)
+
+                    _ = stack.enter_context(patch.object(process_stop, "_open_saved_slice", side_effect=open_group))
+                    self.update_record(path, pid=DEAD_PID, command_memory_max=8 << 30,
+                                       command_slice={"unit": group.name, "path": "/" + str(group.relative_to(root)),
+                                                      "device": group.stat().st_dev, "inode": group.stat().st_ino},
+                                       completion_after_slice_cleanup=True)
+                    if case == "stopped":
+                        self.update_record(path, stop_reason="user stop", run_stop_committed=True)
+                    events = group / "memory.events"
+                    if case == "unreadable":
+                        events.mkdir()
+                    elif case == "late":
+                        _ = events.write_text("oom 0\noom_group_kill 0\n")
+                    elif counters:
+                        _ = events.write_text(counters)
+                    _ = (group / "cgroup.events").write_text("populated 0\n")
+                    if case == "late":
+                        def end(*args: object) -> bool:
+                            del args
+                            _ = events.write_text(hit)
+                            return True
+
+                        method = "slice_has_ended" if reap else "slice_ends_by"
+                        _ = stack.enter_context(patch.object(process_stop, method, side_effect=end))
+                    if case == "retry":
+                        end_slice = process_stop.slice_ends_by
+
+                        def check_pending(scope: process_stop.RunSliceIdentity, deadline: float) -> bool:
+                            context = detached_runs.resume_context_for_staff(path.parent, self.worker_id)
+                            self.assertIn("saved exit 0", " ".join(context))
+                            self.assertNotIn("PASS", " ".join(context))
+                            return end_slice(scope, deadline)
+
+                        with (patch.object(process_stop, "slice_ends_by", side_effect=check_pending) as pending,
+                              patch.object(send, "queue_run_result", side_effect=OSError("disk full"))):
+                            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
+                        pending.assert_called_once()
+                        events.unlink()
+                        context = detached_runs.resume_context_for_staff(path.parent, self.worker_id)
+                        self.assertIn("saved exit 137", " ".join(context))
+                        self.assertIn("FAIL (stopped at the memory limit of 8 GiB)", " ".join(context))
+                    delivery = stack.enter_context(patch.object(send, "queue_run_result", wraps=send.queue_run_result))
+                    with contextlib.redirect_stderr(io.StringIO()) as errors:
+                        if reap:
+                            _ = path.with_suffix(".exit").write_text(f"{status}\n")
+                            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [name])
+                        else:
+                            self.assertEqual(finish(path, status), 0)
+                    saved = detached_run_record.read_detached_record(path)
+                    self.assertEqual(saved["status"], "finished")
+                    delivery.assert_called_once()
+                    text = cast(str, delivery.call_args.args[2])
+                    if case in ("late", "retry", "superseded", "cancelled"):
+                        self.assertEqual(saved.get("exit_code"), status or 137)
+                        self.assertNotIn(detached_runs.SUPERSEDED_INSTRUCTION, text)
+                        self.assertNotIn(detached_runs.TREE_CHANGED_INSTRUCTION, text)
+                        self.assertIn("Result: FAIL (stopped at the memory limit of 8 GiB)\n"
+                                      + "A command that needs more memory goes through the build queue: /build:hand_made.",
+                                      text)
+                    elif case == "stopped":
+                        self.assertIn("Result: STOPPED", text)
+                        self.assertNotIn("/build:hand_made", text)
+                    else:
+                        self.assertIn("Result: PASS (exit 0)", text)
+                    self.assertEqual("cannot read memory.events" in errors.getvalue(),
+                                     case in ("missing", "invalid", "unreadable"))
+
     def test_declared_test_kind_names_the_scope_and_stays_in_the_record(self) -> None:
         runtime = Path(self.stack.enter_context(short_socket_directory())) / "runtime"
         (runtime / "systemd").mkdir(parents=True)
@@ -5173,7 +5414,7 @@ with (root / "release").open() as command:
         with (os.fdopen(os.open(events, os.O_RDWR), "r") as messages,
               os.fdopen(os.open(release, os.O_RDWR), "w") as control):
             with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session, "UNIT_RUN_DIR": str(self.run_dir)}),
-                  patch.object(detached_runs, "scope_prefix", return_value=[]),
+                  patch.object(process_stop, "user_scope_available", return_value=False),
                   patch.object(detached_runs, "_waiter_entry", return_value=entry),
                   contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out)):
                 status = detached_runs.main(["start", "--kind", "python-tests", "--", *command])
