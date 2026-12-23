@@ -308,7 +308,7 @@ class TipChecks:
     @cached_property
     def protections(self) -> dict[str, str]:
         try:
-            return list_protections(self.repository)
+            return list_protections(self.repository, self.origin)
         except CHECK_ERRORS as error:
             return {"": f"cannot read branch protections: {error}"}
 
@@ -348,6 +348,8 @@ class TipChecks:
         items = land_queue.read_items()
         if isinstance(items, land_queue.NoLine):
             return items
+        if not isinstance(cast(object, items), list):
+            raise Refused("invalid checkpoint queue")
         places: dict[str, land_queue.Place] = {}
         for number, item in enumerate(items, 1):
             if not isinstance(cast(object, item["commits"]), list) or not isinstance(cast(object, item["label"]), str):
@@ -449,11 +451,15 @@ def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
 REMOTE_BRANCHES = """
 import json, sys
 from pathlib import Path
-from scripts.worktree import worktree_records as records
+from scripts.lib import git_files
+from scripts.worktree import tips, worktrees, worktree_records as records
 from scripts.production import production_doc, staff
 
-repo, units, documents = json.load(sys.stdin)
+repo, key, units, documents = json.load(sys.stdin)
 checkout = records.main_checkout_for_word(repo)
+url = worktrees.single_push_url(worktrees.origin_push_urls(checkout))
+if tips.origin_key(url) != key:
+    raise ValueError("the peer checkout has a different origin")
 holds = {}
 for document in documents:
     row = staff.StaffRow.from_json(document)
@@ -468,15 +474,31 @@ for owner, folder, unit in units:
     if not branch:
         raise ValueError(f"{owner}: owner branch is unreadable")
     holds.setdefault(branch, f"{owner} has a present worktree on this branch")
-    if unit and (saved := records.checkout_record(path)):
+    if unit and (saved := records.checkout_record(path)) and saved.branch:
         holds.setdefault(saved.branch, f"{owner} uses this unit branch")
 for path, branch in records.worktree_branches(checkout).items():
     holds.setdefault(branch, f"worktree {path} uses this branch")
+for branch, reason in worktrees.operation_branches(git_files.at(checkout).common_dir):
+    holds.setdefault(branch, reason)
 print(json.dumps(holds))
 """
 
 
-def remote_holds(machine: str, repository: Path, snapshot: staff.StaffSnapshot) -> dict[str, str]:
+def staff_machine(name: str) -> str:
+    host = production_doc._protection_host(name)  # pyright: ignore[reportPrivateUsage]
+    return host.alias if isinstance(host, remote.MachineAlias) else remote.local_machine()
+
+
+def listing_row(row: staff.StaffRow) -> staff.StaffRow:
+    """Use the local host name and the SSH alias for the peer."""
+    if isinstance(row.worktree, staff.PresentWorktree) and development_roles.base_kind(row.kind) != "producer":
+        row = replace(row, worktree=replace(row.worktree, machine=staff_machine(row.worktree.machine)))
+    if row.kind == "showrunner" and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        row = replace(row, doc=replace(row.doc, machine=staff_machine(row.doc.machine)))
+    return row
+
+
+def remote_holds(machine: str, repository: Path, origin: Origin, snapshot: staff.StaffSnapshot) -> dict[str, str]:
     resolver = session_staff.RowResolver(snapshot)
     local = remote.local_machine()
     units: list[tuple[str, str, bool]] = []
@@ -493,7 +515,7 @@ def remote_holds(machine: str, repository: Path, snapshot: staff.StaffSnapshot) 
                  if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and row.doc.machine == machine]
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(REMOTE_BRANCHES)],
-        input=json.dumps([build_folders.repo_word(repository), units, documents]),
+        input=json.dumps([build_folders.repo_word(repository), origin.key, units, documents]),
         capture_output=True, text=True, check=False, timeout=30,
     )
     reply = cast(object, json.loads(good(result)))
@@ -503,9 +525,10 @@ def remote_holds(machine: str, repository: Path, snapshot: staff.StaffSnapshot) 
     return cast(dict[str, str], reply)
 
 
-def list_protections(repository: Path) -> dict[str, str]:
+def list_protections(repository: Path, origin: Origin) -> dict[str, str]:
     """Use the first reason for each branch. An empty key keeps all remaining branches."""
     snapshot = staff.authority_snapshot()
+    snapshot = replace(snapshot, rows=tuple(listing_row(row) for row in snapshot.rows))
     machine = remote.other_machine()
     reasons: dict[str, str] = {}
     for row in snapshot.find(kind="showrunner"):
@@ -522,7 +545,7 @@ def list_protections(repository: Path) -> dict[str, str]:
         if not name:
             return reasons
     try:
-        for name, reason in remote_holds(machine, repository, snapshot).items():
+        for name, reason in remote_holds(machine, repository, origin, snapshot).items():
             _ = reasons.setdefault(name, reason)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
         reasons[""] = f"{machine}: cannot read worktrees: {error}"

@@ -1051,16 +1051,17 @@ def branch_holds(checkout: Path, snapshot: staff.StaffSnapshot, *,
             if not isinstance(owner_branch, session_staff.Branch):
                 yield "", f"{row.name}: owner branch is unreadable"
                 return
-            yield owner_branch.name, f"{row.name} has a present worktree on this branch"
+            if owner_branch.name:
+                yield owner_branch.name, f"{row.name} has a present worktree on this branch"
             if kind == "unit":
                 if row.worktree.machine == local_machine:
                     saved = checkout_record(row.worktree.path)
-                    if saved is not None:
+                    if saved is not None and saved.branch:
                         yield saved.branch, f"{row.name} uses this unit branch"
                 else:
                     remote_units.setdefault(row.worktree.machine, []).append((row.name, row.worktree.path))
         if (kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
-                and isinstance(row.worktree.branch, staff.ParkedBranch)):
+                and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value):
             yield row.worktree.branch.value, f"{row.name} uses this unit branch"
     for path, name in worktree_branches(checkout).items():
         if path != removing:

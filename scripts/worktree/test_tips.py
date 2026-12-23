@@ -27,7 +27,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.production import land_queue, land_runs, merge_checkpoint, staff
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
-from scripts.worktree import tips, worktree_records
+from scripts.worktree import tips, worktree_records, worktrees
 
 
 class TipTests(unittest.TestCase):
@@ -512,6 +512,31 @@ os.execv(sys.executable, [sys.executable, *program[1:]])
         self.assertEqual(self.branches(), heads)
         self.assertEqual(self.git(self.checkout, "show-ref"), refs)
         self.assertEqual(self.ledger_path().read_bytes(), ledger)
+        _ = self.git(self.checkout, "push", "origin", f"{third}:refs/heads/unfinished")
+        heads = self.branches()
+        tree = staff.PresentWorktree(remote.other_machine().upper(), phase)
+        member = replace(staff.authority_snapshot().rows[0], worktree=tree)
+        with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((member,))):
+            status, output, error = self.command("landed", "--list")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("6 branches, 3 finished", output)
+        self.assertNotIn("unfinished", output)
+        self.assertIn(f"{member.name} has a present worktree on this branch", output)
+
+        _ = self.git(phase, "switch", "--detach")
+        rebase = Path(self.git(phase, "rev-parse", "--absolute-git-dir")) / "rebase-merge"
+        rebase.mkdir()
+        _ = (rebase / "head-name").write_text("refs/heads/remote-phase\n")
+        status, output, error = self.command("landed", "--list")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn(f"stays\tremote-phase\t{self.second}\t{second.date()}\t"
+                      + "remote-phase: a registered worktree holds this branch for a Git operation", output)
+
+        _ = self.git(peer, "remote", "set-url", "--push", "origin", str(self.root / "other/sample.git"))
+        status, output, error = self.command("landed", "--list")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("0 can go, 2 stay, 1 release", output)
+        self.assertEqual(output.count("ValueError: the peer checkout has a different origin"), 2)
         (self.checkout / "offline").touch()
         status, output, error = self.command("landed", "--list")
         self.assertEqual((status, error), (0, ""))
@@ -542,6 +567,10 @@ os.execv(sys.executable, [sys.executable, *program[1:]])
         members = staff.authority_snapshot()
         tree = staff.PresentWorktree(remote.local_machine(), self.root / "unit")
         rows = tuple(replace(row, worktree=tree) if row.name == "example" else row for row in members.rows)
+        saved = worktree_records.WorktreeRecord(2, str(tree.path), "", "sample", self.first, "main", "example",
+                                                datetime.now(UTC).isoformat())
+        with mock.patch.object(worktrees, "checkout_record", return_value=saved):
+            self.assertEqual(worktrees.branch_keep_reason(self.checkout, "unused", staff.StaffSnapshot(rows)), "")
         with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(rows)) as read:
             status, output, error = self.command("landed", "--list")
         self.assertEqual((status, error), (0, ""))
@@ -569,7 +598,8 @@ os.execv(sys.executable, [sys.executable, *program[1:]])
         line = land_queue.line_path()
         line.parent.mkdir(parents=True, exist_ok=True)
         for data, reason in ((json.dumps([{"commits": [self.first], "label": "test", "batch": ""}]),
-                              "queued checkpoint test names the commit"), ("{", "cannot check live use")):
+                              "queued checkpoint test names the commit"), ("{", "cannot check live use"),
+                             ("{}", "invalid checkpoint queue")):
             with self.subTest(data=data):
                 _ = line.write_text(data)
                 status, output, error = self.command("landed", "--list")
