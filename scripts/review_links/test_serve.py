@@ -29,7 +29,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 from io import StringIO
 from pathlib import Path
 from unittest.mock import ANY, DEFAULT, Mock, call, patch  # pyright: ignore[reportAny]
@@ -101,12 +101,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_mac_record_pages(self) -> None:
         _ = self.mac_server(self.root.parent / "mac")
         navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
-        for path in ("/console/", "/console?page=studio", review_page.PAGE_PATH + "?item=Q1", studio_page.PAGE_PATH,
-                     images.PAGE_PATH, "/images/a/b.png", "/abc123/changes.html"):
-            with self.subTest(path=path):
-                reply = self.request(path, headers=navigation)
-                self.assertEqual((reply.status, reply.headers.get("location")),
-                                 (303, f"http://127.0.0.1:{self.server.server_port}{path}"))
+        # A browser sends no Sec-Fetch header over plain HTTP, for the console and for the pages in its frames.
+        plain = {"Accept": "text/html,application/xhtml+xml"}
+        for headers in (navigation, plain):
+            for path in ("/console/", "/console?page=studio"):
+                with self.subTest(path=path, headers=headers):
+                    reply = self.request(path, headers=headers)
+                    self.assertEqual((reply.status, reply.headers.get("location")),
+                                     (303, f"http://127.0.0.1:{self.server.server_port}{path}"))
+            for path in (review_page.PAGE_PATH + "?item=Q1", studio_page.PAGE_PATH, images.PAGE_PATH, settings_page.PAGE_PATH,
+                         "/images/a/b.png", "/abc123/changes.html"):
+                with self.subTest(path=path, headers=headers):
+                    reply = self.request(path, headers=headers)
+                    self.assertNotIn(f"127.0.0.1:{self.server.server_port}", reply.headers.get("location", ""))
+                    if path in (studio_page.PAGE_PATH, settings_page.PAGE_PATH):
+                        self.assertEqual(reply.status, 200)
+                        self.assertIn(self.server.new_item_token.encode(), reply.body)
         reply = self.request("/console/?page=accounts", headers=navigation)
         self.assertNotIn(f"127.0.0.1:{self.server.server_port}", reply.headers.get("location", ""))
         self.assertEqual(reply.status, 200)
@@ -114,6 +124,33 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.request(review_page.PAGE_PATH, headers={"Origin": "http://other"}).status, 403)
             address.assert_not_called()
         self.assertEqual(self.request(review_page.NEW_ITEM_PATH, method="HEAD").status, 405)
+
+    def test_mac_settings_save_on_natedev(self) -> None:
+        """The Studio reads its settings on natedev. An old Settings tab has the token of the Mac."""
+        mac = self.mac_server(self.root.parent / "mac")
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        def press(name: str, value: str) -> dict[str, object]:
+            body = urlencode({name: value, "token": mac.new_item_token}).encode()
+            status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)
+            self.assertEqual(status, 200, saved)
+            return saved
+
+        config = conf.read("review_links")
+        before = settings_page.undo_seconds(self.server.store_folder, config)
+        seconds = 3 if before != 3 else 4
+        saved = press("seconds", str(seconds))
+        self.assertEqual(settings_page.undo_seconds(self.server.store_folder, config), seconds)
+        self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{saved['hold']}/undo")[0], 200)
+        self.assertEqual(settings_page.undo_seconds(self.server.store_folder, config), before)
+        _ = press("studio-closed", "on")
+        self.assertTrue(settings_page.studio_shows_closed(self.server.store_folder))
+        self.assertFalse((mac.store_folder / settings_page.SETTINGS_FILE).exists())
+        self.assertFalse((mac.store_folder / settings_page.STUDIO_CLOSED_FILE).exists())
+        # Accounts and the other pages of the Mac show the same theme.
+        _ = press("theme", "light")
+        for folder in (self.server.store_folder, mac.store_folder):
+            self.assertIs(settings_page.theme(folder), settings_page.Theme.LIGHT)
 
     def test_mac_question_press(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -168,8 +205,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_mac_stored_press_failures(self) -> None:
         refused = (409, [("Content-Type", "application/json")], b'{"reason":"Item changed."}')
         held = (202, [("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
-        for name, failure, attempts, status in (("refused", refused, 1, 409), ("held", held, 3, 200),
-                                                ("lost", ConnectionResetError("Lost answer"), 3, 200)):
+        pending = (202, [("X-Send-Hold", "pending")], b'{"pending":true}')
+        lost = serve.AnswerLost("Lost answer")
+        # natedev has the press after "held" or "pending". The next request reads its result.
+        for name, failures, attempts, status in (("refused", [refused], 1, 409), ("held", [held, pending], 3, 200),
+                                                 ("pending", [pending, pending], 3, 200), ("lost", [lost, lost], 3, 200)):
             with self.subTest(name=name):
                 self.port = self.server.server_port
                 mac = self.mac_server(self.root.parent / f"mac-{name}")
@@ -188,7 +228,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     timer(identity, 0)
 
                 undone: list[send_hold.UndoResult] = []
-                replies = [failure, DEFAULT] if status == 409 else [failure, failure, DEFAULT]
+                replies = [*failures, DEFAULT]
                 with (patch.object(for_you, "clear_card") as clear, redirect_stderr(StringIO()) as errors,
                       patch.object(holds, "_start_timer", side_effect=start_now),
                       patch.object(mac.forward, "send", wraps=mac.forward.send, side_effect=replies) as send):
@@ -199,13 +239,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(sum(line.startswith("review-links") for line in errors.getvalue().splitlines()), 1)
                     if status == 409:
                         self.assertEqual(result, {"reason": "Item changed."})
-                        clear.assert_not_called()
-                        self.assertEqual(json.loads(path.read_bytes())["state"], "applying")
                         self.assertTrue(holds.stop_when_idle(5))
                         mac.shutdown()
                         self.port = self.server.server_port
-                        _ = self.mac_server(mac.root)
-                        self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+                        restarted = self.mac_server(mac.root)
+                        assert restarted.forward is not None
+                        with patch.object(restarted.forward, "send") as repeated:
+                            self.assertEqual(self.held_http("GET", endpoint)[::2], (409, {"reason": "Item changed."}))
+                            repeated.assert_not_called()
+                        clear.assert_not_called()
+                        kept = cast(dict[str, str], json.loads(path.read_bytes()))
+                        self.assertEqual(base64.b64decode(kept["body"]), body)
+                        continue
+                    self.assertEqual([call.args[0] for call in send.call_args_list],
+                                     ["POST", "POST" if name == "lost" else "GET", "POST"])
                     clear.assert_called_once_with(card)
                     self.assertEqual(json.loads(path.read_bytes())["state"], "released")
 
@@ -230,9 +277,36 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")
                     self.assertEqual(status, 200, result)
                     save.assert_called_once()
+            # The save report of the form has a row and the signature of the form.
+            report = {name: first[name] for name in ("keeper", "id", "request", "token")}
+            report.update(row=f'{first["keeper"]}/{first["id"]}', feedback=words, failure_attempt=attempt,
+                          reason="The reply was lost.")
+            status, _, receipt = self.held_http("POST", review_page.SAVE_FAILURE_PATH, urlencode(report).encode(),
+                                                headers={"Content-Type": headers["Content-Type"]})
+            self.assertEqual((status, receipt.get("outcome")), (200, "saved"), receipt)
         item = list_records.load(staff.StaffId(first["keeper"]), first["id"])
         self.assertIn(words, str(item))
         self.assertTrue(image_store.is_removed(picture))
+
+    def test_mac_stored_not_fixed_press_ends(self) -> None:
+        """natedev answers this press with a hold, also when the hold has its result. The Mac reads that result."""
+        endpoint, fields, _ = self.held_repair()
+        self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        fields["token"] = list_page.request_token(mac.root, staff.StaffId(fields["keeper"]), fields["id"], fields["request"])
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}"}
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)),
+              patch.object(list_page, "save_action", wraps=list_page.save_action) as save,
+              patch.object(mac.forward, "send", wraps=mac.forward.send) as send):
+            key = mac.send_holds.hold(studio_page.PAGE_PATH, headers, urlencode(fields).encode(), 60)["hold"]
+            self.assertTrue(mac.send_holds.send_now(key))
+            status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")
+            self.assertEqual(status, 200, result)
+            save.assert_called_once()
+            self.assertEqual([call.args[0] for call in send.call_args_list], ["POST", "GET"])
+        self.assertEqual(json.loads((mac.root / send_hold.HOLD_FOLDER / f"{key}.json").read_bytes())["state"], "released")
+        self.assertIn(fields["words"], str(list_records.load(staff.StaffId(fields["keeper"]), fields["id"])))
 
     def test_mac_stored_picture_answer(self) -> None:
         """A picture form of the Mac has two signatures. natedev applies it one time and refuses a wrong token one time."""
@@ -285,13 +359,19 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         mac = self.mac_server(self.root.parent / "mac")
         send = Mock()
         receive = Mock(side_effect=ConnectionResetError("Lost answer"))
+        # natedev can have the press. The page then sees a lost answer and reads the result again.
         with patch("http.client.HTTPConnection", return_value=Mock(endheaders=send, getresponse=receive)):
-            status, body = self.post(new_item_dialog.NEW_ITEM_PATH, '{"words":"Keep me"}',
-                                     headers={"Content-Type": "application/json"})
-            send.assert_called_once()
-            receive.assert_called_once()
-        self.assertEqual(status, 503)
-        self.assertIn("natedev", cast(dict[str, str], json.loads(body))["error"])
+            for method, path in (("POST", new_item_dialog.NEW_ITEM_PATH), ("GET", f"{send_hold.HOLD_PATH}/{send_hold.new_hold_id()}")):
+                with self.subTest(method=method), self.assertRaises(RemoteDisconnected):
+                    _ = self.held_http(method, path, b'{"words":"Keep me"}' if method == "POST" else None)
+            self.assertEqual((send.call_count, receive.call_count), (2, 2))
+        send.reset_mock()
+        connect = Mock(side_effect=ConnectionRefusedError("No connection"))
+        with patch("http.client.HTTPConnection", return_value=Mock(connect=connect, endheaders=send)):
+            status, _, fields = self.held_http("POST", new_item_dialog.NEW_ITEM_PATH, b'{"words":"Keep me"}')
+        self.assertEqual((status, fields["error"]), (503, "The Mac cannot connect to natedev. Nothing was sent. "
+                                                          + "Your words stay on this page."))
+        send.assert_not_called()
         self.assertFalse(list(mac.root.rglob("Q*.md")))
 
     def test_old_review_reads_after_the_question_move(self) -> None:

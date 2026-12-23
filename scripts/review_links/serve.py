@@ -2071,7 +2071,8 @@ def record_address(route: SplitResult) -> bool:
                                 f"/{image_store.IMAGES_FOLDER}/", f"/{image_store.CHANGE_FOLDER}/"))
             or path in (images.PAGE_PATH, CONSOLE_NEWS_PATH, pasted_image.PATH, LEGACY_DELIVERED_PATH, review_page.SAVE_FAILURE_PATH,
                         review_page.DELIVERY_RETRY_PATH, page_frame.PAGE_SAVE_REPORT_PATH, go_ledger.GO_PATH,
-                        go_ledger.GO_NO_PATH, go_ledger.GO_CHECK_PATH, for_you_page.PAGE_PATH, for_you_page.CLEAR_PATH))
+                        go_ledger.GO_NO_PATH, go_ledger.GO_CHECK_PATH, for_you_page.PAGE_PATH, for_you_page.CLEAR_PATH,
+                        settings_page.PAGE_PATH))
 
 
 def owner_tokens(timeout: float) -> tuple[str, str]:
@@ -2109,6 +2110,10 @@ def end_to_end_headers(headers: Headers) -> Headers:
     return [(name, value) for name, value in headers if name.lower() not in skip]
 
 
+class AnswerLost(OSError):
+    """The request can have reached natedev, but its answer did not come back."""
+
+
 @dataclass(repr=False)
 class RecordForwarder:
     root: Path
@@ -2141,7 +2146,8 @@ class RecordForwarder:
                 return images.sign_form_again(fields, local.token, lambda: self.tokens()[1])
             if secrets.compare_digest(token, change_browser.row_token(local, fields["row"])):
                 return {"token": change_browser.row_token(change_page.ReviewBrowser(self.tokens()[1], ""), fields["row"])}
-        elif "keeper" in fields and "id" in fields:
+        # The save report of a List form has a row and the signature of the form.
+        if "keeper" in fields and "id" in fields:
             if "ask" in fields:
                 prefix = go_ledger.token_prefix(fields["ask"])
             elif "request" in fields:
@@ -2185,6 +2191,8 @@ class RecordForwarder:
 
     def send(self, method: str, route: SplitResult, headers: Headers, body: bytes, *,
              document: bool = False) -> tuple[int, Headers, bytes]:
+        """Return the answer of natedev. AnswerLost means that natedev can have the request. Any other error means
+        that natedev did not get it."""
         address = for_you.console_address()
         host = f"{address.host}:{address.port}"
         origin = "http://" + host
@@ -2215,6 +2223,7 @@ class RecordForwarder:
             if method == "POST" or data:
                 outgoing.append(("Content-Length", str(len(data))))
             connection = http.client.HTTPConnection(address.host, address.port, timeout=self.timeout)
+            connection.connect()
             try:
                 connection.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
                 for name, value in outgoing:
@@ -2223,6 +2232,8 @@ class RecordForwarder:
                 response = connection.getresponse()
                 result = response.read()
                 received = end_to_end_headers(response.getheaders())
+            except (OSError, http.client.HTTPException) as error:
+                raise AnswerLost(str(error)) from error
             finally:
                 connection.close()
             # Only a definite token refusal permits another send.
@@ -2271,7 +2282,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if send_hold.valid_hold_id(identity) and server.send_holds.has_hold(identity):
                 return False
         post = self.command == "POST"
-        required = post and (hold or route.path in (pasted_image.PATH, for_you_page.CLEAR_PATH,
+        required = post and (hold or route.path in (pasted_image.PATH, for_you_page.CLEAR_PATH, settings_page.PAGE_PATH,
                             page_frame.PAGE_SAVE_REPORT_PATH, review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH)
                             or route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY
                             or self.headers.get(send_hold.HOLD_HEADER) in ("1", list_page.PICTURE_DELETE_HOLD))
@@ -2295,13 +2306,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     and not self.same_origin(required=True)):
                 self.hold_admission_refusal(route.path, 403, "Send from the console page.")
                 return True
+        # The console permits only frames of its own address, so each page in a frame needs its content from here.
+        document = not post and route.path in ("/console", "/console/") and self.may_open_document()
         try:
-            status, headers, result = forward.send(self.command, route, list(self.headers.items()), body,
-                                                   document=not post and self.may_open_document())
+            status, headers, result = forward.send(self.command, route, list(self.headers.items()), body, document=document)
+        except AnswerLost as error:
+            # natedev can have the press. With no answer, the page reads the result again or keeps the words.
+            self.log_error("No answer from natedev: %s", error)
+            self.close_connection = True
+            return True
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            reason = "No answer from natedev. Your words stay on this page."
+            reason = "The Mac cannot connect to natedev. Nothing was sent. Your words stay on this page."
             self.json_response(503, {"reason": reason, "error": reason})
             return True
+        if post and route.path == settings_page.PAGE_PATH and status == 200:
+            self.copy_theme(result)
         self.send_response_only(status)
         for name, value in headers:
             self.send_header(name, value)
@@ -2309,6 +2328,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if self.command != "HEAD":
             _ = self.wfile.write(result)
         return True
+
+    def copy_theme(self, reply: bytes) -> None:
+        """Give the pages that stay on the Mac the theme that natedev saved."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            saved = cast(dict[str, object], json.loads(reply))
+            if isinstance(theme := saved.get("theme"), str):
+                _ = settings_page.save_theme(server.store_folder, theme)
+        except (OSError, ValueError) as error:
+            self.log_error("The theme of the Mac pages: %s", error)
 
     @override
     def send_head(self) -> BinaryIO | None:
@@ -7523,23 +7552,38 @@ class MacSendHolds(StudioSendHolds):
             # One signed delete removes the picture, so its other items need no field.
             form = b"&".join(part for part in form.split(b"&") if part.partition(b"=")[0] not in STORED_LIST_FIELDS)
         try:
-            status, received, body = self.forward.send("POST", route, headers, form)
+            result, hold = self._ask("POST", route, headers, form)
+            if hold:
+                # natedev has the press now. The hold that it names has the result.
+                held = cast(dict[str, object], json.loads(result.body)).get("hold", hold_id)
+                result, hold = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             return self._keep(hold_id, "No answer from natedev.")
-        fields = {name.lower(): value for name, value in received}
-        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""))
-        # natedev can hold the press. The same ID then reads its final result.
-        if result.needs_retry() or fields.get("x-send-hold") == "held":
-            return self._keep(hold_id, f"natedev returned HTTP {status}.")
+        if hold or result.needs_retry():
+            return self._keep(hold_id, f"natedev returned HTTP {result.status}.")
         self._reported.discard(hold_id)
-        if status >= 400:
-            # The file stays. The next start of the server sends it again.
-            print(f"review-links: natedev refused a stored press with HTTP {status}. The Mac kept it.", file=sys.stderr)
-            with self._lock:
-                self._failed[hold_id] = result
-            return False
+        if result.status >= 400:
+            print(f"review-links: natedev refused a stored press with HTTP {result.status}. The Mac kept its words.",
+                  file=sys.stderr)
         self._record_replay(hold_id, result)
         return True
+
+    def _ask(self, method: str, route: SplitResult, headers: Headers, form: bytes) -> tuple[send_hold.HeldResponse, bool]:
+        """Return the answer of natedev, and whether natedev still works on the press."""
+        status, received, body = self.forward.send(method, route, headers, form)
+        fields = {name.lower(): value for name, value in received}
+        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""))
+        return result, status == 202 and fields.get("x-send-hold") in ("held", "pending")
+
+    @override
+    def _write(self, hold_id: str, saved: send_hold.HoldFile) -> None:
+        """A refusal goes beside the press file, so that the file keeps the words and no start sends them again."""
+        if saved["state"] != "released" or saved["status"] < 400:
+            super()._write(hold_id, saved)
+            return
+        self._refusals.mkdir(mode=0o700, exist_ok=True)
+        atomic_file.sync_folder(self._refusals.parent)
+        atomic_file.write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(saved), new_file_mode=0o600)
 
     def _keep(self, hold_id: str, reason: str) -> bool:
         """Send the press again after the usual interval. Report its first failure only."""

@@ -12,6 +12,9 @@ Each command carries the caller’s session ID and starts in the folder `/`, so 
 natedev cannot read a file of the Mac. Copy the file to natedev first and give its path there.
 A process with its own `STAFF_FILE` runs these commands locally on either machine.
 The Mac keeps `fire-scheduled`, `plan_tool.py save` without `--item`, the reply to a New item that the Mac sent, local Git and document checks, pane checks, and the registration, timer, log and question migration commands.
+`plan_tool.py save` without `--item` takes its numbers from the List of the Mac, so natedev can give the same number to a different item.
+A production with its document on the Mac cannot ask a question, because natedev reads the document path on its own disk.
+The console of the Mac shows the Studio, the questions, the pictures and Settings of natedev, and saves there.
 If natedev does not answer, the command prints the error and exits with a nonzero code.
 After the time limit the result is not known. Read the record before you repeat the command.
 It leaves local records unchanged.
