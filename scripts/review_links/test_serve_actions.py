@@ -401,11 +401,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                                                   list_page.form_secret(self.server.root))
             stale_body = urlencode({"keeper": keeper.id, "id": working.id, "request": old_request,
                                     "token": old_token, "action": "read", "words": words, "until": ""})
-            status, response = self.post(studio_page.PAGE_PATH, stale_body)
-            self.assertEqual(status, 400)
-            self.assertEqual(json.loads(response)["reason"],
-                             "A new answer arrived. Read it, then press Mark read again.")
+            note = self.post_kept(studio_page.PAGE_PATH, stale_body, "Mark read", words)
+            self.assertEqual(note.reason, "A new answer arrived. Read it, then press Mark read again.")
             send.assert_not_called()
+            answered = list_records.load(keeper.id, answered.id)
+            self.assertIs(answered.state, list_records.ItemState.ANSWERED)
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
             _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
             attempt = uuid4().hex
@@ -2089,8 +2089,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'token': 'bad'}))
             self.assertEqual(status, 400, body)
             self.assertIn(b'the List token does not match this page', body)
-            status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'words': other['id']}))
-            self.assertEqual(status, 400, body)
+            _ = self.post_kept(studio_page.PAGE_PATH, urlencode({**fields, 'words': other['id']}), 'Delete picture', '')
+            item = list_records.load(keeper.id, item.id)
+            self.assertEqual(item.evidence, link)
             self.assertFalse(image_store.is_removed(directory / other['id']))
             self.assertFalse(image_store.is_removed(directory / picture['id']))
             status, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
@@ -2208,12 +2209,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.hold_states(), ["pending"])
         _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
         route = studio_page.PAGE_PATH
-        status, reason = self.post(route, urlencode(first))
-        self.assertEqual(status, 400, reason)
-        self.assertIn(b"no longer in this item", reason)
+        _ = self.post_kept(route, urlencode(first), "Delete picture", "")
         supplied_source = {**first, list_page.PICTURE_DELETE_SOURCE: f'{second["keeper"]}/{second["id"]}'}
         status, _ = self.post(route, urlencode(supplied_source))
         self.assertEqual(status, 400)
+        self.assertFalse(image_store.is_removed(picture))
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
         status, _, result = self.held_http("GET", held)
