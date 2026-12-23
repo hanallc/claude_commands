@@ -189,6 +189,7 @@ The pending reader shows the original Sent line and the ID beside the queue time
 A temporary failure leaves the request for the normal retry without a charge against the attempt limit.
 The worker prints a temporary error only when it starts or changes.
 At the attempt limit, the worker sends the pending reader one notice for each error text.
+Failures with different texts also count together until the first notice.
 The notice names the recipient and the previous session. The worker continues to retry.
 If the worker cannot read, validate or save the count, it requests a notice immediately.
 Before each scan, the worker records that it started the attempt.

@@ -16846,13 +16846,17 @@ def record_unread_failure(warning: Path, detail: str, notify: Callable[[str], No
         counts["last"] = receipt
     count = counts.get(receipt, 0)
     assert isinstance(count, int)
-    if count + 1 == limit:
+    count = min(count + 1, limit)
+    known = [value for value in counts.values() if isinstance(value, int)]
+    # An error text can contain a random name. Changing texts share the first notice.
+    if limit not in known and sum(known) + 1 >= limit or count == limit and counts.get(receipt) != limit:
         notify(detail)
-    counts[receipt] = min(count + 1, limit)
+        count = limit
+    counts[receipt] = count
     try:
         write_atomic(warning, json.dumps(counts))
     except OSError:
-        if count + 1 < limit:
+        if count < limit:
             notify(detail)
 
 

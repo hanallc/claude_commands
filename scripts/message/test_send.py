@@ -6974,6 +6974,21 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(send.loads(request.read_text()),
                              ["deliver-kept", identity, "--unread", previous, "--after-exit"])
 
+    def test_unread_failures_with_different_texts_give_one_notice(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        warning = self.root / "request.warning"
+        for case, details, expected in (
+                ("random names", [f"No space for .request.1.{index}.tmp" for index in range(6)],
+                 ["No space for .request.1.2.tmp"]),
+                ("same text", ["Busy"] * 6, ["Busy"]),
+                ("changed text", ["First", "Second", "Second", "First", "First"], ["Second", "First"])):
+            with self.subTest(case=case), redirect_stderr(io.StringIO()):
+                warning.unlink(missing_ok=True)
+                notices: list[str] = []
+                for detail in details:
+                    send.record_unread_failure(warning, detail, notices.append)
+                self.assertEqual(notices, expected)
+
     def test_unread_request_reports_an_unreadable_registry_and_still_recovers(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
         self.session("recipient", "Reader")
