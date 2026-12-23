@@ -4863,14 +4863,26 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         hold = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
         return self.review_save_attempt() or send_hold.action_id(hold)
 
-    def name_older_answer(self, body: bytes) -> None:
-        """Name an answer of a form that has no request ID. An identical form is the same send."""
-        if send_hold.valid_hold_id(self.hold_request_id()) or self.review_save_attempt():
-            return
-        if (re.fullmatch(change_browser.FOLDER + r"/changes\.html", urlsplit(self.path).path) and
-                parse_qs(body.decode(errors="replace")).get("row", [""])[0].startswith(("question/", "submission/question/"))):
-            del self.headers[review_page.SAVE_ATTEMPT_HEADER]
-            self.headers[review_page.SAVE_ATTEMPT_HEADER] = hashlib.sha256(body).hexdigest()[:32]
+    def name_older_form(self, body: bytes) -> str:
+        """Name a form that has no request ID. An identical form is the same send until nate sends other words."""
+        request = self.hold_request_id()
+        path = urlsplit(self.path).path
+        changes = re.fullmatch(change_browser.FOLDER + r"/changes\.html", path) is not None
+        if send_hold.valid_hold_id(request) or not (changes or path in (*CARD_SAVE_PATHS, for_you_page.CLEAR_PATH)):
+            return request
+        form = parse_qs(body.decode(errors="replace"))
+        key, card = form.get("row", [""])[0], form.get("card", [""])[0]
+        if card.startswith("close-refusal/"):
+            key = "question/" + card.split("/", 1)[1].rsplit("/", 1)[0]
+        moved = moved_saves.is_moved(key)
+        name = self.review_save_attempt()
+        if not name and (moved or changes):
+            items = moved_saves.item_names(key) if moved else frozenset[str]()
+            name = cast(ReviewLinksServer, self.server).send_holds.last_other_send(self.path, body, items)
+            if changes and key.startswith(("question/", "submission/question/")):
+                del self.headers[review_page.SAVE_ATTEMPT_HEADER]
+                self.headers[review_page.SAVE_ATTEMPT_HEADER] = hashlib.sha256(name.encode() + body).hexdigest()[:32]
+        return hashlib.sha256(name.encode() + body).hexdigest()[:24] if moved else ""
 
     def moved_request(self, body: str) -> str:
         if self.direct_save is not None:
@@ -6591,24 +6603,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     except ValueError:
                         apply()
                         return
-            request = self.hold_request_id()
-            if not send_hold.valid_hold_id(request):
-                request = ""
-            if not request and route.path in (*CARD_SAVE_PATHS, for_you_page.CLEAR_PATH):
-                form = parse_qs(body.decode(errors="replace"))
-                old_key = form.get("row", [""])[0]
-                card = form.get("card", [""])[0]
-                if card.startswith("close-refusal/"):
-                    old_key = "question/" + card.split("/", 1)[1].rsplit("/", 1)[0]
-                if moved_saves.is_moved(old_key):
-                    # Older forms have no Undo ID. Keep their identity across a restart.
-                    request = hashlib.sha256(self.review_save_attempt().encode() + body).hexdigest()[:24]
-            self.name_older_answer(body)
             holds = server.send_holds
             with ExitStack() as work:
                 try:
                     with server.list_store_access(wait=True), holds.admission_lock:
                         original_body = body
+                        # The name of an older form stays the same across a restart.
+                        request = self.name_older_form(body)
+                        if not send_hold.valid_hold_id(request):
+                            request = ""
                         key = holds.request_key(request, self.path, original_body)
                         if request and request != key:
                             body = self.distinct_action(route.path, body, key)
@@ -6707,9 +6710,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise PermissionError("The console token expired. Refresh the page.")
             if route.path == for_you_page.CLEAR_PATH:
                 _ = self.for_you_clear_form(body)
-            self.name_older_answer(body)
             with server.send_holds.answering(), server.send_holds.admission_lock:
-                request = self.hold_request_id()
+                request = self.name_older_form(body)
                 if request and not send_hold.valid_hold_id(request):
                     request = ""
                 original = body
@@ -6799,7 +6801,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
         original = body
-        self.name_older_answer(original)
         token = self.json_token(original)
         if route.path == kill_action.PATH:
             token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
@@ -6894,6 +6895,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     # Keep the hold active until the reply and any refusal writes are complete.
                     _ = answer.enter_context(server.send_holds.answering())
                     with server.send_holds.admission_lock:
+                        _ = self.name_older_form(original)
                         key = server.send_holds.request_key(request_id, route.path, original)
                         if request_id and request_id != key:
                             body = self.distinct_action(route.path, body, key)
