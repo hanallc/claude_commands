@@ -724,6 +724,47 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 self.assertEqual(marker.read_text().strip(), second)
                 self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_the_merge_releases_a_record_whose_checkpoint_another_commit_replaced(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, merged = self._saved_item_merge()
+            commit = request.commit
+            old = self.git("commit-tree", f"{commit}^{{tree}}", "-p", f"{commit}^", "-m", "first try", cwd=self.unit)
+            later = self.git("commit-tree", f"{commit}^{{tree}}", "-p", commit, "-m", "later work", cwd=self.unit)
+            for case, saved, status, tip, released in (
+                    ("held at the merged checkpoint", old, "outstanding", commit, True),
+                    ("ended at the merged checkpoint", old, "released_after_checkpoint", commit, True),
+                    ("held at the saved checkpoint", old, "outstanding", old, False),
+                    ("still active", old, "active", "", False),
+                    ("a later checkpoint is saved", later, "outstanding", commit, False)):
+                with self.subTest(case=case):
+                    run = self.root / case.replace(" ", "-")
+                    directory = phase_reservation.phase_directory(run, request.phase)
+                    _ = phase_reservation.enroll(directory, request.phase, "board_ready")
+                    _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+                    _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+                    self.assertTrue(phase_reservation.record_active(
+                        directory, phase_reservation.Acquisition("r1", "c1", commit)))
+                    phase_reservation.committed(directory, saved)
+                    state = directory / phase_reservation.STATE_FILE
+                    before = state.read_bytes()
+                    with (mock.patch.object(merge_checkpoint, "_checkpoint_work",
+                                            return_value=phase_reservation.CheckpointWork(run, request.phase)),
+                          mock.patch.object(phase_reservation, "_lifecycle",
+                                            return_value={"status": status, "protected_tip": tip}),
+                          mock.patch.object(phase_reservation, "_berth") as berth,
+                          mock.patch.object(merge_checkpoint, "record"),
+                          mock.patch.object(merge_checkpoint, "record_land"),
+                          mock.patch.object(merge_checkpoint, "end_phase_scratch")):
+                        if released:
+                            merge_checkpoint.finish_checkpoint(request, merged, "green")
+                            self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), commit)
+                            self.assertFalse(state.exists())
+                        else:
+                            with self.assertRaisesRegex(checkpoint_gate.Stop, "different checkpoint"):
+                                merge_checkpoint.finish_checkpoint(request, merged, "green")
+                            self.assertEqual(state.read_bytes(), before)
+                        berth.assert_not_called()
+
     def test_the_release_uses_the_present_folder_of_the_run(self) -> None:
         with mock.patch.dict(os.environ, self.env, clear=True):
             request, merged = self._saved_item_merge()
