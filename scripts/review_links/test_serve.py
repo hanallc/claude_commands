@@ -22,7 +22,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import replace
@@ -598,7 +598,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = write_registry(registry, {"roles": {"producer": "claude:fable:high"}}, base_text=MODEL_CONFIG_FIXTURE)
         now = datetime.now(timezone.utc)
         reading = accounts.StatusReading((replace(status_row("claude1"), selected_roles=("producers",), read_at=now),
-                                         replace(status_row("claude2"), read_at=now)), (), (), timezone.utc, now)
+                                         replace(status_row("claude2"), read_at=now)), (), (), timezone.utc, now,
+                                        role_accounts={"producers": {"claude": "claude1", "codex": "codex1"}})
         current = moves.PreviewProfile(family="claude", model="fable", effort="high")
         wanted = moves.PreviewProfile(family="claude", model="opus", effort="high")
 
@@ -827,34 +828,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(runs.current([entry], [row], roles), [entry])
         [entry] = [entry for entry in runs.entries() if entry["scope"] == {"role": "producer"}]
         self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], roles), [])
-        for names, note in ((["bob"], "Not restarted: bob. It changes at its next start."),
-                            (["bob", "brain", "morty"], "Not restarted: bob, brain and morty. They change at their next start.")):
-            ended = profile_move_runs.MoveReply(200, {"state": "saved", "next_start": names, "members": [
-                {"name": "desk", "operation_id": "one", "state": "saved", "reason": ""}]})
-            result = Future[profile_move_runs.MoveReply]()
-            result.set_result(ended)
-            _ = runs.start({"role": "producer"}, {"account": "claude2"}, note, result.result, run_now)
-            [entry] = [entry for entry in runs.entries() if entry["request_id"] == note]
-            self.assertEqual((entry["state"], entry["reason"], entry["note"]), ("ended", "", note))
-            self.assertEqual(runs.current([entry], [row], roles), [entry])
-            self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], roles), [])
 
-    def test_a_role_move_sends_the_sessions_that_its_window_named(self) -> None:
+    def test_an_account_move_of_a_role_requires_the_configured_pilot_registry(self) -> None:
         from scripts.accounts import accounts
 
-        fields: dict[str, object] = {"action": "submit", "request_id": "fixture-move", "preview_id": "preview-1",
-                                     "scope": {"role": "producer"}, "target": {"profile": "claude:opus:high", "account": "claude2"}}
-        for members, named in ((["one", "two"], frozenset(("one", "two"))), ([], frozenset[str]())):
-            request = console.accounts_move_request({**fields, "members": members})
-            assert isinstance(request, console.AccountsMoveSubmission)
-            self.assertEqual(request.named, named)
-            with (patch.object(console, "saved_accounts_move", return_value=None),
-                  patch.object(accounts, "apply_move", side_effect=ValueError("stop")) as applied,
-                  self.assertRaisesRegex(ValueError, "stop")):
-                _ = console.accounts_move(request)
-            self.assertEqual(applied.call_args.kwargs["named"], named)
-        with self.assertRaises(ValueError):
-            _ = console.accounts_move_request({**fields, "members": "one"})
+        request = console.accounts_move_request({"action": "submit", "request_id": "fixture-move", "preview_id": "preview-1",
+                                                 "scope": {"role": "unit"}, "target": {"account": "claude2"}})
+        assert isinstance(request, console.AccountsMoveSubmission)
+        with (patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: ""}),
+              patch.object(accounts, "apply_move", side_effect=AssertionError("The account moved.")),
+              self.assertRaisesRegex(ValueError, "configured pilot registry")):
+            _ = console.accounts_move(request)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
     def test_served_accounts_form_submits_a_named_profile(self) -> None:

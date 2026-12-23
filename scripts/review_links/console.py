@@ -98,8 +98,6 @@ class AccountsMoveRequest:
 @dataclass(frozen=True)
 class AccountsMoveSubmission(AccountsMoveRequest):
     preview_id: str
-    # The sessions that the window of a role named.
-    named: frozenset[str] | None = None
 
     @property
     def saved_request(self) -> str:
@@ -147,8 +145,6 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
     expected = {"action", "scope", "target", "request_id"}
     if action is AccountsMoveAction.SUBMIT:
         expected.add("preview_id")
-        if "members" in fields:
-            expected.add("members")
     if fields.keys() != expected:
         raise ValueError("Send one Accounts move with its required fields.")
     scope = _move_object(fields["scope"])
@@ -192,13 +188,8 @@ def accounts_move_request(value: object) -> AccountsMoveRequest:
     request_id = _move_id(fields["request_id"])
     selection = moves.ProfileMoveScope(role, member)
     if action is AccountsMoveAction.SUBMIT:
-        named: frozenset[str] | None = None
-        if "members" in fields:
-            if member or not isinstance(fields["members"], list):
-                raise ValueError("Send the member IDs of a role as a list.")
-            named = frozenset(_move_id(identity) for identity in cast(list[object], fields["members"]))
         return AccountsMoveSubmission(selection, desired, request_id, profile_key, family,
-                                      _move_id(fields["preview_id"]), named)
+                                      _move_id(fields["preview_id"]))
     return AccountsMoveRequest(selection, desired, request_id, profile_key, family)
 
 
@@ -277,8 +268,7 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                 preview_id=preview_id, request_id=request_id or report["request_id"],
                 operation_id=report.get("operation_id", ""), source=report["source"],
                 revision=report["revision"], reason=report["reason"],
-                actual_account=report.get("actual_account", ""), next_task=report.get("next_task", []),
-                next_start=list(report.get("next_start", {}).values()))
+                actual_account=report.get("actual_account", ""), next_task=report.get("next_task", []))
 
 
 def _read_move_report(text: str) -> moves.ModelPreview:
@@ -343,6 +333,9 @@ def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, 
 
 def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
     """Validate one Accounts action and use the shared move controller."""
+    if not request.scope.member and not request.target.model and not moves.is_profile_pilot_registry(
+            models_registry.preview_snapshot().path):
+        raise ValueError("Use the configured pilot registry to move test members of a role.")
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     if saved is not None and saved.result:
         report = _move_report(saved)
@@ -359,7 +352,7 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                     raise ValueError("Select a current member by its ID.")
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
-                                         digest=True, family=request.family, pilot=True, named=request.named)
+                                         digest=True, family=request.family, pilot=True)
             report = result.report
         else:
             report = _move_report(saved) if saved is not None else accounts.preview_move(

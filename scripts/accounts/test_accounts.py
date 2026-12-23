@@ -226,6 +226,13 @@ class AccountsConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(accounts.AccountsError, "missing codex test account"):
             _ = accounts.profile_preview_account(legacy, "codex", "units", test_role=True)
 
+    def test_claude_workers_use_the_account_of_the_showrunners_until_they_have_their_own(self) -> None:
+        routes = role_map.RoleMap({"units": "claude2", "showrunners": "claude1"}, "codex2")
+        self.assertEqual(accounts.role_accounts(routes)["workers"], {"claude": "claude1", "codex": "codex2"})
+        self.assertEqual(accounts.role_accounts(routes)["units"], {"claude": "claude2", "codex": "codex2"})
+        named = replace(routes, workers_claude=quota_alert.claude_workers_route("claude3"))
+        self.assertEqual(accounts.role_accounts(named)["workers"], {"claude": "claude3", "codex": "codex2"})
+
     def test_shipped_trust_row_expands_to_the_same_folders_as_the_old_list(self) -> None:
         root = Path(__file__).resolve().parents[2]
         row = conf.settings((root / "config/accounts.conf").read_text(encoding="utf-8"))["trust.folders"]

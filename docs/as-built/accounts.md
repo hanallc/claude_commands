@@ -703,6 +703,7 @@ If a job takes a row lock after discovery, the automatic batch moves the free ro
 It retries each busy row in the same batch when the job releases the lock.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
+It also keeps a member on the account of its current pin. If it cannot read the pin, the next pass reads it again.
 Each new move request records a `scope` of `group` or `session`.
 Worker group requests and requests for their worker panes use `group`.
 The watcher treats legacy requests without `scope` as individual moves.
@@ -1820,25 +1821,27 @@ It names each live session that restarts. A session with its own profile is not 
 
 1. It saves the role default one time.
 2. If the account changes, it selects that account for the role.
-3. It restarts each session that the window named, if that session is live and still uses the role default.
+3. It restarts each live session that uses the role default at that time.
    Each session stops one time and continues its conversation.
 
-The sessions of the role can change while the window is open. **Save** does not ask for a new preview.
-It skips a named session that ended or has its own profile now.
+The list in the window is a preview. The sessions of the role can change while the window is open.
+**Save** does not ask for a new preview.
 A new workers account applies to all workers. A named worker with its own profile then moves to that account and keeps its profile.
-It does not restart a live session that the window did not name. That session stays on its account until its next start.
-The role row names it: **Not restarted:** with the session.
 **Save** refuses only if the selected model or account is not valid at that time.
-A scheduled move and the command select the live sessions when they start.
+The page, the command and a scheduled move use the same rule.
 A session without work now uses the default at its next start. New sessions of the role also use it.
 An account move of a role with a live session on its own profile pins that session to its current account.
+Group completion leaves the pinned session there until a later group selection.
 If the role account does not change, a session with its own account restarts on its own account.
 All worker roles use one account for each program, so an account change in one worker window applies to all four worker rows.
+Claude workers without their own account use the account of the showrunners.
+**Save** with a Claude model gives the workers their own account, also when both accounts are the same.
+The workers then do not follow a later move of the showrunners.
 The window then says that the account changes for all four rows, and it names every worker in work on that program.
 That list includes workers with their own profile and Codex producers. They keep their profile.
 Without an account change, only the workers of that role restart.
 A worker in work on the other program changes at its next task. The window names it.
-A Codex producer uses the workers account. A different Codex account in the producer window applies only to the named sessions.
+A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
 
 If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
 If a change of program fails, the session returns to its old profile and keeps it as its own profile.

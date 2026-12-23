@@ -1921,8 +1921,6 @@ A role default change keeps each member’s own profile.
 **Move** on a role row changes the role default, names each session that restarts and offers the three times.
 The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
 It shows **Pending:** and the reason while a session of the role did not confirm its restart.
-It shows **Not restarted:** and the names of live sessions that the window did not name.
-**Save** sends the member IDs that the window named as `members`.
 On the pilot registry, a role move changes only test members.
 Test members keep both model families and the timing choices.
 
