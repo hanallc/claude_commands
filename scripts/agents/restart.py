@@ -349,9 +349,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                 arguments = producer_arguments(row.name, settings, configuration, mode=row.code_mode)
             else:
                 environment["ENABLE_TOOL_SEARCH"] = "true"
-                names = (code_mode.launch_form(row.code_mode, row.name, remote_control=False)
-                         if isinstance(row.code_mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
-                arguments = [*names, "--model", settings.model,
+                arguments = [*code_mode.launch_form(row.code_mode, row.name, remote_control=True), "--model", settings.model,
                              *(["--effort", settings.effort] if settings.effort else []),
                              *models_registry.compact_window_arguments(role, member=row, record=record, configuration=configuration),
                              "--settings", '{"disableAgentView": true}']
@@ -941,7 +939,6 @@ class BulkReport:
     reboot: bool = False
     restart_plan: DetachedRestartPlan | RestartPlanSource = RestartPlanSource.DISCOVER
     rows: dict[str, staff.StaffRow] = field(default_factory=dict)
-    launch_accounts: dict[str, str] = field(default_factory=dict)
     row_status: dict[str, str] = field(default_factory=dict)
     named_restart: bool = False
     start_errors: dict[str, str] = field(default_factory=dict)
@@ -1015,10 +1012,8 @@ class BulkReport:
                 continue
             if key in self.row_status and key not in self.issues:
                 continue
-            account = self.launch_accounts.get(key) or (
-                accounts.claude_config_label(row.home.path) if isinstance(row.home, staff.SessionHome) else "unknown account")
             try:
-                self.notice_keys[key] = shutdown_failures.reserve_notice_key(row.current_session, account)
+                self.notice_keys[key] = shutdown_failures.reserve_notice_key(row.current_session)
             except (OSError, ValueError) as error:
                 self.issues[key] = replace(issue, reason=f"{issue.reason}. Could not save the notice key. {_error_reason(error)}")
 
@@ -1496,7 +1491,7 @@ class AgentsCommand(Protocol):
 class MemberLifecycle(Protocol):
     def observe_restart_stay(self, identity: str, pane: str, kind: Literal["claude", "codex"]) -> None: ...
     def has_restart_failures(self) -> bool: ...
-    def restart_failure_recorded(self, identity: str, account: str) -> bool: ...
+    def restart_failure_recorded(self, identity: str) -> bool: ...
     def check_group_resume_owner(self) -> None: ...
     def pending_director_opening(self, row: staff.StaffRow
                                  ) -> code_mode.PendingDirectorOpening | code_mode.DirectorOpeningDelivery: ...
@@ -1660,10 +1655,8 @@ def producer_arguments(name: str, settings: models_registry.LaunchSettings,
     if settings.kind == "codex":
         arguments = member_launch.codex_command(settings=settings, operation="start").arguments
     else:
-        naming = (code_mode.launch_form(mode, name, remote_control=True) if isinstance(mode, staff.CodeMode)
-                  else ["--name", name, "--remote-control", name])
         effort = ["--effort", settings.effort] if settings.effort else []
-        arguments = [*naming,
+        arguments = [*code_mode.launch_form(mode, name, remote_control=True),
                      "--model", settings.model, *effort,
                      *models_registry.compact_window_arguments("producer", instance=name, configuration=configuration),
                      "--settings", '{"disableAgentView": true}']
@@ -1718,10 +1711,8 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
         if transcript_paths(directory / "projects", f"*/{identity}.jsonl"):
             owner = staff.initial_snapshot().by_member_reference(identity)
             mode = code_mode.resume_mode(owner, identity, {}, directory)
-            naming = (code_mode.launch_form(mode, name, remote_control=False) if isinstance(mode, staff.CodeMode)
-                      else ["--name", name])
             return "claude", code_mode.launch_environment(mode, named_account_environment(directory)), [
-                "--resume", identity, *naming]
+                "--resume", identity, *code_mode.launch_form(mode, name, remote_control=False)]
     for directory in codex_transcript_homes():
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
             command = member_launch.codex_command(operation="resume", identity=identity, codex_home=directory)
@@ -1959,7 +1950,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                        if isinstance(resume_checks, DirectorResumeChecks) else _restore_workers)
 
     def finish_start(pane: str, check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT,
-                     *, identity: str, kind: Literal["claude", "codex"], account: str,
+                     *, identity: str, kind: Literal["claude", "codex"],
                      takeover_confirmed: bool = False) -> str:
         try:
             client.remember_row_tab(str(row.id), pane)
@@ -1970,7 +1961,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             _anomaly(row, error)
         if isinstance(resume_checks, DirectorResumeChecks) and isinstance(check, DirectorResumeCheck):
             resume_checks.checks.append(check)
-        if stop_resume.restart_failure_recorded(identity, account):
+        if stop_resume.restart_failure_recorded(identity):
             stop_resume.observe_restart_stay(identity, pane, kind)
         if worker_scope is WorkerRestartScope.FOLLOW_OWNER:
             try:
@@ -1987,8 +1978,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
     def finish_takeover(pane: str, pending: code_mode.PendingDirectorOpening,
                         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT) -> str:
         _finish_takeover_source(row, record, client, pending, pane, resume_checks)
-        result = finish_start(pane, check, identity=pending.session, kind="claude",
-                              account=accounts.claude_config_label(pending.home), takeover_confirmed=True)
+        result = finish_start(pane, check, identity=pending.session, kind="claude", takeover_confirmed=True)
         pending.confirm()
         return result
 
@@ -2069,7 +2059,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         elif isinstance(pending, code_mode.PendingDirectorOpening) and original is None:
             kind = "claude"
             environment = code_mode.launch_environment(row.code_mode, {})
-            arguments = code_mode.launch_form(row.code_mode, row.name, remote_control=False)
+            arguments = code_mode.launch_form(row.code_mode, row.name, remote_control=True)
         else:
             kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record,
                                                             configuration=configuration)
@@ -2098,8 +2088,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             selected = accounts.configured_launch_account(configured)
         else:
             selected = member_account.resume_account(kind, row, to=target_account)
-        if (bulk := _BULK_REPORT.get()) is not None:
-            bulk.launch_accounts[row.id] = selected.label
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
                     if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)
         configuration_environment = {key: environment[key] for key in models_registry.OPERATION_ENVIRONMENT[:1]
@@ -2161,14 +2149,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(switch, code_mode.CodeModeSwitch):
             if kind != "claude":
                 raise ValueError(f"{row.name}: the Code Mode takeover requires Claude")
-            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(row.code_mode, row.name, remote_control=False)]
+            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(row.code_mode, row.name, remote_control=True)]
             source_pane_proof = stop_resume.takeover_source_pane(publication)
             opening = stop_resume.code_mode_opening(row, record, Path(folder), selected_home, switch, source_pane=source_pane_proof)
         elif isinstance(pending, code_mode.PendingDirectorOpening):
             saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
             selector = "--resume" if saved_transcript else "--session-id"
             arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
-                         *code_mode.launch_form(row.code_mode, row.name, remote_control=False)]
+                         *code_mode.launch_form(row.code_mode, row.name, remote_control=True)]
             opening = NO_RESTART_MESSAGE
         elif isinstance(opening, PausedRestartNotice):
             opening = opening.for_backend(kind)
@@ -2458,7 +2446,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                                                source_pane=source_pane)
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 _anomaly(row, error)
-        return finish_start(result.pane, check, identity=str(row.current_session), kind=kind, account=selected.label)
+        return finish_start(result.pane, check, identity=str(row.current_session), kind=kind)
 
 
 @dataclass(frozen=True)

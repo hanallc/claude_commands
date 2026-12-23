@@ -392,7 +392,7 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
@@ -461,7 +461,7 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
@@ -482,8 +482,13 @@ class PageFeedback:
     failed_recipients: tuple[staff.StaffId, ...] = ()
 
     @property
+    def has_user_words(self) -> bool:
+        return self.typed_words or self.carries_action_words
+
+    @property
     def retry_after_alert(self) -> bool:
-        return self.typed_words or self.studio_save_notice
+        # A record without saved failures is older than the automatic retry.
+        return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -508,6 +513,14 @@ class PageFeedback:
     def recipient_ids(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         recipient = self.recipient_id(keeper)
         return tuple(dict.fromkeys((recipient, *self.additional_recipients)))
+
+    def with_failures(self, people: tuple[staff.StaffId, ...], members: staff.StaffSnapshot) -> PageFeedback:
+        """Keep the name if a recipient leaves the staff before delivery."""
+        names = dict(self.recipient_names)
+        for person in people:
+            if person not in names and (row := members.by_id(person)) is not None:
+                names[person] = row.name
+        return replace(self, failed_recipients=people, recipient_names=tuple(names.items()))
 
     def remaining_recipients(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         return tuple(person for person in self.recipient_ids(keeper) if person not in self.confirmed_recipients)
@@ -3872,7 +3885,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "go-no", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")

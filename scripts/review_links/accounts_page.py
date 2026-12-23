@@ -1685,7 +1685,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
         for identity, state in members.items():
             key = (folder, identity)
             model: accounts.SessionModel = observed.models.get(key) or accounts.SessionModelUnknown()
-            if isinstance(model, accounts.ObservedSessionModel):
+            if not isinstance(model, accounts.SessionModelUnknown):
                 models[role][model] += 1
             name = observed.model_session_names.get(key)
             if not name and (job := observed.document_workers.get(identity)) is not None:
@@ -3039,6 +3039,11 @@ font:inherit;font-size:.82rem;line-height:1.35;font-weight:600;cursor:pointer}
 .role-profiles [data-pilot-profiles] button[data-move-profile-entry=remove]{border-color:var(--line);
 background:var(--card);color:var(--ink-2)}
 .role-profiles [data-pilot-profiles] button:disabled{opacity:.5;cursor:default}
+[data-pilot-profiles] [data-move-running]{margin-left:0}
+button.move-failed[data-workers-move]{width:9rem}
+[data-accounts] button.move-failed,.role-profiles button.move-failed,.role-profiles [data-pilot-profiles] button.move-failed{display:block;margin:4px 0 0;
+border:0;padding:0;background:none;color:var(--error);font:inherit;font-size:.82rem;text-align:left;
+white-space:normal;overflow-wrap:anywhere;cursor:pointer}
 .move-preview-status{display:flex;justify-content:space-between;gap:8px;margin:0 0 8px}
 .move-preview-status span+span{color:var(--ink-2)}
 .move-preview-rows{min-height:0;max-height:20rem;overflow:auto;scrollbar-gutter:stable;
@@ -3459,14 +3464,14 @@ async function requestMove(action,fields){
   const failure=response.status<500 ? new PageSaveRefusal(result.reason) : new Error(result.reason);
   throw Object.assign(failure,{reason:result.reason,refused:result.state==='refused'});
  }
- if(action!=='preview') noteSaveSuccess('Accounts');
+ if(action!=='preview' && result.state!=='moving') noteSaveSuccess('Accounts');
  return result;
 }
 const moveReadFailure='The Accounts move data could not be read.';
 const moveEndpoint={
  readFailed:false,
  members:[],accounts:[],profiles:[],roles:[],model_labels:{},capacity:{},ready:false,
- queued_profiles:[],
+ queued_profiles:[],moves:[],
  preview_move:fields=>requestMove('preview',fields),
  apply_move:fields=>requestMove('submit',fields),
 };
@@ -3482,6 +3487,8 @@ function updateMoveScrollCue(){
 }
 new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows);
 const moveRequests=new Map();
+// A move of this page, until the server names it.
+const pressedMoves=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
@@ -3802,7 +3809,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
 // A running move asks the server more often, so each stop and start shows at once.
 function movePeriod(){
  const main=document.querySelector('main');
- return view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds : main.dataset.refreshSeconds;
+ return view.querySelector('[data-move-active]') || memberMoves().some(move=>move.state==='moving') ? main.dataset.moveRefreshSeconds : main.dataset.refreshSeconds;
 }
 const updates=createPageRefresh(refresh, movePeriod, hold);
 function position(){
@@ -4045,8 +4052,9 @@ function renderPilotProfiles(card,history){
  for(const role of moveEndpoint.roles){
   const row=addRow(role.name,role.profile,!role.editable);
   row.dataset.pilotRole=role.role;
-  const actions=row.insertCell();
-  if(role.editable) actions.append(profileEntry('Move',role.role,'role'));
+  const actions=row.insertCell(), move=memberMove({role:role.role});
+  if(role.editable && move?.state!=='moving') actions.append(profileEntry('Move',role.role,'role'));
+  if(move) actions.append(memberMoveState(role.role,move,profileEntry('',role.role,'role')));
   const group=members.filter(member=>member.role===role.role);
   if(!group.length) continue;
   const toggle=document.createElement('button'), mark=document.createElement('span');
@@ -4069,6 +4077,10 @@ function renderPilotProfiles(card,history){
    const saved=history.get(member.id), retry=pendingRemoval(saved);
    const row=addRow(member.name,member.profile,member.live,member.override), actions=row.insertCell();
    children.push(row);row.dataset.profileMember=member.id;
+   const current=memberMove({group:member.group,member:member.id},saved);
+   if(current?.state==='moving'){
+    actions.append(memberMoveState(member.id,current,profileEntry('',member.group,'change',member.id)));continue;
+   }
    if(!liveCodexWorker(member) || codexCapacity.some(([,ready])=>workerChoices(member,targets,ready).length)){
     const move=profileEntry('Move',member.group,'change',member.id);
     move.setAttribute('aria-label','Move '+member.name);
@@ -4077,7 +4089,9 @@ function renderPilotProfiles(card,history){
    if(member.override || retry){
     actions.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
    }
-   if(saved?.length) actions.append(memberMoveMark(member.id,receiptState(saved.at(-1))));
+   if(current) actions.append(memberMoveState(member.id,current,
+    profileEntry('',member.group,current.target.remove_override ? 'remove' : 'change',member.id)));
+   else if(saved?.length) actions.append(memberMoveMark(member.id,receiptState(saved.at(-1))));
   }
   expand(openProfileRoles.has(role.role));
  }
@@ -4125,14 +4139,71 @@ function renderMemberProfiles(){
    const setting=row.querySelector('[data-job-setting]');
    setting.textContent=job.profile;setting.title=job.source;
   }
-  const state=states.get(job?.id);
+  const state=states.get(job?.id), button=row.querySelector('[data-move-profile-key]');
+  const move=job && memberMove({profile_key:job.profile_key},history.get(job.id));
   row.querySelector('[data-move-member-mark]')?.remove();
-  if(state) row.append(memberMoveMark(job.id,state));
+  if(move){
+   button.hidden ||= move.state==='moving';
+   const again=button.cloneNode();
+   again.hidden=false;again.dataset.moveProfileEntry=move.target.remove_override ? 'remove' : 'change';
+   row.append(memberMoveState(job.id,move,again));
+  }else if(state) row.append(memberMoveMark(job.id,state));
  }
  renderPilotProfiles(card,history);
+ renderWorkersMove();
  const replacement=launcher && findProfileEntry(launcher.dataset);
  if(replacement){moveButton=replacement;replacement.setAttribute('aria-expanded','true');}
  restore?.();
+}
+function moveScopeKey(scope){return JSON.stringify(Object.entries(scope).sort());}
+function memberMoves(){
+ const moves=new Map(moveEndpoint.moves.map(move=>[moveScopeKey(move.scope),move]));
+ for(const [key,move] of pressedMoves) moves.set(key,move);
+ return [...moves.values()];
+}
+// The running or failed move of a row. A saved failure keeps its row state after the server starts again.
+function memberMove(scope,receipts=[]){
+ const key=moveScopeKey(scope), move=memberMoves().find(move=>moveScopeKey(move.scope)===key);
+ if(move && move.state!=='ended') return move;
+ const latest=receipts.at(-1);
+ if(latest?.target && receiptState(latest)==='failed') return latest;
+}
+function memberMoveState(id,move,again){
+ if(move.state==='moving'){
+  const mark=memberMoveMark(id,move.target.remove_override ? 'removing' : 'moving');
+  mark.tabIndex=-1;mark.dataset.moveRunning=moveScopeKey(move.scope);mark.moveEntry={...again.dataset};
+  return mark;
+ }
+ again.dataset.moveMemberMark=id;again.className='move-failed error';
+ again.textContent=moveFailureText(move);
+ return again;
+}
+function moveFailureText(move){
+ return (move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
+}
+function moveRowValues({role,member,profile_key}){
+ const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
+  moveEndpoint.members.find(row=>row.id===(member ?? profile_key));
+ return JSON.stringify([row?.profile,row?.account,row?.override]);
+}
+function workersNext(){
+ return [...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup==='workers');
+}
+function runningMove(scope){
+ return [...view.querySelectorAll('[data-move-running]')].find(mark=>mark.dataset.moveRunning===scope);
+}
+// The account card starts a move of all test workers. That move has no row in Role profiles.
+function renderWorkersMove(){
+ const old=view.querySelector('[data-workers-move]'), focused=old && old===document.activeElement;
+ old?.remove();
+ const button=workersNext(), move=button && memberMove({role:'worker'});
+ if(move){
+  const again=button.cloneNode();
+  again.removeAttribute('aria-label');
+  const state=memberMoveState('workers',move,again);
+  state.dataset.workersMove='';button.after(state);
+  if(focused) state.focus({preventScroll:true});
+ }else if(focused) button?.focus({preventScroll:true});
 }
 function memberMoveMark(id,state){
  const mark=document.createElement('span');
@@ -4154,8 +4225,11 @@ function configurePilotMove(button,accountRole){
  const profileMembers=member ? [member] : moveEndpoint.members.filter(member=>
   !member.live && (role.role==='worker' ? member.group==='workers' : member.role===role.role && !member.override));
  const scope=key ? {profile_key:key} : member ? {group:member.group,member:member.id} : {role:role.role};
- const pending=[...moveRequests.values()].reverse().find(request=>
-  JSON.stringify(request.scope)===JSON.stringify(scope) &&
+ const failed=memberMove(scope,member && moveHistoryByMember().get(member.id));
+ const again=failed?.state==='failed' && ([...moveRequests.values()].find(({request_id})=>request_id===failed.request_id) ??
+  {key:JSON.stringify([scope,failed.target]),scope,target:failed.target});
+ const pending=[again,...[...moveRequests.values()].reverse()].find(request=>
+  request && JSON.stringify(request.scope)===JSON.stringify(scope) &&
   Boolean(request.target.remove_override)===(entry==='remove'));
  const [nextFamily,nextModel,nextEffort]=(pending?.target.profile ?? profile).split(':');
  const savedTarget=moveAccountButton?.dataset.nextTarget;
@@ -4595,7 +4669,7 @@ function outstandingReceipt(member){
  return state==='pending' || state==='failed';
 }
 function moveStateTone(state){
- return state==='failed' ? 'error' : state==='pending' ? 'warning' : '';
+ return state==='failed' ? 'error' : ['pending','moving','removing'].includes(state) ? 'warning' : '';
 }
 function moveStateSummary(states){
  return ['pending','failed','proved','saved'].filter(state=>states.includes(state))
@@ -4619,10 +4693,6 @@ function currentMoveRow(receipts,state){
  earlier.append(...receipts.slice(0,-1).reverse().map(receipt=>moveMemberRow(receipt,receiptState(receipt))));
  history.append(summary,earlier);row.append(history);
  return row;
-}
-function moveReceiptUpdate(published,reading){
- if(published.member_id!==reading.member_id || !outstandingReceipt(published)) return published;
- return {...published,state:reading.state,proof:reading.proof,reason:reading.reason};
 }
 function renderMoveReceipts(board=view){
  const section=board.querySelector('[data-move-results]');
@@ -4698,10 +4768,11 @@ async function refreshMoveReceipts(version){
   const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
   if(!response.ok) throw new Error(moveReadFailure);
   const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error,
-   queued_profiles=[]}=await response.json();
+   queued_profiles=[],moves=[]}=await response.json();
   if(version!==moveDataVersion || moveButton || moveSaving) return;
+  const period=movePeriod();
   Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,
-   queued_profiles,ready:true,readFailed:false});
+   queued_profiles,moves,ready:true,readFailed:false});
   moveReceipts.clear();
   for(const receipt of receipts){
    moveReceipts.set(moveReceiptKey(receipt),receipt);
@@ -4714,6 +4785,18 @@ async function refreshMoveReceipts(version){
      preview_id:receipt.preview_id,members:[...members,receipt],accepted:true});
    }
   }
+  for(const [key,move] of pressedMoves){
+   if(!move.answered) continue;
+   const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id);
+   if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
+   else if(move.lost){
+    const error=move.lost;
+    move.lost=null;move.state='failed';move.reason=error.reason || 'The server did not answer. Try again.';
+    void showSaveFailure(document.createElement('span'),'Accounts',error,moveFailureText(move));
+   }else if(moves.some(other=>other.state==='moving' && moveScopeKey(other.scope)===key) ||
+    (move.row ??= moveRowValues(move.scope))!==moveRowValues(move.scope)) pressedMoves.delete(key);
+  }
+  if(movePeriod()!==period) updates.restart();
  }catch(error){
   if(error.name==='AbortError' || version!==moveDataVersion) return;
   moveEndpoint.readFailed=true;
@@ -4722,7 +4805,7 @@ async function refreshMoveReceipts(version){
  }
  for(const [key,draft] of moveRequests){
   const receipts=[...moveReceipts.values()].filter(member=>member.request_id===draft.request_id);
-  if(draft.accepted && receipts.length && !receipts.some(outstandingReceipt)) moveRequests.delete(key);
+  if(draft.accepted && receipts.length && !receipts.some(receipt=>receiptState(receipt)==='pending')) moveRequests.delete(key);
  }
  renderMoveReceipts();
  renderMemberProfiles();
@@ -4857,6 +4940,11 @@ function keepMoveFocus(){
  if(focused?.matches('[data-move-profile-entry]')){
   return ()=>findProfileEntry(focused.dataset)?.focus({preventScroll:true});
  }
+ if(focused?.matches('[data-move-running]')){
+  const {moveEntry,dataset}=focused, scope=dataset.moveRunning;
+  return ()=>(runningMove(scope) ?? (moveEntry.moveProfileEntry ? findProfileEntry(moveEntry) : workersNext()))
+   ?.focus({preventScroll:true});
+ }
  if(focused?.matches('[data-next-button]')){
   const group=focused.dataset.moveGroup;
   return ()=>[...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup===group)
@@ -4984,7 +5072,9 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button || moveButton) return;
- if(!moveEndpoint.ready && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
+ // The profiles on the page are older than a move that the server did not confirm yet.
+ const old=!moveEndpoint.ready || [...pressedMoves.values()].some(move=>move.state==='moving');
+ if(old && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
   await readMoveReceipts();
   if(!button.isConnected){
    const group=button.dataset.moveGroup;
@@ -5100,48 +5190,42 @@ function showMemberSubmission(state){
  actions.querySelector('[data-move-member-mark]')?.remove();
  actions.append(memberMoveMark(pilotEntry.member.id,state));
 }
+// The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
+async function startMove(draft){
+ const {scope,target,preview_id,request_id}=draft;
+ const move={scope,target,request_id,state:'moving',reason:''};
+ pressedMoves.set(moveScopeKey(scope),move);
+ moveDataReading=null;moveDataVersion++;
+ closeMoveDialog();renderMemberProfiles();
+ runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
+ try{
+  await moveEndpoint.apply_move({scope,target,preview_id,request_id});
+ }catch(error){
+  if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
+  // The server can have this request. The next read of the moves shows if it does.
+  else move.lost=error;
+ }
+ move.answered=true;
+ moveDataReading=null;moveDataVersion++;
+ renderMemberProfiles();updates.restart();
+ if(!hold()) void updates.refresh(true);
+}
 async function submitSharedMove(){
  const draft=moveDraft;
  if(!draft) return;
  const {key,scope,target,preview_id,request_id}=draft;
  const when=draft.unknownSubmission ? draft.unknownSubmission.when : profileWhen();
- if(!when) moveRequests.set(key,draft);
+ if(!when){await startMove(draft);return;}
  moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
  const controls=draft.unknownControls ?? [...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
  hideMoveDialog();
  showMemberSubmission('pending');
- let accepted=false, reason='';
- let refused=false, failedMember;
- let fault=null;
+ let accepted=false, reason='', refused=false, fault=null;
  try{
-  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when ? {when} : {})});
-  if(when){
-   if(result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
-   delete draft.unknownSubmission;accepted=true;return;
-  }
-  const members=result.members ?? [];
-  const receipts=members.filter(member=>member.operation_id).map(member=>{
-   const key=moveReceiptKey(member);
-   const previous=moveReceipts.get(key);
-   const receipt=previous ? moveReceiptUpdate(previous,member)
-    : {...member,request_id,scope,target,profile_key:moveButton.dataset.moveProfileKey};
-   moveReceipts.set(key,receipt);
-   return receipt;
-  });
-  renderMoveReceipts();
-  renderMemberProfiles();
-  failedMember=members.find(member=>member.state==='failed');
-  if(failedMember || !receipts.length){
-   if(!failedMember && !result.reason && target.profile && target.account) throw new Error('The move result is unavailable.');
-   delete draft.unknownSubmission;
-   reason=failedMember?.reason || result.reason || '';
-   return;
-  }
-  delete draft.unknownSubmission;
-  draft.accepted=true;
-  if(!receipts.some(outstandingReceipt)) moveRequests.delete(key);
-  accepted=true;
+  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,when});
+  if(result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
+  delete draft.unknownSubmission;accepted=true;
  }catch(error){
   reason=error?.reason || 'The move result is unavailable. Try again.';
   if(!(error instanceof PageSaveRefusal)) fault=error;
@@ -5149,35 +5233,27 @@ async function submitSharedMove(){
    delete draft.unknownSubmission;
    moveRequests.delete(key);moveDraft=null;movePreview.hidden=true;refused=true;
    if(pilotEntry) pilotEntry.retry=null;
-  }else if(when || (target.profile && target.account)){
+  }else{
    draft.unknownSubmission={when};
    draft.unknownControls=controls;
-   const action=when ? 'schedule' : 'move';
-   reason='The '+action+' result is unavailable. Select Save to check the same request.';
+   reason='The schedule result is unavailable. Select Save to check the same request.';
   }
  }finally{
   for(const control of controls) control.disabled=Boolean(draft.unknownSubmission) && control!==moveSubmit;
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
-   if(!when && (target.profile && !target.profile.startsWith(pilotEntry.family+':') ||
-    target.remove_override && membersChangeFamily(draft))){
-    moveEndpoint.ready=false;moveDataReading=null;moveDataVersion++;
-   }
    closeMoveDialog();
    void updates.refresh(true);
   }
   else{
-   showMemberSubmission(refused || failedMember ? 'failed' : 'pending');
+   showMemberSubmission(refused ? 'failed' : 'pending');
    showMoveDialogAgain();
    moveError.textContent=reason;moveError.hidden=!reason;
    if(fault) showSaveFailure(moveError,'Accounts',fault,reason);
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
   }
  }
-}
-function membersChangeFamily({members}){
- return members.some(({actual_profile,desired_profile})=>actual_profile?.split(':')[0]!==desired_profile?.split(':')[0]);
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;

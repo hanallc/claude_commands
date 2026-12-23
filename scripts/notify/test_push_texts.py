@@ -441,8 +441,9 @@ class PushTextTests(unittest.TestCase):
 
     def test_failed_restart_catalog_examples_name_one_session_and_give_one_resume_command(self) -> None:
         entries = {entry.id: entry for entry in push_texts.catalog()}
-        self.assertNotIn("shutdown.move_untrusted", entries)
-        entry = entries["shutdown.restart_failed"]
+        self.assertEqual([text_id for text_id in entries if text_id.startswith("shutdown.")], [])
+        entry = entries["accounts.restart_failed"]
+        self.assertEqual(entry.sender, "accounts")
         expected = {
             "typical": ("trunk did not start on claude4", "trunk --to claude4"),
             "one_long_name": ("trunk-account-migr… did not start on claude3",
@@ -468,14 +469,14 @@ class PushTextTests(unittest.TestCase):
     def test_failed_restart_keeps_the_full_account_and_session_in_the_command(self) -> None:
         account = "claude123456789012345678901234"
         identity = "019b3a40-4250-7000-8000-000000000103"
-        push = push_texts.render("shutdown.restart_failed", session="", identity=identity, account=account)
+        push = push_texts.render("accounts.restart_failed", session="", identity=identity, account=account)
         self.assertEqual(push.title, "A session did not start on claude1234567890…")
         self.assertLessEqual(len(push.title), 44)
         self.assertEqual(push.action, ActionRequired(f"In the natedev session, run: /agents resume {identity} --to {account}"))
-        push = push_texts.render("shutdown.restart_failed", session="account-migration--verification",
+        push = push_texts.render("accounts.restart_failed", session="account-migration--verification",
                                  identity=identity, account="claude3")
         self.assertEqual(push.title, "account-migration… did not start on claude3")
-        push = push_texts.render("shutdown.restart_failed", session="--help", identity=identity, account="claude 4")
+        push = push_texts.render("accounts.restart_failed", session="--help", identity=identity, account="claude 4")
         self.assertEqual(push.action, ActionRequired("In the natedev session, run: /agents resume --to 'claude 4' -- --help"))
 
     def test_every_catalog_example_keeps_email_addresses_out_of_pushes(self) -> None:

@@ -277,11 +277,10 @@ When you have no text for nate, end the turn with `—` alone.
     yours do not (user, 2026-10-27). When its owner clears it, nothing changes
     for you. If a child sends you an item for the user, tell the child to keep
     it in its own list.
-  - **Turn a unit into a lower showrunner only with
-    `/showrunner:promote_showrunner <unit> <production doc>`**, once the unit
-    has committed the new production's doc. The unit keeps its conversation,
-    restarts on the showrunner account and reports to you, and its staff row
-    becomes a showrunner row.
+  - Use `agents promote UNIT` to make a unit a lower showrunner. Git must ignore its untracked production document and its untracked log.
+    The same conversation resumes on the showrunner account and reports to you.
+  - Use `agents demote SHOWRUNNER` to make a lower showrunner a unit.
+  - Use `agents cast SESSION unit NAME --showrunner <this showrunner>` to give a plain Claude or Codex session a unit role.
   - **Start a lower showrunner only with `/showrunner:add_showrunner
     <production doc>`**, never in your own pane and never as a unit. It gets
     its own herdr session on the selected account and is attached to you
@@ -623,7 +622,10 @@ notice to the unit director before any merge command runs:
    `migrate` refuses an old row with several explicit commits and no batch file and keeps the row.
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
-   Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
+   A row that a group returned keeps its place one time. The next `add` of the same unit and List item takes it with no option.
+   Change the place of a row only when nate asks. Use `move "<label>" --place <n> --words "<nate's words>" --tab "<tab>" --at "<time>"`.
+   Copy his words exactly. Never write words for nate.
+   Use `withdraw` to remove a free row or a kept place. Wait for a claimed group to finish before adding its replacement.
    Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step. A first test run or a push validation stops at once. The command refuses when the group publishes the row.
 5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
    nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
@@ -633,7 +635,9 @@ notice to the unit director before any merge command runs:
    Stop a detached merge with `detached_runs.py stop --reason "<why>" <record>`.
    A showrunner can always stop its own merge batch.
    Keep each item's flags on its line.
-   Set `--bump` on a bump row. Use single commands for child handoffs.
+   Follow `commands/showrunner/merge_first.md` or `commands/showrunner/bypass.md` for an order from nate.
+   The merge unit runs `take-merge-first` or `take-bypass` as the notice specifies.
+   Use single commands for child handoffs.
    Add one `--trailer <line>` per required attribution line. Use
    `--regime trial` if the broad review used the craft lens. The default regime is `after`.
    Use `--holds <K>` for the number of held checkpoints in this phase.
@@ -649,11 +653,7 @@ notice to the unit director before any merge command runs:
    With either flag, omit `--review-trial` and `--delivers`. Add
    `--cancel-prior` only with `Push: validate_and_push` when this push supersedes
    an older queued or running CI run on the merge branch and no CI point is
-   watching its result or diagnosing a red run. Add `--bump` only for a user's
-   bump: merge and push the code checkpoint first, then gate the pushed tip
-   in a detached clone in the background; red goes to the unit and the
-   showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
-   and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
+   watching its result or diagnosing a red run. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
    A group bisects red results and publishes each green part. Follow its recorded holds and returns.
    After each successful promotion, the queue sends each owner showrunner one urgent notice for its rows.
    The notice gives the main tip and each merge hash. Without promotion, it gives the branch and its tip with the merge hashes.

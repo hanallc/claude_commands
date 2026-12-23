@@ -186,7 +186,7 @@ class ReceiptTests(ListPageFixture):
             the_list.save_item(store, replace(item, log=(*item.log, *entries)))
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             list_page.recover_pending(root, send_notice=server.deliver_list_notice)
-            server.retry_studio_notices()
+            server.resend_list_words()
             sent.assert_called_once()
             self.assertIn(typed.words, cast(str, sent.call_args.args[2]))
             saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
@@ -268,14 +268,14 @@ class ReceiptTests(ListPageFixture):
                       patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
                     self.post_studio_action(fields, replay)
                     self.assertEqual(len(attempts), 1)
-                    server.retry_studio_notices()
+                    server.resend_list_words()
                     self.assertEqual(attempts, [attempts[0]] * 2)
                     saved = list_records.load(MORTY.id, item.id)
                     notice = the_list.action_words_notice(saved, fields["request"])
                     assert isinstance(notice, list_records.PageFeedback)
                     self.assertEqual(notice.failed_recipients, () if result == "sent" else (MORTY.id,))
                     self.assertEqual(bool(list(list_page.unconfirmed_list_words(saved))), result != "sent")
-                    server.retry_studio_notices()
+                    server.resend_list_words()
                     self.assertEqual(len(attempts), 2 if result == "sent" else 3)
                     self.assertEqual(sum(call.args[0] == OWNER.id for call in messages.call_args_list), int(choice))
                     alert.assert_called_once()
@@ -587,7 +587,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
         self.assertEqual(status, 200, reply)
         self.assertIn(list_records.Tag("work"), list_records.load(keeper.id, item.id).tags)
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (status, reply))
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{key}")[::2], (status, reply))
 
     def interrupted_review(self, root: Path, body: str, attempt: str) -> str:
         holds = self.server.send_holds

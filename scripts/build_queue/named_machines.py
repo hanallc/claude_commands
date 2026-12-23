@@ -33,6 +33,10 @@ RESERVATION_WORDS = re.compile(
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
 PROC_ROOT = Path("/proc")
+# The program of the editor Zed. Its task terminals start the commands of the user (List 6096).
+ZED_PROGRAM = Path.home() / ".local/zed.app/libexec/zed-editor"
+# The kernel adds this text when an update replaced the program file of a live process.
+REPLACED_PROGRAM = " (deleted)"
 # detached_runs sets this in the command environment of each detached run.
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
@@ -404,6 +408,43 @@ def hold_caller(members: staff.StaffSnapshot, *, proc: Path = PROC_ROOT) -> Hold
     """Use the actual caller. The audit command's --proc-root cannot select this tree."""
     return _walk(os.getpid(), proc=proc, sessions=sessions_directory(), member=members.by_current_session,
                  owner=lambda key: members.by_id(staff.StaffId(key)), check_terminal=True)
+
+
+def _agent_process(name: str) -> bool:
+    return name.startswith(("claude", CODEX_PROCESS_PREFIX))
+
+
+def below_editor(pid: int, *, proc: Path, sessions: Path, editor: Path) -> bool:
+    """A process above this one runs the editor program, with no agent between them. A doubt gives False.
+
+    The check reads the program file and not the name, so a program with the same name is not the editor.
+    It reads no variable: an editor that an agent opened keeps the variables of that agent.
+    """
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        process = _process_stat(proc, pid)
+        if process is None or _agent_process(process.name):
+            return False
+        try:
+            if _session_id(sessions, pid, process.start):
+                return False
+            program = os.readlink(proc / str(pid) / "exe")
+        except (OSError, ValueError):
+            return False
+        if program.removesuffix(REPLACED_PROGRAM) == str(editor):
+            return True
+        pid = process.parent
+    return False
+
+
+def user_command(pid: int, start: str, *, proc: Path, sessions: Path, editor: Path = ZED_PROGRAM) -> bool:
+    """The user started this command at a terminal with no agent above it, or in the editor. A doubt gives False."""
+    process = _process_stat(proc, pid)
+    if process is None or process.start != start:
+        return False
+    caller = _walk(pid, proc=proc, sessions=sessions, member=lambda _: None, owner=lambda _: None, check_terminal=True)
+    return isinstance(caller, UserTerminal) or below_editor(pid, proc=proc, sessions=sessions, editor=editor)
 
 
 def local_caller_role(pid: int, proc: Path) -> CallerRole:

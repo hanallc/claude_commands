@@ -3,7 +3,8 @@
 
 The run files go to `unit` in the owner's session folder. Each open work folder goes beside it under its work name.
 Finished work and temporary files stay in the old run folder. The history file keeps its path.
-The command refuses while a worker or a command uses the run. File claims move with their work folder.
+The command refuses while a worker or a command uses the run, or a repository outside a moved folder uses its Git objects.
+File claims move with their work folder.
 A journal is the first write. After a stop, the same command completes the move.
 """
 from __future__ import annotations
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from scripts.direct import pass_record, phase_paths, phase_reservation, progress_history, recorder_state, work_names, work_record
-from scripts.lib import session_folder, unit_runs
+from scripts.lib import scratch, session_folder, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.development_roles import is_test_kind
@@ -112,6 +113,15 @@ def plan_move(old: Path, unit: Path, state: dict[str, object]) -> Move:
 
 def _run_files(old: Path) -> list[Path]:
     return sorted(path for path in old.iterdir() if path.name not in _STAY)
+
+
+def _refuse_borrowed(move: Move) -> None:
+    """Refuse a move that breaks a repository: a borrower keeps the absolute path of the Git objects."""
+    old = Path(move.old)
+    folders = [old / phase_paths.PHASES_DIR / name for name, _ in _parents_first(move.folders)]
+    folders += [path for path in _run_files(old) if path.is_dir()]
+    if borrowed := [f"{folder}: {reason}" for folder in folders if (reason := scratch.borrower_reason(folder))]:
+        raise MoveRefused("; ".join(borrowed))
 
 
 def _rename(source: Path, target: Path) -> None:
@@ -217,6 +227,7 @@ def move_unit(reference: str, *, dry_run: bool) -> None:
                      if os.path.lexists(unit / path.name)]:
             raise MoveRefused(f"{unit} already has {', '.join(clash)}")
         move = plan_move(old, unit, state)
+        _refuse_borrowed(move)
         if dry_run:
             _show(move)
             return

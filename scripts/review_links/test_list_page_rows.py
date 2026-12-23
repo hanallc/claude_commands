@@ -751,6 +751,83 @@ class ListPageTests(ListPageFixture):
                     add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_closed_rows_show_the_status_of_their_reviews(self) -> None:
+        _ = self.add("Open item", number=1)
+        item = self.add("A closed item", number=2)
+        _ = the_list.link(MORTY.id, item.id, ("sdlc/C1",), source="morty")
+        _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="nate")
+        item = list_records.load(MORTY.id, item.id)
+        closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+
+        version = list_page.review_version(item)
+
+        def answer(label: str, version: str) -> str:
+            update = (f'<template data-list-review-key="{MORTY.id}/{item.id}"'
+                      + f' data-list-review-version="{version}">'
+                      + f'<span data-list-review-summary>{label}</span></template>')
+            return json.dumps(page_frame.complete_detail(update.encode()).decode()).replace("</", "<\\/")
+
+        self.browser_action_sequence(r'''
+ const closedRow=()=>document.querySelector('[data-list-item][data-number="2"]');
+ const summary=()=>closedRow()?.querySelector('[data-list-review-summary]')?.textContent;
+ const until=async done=>{for(let tries=0;tries<500 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,20));};
+ const settle=async()=>{for(let tries=0;tries<10;tries++) await new Promise(resolve=>setTimeout(resolve,20));};
+ const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ document.querySelector('[data-closed-rows-end]').scrollIntoView();
+ await until(()=>closedReviewReads);
+ await settle();
+ check(summary()==='Checking linked reviews…','A failed read keeps the row on Checking: '+summary());
+ closedReviewsMarkup=FIRST_ANSWER;refreshMarkup=PAGE;
+ refresh();
+ await until(()=>summary()==='1 review for you');
+ check(summary()==='1 review for you','The next refresh shows the status: '+summary());
+ await settle();
+ let reads=closedReviewReads;
+ const shown=closedRow();
+ refreshMarkup=refreshMarkup.replace(/data-closed-version="[^"]+"/,'data-closed-version="new"');
+ closedReviewsMarkup=undefined;
+ refresh();
+ await until(()=>closedReviewReads>reads && shown!==closedRow());
+ await settle();
+ check(shown!==closedRow() && summary()==='1 review for you',
+  'A new copy of the row keeps the status until the next answer: '+summary());
+ closedReviewsMarkup=SECOND_ANSWER;
+ refresh();
+ await until(()=>summary()==='Reviews done');
+ check(summary()==='Reviews done','A page without a change shows the changed status: '+summary());
+ await settle();
+ show('working');
+ reads=closedReviewReads;
+ refresh();
+ await settle();
+ check(closedRow().hidden && closedReviewReads===reads,'No Closed row shows, so a refresh reads no status: '+(closedReviewReads-reads));
+ closedReviewsMarkup=FIRST_ANSWER;
+ const link=document.createElement('a');
+ link.dataset.listLinkedCard='';link.href='#item='+encodeURIComponent(closedRow().dataset.key);link.textContent='Item #2';
+ recordDetails(document.querySelector('[data-list-item][data-number="1"]')).append(link);
+ link.click();
+ const opened=()=>document.querySelector('dialog [data-list-item] [data-list-review-summary]')?.textContent;
+ await until(()=>opened()==='1 review for you');
+ check(opened()==='1 review for you','The open item shows the status: '+opened());
+ closedReviewsMarkup=SECOND_ANSWER;
+ refresh();
+ await until(()=>opened()==='Reviews done');
+ check(opened()==='Reviews done','The open item shows the changed status: '+opened());
+ const copy=closedRow().cloneNode(true);
+ for(const name of ['closedReviewVersion','listCardVersion','detailRevision']) copy.dataset[name]='new';
+ recordDetails(copy).innerHTML='<div data-list-item-content>A new log entry.</div>';
+ refreshMarkup=refreshMarkup.replace('</table>',()=>copy.outerHTML+'</table>');
+ closedReviewsMarkup=CHANGED_ITEM_ANSWER;
+ refresh();
+ await until(()=>opened()==='1 review for you');
+ check(opened()==='1 review for you','An open item that changed shows its new status: '+opened());
+'''.replace("CHANGED_ITEM_ANSWER", answer("1 review for you", "new")).replace(
+            "FIRST_ANSWER", answer("1 review for you", version)).replace("SECOND_ANSWER", answer("Reviews done", version)).replace(
+            "PAGE", json.dumps(markup).replace("</", "<\\/")), add_item=False, markup=markup, closed_rows=closed_rows)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_refusal_restores_unread_after_a_lost_remove(self) -> None:
         self.browser_action_sequence("""
  const original=JSON.parse(row.dataset.sortValues)[7];
@@ -1126,30 +1203,39 @@ class ListPageTests(ListPageFixture):
                         self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="false"'), True)
         self.assertEqual(send.call_count, len(items))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_held_actions_do_not_return_the_row_to_its_chip(self) -> None:
-        """Each held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
+    def check_held_action(self, item: list_records.ListItem, action: str, show: str, *, words: str = "",
+                          before: str = "") -> None:
+        """The held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_not_fixed_does_not_return_the_row_to_its_chip(self) -> None:
+        item = self.file_repaired_report("The menu hides choices")
+        self.check_held_action(item, "not works", "delivered", words="Two choices are still missing.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_works_does_not_return_the_row_to_its_chip(self) -> None:
+        self.check_held_action(self.file_repaired_report("The menu hides choices"), "works", "delivered")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_works_on_open_work_does_not_return_the_row_to_its_chip(self) -> None:
+        item = self.add("The menu hides choices", item_type=list_records.ItemType.BUG)
+        self.check_held_action(item, "works", "working", words="The menu works.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_read_does_not_return_the_row_to_its_chip(self) -> None:
+        self.check_held_action(self.answered_item("The menu hides choices"), "read", "answered")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_park_does_not_return_the_row_to_its_chip(self) -> None:
         park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
-        for action, words, before, show in (
-            ("not works", "Two choices are still missing.", "", "delivered"),
-            ("works", "", "", "delivered"),
-            ("works", "The menu works.", "", "working"),
-            ("read", "", "", "answered"),
-            ("park", "", park, "delivered"),
-            ("remove", "", "", "delivered"),
-        ):
-            with self.subTest(action=action, show=show):
-                title = f"The menu hides choices for {action}"
-                if action == "read":
-                    item = self.answered_item(title)
-                elif action == "remove":
-                    item = self.file_repaired_report(title, kind=list_records.ReportKind.ENHANCEMENT)
-                elif show == "working":
-                    item = self.add(title, item_type=list_records.ItemType.BUG)
-                else:
-                    item = self.file_repaired_report(title)
-                self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
+        self.check_held_action(self.file_repaired_report("The menu hides choices"), "park", "delivered", before=park)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_remove_does_not_return_the_row_to_its_chip(self) -> None:
+        item = self.file_repaired_report("The menu hides choices", kind=list_records.ReportKind.ENHANCEMENT)
+        self.check_held_action(item, "remove", "delivered")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_held_question_keeps_the_item_and_failure_restores_it(self) -> None:
@@ -1714,6 +1800,19 @@ class ListPageTests(ListPageFixture):
   check(failure?.textContent.startsWith('Not sent: The disk is full.'),answer+' shows the failure on its row');
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
+ const notice=section.querySelector('[data-for-you-notice]');
+ for(const [answer,unconfirmed] of [['go',true],['no',false]]){
+  const next=card.cloneNode(true);
+  next.dataset.action+='/'+answer;
+  cards.replaceChildren(next);
+  next.querySelector('[data-go-box-form="'+answer+'"] button').click();
+  finishPost({send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.',
+              delivery_unconfirmed:unconfirmed});
+  await flush();
+  check(!notice.hidden && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
+  check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
+   answer+' explains retries only for a failed send');
+ }
 """.replace("ROW_MARKUP", json.dumps(row)), add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2161,19 +2260,17 @@ class ListPageTests(ListPageFixture):
         self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
         saved = list_records.load(MORTY.id, item.id)
         notices = the_list.feedback_requests(saved)
-        self.assertEqual(notices[request["request"]].state, "sent")
+        self.assertEqual(notices[request["request"]].state, "pending")
         self.assertEqual(notices[request["request"] + "-words"].state, "pending")
-        keeper_send, *words_sends = pending.call_args_list
-        self.assertEqual(keeper_send.args[0], MORTY.id)
-        self.assertTrue(all(attempt.args[0] == DWIGHT.id for attempt in words_sends))
+        self.assertEqual({attempt.args[0] for attempt in pending.call_args_list}, {MORTY.id, DWIGHT.id})
         with (patch.object(change_page, "send_to_staff") as send,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated"))):
             list_page.recover_pending(root)
             list_page.recover_pending(root)
-        send.assert_called_once()
-        self.assertEqual(send.call_args, words_sends[-1])
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(attempt in pending.call_args_list for attempt in send.call_args_list))
         saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(the_list.feedback_requests(saved)[request["request"] + "-words"].state, "sent")
+        self.assertEqual({notice.state for notice in the_list.feedback_requests(saved).values()}, {"sent"})
 
     def test_start_now_uses_only_the_current_press_words(self) -> None:
         item = the_list.add(MORTY.id, "Start the check", owner=OWNER.id, source="nate", changes={
@@ -2401,6 +2498,8 @@ class ListPageTests(ListPageFixture):
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], f"session:{OWNER.current_session}")
             alert = cast(str, send.call_args.args[2])
+            list_page.recover_notices(root)
+            send.assert_called_once()
             self.assertIn("List feedback needs attention", alert)
             self.assertIn("Keep these words.", alert)
         saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[fields["request"]]
@@ -2723,7 +2822,7 @@ window.fetch=async(_path,options={})=>{
             self.assertEqual(send.call_args.args[0], OWNER.id)
             list_page.recover_pending(self.root / "reviews")
             list_page.deliver(delivery)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[2:], [send.call_args_list[0]] * 2)
             alerted = list_records.load(MORTY.id, item.id)
             latest = tuple(the_list.feedback_requests(alerted).values())[-1]
             self.assertEqual((latest.state, latest.alerted_to), ("alerted", "sdlc"))

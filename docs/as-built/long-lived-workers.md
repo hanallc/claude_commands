@@ -699,8 +699,8 @@ The command uses that folder for `TMPDIR`, `TEMP`, and `TMP`.
 If the write to the admission pipe fails, `start` removes the folder under the lock.
 It releases the lock before it stops the command.
 For Verify, `start` also accepts the script pin before the command can run.
-If the scope fails before admission, the waiter starts the unscoped command once.
-The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
+If a limited scope fails before admission, the waiter reports exit 125 and skips the command.
+Only a command without this limit can retry once without a scope.
 `start` starts a shell to handle waiter signals.
 A signal makes the waiter write a note beside the run record.
 The shell starts the stop command, which sends TERM to the command group.
@@ -811,6 +811,9 @@ After an interruption, repeat the scan with the new code.
 The scan preserves converted rows, claims and unknown records.
 
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
+After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
+It keeps the result if the staff record is incomplete or the retirement of the worker is open.
+`log.jsonl` gets one `removed` row for each removed result.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
 Restore opens a parked pane when the queue contains a matching result for a finished run.
@@ -829,6 +832,16 @@ The memory test samples the waiter and its descendants. It excludes the workload
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The command runs in its own session.
 On natedev, the launcher starts the command scope in `builds-detached-<id>.slice`.
+`command.memory_max_gib` in `config/detached_runs.conf` limits the command scope to 8 GiB with no swap.
+At the limit, the kernel first reclaims memory. If that fails, it stops the whole scope.
+The launcher also limits a direct `systemd-run --scope` wrapper. If systemd refuses the limit, the command cannot start.
+A scope behind another program, such as `nice`, `timeout` or a shell, has no such limit.
+A host without a user manager runs the command without a scope or this limit.
+The test switch `BUILDLOG_SCOPE=0` disables the scope.
+Queue steps use separate scopes in the same slice. The queue controls their memory.
+The launcher exempts its own `verify.sh`, `copies.py run` and `production/hand_made.py` entry points.
+The finisher checks the run slice for memory kills before it removes the slice.
+The result gives the saved limit and directs the caller to `/build:hand_made`.
 The slice name uses the run ID without dashes.
 Each run slice is under `builds-detached.slice`, which is under `builds.slice`.
 The limits and anonymous memory totals of `builds.slice` include the nested scopes.
@@ -844,10 +857,12 @@ The scope launchers use the run slice when the variable is set.
 Transient services keep their usual placement.
 `detached_runs.py start` requires `systemd-run --scope` or `systemd-run --user --scope` when the program is `systemd-run`.
 Other `systemd-run` forms return exit 2.
-With a run slice, the launcher uses the user manager and adds `--slice-inherit` to this scope wrapper.
+The launcher adds `--slice-inherit` unless the wrapper specifies its own slice or already requests inheritance.
+A wrapper with its own `--slice=` gets the limit, but the run slice can miss its memory kill.
+In that case, the result gives the exit status without the memory message.
 The guard skips `env` assignments and the two-word `-u` and `--unset` options.
 If `env` uses another option, the guard refuses the start when a later argument contains `systemd-run`.
-To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
+To set a smaller limit, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
 The record saves the command's process group as `command_group`.
 
 1. Wait for the stop lock.
@@ -892,7 +907,7 @@ After a normal command exit, `finish` gives the slice members the stop grace to 
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
-The result includes the command's exit status.
+The result gives the exit status unless a memory failure replaces it with the saved limit.
 Exits 76 and 77 also include instructions for the next action.
 A stop ends only the detached run, regardless of who requests it.
 Agents start in the configured agents slice, even when a detached run starts them.
@@ -953,7 +968,14 @@ The hook records an unreadable archived reply in `turn-end-ignored.jsonl` and co
 A run without a pane pass uses the ordinary result delivery.
 A repeated request to stop a finished run sends no additional signal or result.
 If the supervisor dies, the orphan reaper finishes the record and delivers the result.
-The next start, worker restore, or explicit `detached_runs.py reap` invokes this recovery.
+The next start, worker restore, notifier tick, or explicit `detached_runs.py reap` invokes this recovery.
+The tick job `recover-run-ends` calls `recover_lost_runs` for each open run folder and each staff run folder.
+It reads each run with a `.command-active` marker and a dead waiter.
+If the command ended, it delivers the result through the orphan reaper.
+If the command still runs, it sends one message: the run program died and the result is late.
+The session that owns the run gets this message. For a run of a worker, its director gets it.
+`late_notice` in the run record keeps the message single. A run with a committed stop gets no such message.
+A run with a saved exit status waits `DETACHED_RUN_START_GRACE_SECS`, because its finish step can still run.
 The result carries `Detached run: <run_id>` as its stable marker.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.

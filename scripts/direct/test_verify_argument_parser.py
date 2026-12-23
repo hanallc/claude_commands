@@ -201,6 +201,31 @@ printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARG
                     self.assertEqual(refused.stdout, "")
                     self.assertEqual(refused.stderr, f"verify.sh: {flag} refused: {NAMED_MACHINES_RULE}\n")
 
+    def test_replace_does_not_change_the_build_key_inputs(self) -> None:
+        path = Path(__file__).with_name("verify.sh")
+        source = path.read_text()
+        parser = shell_functions(path, *PARSER_FUNCTIONS, "tree_key") + FIXTURE_PIN_READER
+        parser += source[source.index("verify_item_args=()"):source.index('VERIFY_QUERY_ARGS=("$@")')]
+        parser += r"""
+CMD=$1
+shift
+parse_routing_arguments "$@"
+FILTER_RUN=0
+TREE_WATCH_SCRIPT=tree_watch.py
+lint_code_files() { LINT_CODE_FILES=(verify.sh); }
+verify_helper() { printf '%s\n' "$@"; }
+tree_key
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            for options in ((), ("--replace", "11:22", "--replace", "33:44")):
+                with self.subTest(options=options):
+                    result = subprocess.run(["bash", "--noprofile", "--norc", "-c", parser, "key", "test", "sample",
+                                             *options, "--features", "a"], cwd=directory, env=verify_test_environment(),
+                                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ["--stdin", "tree_watch.py", "--key", "--package",
+                                     "sample", "verify.sh", "--", "test", "sample", "--features", "a"])
+
     def test_routing_parser_uses_the_shared_value_declaration(self) -> None:
         parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
         # The removed machine flags still take a value, so a saved command parses; verify.sh refuses them.

@@ -237,7 +237,8 @@ Loop/verbose only:
 
    `release` takes its snapshot at the invoking checkout's `HEAD`.
    Read back the Pending record after the call if release wrote it.
-   Require exit `0`, envelope status `outstanding`, and release payload status `checkpointed` on the first attempt.
+   Require exit `8` when `output_contract_version` is 7 or higher. An older cargo-berth gives exit `0`.
+   Require envelope status `outstanding` and release payload status `checkpointed` on the first attempt.
    Require the requested reservation ID and a `payload.data.protected_tip` equal to the saved `checkpoint_commit`.
    Require `payload.data.session_mapping_publication`. Report its `unavailable` diagnostic and keep the journalled checkpoint.
 
@@ -249,7 +250,7 @@ Loop/verbose only:
    **Recovery.** A process kill, crash, or power loss can retain the durable
    record after the `Checkpoint` operation was appended but before this workflow
    observed the reply. On a later recovery from that retained record, invoke the
-   same release once. An exit-`0` reply naming the requested reservation with
+   same release once. A reply with exit `0`, `8` or `9` naming the requested reservation with
    payload status `resnapshotted`, `evidence_revalidated`, or `released` instead
    of `checkpointed` requires the lifecycle query below. Do not gate recovery on
    envelope status: `resnapshotted` has `outstanding`, while
