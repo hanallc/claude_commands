@@ -86,6 +86,8 @@ CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
     list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
+# These forms carry the console token in a field. Their stored sends replay with no other token check.
+CONSOLE_TOKEN_FORMS = frozenset((kill_action.PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -6723,9 +6725,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if len(body) != size:
                 apply()
                 return
-            token = self.json_token(body)
-            if route.path == kill_action.PATH:
-                token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
+            token = self.console_token(route.path, body)
             if token is not None and not self.valid_request_token(token):
                 apply()
                 return
@@ -6846,11 +6846,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(size)
             if len(body) != size:
                 raise ValueError("The send is incomplete.")
-            token = self.json_token(body)
-            if token is not None and not self.valid_request_token(token):
-                raise PermissionError("The console token expired. Refresh the page.")
             if route.path == for_you_page.CLEAR_PATH:
                 _ = self.for_you_clear_form(body)
+            token = self.console_token(route.path, body)
+            if token is not None and not self.valid_request_token(token):
+                raise PermissionError("The console token expired. Refresh the page.")
             with server.send_holds.answering(), server.send_holds.admission_lock:
                 request = self.name_older_form(body)
                 if request and not send_hold.valid_hold_id(request):
@@ -6891,8 +6891,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(202, {**held, "reason": LIST_STOP_WAIT}, hold=send_hold.HoldHeader.HELD)
 
-    def json_token(self, body: bytes) -> object:
-        """Read the console token of a JSON send. A send of another form has none."""
+    def console_token(self, path: str, body: bytes) -> object:
+        """Read the console token of a send. A form whose records carry their own signature has none."""
+        if path in CONSOLE_TOKEN_FORMS:
+            return parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [""])[0]
         if self.headers.get_content_type() != "application/json":
             return None
         try:
@@ -6942,9 +6944,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
         original = body
-        token = self.json_token(original)
-        if route.path == kill_action.PATH:
-            token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
+        token = self.console_token(route.path, original)
         if token is not None and not self.valid_request_token(token):
             if route.path in NEW_ITEM_PATHS:
                 self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})

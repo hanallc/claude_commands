@@ -453,7 +453,43 @@ It keeps the other live words.
 
 ## Workflow scan
 
-No command or page uses the scan.
+The daily scan stays off until the cutover.
+Only the cutover runs `scripts/lib/py scripts/production/workflow_scan_job.py start` on the real List.
+The old model leaves the scan due and sends no start notice.
+With the new model, the first start creates one Scheduled item.
+It runs first at the start time and repeats daily in nate's time zone.
+Another start returns the same item.
+
+The List folder holds `.workflow-scan.json`.
+It records the Scheduled item number, first date, daily counts, affected items, Bug numbers, question, removal Task and end status.
+The scheduler identifies the scan item by the source and title of its first log entry and by its repeat.
+It loads the scan code only for this item, after all other Scheduled items and reminders, and holds no List lock.
+A fault of the scan code or of the file goes to standard error. The scan stays due, and other Scheduled items still run.
+If nate removes the repeat, the item becomes an ordinary Scheduled item and starts one time for its owner.
+The job takes its own lock and sends no start notice.
+`workflow_scan.limit_seconds` in `config/the_list.conf` allows 15 seconds for the whole job, including writes.
+An earlier scheduler deadline takes priority.
+If a lock is busy or time expires, the run stays due.
+The job checks the time before each record and each write. It uses no signal.
+An interrupted scan saves no result.
+
+The job saves the scan result before it files items.
+It saves each reserved List number before the item write.
+After an interruption, the job reuses the reserved number for a Bug or Task.
+If the question is missing, the job reserves a new number to avoid the previous exchange key.
+The job resumes a saved result only for the same run number and day.
+It settles all due dates through the scan date without counting missed days as clean.
+It restores one run to the series allowance for each run it settles.
+
+`workflow_scan.owner` in `config/the_list.conf` holds the staff ID of the owner of the scan, its Bugs and the removal Task.
+Each cause gets one Bug with the affected item numbers.
+The job adds new numbers to the Bug log.
+If the cause returns after closure, the job reopens the same Bug.
+The job records each completed cause so a retry skips it.
+If a Bug read or write fails, the job reports the error and continues with other causes.
+The run stays due, without an end decision, until each cause has its Bug.
+A new day or a new run keeps the item numbers of each cause that has no Bug yet.
+
 `scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
 `scan(keeper)` takes no List lock and writes no files.
 It continues after a damaged record.
@@ -496,7 +532,10 @@ The caller supplies the dates and the limits from `config/the_list.conf`.
 2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
 3. Return `CONTINUE` otherwise.
 
-After the question, the scan continues until the count reaches the clean day limit.
+On `ASK`, the job files one question for nate through the staff question process.
+The scan continues after the question.
+On `REMOVE`, the job creates one Task to remove only the scan and report the result to nate.
+It closes the Scheduled item with the Task number.
 
 ## Owner report
 

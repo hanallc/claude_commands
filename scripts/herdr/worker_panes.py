@@ -39,7 +39,7 @@ from scripts.lib import conf, file_lock, models_registry, nix_env, operation_dea
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.transcripts import open_transcript, uncompressed_path
 from scripts.whoami import note_file, quota_state
-from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
+from scripts.production import hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
@@ -1944,8 +1944,7 @@ def _configured_worker_profile(row: staff.StaffRow | None,
                                               member_launch.Effort(settings.effort))
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
-        test_pin = development_roles.is_test_kind(row.kind)
-        pin = moves.member_pin(row.id, group, test_pin=test_pin)
+        pin = moves.member_pin(row.id, group, test_member=is_test_kind(row.kind))
         if isinstance(pin, note_file.NumberedAccountLabel):
             return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
                                                   member_launch.Effort(settings.effort))
