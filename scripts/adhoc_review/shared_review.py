@@ -487,7 +487,7 @@ def main(argv: list[str]) -> int:
         return codex_liveness(session) if isinstance(observed, sessions.SessionNotLive) else observed
 
     try:
-        caller = session_id(staff.caller_identity())
+        caller = session_id(staff.lead_identity())
         store = ReviewStore(Path.home() / ".local/state/adhoc_review/.shared", observe)
         run(store, store.caller(caller), args)
     except (OSError, ValueError, KeyError, TypeError, staff.StaffRefused) as error:

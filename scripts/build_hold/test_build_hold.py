@@ -143,9 +143,31 @@ class OwningSessionTests(IsolatedBuildHoldTest):
             with mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("No run needs no staff read")):
                 self.assertEqual(session_owner.owning_session(), OwningSession("shell-session"))
 
-    def test_a_codex_shell_owns_its_run(self) -> None:
-        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "codex-shell", "CLAUDE_CODE_SESSION_ID": ""}):
-            self.assertEqual(session_owner.owning_session(), OwningSession("codex-shell"))
+    def test_only_the_thread_of_a_lead_session_replaces_the_claude_session(self) -> None:
+        director, worker = fixture_runtime_id("director"), fixture_runtime_id("codex-worker")
+        claude_director = fixture_runtime_id("run-owner")
+        lead = fixture_member("showrunner", name="lead", runtime_id=fixture_runtime_id("codex-showrunner"))
+        unit = fixture_member("unit", name="codex-unit", parent=lead.id, runtime_id=director)
+        _ = fixture_member("worker", name="codex-worker", parent=unit.id, runtime_id=worker)
+        self.owner(claude_director, self.unit_run)
+        run = {"UNIT_RUN_DIR": str(self.unit_run)}
+        cases: tuple[tuple[str, dict[str, str], str], ...] = (
+            ("a Codex unit", {"CODEX_THREAD_ID": director}, director),
+            ("a Codex showrunner with an inherited Claude session",
+             {"CODEX_THREAD_ID": lead.current_session, "CLAUDE_CODE_SESSION_ID": "inherited"}, lead.current_session),
+            ("a worker pane with a run", {**run, "CODEX_THREAD_ID": worker}, claude_director),
+            ("a worker pane without a run", {"CODEX_THREAD_ID": worker}, ""),
+            ("codex exec from a Claude director",
+             {"CODEX_THREAD_ID": "exec-thread", "CLAUDE_CODE_SESSION_ID": claude_director}, claude_director),
+            ("Claude from a Codex worker",
+             {"CODEX_THREAD_ID": worker, "CLAUDE_CODE_SESSION_ID": "claude-child"}, "claude-child"),
+        )
+        for name, environment, session in cases:
+            with self.subTest(name):
+                self.assertEqual(session_owner.owning_session(environment),
+                                 OwningSession(session) if session else NoOwningSession())
+                if "UNIT_RUN_DIR" not in environment:
+                    self.assertEqual(staff.lead_identity(environment), session)
 
     def test_no_matching_staff_run_and_no_shell_session_has_no_owner(self) -> None:
         self.owner(fixture_runtime_id("another-owner"), self.scratch / "another-run")

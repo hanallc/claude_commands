@@ -1086,13 +1086,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertFalse(record_path.exists())
 
     def test_cli_uses_the_thread_of_a_codex_session(self) -> None:
+        thread = fixture_member("showrunner", name="codex").current_session
         _ = self.create_instance(self.showrunner_timer("demo"), enabled=False, paused=True)
         record_path = self.write_record({"kind": "replying", "user_wrote_at": 1},
-                                        instances=(self.showrunner_timer("demo"),), scheduled=False)
+                                        instances=(self.showrunner_timer("demo"),), session_id=thread, scheduled=False)
         for action, words in (("status", "paused: "), ("keep", "automatic updates stay off"),
                               ("resume", "automatic updates on: status reports")):
             with self.subTest(action=action):
-                result = self.run_cli(action, session_id="", extra_env={"CODEX_THREAD_ID": SESSION})
+                result = self.run_cli(action, session_id="", extra_env={"CODEX_THREAD_ID": thread})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(words, result.stdout)
         self.assertFalse(record_path.exists())

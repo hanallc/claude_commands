@@ -3101,11 +3101,12 @@ class PhaseRepairTests(unittest.TestCase):
 
     def test_repair_to_accepts_a_codex_director(self) -> None:
         self.named_repair_board()
+        director = fixture_member("showrunner", name="codex-director").current_session
         # Work with no saved name uses the caller to select its key from the keys of two directors.
         (self.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
         self.map_sessions({work_name.legacy_work_name(session, "34h"): "r1"
-                           for session in (DIRECTOR_SESSION, "former-session")})
-        self.environment.update({"CODEX_THREAD_ID": DIRECTOR_SESSION, "CLAUDE_CODE_SESSION_ID": ""})
+                           for session in (director, "former-session")})
+        self.environment.update({"CODEX_THREAD_ID": director, "CLAUDE_CODE_SESSION_ID": ""})
         result = self.repair("--to", "r2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         active = cast(dict[str, object], self.state()["active_phase_reservation"])

@@ -145,10 +145,16 @@ class SharedReviewTests(unittest.TestCase):
                              "adhoc review: This conversation is no longer bob. Run `resume` in the current conversation of bob.")
             self.assertEqual(json.loads(self.cli(OTHER, "resume")), review)
 
+    def codex_member(self) -> None:
+        member = staff.StaffRow(staff.StaffId(CLONE), "showrunner", "codex", staff.StaffRoot(),
+                                current_session=staff.StaffId(CLONE))
+        _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((member,))))
+
     def test_a_codex_member_owns_or_joins_a_review(self) -> None:
         handle = (OWNER, self.start("first", "second")["review"])
         self.liveness[CLONE] = sessions.SessionNotLive()
         thread = {"CODEX_THREAD_ID": CLONE}
+        self.codex_member()
         with (patch.dict(os.environ, thread),
               patch.object(herdr, "codex_conversations",
                            return_value=herdr.CodexConversations({CLONE: (PIDS[CLONE],)}, ()))):
@@ -163,6 +169,7 @@ class SharedReviewTests(unittest.TestCase):
     def test_an_unknown_codex_lookup_does_not_confirm_or_stop_the_member(self) -> None:
         _ = self.start("first")
         self.liveness[CLONE] = sessions.SessionNotLive()
+        self.codex_member()
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": CLONE}),
               patch.object(herdr, "codex_conversations",
                            return_value=herdr.CodexConversations({}, ("fixture process is unknown",)))):

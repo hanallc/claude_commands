@@ -207,6 +207,18 @@ def caller_identity() -> str:
     return os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
 
+def lead_identity(environment: Mapping[str, str] = os.environ, record: StaffSnapshot | None = None) -> str:
+    """Use the Codex thread of a producer, showrunner or unit. Every other caller keeps its Claude session."""
+    if thread := environment.get("CODEX_THREAD_ID", ""):
+        try:
+            row = (local_snapshot() if record is None else record).by_current_session(thread)
+        except StaffUnreadable:
+            row = None
+        if row is not None and base_kind(row.kind) in ("producer", "showrunner", "unit"):
+            return thread
+    return environment.get("CLAUDE_CODE_SESSION_ID", "")
+
+
 def runtime_id(pid: int | None = None) -> str:
     """Read the exact Claude registry pid, or the caller's Codex runtime identity."""
     import subprocess

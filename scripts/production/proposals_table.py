@@ -4,7 +4,7 @@
 Usage: proposals_table.py [--production <production name>] [--next]
 
 Without `--production`, the doc is the one held by the update timer of the calling session
-(`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`). Three sources, in this order:
+(`staff.lead_identity`). Three sources, in this order:
 
   1. issues: each `*.md` directly in the issues folder the production doc's `Proposals` line
      names, while its frontmatter's status is open and its tags hold `proposal`;
@@ -483,7 +483,7 @@ def main(arguments: list[str]) -> int:
             if isinstance(row.doc, staff.DocUnfilled): raise Refusal(f"{row.name}: no production document")
             doc: Path | None = row.doc.path
         case []:
-            doc = showrunners.production_of(staff.caller_identity())
+            doc = showrunners.production_of(staff.lead_identity())
             if doc is None:
                 print("proposals_table: this session is no production's showrunner; pass --production <name>",
                       file=sys.stderr)

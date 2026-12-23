@@ -430,7 +430,7 @@ Use `/default_models unit opus:high` for the unit director.
 Use `/default_models worker.review sol:high` for the review worker.
 Use `/default_models worker.test flex` for the test worker tier.
 A change for all roles excludes the producer.
-A family change reports each role that lacks an entry for the new family.
+A family change reports each role that lacks an entry for the new family or must stay on Claude.
 The command refuses internal task IDs and lists the public names.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.

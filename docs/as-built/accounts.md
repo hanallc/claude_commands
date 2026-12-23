@@ -1852,6 +1852,7 @@ That list includes workers with their own profile and Codex producers. They keep
 Without an account change, only the workers of that role restart.
 A worker in work on the other program changes at its next task. The window names it.
 A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
+Units and showrunners accept only Claude models.
 
 If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
 If a change of program fails, the session returns to its old profile and keeps it as its own profile.
