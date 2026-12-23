@@ -815,6 +815,8 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
 - Send saves the arrival warning of a kept message before the message leaves the queue.
   It saves the uncertain arrival with the receipt before the acceptance.
   After a stop or a failed save, the next try sends no second copy and saves the warning.
+  Until then, a mailbox read, a pause transfer, a newer message with the same key or the removal of the recipient does not remove the row.
+  A manual retirement of the message removes the row and its warning.
   After three failures or 15 minutes, the holder of the notice duty gets the warning. With no holder, the archive keeps it.
   If this save also fails, the message or the group stays, and Send tries again.
 - Arrival warnings have two limits.

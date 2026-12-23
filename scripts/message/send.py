@@ -2288,7 +2288,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             return
         kept = [old for old in queues[0][1] if message.key is None
                 or isinstance(old, QueueRowNeedsInspection)
-                or not _matches_queued_key(old.message, message.key, recipient, own_path=True)]
+                or not _matches_queued_key(old.message, message.key, recipient, own_path=True)
+                or arrival_unsaved_locked(old.message)]
         if message.review_delivery and message.key and kept_after_busy and not message.once_per_key:
             # A replacement keeps the deadline and copy count of the same notice.
             address = entry.setdefault("review_recipient", _saved_mailbox_key(entry))
@@ -2366,7 +2367,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                              or not (_matches_queued_key(old.message, message.key, recipient, own_path=False)
                                      or "review_notice" in entry and not active_kept(old.message)
                                      and old.message["key"] == message.key
-                                     and old.message.get("review_notice") == entry["review_notice"])]
+                                     and old.message.get("review_notice") == entry["review_notice"])
+                             or arrival_unsaved_locked(old.message)]
                 if len(remaining) != len(entries):
                     _rewrite_queue(previous, remaining)
                     log_replaced_locked(entries, remaining)
@@ -2442,7 +2444,8 @@ def remove_queued_key(to: str, key: str, *,
             kept = [entry for entry in entries
                     if isinstance(entry, QueueRowNeedsInspection)
                     or not (_matches_queued_key(entry.message, key, recipient, own_path=path in paths, push=push)
-                            and _queued_not_newer(entry.message, order))]
+                            and _queued_not_newer(entry.message, order))
+                    or arrival_unsaved_locked(entry.message)]
             if len(kept) != len(entries):
                 _rewrite_queue(path, kept)
                 log_replaced_locked(entries, kept)
@@ -3736,6 +3739,20 @@ class KeptReceipt(Enum):
     PENDING = "pending"
     FAILED = "failed"
     ACCEPTED = "accepted"
+
+
+class AcceptedReceipt(str):
+    """The recipient accepted the message, but its sender does not have the arrival warning yet."""
+
+
+def arrival_unsaved(entry: QueuedMessage, states: Mapping[str, KeyState]) -> bool:
+    """Keep the row until its sender, the duty holder or the archive has the arrival warning."""
+    receipt = entry.get("kept_receipt")
+    return receipt is not None and "arrival" in states.get(receipt, {"last": {}})
+
+
+def arrival_unsaved_locked(entry: QueuedMessage) -> bool:
+    return "kept_receipt" in entry and arrival_unsaved(entry, read_key_states())
 
 
 def kept_receipt_status(state: KeyState | None) -> KeptReceipt:
@@ -6057,6 +6074,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                         kept_states = read_key_states(require_readable=True)
                 prior = kept_states.get(kept_receipt) if kept_receipt and kept_states is not None else None
                 receipt_status = kept_receipt_status(prior)
+                if matches and arrival_unsaved(entry, kept_states or {}):
+                    # The recipient has the message. The next delivery try saves the arrival warning.
+                    matches = False
                 if matches and kept_receipt and receipt_status is KeptReceipt.ACCEPTED:
                     # deliver-kept sent it and stopped before it removed the entry: drop it, do not show it twice.
                     identified.append(row)
@@ -13298,8 +13318,8 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 key = entry["key"]
                 accepted = status is KeptReceipt.ACCEPTED or bool(key) and isinstance(
                     kept_key_status(entry, states.get(key, {"last": {}}), addresses), RepeatAccepted)
-                if accepted and "arrival" in states.get(old, {"last": {}}):
-                    # The sender still needs the arrival warning. The accepted receipt prevents a second copy.
+                if arrival_unsaved(entry, states):
+                    # The sender still needs the arrival warning. This receipt prevents a second copy.
                     pending_receipts.add(old)
                     if path not in paths:
                         paths.append(path)
@@ -13376,7 +13396,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
         for entry in entries:
             old = entry.get("kept_receipt", "")
             if old in pending_receipts:
-                receipt = old
+                receipt = AcceptedReceipt(old) if arrival_unsaved(entry, states) else old
                 subset = [item for item in entries if item.get("kept_receipt") == old]
                 if len(subset) != len(entries):
                     review_hold.mark_kept(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
@@ -14070,7 +14090,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                       and now().timestamp() >= entry.get("kept_notice_at", 0))
     initial = entry.get("initial_receipt")
     confirmed = False
-    if keys[0].startswith("producer-batch:") and (initial is not None or copies):
+    if isinstance(receipt, AcceptedReceipt):
+        confirmed = True
+    elif keys[0].startswith("producer-batch:") and (initial is not None or copies):
         status = check_kept_batch(keys[0], receipt, entry, copies >= limit)
         if status is None:
             return EXIT["failed"]
@@ -14082,7 +14104,11 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     elif initial is not None:
         with operation_deadline.within(shared_deadline(math.inf, 3)):
             confirmed = bool(relay_transcript_received(initial))
-    if confirmed:
+    if isinstance(receipt, AcceptedReceipt):
+        # An earlier try sent the message and could not save the warning.
+        saved = read_key_states(require_readable=True).get(receipt, {"last": {}})
+        result = Result("sent", ONCE_ACCEPTED, arrival=codex_daemon.decode_arrival(saved.get("arrival")))
+    elif confirmed:
         result = Result("sent", "The recipient transcript confirms the original relay message.")
     elif initial is not None and initial.get("wait_for_resume") and copies == 1 and not receipt_scan_expired(entry["time"]):
         # The release timer checks again. A large session can take minutes to resume.

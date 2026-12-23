@@ -6694,6 +6694,44 @@ with open(sys.argv[1], "a") as log:
                 self.assertFalse(send.read_queue(send.queue_path(address)))
                 self.assertEqual(["Arrival is not sure" in row["text"] for row in send.read_queue(author)], [True] * len(keys))
 
+    def test_a_row_with_an_unsaved_warning_stays_for_the_next_try(self) -> None:
+        thread = self.warning_target()
+        self.staff_member(fixture_runtime_id("builder"), "builder")
+        address = "staff:" + thread
+        author = send.queue_path("staff:" + fixture_runtime_id("builder"))
+        recipient = send.StableRecipient(address)
+
+        def newer() -> None:
+            send.enqueue(send.Message(address, "builder", "Update", "Newer report", "build-status"), "offline",
+                         send.now() + timedelta(seconds=1), recipient=recipient, kept_after_busy=True)
+
+        def removed_member() -> None:
+            _ = self.staff_rows.pop(thread)
+
+        cases: tuple[tuple[str | None, Callable[[], object], int], ...] = (
+            (None, lambda: send.pending("codex:" + thread), 1),
+            ("build-status", lambda: send.pending("codex:" + thread), 1),
+            ("build-status", lambda: send.remove_queued_key(address, "build-status", recipient=recipient), 1),
+            ("build-status", newer, 2),
+            (None, removed_member, 1),
+        )
+        for index, (key, change, sends) in enumerate(cases):
+            author.unlink(missing_ok=True)
+            send.enqueue(send.Message(address, "builder", "Update", f"Report {index}", key), "offline", send.now(),
+                         recipient=recipient, kept_after_busy=True)
+            with self.subTest(index=index), mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue:
+                with (mock.patch.object(send, "queue_arrival_notice", side_effect=OSError("disk full")),
+                      redirect_stderr(io.StringIO())):
+                    self.assertEqual(send.deliver_kept(staff.StaffId(thread)), send.EXIT["failed"])
+                _ = change()
+                self.assertEqual(send.read_queue(send.queue_path(address))[0]["text"], f"Report {index}")
+                with redirect_stderr(io.StringIO()):
+                    for _ in range(2):
+                        self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+                self.assertEqual(queue.call_count, sends)
+                self.assertFalse(send.read_queue(send.queue_path(address)))
+                self.assertEqual(["Arrival is not sure" in row["text"] for row in send.read_queue(author)], [True] * sends)
+
     def test_the_notice_reader_gets_a_warning_that_its_sender_cannot_get(self) -> None:
         thread = self.warning_target()
         self.staff_member(fixture_runtime_id("builder"), "builder")
