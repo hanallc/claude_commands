@@ -277,6 +277,9 @@ class StallWatchFixture(unittest.TestCase):
         }
         for name, contents in configuration.items():
             _ = (self.root / f"{name}.conf").write_text(contents)
+        build_settings = self.root / "build_folders.conf"
+        _ = write_config_fixture(build_settings)
+        write_private_build_roots(build_settings, self.root / "build")
         self.checkpoint_send_settings()
         build_settings = self.root / "build_folders.conf"
         _ = write_config_fixture(build_settings)

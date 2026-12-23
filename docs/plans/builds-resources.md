@@ -32,7 +32,7 @@ Own what a build may use and when it starts: memory admission and the memory que
 - **Test lanes:** `test_*.py` beside each module.
 - **Build:** none (Python, shell and markdown).
 - **Test:** each changed module with `python3 -m unittest discover -s <dir> -p '<module>'` from the worktree root.
-  Then run the targeted test: `env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/targeted_test.py --checkout <worktree>`.
+  Then run the targeted test: `env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py --checkout <worktree> --tests-only`.
   Run it from `~/.claude` main after a merge of `origin/builds`.
   Check `build_hold.py status` first.
   Run no tests during a natedev build hold that this unit does not hold.

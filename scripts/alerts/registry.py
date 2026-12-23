@@ -93,7 +93,7 @@ class Alert:
     threshold: tuple[Part, ...]
     goes_to: Receiver | tuple[Receiver, ...]
     repeats: tuple[Part, ...]
-    clears: str
+    clears: str | Setting
     program: str
     switch: Switch = Switch.ON
     # The Locked tooltip explains why the alert has no switch.
@@ -137,9 +137,11 @@ class Configs:
         return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
 
 
-def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+def row_text(value: str | LinuxAlias | Setting, configs: Configs) -> str:
     if isinstance(value, LinuxAlias):
         return value.before + configs.linux_alias + value.after
+    if isinstance(value, Setting):
+        return setting_text(value, configs)
     return value
 
 
@@ -421,7 +423,8 @@ SECTIONS: tuple[Section, ...] = (
         Alert(75, "Accounts fault", "An Accounts page fault stays",
               (_minutes("accounts", "fault_bug.after_minutes"),), CodeDuty(Duty.ACCOUNT_FAULTS),
               (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while the fault stays"),),
-              "After fault_bug.clean_reads_to_close clean reads", "scripts/accounts/account_faults.py"),
+              Setting("accounts", "fault_bug.clean_reads_to_close", Unit.COUNT, before="After ", after=" account reads with no fault"),
+              "scripts/accounts/account_faults.py"),
     )),
     Section("Sessions", (
         Alert(37, "Permission prompt", "A session waits at a prompt",

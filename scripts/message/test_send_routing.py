@@ -390,7 +390,7 @@ class SendTests(SendFixture):
         self.session("other", "Other director", listen=True)
         recipient = review_hold.BatchRecipientKey.director("recipient")
         resume = review_hold.record_resumed_producer_batches
-        for index, collisions in enumerate((1, 5, "deadline")):
+        for index, collisions in enumerate((1, 2, 5, "deadline")):
             start = at + timedelta(hours=index)
             with self.subTest(collisions=collisions), mock.patch.object(send, "now", return_value=start) as clock:
                 self.relayed.clear()
@@ -410,6 +410,15 @@ class SendTests(SendFixture):
                             raise review_hold.MessageStateBusy("Another director holds the message lock.")
                     resume(key, stamp, folder, schedule=schedule)
 
+                complete = send.complete_postmaster_fallback
+
+                def save_receipt(message: send.Message, target: send.StableRecipient, entry_id: str,
+                                 at: datetime, result: send.Result, *, receipt: send.RelayTranscriptReceipt | None = None
+                                 ) -> bool | send.RelayTriesExhausted:
+                    if collisions == 2 and threading.get_ident() == blocked_thread:
+                        raise review_hold.MessageStateBusy("The message lock is busy after the relay.")
+                    return complete(message, target, entry_id, at, result, receipt=receipt)
+
                 def pause(seconds: float) -> None:
                     if threading.get_ident() == blocked_thread:
                         pauses.append(seconds)
@@ -420,6 +429,7 @@ class SendTests(SendFixture):
                     return time.monotonic()
 
                 with (mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group),
+                      mock.patch.object(send, "complete_postmaster_fallback", save_receipt),
                       mock.patch.object(send, "time", wraps=time) as timer):
                     timer.monotonic.side_effect = monotonic
                     timer.sleep.side_effect = pause
@@ -4531,7 +4541,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertNotIn(worker.id, send.restore_kept_notices())
         self.assertNotIn(worker.id, retries)
         self.assertFalse(any(cmd[:3] == ("agent", "prompt", pane) for cmd in world.commands))
-        retained = send.pending(send.staff_queue_key(self.fixture.parent.id))
+        # pending() confirms delivery. Inspect the queue before the director accepts the result.
+        director_queue = send.queue_path(send.staff_queue_key(self.fixture.parent.id))
+        retained = "\n".join(row["text"] for row in send.read_queue(director_queue))
         self.assertEqual(retained.count(body), 1)
         rows = [send.as_dict(send.loads(line)) for line in (self.state / "log.jsonl").read_text().splitlines()]
         handoff, = [row for row in rows if row.get("kept_id") == entry.get("kept_id") and row.get("kept_event") == "handoff"]

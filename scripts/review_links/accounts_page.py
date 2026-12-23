@@ -2617,6 +2617,7 @@ def _pilot_live_members(record: staff.StaffSnapshot) -> str:
     return '<div hidden data-pilot-live-members="' + html.escape(json.dumps(names), quote=True) + '"></div>'
 
 
+@models_registry.share_resolver_results()
 def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | DocumentJobDisplay = DocumentJobDisplay.LIVE_ROLES,
          profile_revision: int | NextJobProfileRevision = NextJobProfileRevision.UNVERSIONED,
          serve_move_form: bool = False) -> bytes:
@@ -5233,4 +5234,9 @@ SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    status = main()
+    # The child has closed its files, released its locks and reaped its children.
+    # Only the two output streams need a flush.
+    _ = cast(object, sys.stdout.flush())
+    _ = cast(object, sys.stderr.flush())
+    os._exit(status)
