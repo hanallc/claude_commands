@@ -689,7 +689,13 @@ class LedgerTests(CostFixture):
                     expected, every_price = check()
                 self.assertEqual((projection.reason, expected.reason), (reason, reason))
                 self.assertEqual(projection.breach, expected.breach)
-                self.assertEqual(projection.record, expected.record)
+                # Each save gives its cost readings a new random revision name.
+                self.assertEqual(projection.record is None, expected.record is None)
+                if projection.record is not None and expected.record is not None:
+                    self.assertEqual(replace(projection.record, account_revision=''),
+                                     replace(expected.record, account_revision=''))
+                    self.assertEqual(history.account(projection.record).reconciliations,
+                                     history.account(expected.record).reconciliations)
                 self.assertEqual(set(every_price), {'floor', 'over-midnight', 'old-open', 'middle', 'outside', 'today'})
                 self.assertEqual(prices, {name: every_price[name] for name in ('floor', 'over-midnight', 'old-open', 'today')})
 
