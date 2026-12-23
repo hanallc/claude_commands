@@ -422,6 +422,10 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             exhausted = (accounts.quota_stop_account(family, member.home.path, now)
                          if recovery is None and isinstance(ownership, staff.StaffOwner)
                          and isinstance(member.home, staff.SessionHome) else "")
+            if recovery is None and not isinstance(ownership, staff.StaffOwner):
+                empty = accounts.exhausted_account(label, now)
+                if isinstance(empty, accounts.ExhaustedAccount):
+                    return RecoveryPending(empty.reason)
             if recovery is None and not exhausted:
                 resume = cast(ResumeUnit, native.resume)
                 result = resume(identity, why=RECOVERY_REASON, to=None if codex or generation else label)

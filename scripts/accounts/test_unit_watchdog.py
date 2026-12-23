@@ -1325,6 +1325,19 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertEqual({item["sessionId"] for item in self.fixture.live}, {"alpha"})
         self.assertEqual(unit_watchdog._read_state(), {})  # pyright: ignore[reportPrivateUsage]
 
+    def test_crashed_unit_waits_while_its_account_has_no_quota(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        empty = accounts.ExhaustedAccount("claude4", NOW + timedelta(days=1))
+        with patch.object(accounts, "exhausted_account", return_value=empty) as read:
+            for minute in (0, 2, 4):
+                _ = self.pass_at(minute)
+            self.assertEqual(self.commands, [])
+            self.assertEqual(read.call_args.args[0], "claude4")
+        for minute in (6, 8, 10):
+            _ = self.pass_at(minute)
+        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude4", "--only", "alpha"]])
+
     def test_newest_ended_launch_keeps_a_unit_down_and_removes_its_outage(self) -> None:
         _ = self.add_unit("alpha")
         self.die("alpha")

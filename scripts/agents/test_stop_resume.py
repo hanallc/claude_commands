@@ -773,6 +773,38 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(exited.why, "keep stopped")
             self.assertEqual(stop_resume.resume_for_upkeep(row.id), held)
 
+    def test_upkeep_waits_with_one_message_while_the_producer_account_has_no_quota(self) -> None:
+        row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        identity = str(row.current_session)
+        up = stop_resume.ClaudeUp(identity, "fixture-pane", "claude3")
+        empty = accounts.ExhaustedAccount("claude3", datetime.now(timezone.utc) + timedelta(days=2))
+        with (patch.object(accounts, "exhausted_start_account", return_value=empty) as start_account,
+              patch.object(accounts, "exhausted_account", return_value=empty),
+              patch.object(stop_resume, "_producer_current_kind", return_value="claude"),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()) as conversation,
+              patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+              patch.object(stop_resume, "_resume_once", return_value=up) as start):
+            for _ in range(3):
+                self.assertEqual(stop_resume.resume_for_upkeep(row.id), stop_resume.WaitingForQuota("alpha", empty.reason))
+            start.assert_not_called()
+            push.assert_called_once()
+            text = cast(RenderedPush, push.call_args.args[0]).body
+            self.assertIn("claude3, has 0% of its usage left until " + empty.until, text)
+
+            # A live session does not wait, and an account with quota starts the producer.
+            conversation.return_value = herdr.LiveConversation("claude", (456,))
+            self.assertEqual(stop_resume.resume_for_upkeep(row.id), up)
+            conversation.return_value = herdr.StoppedConversation()
+            start_account.return_value = accounts.AccountHasQuota()
+            self.assertEqual(stop_resume.resume_for_upkeep(row.id), up)
+            self.assertEqual(start.call_count, 2)
+            push.assert_called_once()
+
+            # A resume command has no quota check.
+            start_account.return_value = empty
+            self.assertEqual(shutdown.main(["resume", row.name]), 0)
+            self.assertEqual(start.call_count, 3)
+
     def test_stop_selects_a_worker_by_its_unit_path(self) -> None:
         hana = fixture_member("showrunner", name="hana")
         assembly = fixture_member("unit", name="assembly", parent=hana.id)

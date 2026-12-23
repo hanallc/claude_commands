@@ -2634,22 +2634,74 @@ def account_quota_available(family: member_launch.Family, label: str, home: Path
         not isinstance(reading.five_hour, ReadingWindow) or reading.five_hour.left > 0)
 
 
+@dataclass(frozen=True)
+class ExhaustedAccount:
+    """The account has 0% of its weekly usage left and uses no paid credits."""
+    label: str
+    reset: datetime
+
+    @property
+    def until(self) -> str:
+        return self.reset.astimezone(user_zone()).strftime("%a %Y-%m-%d %H:%M %Z")
+
+    @property
+    def reason(self) -> str:
+        return f"{self.label} has 0% left until {self.until}"
+
+
+class AccountHasQuota:
+    """No reading proves that the weekly usage is used up."""
+
+
 def quota_stop_account(family: member_launch.Family, home: Path | agent_accounts.ClaudeConfigHome,
                        now: datetime) -> str:
     """Return the numbered account when the quota reading permits a stop."""
+    exhausted = _exhausted_home(family, home, now)
+    return exhausted.label if isinstance(exhausted, ExhaustedAccount) else ""
+
+
+def _exhausted_home(family: member_launch.Family, home: Path | agent_accounts.ClaudeConfigHome,
+                    now: datetime) -> ExhaustedAccount | AccountHasQuota:
     if family == "claude":
         identity = account_identity(home)
-        if isinstance(identity, agent_accounts.NumberedAccount) and isinstance(refusals.claude_weekly_credit_block(
+        if isinstance(identity, agent_accounts.NumberedAccount):
+            reset = refusals.claude_weekly_credit_block(
                 agent_accounts.claude_credits_setting(identity.label),
-                refusals.stored_reading("claude", identity.login, now), now), KnownReset):
-            return identity.label
+                refusals.stored_reading("claude", identity.login, now), now)
+            if isinstance(reset, KnownReset):
+                return ExhaustedAccount(identity.label, reset.at)
     elif isinstance(home, Path) and isinstance(identity := agent_accounts.codex_account(home), agent_accounts.KnownCodexAccount):
         reading = refusals.stored_reading("codex", identity.login, now)
         if (isinstance(agent_accounts.codex_credits_setting(identity.label), agent_accounts.CreditsOff)
                 and isinstance(reading, (FreshReading, StaleReading)) and isinstance(reading.weekly, ReadingWindow)
                 and reading.weekly.left == 0 and isinstance(reading.weekly.reset, KnownReset) and now < reading.weekly.reset.at):
-            return identity.label
-    return ""
+            return ExhaustedAccount(identity.label, reading.weekly.reset.at)
+    return AccountHasQuota()
+
+
+def exhausted_account(label: str, now: datetime) -> ExhaustedAccount | AccountHasQuota:
+    """Read the weekly usage of a numbered account. An unreadable reading proves nothing."""
+    parsed = note_file.parse_account_label(label)
+    if not isinstance(parsed, note_file.NumberedAccountLabel):
+        return AccountHasQuota()
+    try:
+        home = account_dir(label) if parsed.tool == "claude" else _codex_account_home(label)
+        return _exhausted_home(parsed.tool, home, now)
+    except (OSError, ValueError) as error:
+        account_anomaly(f"{label}: could not read the weekly usage: {error}")
+        return AccountHasQuota()
+
+
+def exhausted_start_account(member: staff.StaffId, now: datetime, *,
+                            worker_family: member_launch.Family | Literal["assigned"] = "assigned"
+                            ) -> ExhaustedAccount | AccountHasQuota:
+    """Read the weekly usage of the account that an automatic start of this member uses."""
+    try:
+        launch = member_launch.configured_launch(member, worker_family=worker_family)
+    except member_launch.LaunchConfigurationRefused as error:
+        account_anomaly(f"could not read the start account: {error}")
+        return AccountHasQuota()
+    return exhausted_account(launch.account.label, now)
 
 
 def select_unit_codex_account(requested: str = "", *, test_role: bool = False) -> SelectableCodexAccount:

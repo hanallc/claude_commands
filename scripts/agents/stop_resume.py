@@ -3475,8 +3475,25 @@ class StoppedOnPurpose:
     name: str
 
 
-def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | None:
-    """Check for a restart or an exit hold under the row lock."""
+@dataclass(frozen=True)
+class WaitingForQuota:
+    name: str
+    reason: str
+
+
+def _stopped_without_quota(row: StaffRow) -> accounts.ExhaustedAccount | accounts.AccountHasQuota:
+    """Read the start account of a producer that has no live session."""
+    exhausted = accounts.exhausted_start_account(row.id, datetime.now(timezone.utc))
+    if isinstance(exhausted, accounts.AccountHasQuota):
+        return exhausted
+    kind = _producer_current_kind(row, None)
+    if isinstance(kind, str) and isinstance(herdr.read_conversation(row.current_session, kind), herdr.StoppedConversation):
+        return exhausted
+    return accounts.AccountHasQuota()
+
+
+def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | WaitingForQuota | None:
+    """Check for a restart, an exit hold or an account with no quota under the row lock."""
     with staff.row_operation(identity):
         if shutdown_record.active():
             return None
@@ -3485,7 +3502,12 @@ def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | No
             return SessionNotFound(identity)
         if isinstance(row.exited, staff.Exited) or isinstance(row.paused, staff.Paused):
             return StoppedOnPurpose(row.name)
-        return resume(identity)
+        exhausted = _stopped_without_quota(row)
+        if isinstance(exhausted, accounts.AccountHasQuota):
+            return resume(identity)
+    _ = send_restart_failure(row.current_session, shutdown_failures.RestartFailureNotice(
+        account=exhausted.label, generation="", session=row.name, reference=row.name))
+    return WaitingForQuota(row.name, exhausted.reason)
 
 
 def resend_producer_opening(name: str, *, to: str = "") -> ResumeResult:
@@ -4619,10 +4641,18 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
 
     if not switch.allowed(RESTART_FAILED_ALERT):
         return True
+
+    def send(key: str) -> bool:
+        account, session = notice["account"], notice["session"]
+        exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
+        if isinstance(exhausted, accounts.ExhaustedAccount):
+            return _send_move_push(render("accounts.restart_waits_for_quota", account=account, session=session,
+                                          identity=identity, reset=exhausted.until), key)
+        return _send_move_push(render("accounts.restart_failed", account=account, session=session,
+                                      identity=identity, reference=notice["reference"]), key)
+
     try:
-        return shutdown_failures.deliver(identity, notice, lambda key: _send_move_push(
-            render("accounts.restart_failed", account=notice["account"], session=notice["session"],
-                   identity=identity, reference=notice["reference"]), key))
+        return shutdown_failures.deliver(identity, notice, send)
     except (OSError, ValueError) as error:
         print(f"{identity}: could not record the restart notice: {' '.join(str(error).splitlines())}", file=sys.stderr)
         return False

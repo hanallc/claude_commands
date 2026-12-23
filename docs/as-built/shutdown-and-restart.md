@@ -599,7 +599,11 @@ If the names and the phone footer exceed the push limit, the message gives a com
 The group and target identify the phone push for repeat suppression.
 For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
+No automatic start uses an account with 0% of its weekly usage left and no paid credits.
+The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
+An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
 A standalone resume failure uses a keyed `accounts.restart_failed` push.
+If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
 The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
 The watchdog keeps the ID when it removes the outage.

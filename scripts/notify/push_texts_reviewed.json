@@ -74,6 +74,13 @@
       "time": "2026-12-23T03:11:06.157064-05:00"
     }
   },
+  "accounts.restart_waits_for_quota": {
+    "typical": {
+      "reviewer": "claude-opus-5-6",
+      "sha256": "b1c25188f2ba7190d09c5c5bc524737e9d3c34c5d02526d0f31d8af9e93b7c0d",
+      "time": "2026-12-23T03:20:59.421349-05:00"
+    }
+  },
   "alert.blocked": {
     "typical": {
       "objections": [],
