@@ -3773,7 +3773,8 @@ def _read_advertisements(root: Path, repo: Path, remotes: list[str], timeout: in
     return AdvertisedIds(frozenset(ids))
 
 
-def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds) -> RemovalWorkSaved | RemotePublicationUnproven:
+def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds, tips: tuple[str, ...],
+                             ) -> RemovalWorkSaved | RemotePublicationUnproven:
     """Check current refs against advertised IDs that exist locally."""
     object_ids = sorted(advertised.ids)
     objects = _git(repo, "cat-file", "--batch-check=%(objecttype)", input="".join(f"{oid}\n" for oid in object_ids))
@@ -3789,7 +3790,7 @@ def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds) -> RemovalWo
             missing = True
         else:
             return RemotePublicationUnproven("git cannot check which advertised objects exist locally")
-    remaining = _git(repo, "rev-list", "-n1", "HEAD", "--branches", "--tags", "--stdin", input="".join(excluded))
+    remaining = _git(repo, "rev-list", "-n1", *tips, "--stdin", input="".join(excluded))
     if remaining.returncode:
         return RemotePublicationUnproven("git cannot check its commits against the advertised tips")
     if not remaining.stdout.strip():
@@ -3811,11 +3812,18 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
 
     with (_open_review_folder(repo) if checked is None else nullcontext(checked)) as tree:
         if tree is None:
-            linked = (repo / ".git").is_file()
+            git_file = (repo / ".git").is_file()
             record = copy_record.read_record(repo / copy_record.RECORD)
         else:
-            linked = stat.S_ISREG(tree.check_entry(".git").st_mode)
+            git_file = stat.S_ISREG(tree.check_entry(".git").st_mode)
             record = read_checked_task_record(tree, copy_record.RECORD)
+    linked = False
+    if git_file:
+        locations = query("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+        paths = locations.stdout.splitlines()
+        if locations.returncode or len(paths) != 2 or not all(os.path.isabs(path) for path in paths):
+            return RepositoryWorkKept("git cannot identify the checkout directories")
+        linked = paths[0] != paths[1]
     status = query("status", "--porcelain", "--untracked-files=normal")
     if status.returncode:
         return RepositoryWorkKept(f"git cannot read it ({(status.stderr.strip().splitlines() or ['no message'])[0]})")
@@ -3830,8 +3838,19 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
     if changes:
         return RepositoryWorkKept("it has uncommitted changes")
     head = query("rev-parse", "--verify", "--quiet", "HEAD")
+    tips: tuple[str, ...] = ("HEAD",)
     if head.returncode:
-        return RemovalWorkSaved()
+        if head.returncode != 1 or head.stderr:
+            return RepositoryWorkKept("git cannot read HEAD")
+        if linked:
+            return RemovalWorkSaved()
+        # An unborn HEAD can coexist with saved refs. Git warns when it skips a damaged ref.
+        refs = query("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags", "refs/stash")
+        if refs.returncode or refs.stderr:
+            return RepositoryWorkKept("git cannot read the local refs")
+        if not refs.stdout:
+            return RemovalWorkSaved()
+        tips = ()
     if not linked and not query("rev-parse", "--verify", "--quiet", "refs/stash").returncode:
         return RepositoryWorkKept("it has a stash")
     remotes: list[str] = []
@@ -3842,7 +3861,7 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
         remotes = configured.stdout.splitlines()
         if not remotes:
             return RepositoryWorkKept("it has commits and no remote")
-    tips = ("HEAD",) if linked else ("HEAD", "--branches", "--tags")
+        tips += ("--branches", "--tags")
     saved = ("--branches", "--remotes") if linked else ("--remotes",)
     # Git reads tips in order. Only the exclusions may have missing objects.
     unpushed = query("rev-list", "-n1", *tips, "--not", "--ignore-missing", *saved)
@@ -3857,7 +3876,7 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
         advertised = publication.read(repo, remotes)
         if not isinstance(advertised, AdvertisedIds):
             return advertised
-        return _work_at_advertised_tips(repo, advertised)
+        return _work_at_advertised_tips(repo, advertised, tips)
     return RepositoryWorkKept("it has commits that are on no remote")
 
 def checked_repository_problem(tree: build_folders.AuthorizedRemovalParent) -> str | None:
