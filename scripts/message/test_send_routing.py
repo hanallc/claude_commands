@@ -42,7 +42,7 @@ from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
-from scripts.lib import conf, process_start, models_registry, peer_reach
+from scripts.lib import conf, operation_deadline, process_start, models_registry, peer_reach
 from scripts.production import staff, stall_watch, unit_lookup
 from scripts.message.test_review_hold import FakeProducerTimers, write_legacy_hold
 from scripts.message import codex_daemon
@@ -448,6 +448,67 @@ class SendTests(SendFixture):
                     self.assertGreater(min(pauses), 0)
                 self.assertCountEqual([item.to for item in self.relayed],
                                       [f"uds:{self.root / 'recipient.sock'}", f"uds:{self.root / 'other.sock'}"])
+
+    def test_a_lock_collision_after_the_relay_accepts_a_group_saves_a_finished_receipt(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.assertEqual(self.send_director("Report for the director.").outcome, "kept")
+        forwarded: list[str] = []
+        record = send.record_once
+
+        def forward(message: send.Message, *_args: object) -> send.RelayTransportResponse:
+            claim = message.direct_relay_claim
+            assert isinstance(claim, send.DirectRelayClaim)
+            _ = send.mark_direct_relay_write(claim)
+            forwarded.append(claim.key)
+            return send.RelayTransportResponse(0, "", "", message.to,
+                send.RelayRequestForwarded("fixture-tool", send.agent_text(message, via_relay=True)))
+
+        def collide(receipt: str) -> None:
+            if forwarded == [receipt]:
+                raise review_hold.MessageStateBusy("The message lock is busy after the relay.")
+            record(receipt)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+              mock.patch.object(send, "relay", RELAY),
+              mock.patch.object(send, "claude_binary", return_value="fixture-claude"),
+              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+              mock.patch.object(send, "_bound_relay", side_effect=forward),
+              mock.patch.object(send, "read_relay", return_value=send.CheckedRelayAcceptance("fixture-tool", "fixture")),
+              mock.patch.object(send, "record_once", side_effect=collide)):
+            self.assertIsInstance(send.release_director_batch("recipient"), send.BatchMessageStateBusy)
+            receipt, = forwarded
+            state = send.read_key_states()[receipt]
+            self.assertTrue(state.get("once_accepted"))
+            self.assertFalse(state.get("pending"))
+            self.assertTrue(state["last"])
+            rows = [cast(dict[str, object], json.loads(line)) for line in (send.STATE / "log.jsonl").read_text().splitlines()]
+            self.assertEqual([(row["to"], row["outcome"]) for row in rows if row["key"] == receipt],
+                             [("session:recipient", "sent")])
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        self.assertEqual(forwarded, [receipt])
+        self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_a_deadline_during_the_late_notices_keeps_the_busy_result(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report for the director.").outcome, "kept")
+        with (mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+              mock.patch.object(review_hold, "record_resumed_producer_batches",
+                                side_effect=review_hold.MessageStateBusy("The message lock is busy.")) as busy,
+              mock.patch.object(send, "send_delay_notice") as notice):
+            check = operation_deadline.check
+
+            def expire() -> None:
+                if busy.called:
+                    raise TimeoutError("deadline passed")
+                check()
+
+            with mock.patch.object(operation_deadline, "check", expire):
+                self.assertIsInstance(send.release_director_batch("recipient"), send.BatchMessageStateBusy)
+            notice.assert_not_called()
+        self.assertTrue(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
 
     def test_scan_reports_each_unowned_group_once_and_skips_an_empty_retired_mailbox(self) -> None:
         at = self.director_batch()
@@ -4572,6 +4633,44 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertFalse(retries)
         prompt, = [cmd[3] for cmd in self.fixture.world.commands if cmd[:3] == ("agent", "prompt", pane)]
         self.assertIn("Result: PASS", prompt)
+
+    def test_an_accepted_result_leaves_the_queue_after_its_worker_and_director_leave_the_staff(self) -> None:
+        worker, _, _ = self.live_codex_worker()
+        director = self.fixture.parent
+        queue = send.queue_path(send.staff_queue_key(worker.id))
+        for run in ("accepted", "waiting"):
+            send.queue_run_result(worker.id, run, f"Detached run: {run}\nResult: PASS")
+        with send.locked():
+            rows = send.result_rows_locked(queue)
+            for row in rows:
+                assert isinstance(row, send.ReadableQueueRow)
+                row.message["director_id"] = director.id
+                _ = row.message.pop("kept_after_busy", None)
+                accepted = "accepted" in row.message["text"]
+                row.message["director_delivery"] = "confirmed" if accepted else "pending"
+                if accepted:
+                    row.message["director_proof"] = send.result_proof(row.message)
+            send._rewrite_queue(queue, [send._new_queue_row(row.message) for row in rows  # pyright: ignore[reportPrivateUsage]
+                                        if isinstance(row, send.ReadableQueueRow)])
+        saved = queue.read_bytes()
+        both_gone = staff.StaffSnapshot(())
+        kept = {
+            "both are on the staff": staff.StaffSnapshot((worker, director)),
+            "only the worker left": staff.StaffSnapshot((director,)),
+            "only the director left": staff.StaffSnapshot((worker,)),
+            "the staff record is incomplete": replace(both_gone, completeness=staff.StaffCompleteness.INCOMPLETE),
+            "a retirement is open": replace(both_gone, pending_retire=(worker.id,)),
+        }
+        with mock.patch.object(review_hold, "start_kept_delivery"), mock.patch.object(staff, "authority_snapshot") as authority:
+            for case, membership in kept.items():
+                with self.subTest(case):
+                    authority.return_value = membership
+                    send.check_result_timers()
+                    self.assertEqual(queue.read_bytes(), saved)
+            authority.return_value = both_gone
+            send.check_result_timers()
+        remaining, = send.read_queue(queue)
+        self.assertIn("waiting", remaining["text"])
 
     def test_expired_run_result_logs_director_handoff_without_worker_delivery(self) -> None:
         worker, pane, observed = self.live_codex_worker()

@@ -4395,6 +4395,42 @@ class SendTests(SendFixture):
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([message.text for message in self.relayed], ["You have returned."])
 
+    def test_a_read_message_does_not_wait_after_the_queue_drain(self) -> None:
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        body = "Check the build."
+        writers = (("accept_sent", send.accept_sent, ()),
+                   ("record_acceptance", send.record_acceptance, ("--recipient-key", str(member.id))))
+        for name, writer, extra in writers:
+            key = "status:" + name
+            args = local_options(["--here", "--to", member.name, "--from", "fixture", "--text", body, "--key", key, *extra])
+
+            def drain_first(*values: object, **options: object) -> object:
+                self.assertIn(body, send.pending(owner))
+                return cast(Callable[..., object], writer)(*values, **options)
+
+            with (self.subTest(writer=name), mock.patch.object(review_hold, "start_kept_delivery"),
+                  mock.patch.object(review_hold, "request_kept_delivery")):
+                with mock.patch.object(send, name, side_effect=drain_first) as save:
+                    self.assertIn(send.send(args).outcome, ("queued", "kept"))
+                    save.assert_called_once()
+                self.assertFalse(send.copy_waits(send.read_key_states(), key))
+                self.assertNotEqual(send.send(args).detail, send_result.ONE_COPY_WAITS)
+                self.assertEqual(send.send(args).detail, send_result.ONE_COPY_WAITS)
+                self.assertIn(body, send.pending(owner))
+
+    def test_a_copy_that_arrived_at_the_session_does_not_wait_after_the_read(self) -> None:
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        at = send.now()
+        message = send.Message(owner, "fixture", "Report", "Check the build.", "status:arrived")
+        send.enqueue(message, "busy", at, recipient=send.StableRecipient(owner), kept_after_busy=True)
+        self.assertTrue(send.copy_waits(send.read_key_states(), "status:arrived"))
+        send.record_acceptance(replace(message, to=f"session:{member.current_session}"), at)
+        self.assertEqual(send.pending(owner), "")
+        self.assertEqual(send.read_queue(send.queue_path(owner)), [])
+        self.assertFalse(send.copy_waits(send.read_key_states(), "status:arrived"))
+
     def test_a_send_while_the_conversation_lock_is_held_past_the_limit_is_delivered_when_the_lock_is_free(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
