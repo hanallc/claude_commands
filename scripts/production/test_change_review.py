@@ -4747,6 +4747,12 @@ class ActionTest(unittest.TestCase):
         _ = item_changes.save(self.path, work.id, "Open the panel", {"request": "", "listing": self.path.name,
             "merge": merge[:8], "live": "2026-12-21 13:58", "check": "Open", "image": "", "production": DEMO_ID,
             "producer": DEMO_ID, "urgency": "", "from_record": False}, False, key=key)
+        store = list_records.item_store(KEEPER_ID)
+        with store.locked():
+            held = list_records.load(KEEPER_ID, work.id)
+            # The move gives a change from a table no entry number.
+            details = {name: value for name, value in held.record_details[key].items() if name != "entry"}
+            the_list.save_item(store, replace(held, record_details={**held.record_details, key: details}))
         image = fixture_image()
         lines = "\n".join(f"Change-Review: {words} | Open | Panel | image {image}" for words in ("Open the panel", "Hide the panel"))
         commit = change_review.Commit("f" * 40, "Test the panel", f"Test the panel\n\nChange-Review-Item: {work.id}\n{lines}", (), 0)

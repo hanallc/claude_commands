@@ -5278,7 +5278,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
             asked = list_exchange.Message(change + "/1", list_exchange.Nate.USER, "Which switch?", item.log[-1].time,
                                           recipient=staff.StaffId(row.item.owner), source_slot="1")
             item = list_records.with_report(item, list_records.ListReport(list_records.ReportKind.CHANGE, change, "New switch."))
-            the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING, closed=list_records.NoTimestamp.UNSET,
+            the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING, closed=list_records.NoTimestamp.UNSET, closing_words="",
                                               record_details={**item.record_details, change: details},
                                               conversation=item.conversation.append(asked)))
         list_settings.write_routes(list_records.folder(row.keeper),
