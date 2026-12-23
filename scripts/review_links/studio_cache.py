@@ -1280,7 +1280,9 @@ class StudioPageCache:
                 with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
                     return inputs, stamps, self.build(query)
 
-            inputs, stamps, body = record_store.stable_list_read(render)
+            # A save can replace the Change Review list during this render. The render then runs one more time,
+            # because the page read after the save can share its result.
+            inputs, stamps, body = record_store.stable_list_read(lambda: record_store.read_again_after_change(render))
             body = settings_page.with_theme(body, inputs.theme)
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'

@@ -26,8 +26,8 @@ from scripts.production import (
 )
 from scripts.review_links import (
     console_paths, list_question_delivery, console, image_store, list_draft, list_page, picture_links, serve,
-    settings_page, staff_names, studio_page, answer_sources, change_browser, change_page, images, new_item_dialog,
-    page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
+    settings_page, staff_names, studio_cache, studio_page, answer_sources, change_browser, change_page, images,
+    new_item_dialog, page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions,
 )
 from scripts.for_you.action import FOR_YOU_QUERY
@@ -1596,8 +1596,8 @@ class ListPageTests(ListPageFixture):
   await ready(()=>change(1)?.getClientRects().length,'the item after a close and an open',null);
   check(shown(1,'works') && heading()==='Changes · 1 of 5 closed','The opened item keeps the verdict of the active save.');
  });
- await ready(()=>shown(1,'works') && heading()==='Changes · 1 of 5 closed' && !thumb(1,'works').disabled,
-             'the saved Works verdict',null);
+ await readyAll({'the pressed mark':()=>shown(1,'works'),'the count':()=>heading()==='Changes · 1 of 5 closed',
+                 'the enabled button':()=>!thumb(1,'works').disabled},'the saved Works verdict',null);
  for(const [number,action] of [[2,'works'],[4,'not works']]){
   await delayed(number,action,()=>Response.json({reason:'The verdict could not save.'},{status:400}));
   await ready(()=>!shown(number,action) && !thumb(number,action).disabled,'the change before the refused verdict',null);
@@ -1609,6 +1609,37 @@ class ListPageTests(ListPageFixture):
 """)
             self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
                               for row in ('C1', 'C2', 'C4')], ['works', '', ''])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_takes_a_new_verdict_after_the_list_changes_during_the_read(self) -> None:
+        # List 6159: the read after the save failed, so the buttons stayed disabled until the periodic read.
+        render = serve.ReviewLinksServer.studio_document
+        saved = threading.Event()
+        changed: set[int] = set()
+
+        def change_during_first_read(server: serve.ReviewLinksServer, query: str) -> bytes:
+            reader = threading.get_ident()
+            if saved.is_set() and reader not in changed:
+                changed.add(reader)
+                raise record_store.ReviewSourceRevisionChanged("The Change Review list changed during indexing")
+            return render(server, query)
+
+        def mark_saved(cache: studio_cache.StudioPageCache) -> None:
+            before_reply(cache)
+            saved.set()
+
+        before_reply = studio_cache.StudioPageCache.before_save_reply
+        with (patch.object(serve.ReviewLinksServer, "studio_document", change_during_first_read),
+              patch.object(studio_cache.StudioPageCache, "before_save_reply", mark_saved),
+              self.studio_linked_changes_fixture()):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ thumb(1,'works').click();
+ await readyAll({'the pressed mark':()=>thumb(1,'works').getAttribute('aria-pressed')==='true',
+                 'the count':()=>heading()==='Changes · 1 of 5 closed',
+                 'the enabled button':()=>!thumb(1,'works').disabled},'the saved Works verdict',null);
+""")
+            self.assertTrue(changed)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_icons_save_works_and_showrunner_check(self) -> None:
