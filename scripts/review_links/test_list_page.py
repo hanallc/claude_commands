@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -2394,7 +2395,11 @@ addEventListener('load',async()=>{
                     connection.request("POST", studio_page.PAGE_PATH, body, {
                         "Origin": origin, "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"})
                     response = connection.getresponse()
-                    self.assertEqual(response.status, 200, response.read())
+                    reply = response.read()
+                    self.assertEqual(response.status, 200, reply)
+                    # The server sends the notice after its reply. It closes the connection when the request ends.
+                    connection.sock.shutdown(socket.SHUT_WR)
+                    self.assertEqual(connection.sock.recv(1), b"")
                 results.append(list_records.load(MORTY.id, study.id))
             self.assertEqual(results[0], results[1])
             self.assertIs(results[0].item_type, list_records.ItemType.PLAN)
