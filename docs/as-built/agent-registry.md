@@ -440,6 +440,7 @@ An active job keeps its launch profile.
 
 `agents set-model ROLE MODEL [EFFORT] --member NAME [--account ACCOUNT]` moves one member at once.
 A live producer, showrunner or unit director can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
+Until the Codex pilot ends, units and showrunners accept only Claude models.
 A live worker keeps its program. Only test members can schedule a move.
 Without `--account`, the member uses the account of its role. For Codex, this is the workers account.
 `--member NAME --remove-override` gives the member the role default. If the default has the other program, a producer, showrunner or unit director moves to it.

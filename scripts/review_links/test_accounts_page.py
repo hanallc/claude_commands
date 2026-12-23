@@ -7365,6 +7365,33 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_live_unit_or_showrunner_offers_only_claude_models(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  for(const role of ['unit','showrunner']) members.push({id:'live-'+role,name:'live '+role,live:true,role,group:role+'s',
+   profile:'claude:opus:high',family:'claude',account:'claude1',override:true});
+  releaseMoveData();await flush();
+  const dialog=document.querySelector('[data-move-dialog]');
+  for(const role of ['unit','showrunner']){
+   document.querySelector('[data-role-toggle='+role+']').click();
+   for(const row of ['[data-pilot-role='+role+'] [data-move-profile-entry=role]','[data-profile-member=live-'+role+'] [data-move-profile-entry=change]']){
+    document.querySelector(row).click();await flush();
+    dialog.querySelector('[data-pilot-model]').click();await flush();
+    const models=dialog.querySelector('[role=listbox]').innerText;
+    if(!models.includes('opus') || models.includes('gpt-')) failures.push(row+': '+models);
+    dialog.querySelector('[data-move-cancel]').click();
+   }
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_queued_profile_row_shows_the_pending_reason(self) -> None:
         probe = r"""<script>
 (async()=>{

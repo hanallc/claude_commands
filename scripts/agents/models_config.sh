@@ -277,9 +277,7 @@ PYTHON
 }
 
 _agents_claude_production() {
-    [[ "$1" == production ]] || return 1
-    [[ "${2:-}" != showrunner ]] ||
-        { [[ -z "${3:-}" ]] && ! _models_registry_has_key production.codex showrunner; }
+    [[ "$1" == production ]]
 }
 
 _approved_role_display_key() {
@@ -303,7 +301,7 @@ _agents_role_profile_edits() {
         key="${_models_role_keys[index]}"
         name="$(_approved_role_display_key "$key")"
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
-        if _agents_claude_production "$fn" "${task#*.}" "${only:+$agent}"; then
+        if _agents_claude_production "$fn"; then
             if [[ -n "$only" && -n "$agent" && "$family" == codex ]]; then
                 _agents_pinned_error "$fn" claude
                 return 1
@@ -1111,7 +1109,7 @@ _agents_set_row() {
             printf 'ERROR: no model setting for %s.\n' "$task" >&2
             return 1
         fi
-        if [[ "$family" == codex ]] && _agents_claude_production "$function" "$subtask" "${pair%%:*}"; then
+        if [[ "$family" == codex ]] && _agents_claude_production "$function"; then
             _agents_pinned_error "$function" claude
             return 1
         fi
