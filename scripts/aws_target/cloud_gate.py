@@ -58,6 +58,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.lib.process_start import process_start, Started, Unreadable
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive, exclusive_within
+from scripts.lib.free_memory import release_free_memory
 from scripts.build_queue import admission_records
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
@@ -2729,6 +2730,9 @@ class GateWorker:
                 return poll
             try:
                 self.announce_poll(folder, request, poll)
+                # The wait needs no spending history. The next launch check in this process reads it again.
+                ledger.forget_spending_reads()
+                release_free_memory()
                 while poll.outcome is None:
                     poll.outcome = self.observe_box(folder, request, poll)
                     if poll.outcome is None:

@@ -7,8 +7,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-import ctypes
-import gc
 import hashlib
 import html
 import importlib
@@ -100,6 +98,7 @@ from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
 from scripts.lib import agent_program, background_read, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.free_memory import release_free_memory
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
@@ -2760,18 +2759,6 @@ def report_file(report: ReportSections | charts.IndexUnavailable,
                 costs: aws_costs.AwsCosts | None = None,
                 schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
     return published_report(report_body(report, costs), schedule_field(schedule) if schedule is not None else "")
-
-
-def release_refresh_memory() -> None:
-    """Release cycles and return free heap pages when the allocator supports it."""
-    _ = gc.collect()
-    try:
-        trim = ctypes.CDLL(None).malloc_trim
-    except (AttributeError, OSError):
-        return
-    trim.argtypes = [ctypes.c_size_t]
-    trim.restype = ctypes.c_int
-    _ = cast(int, trim(0))
 
 
 class SwapTotals(TypedDict):
@@ -6666,7 +6653,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
         del payload
         if refresh_report:
-            release_refresh_memory()
+            release_free_memory()
         if args.once:
             return 0
         time.sleep(configuration.interval_seconds)

@@ -58,6 +58,7 @@ from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
 from scripts.build_targets import build_targets, target_config, targets
+from scripts.lib.free_memory import release_free_memory
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
 )
@@ -219,7 +220,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         with (mock.patch.object(queue_snapshot, "read_view_snapshot",
                                 return_value=fixture_published_view(captured_reading())),
               mock.patch.object(memory_feed, "report_reading", new=report),
-              mock.patch.object(memory_feed, "release_refresh_memory", wraps=memory_feed.release_refresh_memory) as trim,
+              mock.patch.object(memory_feed, "release_free_memory", wraps=release_free_memory) as trim,
               mock.patch.object(time, "sleep", side_effect=first_sleep),
               self.assertRaises(FeedStopped)):
             _ = memory_feed.main([])
@@ -232,7 +233,7 @@ class MemoryFeedTests(MemoryFeedFixture):
     def test_refresh_without_malloc_trim_still_collects_cycles(self) -> None:
         with (mock.patch.object(ctypes, "CDLL", return_value=object()),
               mock.patch.object(gc, "collect") as collect):
-            memory_feed.release_refresh_memory()
+            release_free_memory()
         collect.assert_called_once()
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
