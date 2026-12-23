@@ -1108,6 +1108,7 @@ class SendTests(SendFixture):
                   mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(session_folder, "configured_root", return_value=self.root),
+                  mock.patch.object(session_folder, "_lock_wait_seconds", return_value=0),
                   mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
                   mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
                   mock.patch.object(send, "run", return_value=(0, events, ""))):
@@ -3721,6 +3722,40 @@ class SendTests(SendFixture):
     def test_reply_without_a_notice_address_archives_the_body_and_tells_the_reader(self) -> None:
         self.check_socket_reply_without_notice(self.relay_record(42, "verify"))
 
+    def test_old_and_new_senders_retry_after_an_acceptance_clears(self) -> None:
+        self.session("id-1", "recipient")
+        base = send.STATE / "keys.json"
+        changes = send.STATE / "keys.changes"
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        for old_sends in (True, False):
+            with self.subTest(old_sends=old_sends):
+                key = f"install-{old_sends}"
+                records = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
+                review_hold.write_message_keys(send.STATE, records)
+                review_hold.prepare_message_keys(send.STATE, send.now())
+                if old_sends:
+                    with send.key_states(require_readable=True) as states:
+                        del states[key]["once_accepted"]
+                else:
+                    with send.key_states(require_readable=True) as states:
+                        states[key]["notice_failures"] = 1
+                self.assertFalse(changes.exists())
+                old = cast(send.KeyStates, json.loads(base.read_bytes()))
+                if not old_sends:
+                    del old[key]["once_accepted"]
+                old["unrelated"] = {"last": {}}
+                write_text_atomic(base, json.dumps(old))
+                with ExitStack() as stack:
+                    if old_sends:
+                        # The previous reader sees only the base. Use the real send decision.
+                        _ = stack.enter_context(mock.patch.object(review_hold, "read_message_keys", return_value=old))
+                    result = send.send(local_options([
+                        "--to", "session:id-1", "--from", "test", "--text", key, "--key", key, "--once-per-key",
+                    ]))
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertIn(key, [message.text for message in self.relayed])
+                self.assertFalse(changes.exists())
+
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
         key = "retry-expired-reply"
@@ -3818,13 +3853,13 @@ class SendTests(SendFixture):
                   membership: staff.StaffSnapshot | None = None,
                   mailbox: send.ClaudeMailbox | send.NoRelayReplyMailbox = send.NO_RELAY_REPLY_MAILBOX,
                   generation: session_staff.ProvedProcessGeneration | send.NoQueuedProcessGeneration = send.NO_QUEUED_PROCESS_GENERATION,
-                  kept_after_busy: bool = False, attempted: bool = False,
+                  kept_after_busy: bool = False, after_stop: bool = False, attempted: bool = False,
                   initial_receipt: send.RelayTranscriptReceipt | None = None) -> None:
             self.assertIsNone(initial_receipt)
             self.assertEqual(message.to, "session:recipient")
             (self.root / "sessions/recipient.json").unlink()
             enqueue(message, reason, at, recipient=recipient, order=order, membership=membership, mailbox=mailbox,
-                    generation=generation, kept_after_busy=kept_after_busy, attempted=attempted)
+                    generation=generation, kept_after_busy=kept_after_busy, after_stop=after_stop, attempted=attempted)
         with mock.patch.object(send, "enqueue", leave):
             result = send.send(local_options(["--to", address, "--from", "survey", "--text", "reply"]))
         self.assertEqual(result.outcome, "queued")
@@ -5478,6 +5513,41 @@ with open(sys.argv[1], "a") as log:
             self.assertTrue(notice.to.endswith("origin.sock"))
             self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: Old report.")
 
+        owners = {staff.StaffId(f"session:ended-{i}"): staff.StaffId(f"session:origin-{i}") for i in range(7)}
+        start = send.now()
+        with (mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(time, "monotonic", new=lambda: 100.0),
+              mock.patch.object(review_hold, "monotonic", new=lambda: 100.0),
+              mock.patch.object(send, "now", return_value=start) as clock,
+              mock.patch.object(roster, "roster", return_value=roster.Roster([], [])) as local,
+              mock.patch.object(roster, "peer_roster") as peer):
+            groups: send.ReleaseGroups = {}
+            for owner, sender in owners.items():
+                send.enqueue(send.Message(owner, sender, "", owner, None), "busy", start,
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+                groups[owner] = [partial(send.release_kept, owner, {}, ready=True)]
+            for minute, checks in ((0, 0), (1, 1), (8, 2), (16, 3)):
+                clock.return_value = start + timedelta(minutes=minute)
+                peer.return_value = roster.Roster([], ["peer not reached"] if not checks else [])
+                local.reset_mock()
+                peer.reset_mock()
+                send.run_release_groups(groups)
+                self.assertEqual((local.call_count, peer.call_count), (1, 1))
+                events = {row["to"]: row["detail"] for row in self.log() if row.get("kept_event") == "absence"}
+                for owner, sender in owners.items():
+                    self.assertEqual(events[owner], f"ABSENT checks={checks}" if checks else "UNRESOLVED checks=0")
+                    item, = send.read_queue(send.queue_for(owner))
+                    self.assertEqual(send.active_kept(item), checks < 3)
+                    self.assertEqual(len(send.read_queue(send.queue_for(sender))), int(checks == 3))
+        for owner, sender in owners.items():
+            name = sender.removeprefix("session:")
+            self.session(name, name)
+            send.release_kept(sender, {})
+            notice, = self.relayed
+            self.relayed.clear()
+            self.assertTrue(notice.to.endswith(f"{name}.sock"))
+            self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: {owner}")
+
     def test_unreachable_sender_keeps_one_notice_after_the_timer_limit(self) -> None:
         owner = "staff:recipient"
         send.enqueue(send.Message(owner, "session:origin", "", "Report.", None), "busy", send.now(),
@@ -5969,6 +6039,22 @@ with open(sys.argv[1], "a") as log:
             remote_send.assert_called_once()
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
+
+        del self.staff_rows["recipient"]
+        for live in (False, True):
+            with (self.subTest(live=live),
+                  mock.patch.object(review_hold, "start_kept_delivery"),
+                  mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  mock.patch.object(roster, "peer_roster", side_effect=[
+                      roster.Roster([peer], []), roster.Roster([peer] if live else [], [])]) as lookup,
+                  mock.patch.object(send, "remote", return_value=send.Result("sent", "accepted")) as remote_send):
+                if not live:
+                    send.enqueue(send.Message(identity, "fixture", "", "Check again.", None), "busy", send.now(),
+                                 recipient=send.StableRecipient(identity), kept_after_busy=True)
+                _ = send.release_waiting_batches({})
+                self.assertEqual(lookup.call_count, 2)
+                self.assertEqual(remote_send.call_count, int(live))
+                self.assertEqual(len(send.read_queue(send.queue_for(identity))), int(not live))
 
     def test_send_excludes_other_client_warnings(self) -> None:
         other = roster.CodexClientWarning("Another window has no claim.")

@@ -112,7 +112,7 @@ class ListPageTests(ListPageFixture):
   let release;
   const answer=new Promise(resolve=>release=resolve);
   window.fetch=async(path,options)=>{
-   if(options?.body?.get?.('action')==='unpark') await answer;
+   if(new URLSearchParams(options?.body).get('action')==='unpark') await answer;
    return held(path,options);
   };
   button.click();
@@ -133,6 +133,7 @@ class ListPageTests(ListPageFixture):
   let finish;
   window.fetch=(path,options)=>{
    if(String(path).endsWith('/undo')) return Promise.resolve(Response.json({}, {status:409}));
+   if(String(path).endsWith('/confirm')) return held(path,options);
    if(String(path).startsWith('/send-hold/')) return new Promise(resolve=>finish=resolve);
    return held(path,options);
   };
@@ -141,7 +142,7 @@ class ListPageTests(ListPageFixture):
   undoButton().click();
   await until(()=>finish,'The page did not request the held result.');
   checkVisible('after the server refuses Undo');
-  finish(Response.json({reason:'Disk full.'},{status:400}));
+  finish(Response.json({reason:'Disk full.'},{status:400,headers:{'X-Send-Hold-Outcome':'result'}}));
   await until(()=>!button.disabled && card.textContent.includes('Disk full.'),'Missing failure on the item.');
   if(!row.getClientRects().length || button.hidden || pill()!==parked || row.dataset.replyChip!=='parked')
    failures.push('A failed save must restore the parked row.');
@@ -215,6 +216,49 @@ class ListPageTests(ListPageFixture):
  editor().querySelector('[data-cancel-title]').click();
  toggle();toggle();
  check(editor().hidden,'Cancel removes the failed draft.');
+""", reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_title_save_waits_for_an_earlier_save_of_the_item(self) -> None:
+        self.browser_action_sequence(r"""
+ const original=window.fetch,hold='a'.repeat(24);
+ let release;
+ window.fetch=(url,options)=>{
+  if(options?.body?.get?.('action')==='edit-title')
+   return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
+  if(url==='/send-hold/'+hold) return new Promise(resolve=>{
+   release=()=>resolve(Response.json({title:'Second title',title_sort:'second title'}));
+  });
+  return original(url,options);
+ };
+ const title=()=>row.querySelector('[data-label="Item"] strong').textContent;
+ row.querySelector('[data-edit-title]').click();
+ const editor=row.querySelector('[data-title-editor]');
+ editor.elements.title.value='Second title';
+ editor.requestSubmit();
+ const settled=async test=>{while(!test()) await new Promise(resolve=>setTimeout(resolve,5));};
+ await settled(()=>release);
+ check(title()==='Second title' && row.querySelector('[data-title-error]').hidden,'The new title shows during the wait.');
+ release();
+ await settled(()=>editor.hidden);
+ check(title()==='Second title' && row.querySelector('[data-title-error]').hidden,'The title stays after the save.');
+""", reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_action_that_was_not_applied_restores_the_row_and_clears_the_sent_words(self) -> None:
+        self.browser_action_sequence(r"""
+ for(const action of ['top','remove']){
+  form=recordDetails(row).querySelector('[data-feedback-form]');
+  const state=row.dataset.state,words=form.elements.words;
+  words.value='Check the new title.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit(action);
+  finishPost({state:'saved',kept:true,applied:false,words_saved:true});
+  while(form.dataset.sending) await new Promise(resolve=>setTimeout(resolve,5));
+  check(row.dataset.state===state && !row.querySelector('.list-top-mark'),action+' leaves the item as it was.');
+  check(form.elements.words.value==='',action+' does not offer the saved words again.');
+  check(!row.textContent.includes('Not saved') && !row.textContent.includes('not confirmed'),action+' shows no save failure.');
+ }
 """, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -748,14 +792,17 @@ class ListPageTests(ListPageFixture):
  show('all');
  const read=submit('read');
  check(!row.hidden,'Mark read keeps the row in All before the response');
- losePost();await flush();
- check(!row.hidden && row.dataset.unread==='true','a lost Mark read response keeps the row unread');
- check(form.querySelector('[data-send-status]').textContent==='Save not confirmed: Fixture lost response',
-  'the restored item shows the failure reason');
- check(!form.querySelector('[value="read"]').disabled,'the restored item can retry Mark read');
- check(submit('read').id===read.id,'the exact Mark read retry uses the same ID');
- finishPost({unread:'false'});await flush();
- check(!row.hidden && row.dataset.unread==='false' && row.dataset.unread!=='true',
+ losePost();
+ lostHold=null; // The server still has the hold.
+ await waitForAction(()=>requests.length===2);
+ check(!row.hidden && row.dataset.unread==='false','Mark read keeps the row and clears the dot during the retry.');
+ check(form.querySelector('[data-send-status]').hidden && document.querySelector('[data-hidden-action-status]').hidden,
+  'The lost reply shows no failure.');
+ check(form.querySelector('[value="read"]').disabled,'Mark read stays disabled during the retry.');
+ check(requests[1].get('request')===read.id && requests[1].get('token')===read.token &&
+  requests[1].toString()===requests[0].toString(),'The browser repeats the signed Mark read request once.');
+ finishPost({unread:'false'});await waitForAction(()=>!form.dataset.sending);
+ check(requests.length===2 && !row.hidden && row.dataset.unread==='false',
   'the saved Mark read clears the dot and keeps the row in All');
 """, add_item=False)
 
@@ -1070,9 +1117,11 @@ class ListPageTests(ListPageFixture):
  const loaded=window.fetch;
  window.fetch=(url,options={})=>{
   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
-  if(String(url).startsWith('/send-hold/'))
-   return Promise.resolve(SUCCESS ? Response.json({item_state:'Working',unread:'false',reply_chip:'answering'}) :
-    Response.json({reason:'The question failed.'},{status:400}));
+  if(String(url).startsWith('/send-hold/')){
+   const headers={'X-Send-Hold-Outcome':'result'};
+   return Promise.resolve(SUCCESS ? Response.json({item_state:'Working',unread:'false',reply_chip:'answering'},{headers}) :
+    Response.json({reason:'The question failed.'},{status:400,headers}));
+  }
   if(options.method!=='POST') return loaded(url,options);
   requests.push(new URLSearchParams(options.body));
   return Promise.resolve(Response.json({hold:'a'.repeat(24),seconds:30},
@@ -1132,7 +1181,9 @@ class ListPageTests(ListPageFixture):
   }
  };
  window.fetch=async(url,options={})=>{
-  if(String(url).startsWith('/send-hold/')) return Response.json({reason:failure},{status:400});
+  if(String(url).endsWith('/confirm')) return Response.json({});
+  if(String(url).startsWith('/send-hold/'))
+   return Response.json({reason:failure},{status:400,headers:{'X-Send-Hold-Outcome':'result'}});
   if(options.method!=='POST') throw new Error('Fixture refresh refused');
   requests.push(new URLSearchParams(options.body));
   return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -1344,9 +1395,11 @@ class ListPageTests(ListPageFixture):
  form.elements.words.dispatchEvent(new Event('input'));
  submit(action);
  if(action==='question') finishPost({delivery_pending:false,detail_unavailable:true});
- else if(action==='park'){await loseParkPost();losePost();}
- else losePost();
- await flush();
+ else {
+  if(action==='park') await loseParkPost();
+  finishPost({status:404,hold_state:'missing',reason:'The hold is missing.'});
+ }
+ await waitForAction(()=>stalled);
  check(reads===(headerStall ? 0 : 1),'The request stalls at the selected stage.');
  const deadline=deadlines.get(stalled);
  check(deadline?.milliseconds===4000,'The readback uses the configured timeout.');
@@ -1357,7 +1410,7 @@ class ListPageTests(ListPageFixture):
    'The confirmed save reports a display error.');
  else
   check((form.querySelector('[data-send-status]').textContent+
-   document.querySelector('[data-hidden-action-status]').textContent).includes('Save not confirmed: Fixture lost response'),
+   document.querySelector('[data-hidden-action-status]').textContent).includes('The hold is missing.'),
    'The closing save stays unconfirmed.');
  check(!form.dataset.sending && followUps>0,'The timeout releases the save and lets a List refresh start.');
 '''
@@ -1627,10 +1680,10 @@ class ListPageTests(ListPageFixture):
   card.querySelector('[data-go-box-form="'+answer+'"] button').click();
   check(requests.length===before+1,answer+' starts one POST');
   check(card.hidden,answer+' hides the request before the reply');
-  finishPost({reason:'The disk is full.',status:503});
+  finishPost({reason:'The server refused this answer.',status:409});
   await restored;
   const failure=card.querySelector('[data-go-failure]');
-  check(failure?.textContent.startsWith('Not sent: The disk is full.'),answer+' shows the failure on its row');
+  check(failure?.textContent.startsWith('Not sent: The server refused this answer.'),answer+' shows the failure on its row');
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
 """.replace("ROW_MARKUP", json.dumps(row)), add_item=False)

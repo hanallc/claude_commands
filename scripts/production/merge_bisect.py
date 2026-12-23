@@ -578,6 +578,17 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
 
 
 
+def tested_whole(plan: Plan, run: Run) -> tuple[str, str] | None:
+    """The base and the tested tip of the last whole test of the rows of run, when it was green on another base."""
+    if plan.stage is not _Stage.WHOLE:
+        return None
+    last = next((observation for observation in reversed(plan.gates)
+                 if observation.run.rows == run.rows and observation.gate.selected), None)
+    if last is None or not last.gate.green or last.run.base_commit == run.base_commit:
+        return None
+    return last.run.base_commit, last.gate.commit
+
+
 def resume_search(plan: Plan, base_commit: str, main_commit: str) -> Plan:
     """Give a paused search another set of candidates and runs."""
     if plan.hold is not Hold.SEARCH_LIMIT:

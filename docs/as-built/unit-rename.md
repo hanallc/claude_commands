@@ -16,6 +16,7 @@ Admission and rename refuse a new name that matches another row's former name.
 This comparison ignores case.
 The staff row records the previous name even if another row still uses it.
 A `send.py` send to a name that matches only a former name fails with "<old> is now <new>; send to <new>".
+This also applies when the other machine does not answer; see `message-clarity.md`.
 
 For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <staff id> --name=<former name>`.
 The staff id names a unit, producer, or showrunner.
@@ -102,7 +103,8 @@ Do not create the old folder again.
 The message tells each member to continue its work in the new folder.
 Only the director needs a restart, and the message gives its command.
 The agent that ran the rename runs that command once, while the director is idle.
-Without `--all`, `agents restart --only` restarts no live session.
+The message says that a director whose session already started in the new folder needs no restart.
+Without `--all`, `agents restart --only` leaves a live director running and returns a nonzero status.
 No member restarts its own session.
 If the director ran the rename, it asks its showrunner to run the command.
 It also asks its showrunner if no restart came when its current work ends.

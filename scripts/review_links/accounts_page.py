@@ -2248,7 +2248,8 @@ def _move_default_seconds() -> int:
     return account_config.whole("move.start_default_seconds")
 
 
-def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float | None:
+def _group_move_budget_seconds(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float:
+    """Use the full duration of the last complete selection, or the configured default."""
     selection = move.selection_id or move.batch_id
     previous = [past for past in history
                 if past.group == move.group and past.machine == move.machine and past.cause == move.cause
@@ -2257,19 +2258,17 @@ def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -
                 and past.ended_at is not None and past.ended_at <= move.started
                 and not any(row.retry_batch for row in past.members)]
     if not previous:
-        return None
+        return _move_default_seconds()
     latest = max(previous, key=_move_ended_at)
     key = latest.selection_id or latest.batch_id
-    gaps: list[float] = []
-    for past in previous:
-        if (past.selection_id or past.batch_id) != key:
-            continue
-        ends = [row.state.ended for row in past.members if row.kind is not moves.MoveMemberKind.REQUEST
-                and (isinstance(row.state, moves.MemberAlreadyOnTarget)
-                     or isinstance(row.state, moves.MemberMoved) and not row.state.later)]
-        if len(ends) >= 2 and (span := max(ends) - min(ends)) > timedelta():
-            gaps.append(span.total_seconds() / (len(ends) - 1))
-    return sum(gaps) / len(gaps) if gaps else None
+    batches = [past for past in previous if (past.selection_id or past.batch_id) == key]
+    started = min(batch.started for batch in batches)
+    ends = (row.state.ended for batch in batches for row in batch.members
+            if row.kind is not moves.MoveMemberKind.REQUEST
+            and (isinstance(row.state, moves.MemberAlreadyOnTarget)
+                 or isinstance(row.state, moves.MemberMoved) and not row.state.later))
+    duration = (max(ends, default=started) - started).total_seconds()
+    return duration if duration > 0 else _move_default_seconds()
 
 
 def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
@@ -2281,8 +2280,7 @@ def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
     if not unfinished:
         return ""
     if total > 1 and not move.retry_of and not any(row.retry_batch for row in move.members):
-        gap = _move_gap(move, history)
-        budget = total * gap if gap is not None else _move_default_seconds()
+        budget = _group_move_budget_seconds(move, history)
         age = (now - move.started).total_seconds()
         seconds = ceil(min(unfinished * budget / total, budget - age))
         if seconds <= 0:

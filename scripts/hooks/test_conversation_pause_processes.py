@@ -11,7 +11,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import ClassVar, cast, override
 from unittest.mock import patch
 
 from scripts.direct.wait_for_test_state import wait_until
@@ -29,6 +29,10 @@ import sys
 
 runpy.run_path(sys.argv[1], run_name="__main__")
 """
+HOLDS_ONLY_REPLY = {"hookSpecificOutput": {
+    "hookEventName": "UserPromptSubmit",
+    "additionalContext": "Holds in force: none. A limit on workers in a message is not valid.",
+}}
 
 
 def _block_pause_import(marker: Path, module: str = "conversation_pause") -> str:
@@ -56,6 +60,15 @@ builtins.__import__ = block_pause_import
 
 class ConversationPauseProcessTests(ConversationPauseFixture):
     run_in_subprocess: ClassVar[bool] = True
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        state = self.root / ".local/state"
+        state.mkdir(parents=True, exist_ok=True)
+        _ = (state / "holds.json").write_text("[]", encoding="utf-8")
+        self.environment["XDG_STATE_HOME"] = str(state)
+
 
     def run_hook_probe(
         self, hook: Path, payload: dict[str, object], preamble: str, *, budget: int,
@@ -360,10 +373,7 @@ os.replace = block_schedule_replace
         self.assertEqual(self.record()["phase"], asked)
 
         answer = self.run_prompt("yes", now=180)
-        self.assertEqual(
-            (answer.returncode, answer.stdout, answer.stderr),
-            (0, "", ""),
-        )
+        self.assertEqual(self.parsed_reply(answer), HOLDS_ONLY_REPLY)
         self.assertEqual(self.record()["phase"], asked)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
 
@@ -410,9 +420,7 @@ os.replace = block_schedule_replace
             self.wait_for_path(marker)
             typed = self.run_prompt("new topic", now=160)
             release.touch()
-            self.assertEqual(
-                (typed.returncode, typed.stdout, typed.stderr), (0, "", "")
-            )
+            self.assertEqual(self.parsed_reply(typed), HOLDS_ONLY_REPLY)
             _, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         finally:
             if process.poll() is None:

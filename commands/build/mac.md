@@ -16,8 +16,8 @@ The command does not verify his words.
    Resolve the name with `~/.claude/scripts/lib/py ~/.claude/scripts/production/showrunners.py name <showrunner name>`.
    A run that already started on the Mac or its Linux guest finishes all its steps.
    New work waits, except for the holder's own work.
-   Use `/build:hold clear mac` to stop Mac steps that the queue started.
-   Use `/build:hold clear mac-linux` to stop guest gates that the queue started.
+   Only on nate’s order, use `/build:hold clear mac` to stop Mac steps that the queue started.
+   Only on nate’s order, use `/build:hold clear mac-linux` to stop guest gates that the queue started.
    It disables CI's Mac switch while pending or active.
    The block waits for existing CI Mac jobs.
    The free message arrives when that work ends.
@@ -34,6 +34,20 @@ The command does not verify his words.
 4. `audit <repo dir>` runs `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/audit.py <repo dir>`. Its table shows compile-time gating: a gated test is not built on the Mac. `Not built on the Mac` names omitted lines.
 
 Run `block`, `unblock`, and `status` with the sandbox off; they write state, call `gh`, and start the block watcher.
+
+Only nate can order a clear of running work on the Mac or its guest.
+Give `--words '<quote>' --tab '<tab>' --time HH:MM` with each clear. Use the zone of `--zone`.
+
+The holder, a producer, or nate at a user terminal can end the block.
+`--holder` selects the block. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
 
 ## State and recovery
 

@@ -28,7 +28,7 @@ from scripts.production.issues import source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
-from scripts.review_links import review_items, review_save_bug, review_submissions, staff_names
+from scripts.review_links import pasted_image, review_items, review_save_bug, review_submissions, staff_names
 from scripts.review_links.change_page import ReviewBrowser as ReviewBrowser
 from scripts.statusline import rebuild_row
 
@@ -348,6 +348,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
+        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -763,7 +764,10 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<p hidden data-empty></p><div class="navigation"><button type="button" data-next hidden>Skip for now</button></div>'
                + '<noscript>Enable JavaScript to review items and use Skip for now.</noscript></div>'
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
-    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at))
+    page = change_page.document(content, change_page.TITLES[kind])
+    if kind == "changes":
+        page = pasted_image.with_assets(page)
+    return page_frame.complete_detail(page_frame.rendered(page, started, read_at))
 
 
 PAGE_STYLE = """<style>[hidden]{display:none!important}
@@ -788,7 +792,7 @@ section+section{border:0;margin:0;padding:0}
 
 
 def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus, *,
-           feedback_closes: bool = False, require_question_revision: bool = True
+           feedback_closes: bool = False, require_question_revision: bool = True, request: str = ""
            ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"row", "token", "outcome", "feedback"}
@@ -807,7 +811,7 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
     if key.startswith(("question/", new_item_dialog.KEY_PREFIX)):
         question = next((item for item in prepared.questions if item.key == key), None)
         if question is None:
-            raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
+            raise change_page.QuestionClosed()
         if outcome not in ("answer", "followup", "skip", "question", "feedback"):
             raise question_record.AnswerRefused("use the answer form on this page")
         if outcome != "skip" and not fields["feedback"][0].strip():
@@ -821,11 +825,12 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
             try:
                 record = update_registration.current_open_question(question.record, "questions")
             except update_registration.RegistrationFailure as error:
-                raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page") from error
+                raise change_page.QuestionClosed() from error
             route = question_route(record, staff.snapshot())
             if (revision and revision != route.signature) or not receiver_matches(route.receivers()):
                 raise review_items.ReviewRecordChanged("This item changed. Check it again before saving.")
-            return submit_question(replace(question, record=record), outcome, words, status, route=route)
+            return submit_question(replace(question, record=record), outcome, words, status, route=route,
+                                   request=request)
     if revision:
         raise question_record.AnswerRefused("use the answer form on this page")
     found = next((item for item in prepared.changes if item.key == key), None)
@@ -1110,8 +1115,8 @@ def question_receivers(record: update_registration.QuestionRecord, members: staf
 def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutcome, words: str,
                     status: change_page.DeliveryStatus, *,
                     save: ExactQuestionSave | SelectedQuestionSave | QuestionQueueSave = QUESTION_QUEUE_SAVE,
-                    route: QuestionRoute | Literal[QuestionRouteReading.RESOLVE] = QuestionRouteReading.RESOLVE
-                    ) -> tuple[change_page.MessageDelivery, str]:
+                    route: QuestionRoute | Literal[QuestionRouteReading.RESOLVE] = QuestionRouteReading.RESOLVE,
+                    request: str = "") -> tuple[change_page.MessageDelivery, str]:
     """Save through the production API before the existing sender delivers the message to the asker."""
     if question.tab == "unrouted":
         raise change_page.QuestionAnswerRefused("No showrunner owns this question.")
@@ -1128,7 +1133,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
                     import_module("scripts.review_links.review_actions").sent_question_action)
         return send(
             current, question.record, production, "question" if outcome == "followup" else outcome, words, status,
-            verify_revision=save.verify_revision if isinstance(save, ExactQuestionSave) else None)
+            verify_revision=save.verify_revision if isinstance(save, ExactQuestionSave) else None, request=request)
     relay = route.relay
     recipient = question_receiver(question.owner, outcome, relay)
     message = question_message(outcome, production.name, item["text"], relay.unit, words, question.key)
@@ -1137,13 +1142,15 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     saved: change_page.StoredUserAnswer = {"saved": False, "saved_at": time.time(),
         "source": str(question.record.path), "production": str(document),
         "owner": question.owner, "question": item["text"], "answer": answer, "message": message, "kind": outcome}
+    if request:
+        saved["request"] = request
     page = change_page.UserQuestionPage(question.record.path, document, (question.record.path.stem,), "", saved)
     queue_save = isinstance(save, QuestionQueueSave)
     canonical_save = not queue_save or ("permission_refusals" in item and outcome in ("answer", "feedback"))
     # The delivery lock prevents startup recovery from reading an answer during its save.
     with status.locked():
         if queue_save and update_registration.read_question_record(question.record.path, question.owner).status != "open":
-            raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
+            raise change_page.QuestionClosed()
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
         attempt = secrets.token_hex()
@@ -1178,7 +1185,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             finally:
                 _ = status.request_attempts.pop(attempt, None)
             if isinstance(error, update_registration.RegistrationFailure):
-                raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page") from error
+                raise change_page.QuestionClosed() from error
             raise
         intent = replace(intent, recipients=(recipient,))
         page = replace(page, saved={**saved, "saved": True})
@@ -1385,6 +1392,7 @@ async function save(row,form,outcome){
   }
   if(reply.applied===false){restore(false,'');return;}
   saved=true;
+  showMovedItem(reply);
   if(skip){
    const stillNext=navigation===skipPosition;
    rows=rows.filter(card=>card!==row);rows.push(row);

@@ -35,7 +35,7 @@ from scripts.production import duty_alert
 ALERT = 70
 CAPACITY_CODES = frozenset(("daily_limit", "Spot capacity unavailable"))
 JOURNAL = "cloud-gate-launches.jsonl"
-CPU_JOURNAL = "cpu-gate-trial-launches.jsonl"
+CPU_JOURNAL = ledger.CPU_JOURNAL
 PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
 SEND_LOCK = "aws-launch-notices.lock"
@@ -212,6 +212,8 @@ def _record_cause(state: WatchState, row: dict[str, object], replay: Counter[str
     if replay is not None and at <= state.get("replay_after", -math.inf):
         return
     error_code, reason = _text(row, "error_code"), _text(row, "reason")
+    if result == "fallback" and row.get("mode") == "gpu-size-trial" and not error_code and not reason:
+        return
     detail = INTERRUPTIONS.sub("", reason)
     if (error_code in CAPACITY_CODES or detail in CAPACITY_CODES or capacity_fallback(detail)
             or capacity_error(f"({error_code})") or capacity_error(reason)):

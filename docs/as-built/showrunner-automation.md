@@ -966,18 +966,18 @@ The CLI saves new items in the store of the List producer on the machine where i
 These commands require `--source` and use its words as the log source.
 Close clears the parking time.
 The writer checks the assigned producer under the same lock as the save.
-Only the List producer can change the producer of an existing item.
+A producer can assign its own item to a different producer with `update --producer`. The List producer can do this for every item.
 Only the List producer can run `mark-read`, `clean-evidence`, `link`, and `unlink`.
 
-The List producer uses `--producer <name or staff id>` on add or update to assign an item.
+The List producer can use `--producer <name or staff id>` on add to assign an item to any producer.
 New items that the List producer adds without `--producer` default to the List producer.
-An assignment that the List producer makes to another producer sends two notices after the save.
+An assignment to a different producer sends two notices after the save.
 When another producer adds their own item, the CLI sends only the showrunner notice after the save.
 The producer gets the title, showrunner, and List commands.
 The current showrunner gets the title, producer, and where to send design questions.
 The sender checks the fixed staff ID, required role, and current session before each delivery attempt.
 If the recipient is offline, the notice fails and stays unsent.
-If a producer that the List producer assigned retires before the staff refresh, the CLI reports the failed producer notice.
+If the assigned producer retires before the staff refresh, the CLI reports the failed producer notice.
 The showrunner gets a notice that the saved assignment needs a new producer.
 When the Owner has no current showrunner row, the CLI reports a failed showrunner notice.
 When the staff refresh fails, the CLI reports the saved item ID and the notices it could not send.
@@ -1175,6 +1175,7 @@ New answers mark the navigation entry until the user visits the page.
   The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
   Fixed rules apply on every retry.
   A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
+  Each refusal of List fields and `/new_item` also names the length limits.
   List fields and efficiency candidates show the original refusal.
   For other drafts, the check can ask for one rewrite after a code or model rule fails.
   The rewrite keeps the `ask` title and the proposal file stem exact.
@@ -1309,11 +1310,10 @@ Pane labels do not identify a consultation.
   A legacy queue without `pulls` represents one default `~/.claude` pull.
   `ZONE_SSH`, `ZONE_BROADCAST`, and `ZONE_STATE` select private test dependencies.
   A repeated request commits an uncommitted zone even when its stored value already matches.
-- **Status line assignment.** `scripts/statusline/assignment.py` puts the assignment of every staff session in the shared rows of the status line.
-  `statusline.jq` selects the entry of the native session ID. See `docs/as-built/statusline.md`.
+- **Status line assignment.** `scripts/statusline/statusline.jq` finds the staff row of the native session ID in `staff.json` at each draw. See `docs/as-built/statusline.md`.
   The row supplies the current name, kind, and parent name.
   A showrunner displays `<name> showrunner`; a worker displays `worker`.
-  A producer displays `<name> producer`.
+  A producer displays `<name> the producer`.
   A unit displays `<name> unit`, with `for <parent>` when the parent exists.
   Its first line displays `<assignment> | <folder> | <branch>` when the branch is available.
   Branch lookup starts at `workspace.current_dir`, else `cwd`, else the process folder from `--arg pwd`.
@@ -1336,7 +1336,7 @@ Pane labels do not identify a consultation.
   It gets the account label from the local Codex home and account notes.
   The provider holds only the standard library (List 2924).
   It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
-  `statusline.sh` reads the shared rows, as for the Claude footer.
+  `statusline.sh` takes the account label from the shared rows. The Claude footer uses only the age and the comparison time of those rows.
   The provider reuses its last footer for 5 seconds when the inputs and the minute are the same.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read that waits for new shared rows can take over five seconds under load.
@@ -1867,10 +1867,10 @@ If Nate answers No between the final pane read and Escape, the watcher can send 
 
 ### Delegate
 
-`/delegate` lets a Claude producer type Nate's exact words into one live agent session on the same machine.
-The producer runs it only on Nate's own message in that session.
+`/delegate` lets any Claude session type Nate's exact words into one live agent session on the same machine.
+The session runs it only on Nate's own message in that session.
 The Bash prompt shows the target and words.
-Nate answers it in the producer pane.
+Nate answers it in the pane of that session.
 
 The tracked `settings.json` holds these six entries in `permissions.ask`.
 
@@ -1893,7 +1893,7 @@ An enqueue without a human attachment has no source proof. It does not count and
 The matching prompt must have a ledger entry of type `typed` or `queued` with the same digest, within the match time.
 The comparison joins each run of spaces, tabs and line breaks into one space, in the words and in the prompt.
 Delegate refuses empty words and other control characters. It types the words as one line.
-It refuses a Codex caller and any caller whose staff row is outside the producer role.
+It refuses a Codex caller, because the words proof reads a Claude transcript.
 The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 
 The command matches one live staff name and proves the recipient session and pane.

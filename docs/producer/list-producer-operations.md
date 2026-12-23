@@ -3,8 +3,8 @@
 State root: `~/rust/hanadocs/<your producer name>`.
 Write List items through `the_list.py`.
 The assigned producer writes the title, done when, unit, latest status, next step, ETA, state, next check and evidence.
-Each producer adds, parks, closes and reopens its own items.
-The List producer keeps reassign, and add, park, close and reopen for all items.
+Each producer adds, parks, closes and reopens its own items, and assigns them to a different producer.
+The List producer can do this for all items.
 Read status for items assigned to another producer from The List.
 `checkins.json` holds the current schedule, outstanding inquiries, and the active timer. Keep only its latest state.
 

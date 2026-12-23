@@ -153,8 +153,7 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` removes a finished worktree, its assigned output and its branches. [Worktrees](worktrees.md) gives its checks.
   Retry with the checkout path if the output stays. If the record is gone, use the output path to remove only the output.
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` reports the checkout and its assigned output for manual removal.
-  `worktrees.py retire <unit>` removes that unit's named outputs and numbered copies across the build root.
-  A held lock prevents removal of its folder.
+  `worktrees.py retire <unit>` lists the unit's build folders for manual removal.
 - `worktrees.py migrate --list <file> --dry-run` prints the plan for the listed worktrees without writing files.
   Each list row supplies `<path> <unit> <short-name>`.
   Use the exact staff unit name for `<unit>`.
@@ -342,6 +341,49 @@ Only the `copies-source` snapshot of `copies.py` uses it, so the run ends withou
 On other platforms and in test runs, the caller removes the folder in its own process.
 `RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
 
+On Linux, the full unused-folder sweep checks unfinished removals in the build root and one folder below it.
+It lists each ready stage before it removes anything.
+In remove mode, it checks each stage again under its lock and completes one removal at a time.
+A stop request leaves the remaining stages for the next sweep.
+
+The stage needs a free, marked lock and a valid lease with the device and inode of the folder.
+A keep file, a protected folder, an unsafe mount or a busy child lease prevents removal.
+If the folder is gone, the same lock and lease checks protect removal of its metadata.
+The sweep never creates a missing lease for these stages.
+An empty stage lease protects that stage only.
+The sweep records the folder size when it removes the folder.
+If metadata cleanup fails, the sweep reports the reason and returns an error.
+A later sweep can remove the metadata without a second removal record.
+
+Run `scripts/lib/py scripts/lib/build_folders.py unfinished-removals` for a read-only list.
+It shows the allocated bytes and the reason each stage stays. It does not follow symbolic links.
+
+## Build folders of retired units
+
+On natedev, the unused-folder sweep reads completed retirements. The Mac skips this rule. It excludes names that staff or an open retirement still uses.
+A pause or exit does not retire a unit.
+The sweep lists retired unit folders under a separate rule at any age.
+The approval text reads "build folders of retired units, with a hidden copy of commits that are not on main".
+Removal needs remove mode, proof from three lists and nate's approval of the rule.
+
+The sweep checks the name again under the removal locks.
+The sweep holds the staff lock only to check and delete a retirement record.
+It keeps output if the worktree remains or the sweep cannot check its parent.
+It accepts only marked build locks or empty old locks.
+It checks the lock contents and keep file again before it removes the lock and lease.
+It checks the copy lease before it asks Git about unsaved work.
+The checks for leases, locks, mounts, keep files, staff homes, borrowers and processes still apply.
+A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
+Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
+The list and the dry run show the commit count and the proposed ref.
+Before removal, the sweep saves the tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
+It checks the ref and all reachable objects. It checks HEAD, the checkout and the retirement again under the removal locks.
+The copy stays if any check or the save fails.
+A separate Git store, a shallow repository or an alternate object store prevents this save.
+The sweep keeps unknown files. It releases unused lock and lease records and removes empty unit folders.
+Only a full sweep can delete a retirement record.
+All current and former names must be free and absent from every build repository.
+
 ## Numbered copies and removal
 
 Use a numbered copy for tests and proofs that need a source copy.
@@ -397,16 +439,24 @@ Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `
 A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
-The sweep sends the `build-folder-sweep-alerts` duty holder one keyed notice per folder that needs a person. It sends notices in report mode too.
+Each sweep, including a report run, sends at most one message to the `build-folder-sweep-alerts` duty holder.
+The message lists new kept folders and their reasons in path order.
+The sweep records each folder identity and reason type in `~/.local/state/removal-lists/sweep-keeps`.
+After the sender accepts the message, the sweep skips that combination until the folder clears or the reason changes.
+Before it creates a rescue ref, the sweep writes a pending notice in `~/.local/state/removal-lists/sweep-rescues`.
+Each message includes all pending copies with verified refs. Each entry gives the folder, unit, commit IDs, titles and a Git branch command.
+The holder asks the producer whether to use or drop each copy.
+The sweep retries a failed send. The message key covers all entries.
+If the list exceeds the message limit, the sweep saves the full list beside the failure markers.
+The message gives the remaining count and the file path.
 The duty holder also receives nightly sweep failures.
 A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
-The duty holder gets one notice for each such copy; the sweep prints its "kept" line on each run.
+The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
-The sweep records those failures in `~/.local/state/removal-lists/sweep-keeps`.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
@@ -541,6 +591,16 @@ The build log records each removal with the cause `finished worktree`. The next 
 The same sweep reads the session root (`scripts/lint/session_sweep.py`, List 2828, bob's rule set m2196).
 It does not read a dot name, `claude-<uid>` (`tmp_sweep`) or `run` (`unit_runs`).
 
+Claude starts share publication holds on `.holds`, `.id` and `.lock`.
+Each start holds its candidate folder names exclusively while it checks the session registry.
+The launcher keeps a folder if its session runs or the launcher cannot confirm that the session ended.
+The root lock protects the final selection, the records and the index.
+Claude inherits the folder lock and uses `<session folder>/unit/tmp` as `TMPDIR`.
+The launcher retries a busy lock until the earlier of the caller's deadline and the `session.lock_wait_seconds` limit.
+The launcher skips retries when it borrows a publication hold.
+If an interactive start cannot get a folder, Accounts records a fixed reason in `~/.local/state/accounts/launch_warnings.json`.
+A successful start prints no warning about a held publication name.
+
 Rule A: an ended session folder goes whole. The session ended when all of these are true:
 
 1. No process holds the folder lock.
@@ -558,6 +618,7 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    Use `refs/remotes/<remote>/main`, or `refs/remotes/<remote>/master` if that remote has no main.
    The remote name must come from `git remote`.
    For a file remote, use the source's `refs/heads/main`, or `refs/heads/master` if the source has no main.
+   If the source worktree is gone, the sweep reads main from the verified main checkout of the repository.
    The temporary sweep uses the same Git check.
 7. The folder has no loose regular file at any depth. The sweep skips links and keeps unreadable folders.
    The sweep exempts tracked files in a saved repository and its `.git` marker.
@@ -691,7 +752,7 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
-The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `build-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
@@ -729,6 +790,7 @@ The approval words for `retired-unit-run` are `retired unit runs`.
 The sweep lists the whole run folder once when the recorded owner has no staff row.
 A missing worktree alone does not qualify. Open phases, staff run pointers and active workers keep the folder.
 Process use, recent changes and unsaved Git work also keep the folder.
+The sweep checks every folder level for unsaved Git work.
 Remove mode requires `retired-unit-run-removal-proof.json` and nate's approval of `retired-unit-run`.
 The sweep checks the run again before removal.
 The sweep only lists `scratch` and `dataclass-code`. Neither kind has a proof record, so `approve` refuses both.
@@ -742,41 +804,29 @@ A row of another reason has no kind and stays: `kept <path>: the reason '<reason
 ## Cleanup of places outside the model
 
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/disks/cleanup_old_folders.py` to list old places outside the model.
-On natedev, Nate runs the list by hand with sudo first.
-
-```sh
-sudo "$(command -v python3)" -IB "$HOME/.claude/scripts/disks/cleanup_old_folders.py"
-```
-
-With sudo, the parent checks processes of all users. Any unreadable process blocks removal.
-Without sudo, the command checks the processes of the caller only. The kernel hides the paths of a process with capabilities that the caller lacks, or of a process that is not dumpable. Desktop services such as systemd, kwin and upsmon are such processes. Such a process does not count, as in the build folder sweep. Each other unreadable process keeps every row.
-The parent starts only `setpriv`. The SSH child reads the time limit after it changes to the caller's user.
-The child uses `SUDO_UID` and `SUDO_GID` for all writes and removals.
-It starts with no supplementary groups or capabilities. The command refuses a root run without the sudo identity.
-The first line gives the count and total size of the folders to move or remove.
+The command refuses root before it reads any folder.
+Each machine checks only the processes of the caller.
+The kernel hides paths for processes with capabilities that the caller lacks.
+It also hides paths for processes that prevent memory dumps.
+Cleanup skips these processes, as the build folder sweep does.
+Each other unreadable process keeps every row.
+The first line gives the count and total size of the folders to remove.
 The total includes known sizes only. The line gives the count of unknown sizes.
 The list uses GiB when the total reaches 0.01 GiB. Otherwise it uses MiB.
 The next line counts the folders that stay, if any.
-`Programs checked` identifies the users in the local scan.
+`Programs checked` identifies the user in the local scan.
 The table has four columns called `Machine`, `Place`, `Size` and `Result`.
 Each folder that stays shows `stays:` and the reason.
 A program use shows the program name, PID and action.
 If the tool cannot read the program name, it shows `<command unavailable>`.
-The sudo list shows the new place for each gate folder that can move.
-If any folder can move, the last line gives the full sudo command with `--go`.
-Review the list. Run that command and type `yes` at the terminal to confirm the move.
-Use the standard cleanup command for other removal rows.
 The command reads the configured places from `config/disks.conf`.
-The standard list approves removal only for places named by the cleanup settings and their side files.
+The list approves removal only for places that the cleanup settings name and their side files.
 If no setting names a folder, its row can show `the cleanup settings do not name it`.
 Each row shows the place, the machine, the size when measured, and the result of the checks.
 On natedev it also reads the Mac list over SSH. When SSH fails, the command shows the first error line if available.
 A machine with no list-only folder has no `cleanup.list_only` keys. The Mac has none.
 `/build/sccache` is a shared tool cache from the system configuration. The cleanup lists it and keeps it.
 
-Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
-Worktrees use their output name in place of the copy number.
-The main checkout uses `<build root>/test-runs/<repo>/main`.
 Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
 Worktrees use their output name in place of the copy number.
 The main checkout uses `<build root>/test-runs/<repo>/main`.
@@ -804,40 +854,19 @@ The list reports each ended program once per row. The JSON keeps each record.
 If a record name is too long, the folder stays. The list shows `this tool cannot check the folder records`.
 The newest time includes the lock and lease files.
 If the command cannot read the gate root, it shows one kept row for that root and lists the other places.
-The standard list keeps a gate row that contains a `.git` file or folder at any depth.
+The list keeps a gate row that contains a `.git` file or folder at any depth.
 It also keeps a bare repository that it identifies by name.
-The standard list shows `it may hold a Git repository; a person must check it first` for these rows.
-The sudo list can approve a move for a gate folder of a known kind.
-A `.git` file can move if its `gitdir` points inside the folder or to a missing path.
-An existing path outside the folder keeps the row for review.
-A `gitdir` with a `.` or `..` component or a symbolic link inside the folder also keeps the row.
-It keeps folders with an `objects/info/alternates` file at any depth.
+The list shows `it may hold a Git repository; a person must check it first` for these rows.
+The command keeps folders with an `objects/info/alternates` file at any depth.
 The list shows `it may use data from another Git repository; a person must check it first`.
-The target is `/build/claude/resources/shm-moved/<entry name>`. The child refuses an existing target.
-The sudo caller must own the source entries and the target parent.
-The child copies the folder and its lock and lease files into a staging folder with mode `0700`.
-It preserves modes, times, and hard links.
-It copies symbolic links as links. It copies FIFOs without opening them.
-A socket, device, or read-only directory keeps the source in place.
-The child compares the paths, types, sizes, file hashes, and link targets.
-The child renames the verified folder to the target first. It then renames the lock and lease files.
-If publication fails, the child returns the paths it published to staging.
-The child verifies the published copy again.
-The removal guard compares the proof's final path with the target on the approved list.
-It walks the source and runs the final live-use scan.
-It checks the published tree's path, identity, and entry stamps.
-It checks the copied side files just before it removes the source.
-The copy proof permits removal of the source only.
-The standard removal guard removes the lock and lease files after the source is gone.
+The removal guard removes the lock and lease files after it removes the folder.
 Cleanup can miss a write by a process with the same user ID between the entry's last check and source removal.
-A copy error keeps the source and the copy.
 The gate check uses file names and runs no Git commands.
 The command keeps other rows whose Git directory, registration, alternates, or local origin use the gate root's filesystem.
 These rows show `Git names a place on the memory disk; a person must check it first`.
 The command keeps every folder with a `run.json` recovery record.
 It keeps unknown entries, top-level links, mounts, and folders in use.
 It keeps orphan side files and entries with unreadable evidence.
-Without sudo, the process scan checks only the current user.
 On natedev, the parent uses `/proc` to check thread paths.
 It checks the working directory, root directory, executable, open files, and file mappings.
 If it finds a reference to the gate filesystem through a path outside the gate root, it keeps every gate row.
@@ -880,7 +909,6 @@ The list shows `a keep file protects the folder` when a keep file prevents remov
 For a fixed build folder, the list shows `this tool cannot remove a fixed build folder`.
 The list keeps folders with open files, a live lease, or a held lock. It also checks leases in child folders.
 The command reads `/proc` when it is available. Otherwise it uses `lsof`.
-Without sudo, each machine checks only the programs of the user who runs the command.
 An incomplete process scan keeps configured folders, worktree links, and orphan side files.
 Missing file descriptor or environment data keeps the scan incomplete while the process still exists.
 The list header and keep reason name each unreadable process by PID and command.
@@ -906,6 +934,7 @@ The child checks the names in `/build` before and after the scan. It refuses the
 The child checks those names again before it starts Git or calls the removal guard.
 The parent reads the process table. It compares mapped paths and link targets as bytes.
 It checks the descriptors, working directory, and root of each live task.
+The Linux sweeps also keep a folder if a sealed program mounts it or a subfolder at another path.
 For a single folder, it stops checking a process when it finds a use of that folder.
 An unreadable task makes the process scan incomplete. The scan skips tasks and descriptors that disappear before the read.
 It checks each path as printed and without a trailing ` (deleted)`.
@@ -921,9 +950,9 @@ If any folder qualifies for removal, the last line gives the full command with `
 `--host-list --json` gives the digest of the local list.
 The digest of the default natedev list also covers the Mac response or the absence of a response.
 The table quotes folder paths and Git paths. A list-only row also shows any scan error.
-For a move or removal, the table says if the folder records go with the folder.
+For each removal, the table says if the command also removes the folder records.
 The JSON field `sidecars` gives the file names of these records.
-Only Nate runs the command with `--go <digest>` by hand. Use sudo on natedev for the gate moves.
+Only Nate runs the command with `--go <digest>` by hand.
 No timer, service, hook, or session runs it.
 The command checks the fresh list against the digest. The Mac checks its own part of the list before removal.
 The removal guard checks every approved entry under the folder locks before the first deletion.

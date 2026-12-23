@@ -255,12 +255,28 @@ Run the command again to finish an interrupted move.
 
 Select **Scheduled** to create a List item directly.
 Select the owner in **To**.
-Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
-The dialog shows an example for the start and repeat.
+Enter only the instruction in the words box.
+Select the start date and time below the instruction.
+The first start uses tomorrow morning at `later_morning` in your time zone.
+The label beside the time shows the UTC offset for the start.
+The start uses the present user time zone.
+If the zone changes while the dialog is open, the server refuses the Send and names the new zone.
+The dialog keeps the date and time, shows the new offset, and waits for another **Send**.
+Select a time from the list or type a 24-hour time.
+The list uses `park_time_step_minutes`.
+Select **Repeat** for a series.
+The date controls the weekly, monthly, and annual choices.
+Use **Custom…** to select the interval, days, and end.
+**Send** needs a future start that matches the rule.
+The message below the start gives the reason for a disabled **Send**.
+If a time occurs twice on the selected date, the label beside it says that the first one is used.
+If the server cannot read the time zone, the page keeps the owner name and **New item**, and the log names the error.
+The browser keeps the instruction, start, time zone, and rule together.
+During recovery, the dialog locks these fields and retries the same request.
 The dialog hides page details and attachment controls for Scheduled.
 **Send** closes the dialog immediately.
 The server checks the start and repeat before the Undo time starts.
-An invalid schedule reopens the dialog with the original words and the reason.
+If the server refuses the schedule, the dialog shows the original values and the reason.
 After the save, the toast shows the Scheduled receipt as plain text.
 The first line names the recipient, the producer when different, and the List item number.
 The receipt omits the source when it repeats the producer.
@@ -488,7 +504,7 @@ The refresh waits before the request and before the page update.
 The latest refresh continues when the quiet time ends.
 A page passes `page_version.script_version(*VERSION_PARTS)` to `title`, which puts it on the status line as `data-script-version`.
 `VERSION_PARTS` holds the page's static script, style and markup.
-The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` and the New item dialog script and style.
+The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` , the New item dialog script and style, and the shared date, time and schedule controls.
 A page in `change_page.document` adds `change_page.DOCUMENT_ASSETS`, the style and script around each page.
 `reloadForNewScript(page, held)` is the first step of each refresh after the loader's stale-request check.
 It runs before any page early return and before the page swaps content.
@@ -549,6 +565,12 @@ A Studio Go or No reads staff once from its authority, and every step of that sa
 These routes clear the snapshot when the action ends.
 Accounts preferences, News polls, and Disks polls keep the snapshot.
 Builds revalidates `memory.json` at its feed interval.
+Each GET of `memory.json` marks the Builds folder with the empty file `viewed` (`memory_files.mark_view`). HEAD makes no mark.
+The feed calculates the page only while this mark is younger than `status.builds.age_limit_seconds`.
+The feed and the server watch the folder for file changes, so a page read ends the pause at once.
+The first GET after a pause waits for a new reading, up to the same limit, so the page shows no old numbers.
+The feed checks the Mac builds and sends the Mac alerts at all times.
+Without an open page it reads no queue view, report or AWS cost.
 The server uses only `If-None-Match` to decide whether to return HTTP 304 for a static file.
 The server sends HTML responses, Review versions and Review indexes with gzip when the client accepts gzip.
 Static HTML, CSS, JavaScript, JSON, SVG and TXT files also support gzip.
@@ -926,15 +948,25 @@ The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
-`/console/review.html` is the Review navigation page.
-Old Questions and Investigations addresses redirect to Review with their type filter.
-The redirect retains the owner, filters, sort and open item.
-The old Changes address redirects to Review. A Changes address with a record key opens its card.
-Legacy `row` fields become `item` fields.
-Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
-Old Investigations links with `show=open` select Open.
-Old Investigations links with `show=all` select All.
-Legacy investigation owner filters retain the exact record owner.
+`/console/review.html` accepts Review links, including old notices and evidence.
+The server checks the family route for each selected record.
+For a source family, Review handles the link.
+The old Questions and Investigations pages select the Review type.
+The old Changes page opens Review or the selected card.
+
+For a moved family, `old_addresses.py` reads the query or the saved place in the console address.
+A small page sends fragment fields to the same server on the same origin.
+The Review lookup uses the owner or source unit to select a short ID.
+A verified key opens its Studio item or stored question.
+An unfiled record opens the shared Studio card by full key.
+A missing or ambiguous ID shows a message and a link to Studio.
+
+Studio keeps the supported type, owner, search, Show, sort and selection fields.
+The source owner supplies the owner when the link has no owner.
+The server translates each key in a linked set to its Studio item key.
+It omits filters that have no Studio equivalent.
+A filter without a type or record opens Studio only when all five families use the List.
+The Review body, filed, index and version reads keep their response formats.
 The Review navigation entry uses the Lucide `inbox` icon.
 Selected-row snapshots retain their signed legacy forms.
 
@@ -1625,7 +1657,8 @@ The month header has previous and next buttons.
 The grid starts on Sunday, marks today with a ring, and fills the selected day with the accent color.
 Past days are dimmed and disabled.
 A summary shows the resolved time beside **Save**.
-A skipped wall time advances by the daylight saving gap.
+In this calendar, a skipped wall time advances by the daylight saving gap.
+The compact schedule controls refuse a skipped time.
 A repeated wall time uses the earlier instant.
 The presets use the same conversion.
 **Save** is disabled unless that time is in the future.
@@ -1642,6 +1675,7 @@ Use Up and Down to move through the suggestions.
 While the list is open, Escape closes it. Enter accepts the highlighted suggestion; with none highlighted, Enter closes the list.
 With the list closed, Enter saves the time and Escape closes the picker.
 An invalid time uses the error color and disables **Save**.
+The summary beside a disabled **Save** gives the reason.
 Select **Save** to submit the chosen time.
 Escape closes the menu from a preset or the calendar.
 The hidden `later` field keeps the wall time for the draft.
@@ -2611,7 +2645,8 @@ The option refuses a name or ID that does not resolve to exactly one current pro
 New assignments, batch creation, and reopen require a current producer staff row.
 Morty's adds without `--producer` assign the item to morty.
 Another producer's adds without `--producer` assign the item to the caller.
-That producer can name only itself in `--producer`.
+On `add`, that producer can name only itself in `--producer`.
+On `update`, a producer can assign its own item to a different producer.
 Old records without the field use their record keeper.
 The terminal list shows a Producer column after Owner.
 The CLI shows producers only their assigned items. Morty can see every item.
@@ -2667,7 +2702,7 @@ The review card shows its own title above its metadata.
 Opening a review from the State cell expands that item.
 Close and Escape restore the open item's position in the viewport after a refresh.
 They return focus to the source link and scroll it into view if necessary.
-Review links outside a List item keep their Review page destination.
+Review links outside a List item follow the route of the record family.
 The metadata shows the Waiting reason and urgency when available.
 The header reserves a 52 px row for the save status and Show updates.
 A revision conflict keeps the current body and draft until the user selects Show updates.
@@ -2744,6 +2779,11 @@ The open panel has one column (List 1084, 1087 and 1088).
 4. The words box and the buttons.
 5. The folded log.
 The Log row spans the open item and uses the same chevron as the rows.
+With the new model, the Log and Links sections label each saved Unit value as Owner.
+The Log uses the staff name and color when it can identify the owner. Otherwise it shows the saved text.
+Each entry shows the same owner once and keeps different owners in their original positions.
+The Log omits empty Unit values and updates that show only an empty Unit.
+It keeps the original entry numbers and counts only visible rows.
 The latest status card is the only accent card. The description has no box border.
 The open item shows its creation time beside **Latest status** (List 2238).
 If the status card is absent, the creation time appears at the top of the detail.
@@ -3092,6 +3132,14 @@ Leave **At that time, do this** empty to park the item.
 Enter an instruction and choose a future start to schedule the item.
 The picker names the owner who receives the instruction and the producer who receives a copy.
 **Edit schedule** opens the picker for a Scheduled item.
+When the instruction has words, the picker uses the compact date, time, time zone, and repeat controls of **New item**.
+Without an instruction, the picker shows the open calendar and the **Time** field.
+The compact controls refuse a time that does not exist on the selected date.
+The picker then shows the reason and disables **Save**.
+When a time occurs twice on the selected date, the time zone label says that the first one is used.
+In the compact controls, select the date to open the calendar and select it again to close it.
+Use the arrow keys to move between days.
+Press Enter to select a day or Escape to close the calendar.
 **Start now** moves the pending run to the current time.
 The start message adds the words from the main box after the saved instruction.
 Each press replaces the box words for that run.
@@ -3103,6 +3151,7 @@ Clear the instruction to replace the schedule with a parking time or **Until del
 The **Repeat** menu appears when the picker has an instruction and a start.
 The menu offers **Does not repeat**, **Daily**, weekly, monthly, and annual presets, **Every weekday**, and **Custom…**.
 The date-based presets follow the selected start date.
+**Edit custom repeat** opens a selected custom rule again.
 **Custom recurrence** sets an interval in days, weeks, months, or years.
 For a weekly rule, select the weekdays.
 For a monthly rule, select a calendar day or a weekday pattern.
@@ -3834,6 +3883,9 @@ It has three parts in this order: Working, Queued and New. An empty part does no
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
 `queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+With the new model, nate can drag a Queued item to any place in the owner's queue, across List folders.
+Before a drag or **Bottom of queue**, the server appends missing Queued items to the saved order by item number.
+This keeps the order that the page shows until the move.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
@@ -4427,13 +4479,11 @@ The tab saves drafts with words or a pending action, including approval without 
 An empty feedback or question field shows its error on the open card.
 The error alone does not create a draft when the picture disappears.
 The Feedback field uses the shared paste script in `pasted_image.py`.
-A paste shows a thumbnail at once. Each saved image adds an `Image: <path>` line to the draft and the message.
-A refresh keeps pending uploads and failed uploads with the editable draft.
+A paste shows a local thumbnail. A refresh keeps the pictures with the editable draft.
 The paste status shows why the browser refused a file.
-Delete image removes one attachment. Retry starts the failed upload again.
-Approved, Send Feedback and Ask question hide the form at the press and wait for pending uploads.
-A failed upload restores the form and prevents the send.
-A read-only box keeps saved previews and drops failed and pending uploads.
+Delete image removes one picture. A read-only box keeps only saved previews.
+Approved, Send Feedback and Ask question hide the form at the press.
+The browser sends the pictures after the server confirms the words.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
@@ -5144,18 +5194,21 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 ### Pasted images in words boxes
 
 List 707. nate can paste an image into a words box. The image goes with the words to the assignee.
-- The boxes: the Studio item words box and its schedule words box, the Review item words box, the Mockups Feedback box and the Builds Kill box. A box has the `data-paste-image` attribute.
+- Studio, the schedule editor, Review, Changes, Mockups and Builds Kill use boxes with the `data-paste-image` attribute.
 - Title, filter and search fields take no image. The New item window keeps its own image upload.
 - `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
-- A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- A paste shows a local preview. An accepted picture enables Send even when the box has no words.
+- For a picture alone, the browser sends `Image:` as the words. The box hides this marker.
+- The browser sends each picture to `/console/save-picture` after the server confirms the words.
+- The server checks the origin, type, size and image data.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
-- The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
+- The producer receives the picture number, file name and path or the reason for a failure.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
-- Each preview has an × button. It deletes the image line from the box and the preview goes.
+- The × button removes the picture. Undo or a refusal restores the submitted pictures.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
-- An image whose line nate deletes before the send stays in `pasted/`.
+- The browser does not upload a picture that nate removes before Send.
 
 ### Ten rules for Studio saves
 
@@ -5217,11 +5270,14 @@ The page sets the countdown start time to the time it shows the toast. A busy pa
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 Each read has its own timeout.
 A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
-A pending answer starts another read.
+A pending answer starts another read with a new timeout.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 The server stores the request immediately. It waits for the Undo time to end before it applies the action.
 When `undo_seconds` is zero, the server stores the request and applies it immediately.
-The original handler gives the page its usual response. Go and No use the same store.
+Go and No use the same store.
+If a stored List, Go or No request has an ID and needs a retry, the server returns the result or the hold.
+The page follows the hold until it gets the result.
+A request with no ID ends with its reply. The server does not repeat it, because its next press is a new save.
 In a List stop (`docs/as-built/list-stop.md`), the server also saves a List POST that has no Undo hold, with no Undo time.
 It answers 202 with the hold ID and the reason "The server saved your action. It applies when the List is released."
 Each held request stays pending until the release, also after a server restart, and then applies one time.
@@ -5417,6 +5473,8 @@ Pause and Resume use zero delay after the operator check. The page reads progres
 Recovery checks the affected staff tree before it starts the command again.
 A List stop does not delay these settings or commands.
 The server checks the address, page token and size before it stores a held request.
+If the server cannot read the signature key, it stores the List request and retries until it can check the signature.
+The server applies the action only if the signature is correct.
 It syncs the file and its folder before it answers 202.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.
@@ -5474,13 +5532,17 @@ A message that the sender keeps for later still needs confirmation.
 `ReviewSaveAttempts` uses the saved delivery intent and result to clear a stale failure during recovery.
 
 During the first Review build, `ReviewSnapshotCache.for_page` can raise `ReviewStarting`.
-The waiting page opens the same address every two seconds. A data request gets HTTP 503 with `starting`.
+A data request then gets HTTP 503 with `starting`. A document waits for the build through `ReviewSnapshotCache.get`.
 `readReviewPage` retries with a fresh timeout. A failed build keeps its error until publication succeeds.
 
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
 When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
 The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
 The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note.
+The page gets its reply when the item has the words. An unconfirmed producer message goes again and does not delay a later save of the item.
+The server start puts each pending producer message into the same retry worker, so the message needs no second restart.
+When the Review record is gone, the message keeps the key of its first send. Without a first send, the server saves a delivery record that the start can repeat.
+Only a confirmed message or a message that the sender keeps durably is complete. An unknown result stays pending.
 The next answer to the changed ask removes its note. The words stay in the item.
 A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
 The List shows no log entry for it. The server start sends it again with its own words.
@@ -5498,6 +5560,33 @@ If the file is not valid, the server makes a new token. The journal shows the fa
 A page with an old token then gets the stale token answer.
 The New item window loads the new token and sends again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
+Review checks the family route when it saves a form, including a send after Undo or a List stop.
+After a move, Studio saves nate’s words, the button name and the old link as one message on the item.
+It sends the message to the owner. It keeps the state, marks, owner and queue position, even for a closed item.
+For a closed record without an item, New item files a task with the List owner.
+The reply includes `studio_url`. The save notice links to **List item <number>**.
+A second send with the same request ID returns the same result. Startup recovery sends any pending message.
+The move map identifies the item. The server also accepts the original submission key.
+A request ID identifies one save across retries and restarts.
+The server keeps the old question file intact.
+
+| Writer | Record with an item | Record without an item |
+| --- | --- | --- |
+| Review or the old browser | Save one message for the owner. | File one task with the List owner. |
+| Screenshot | Attach the image to the registered submission. For history alone, send the saved image path. | File a task with the saved image path. |
+| Reply proof | Save the missing proof under the original identity. | Use the same proof store. |
+| For you **Close item** | Save the button and link. Keep the open or closed state. | File a task with the button and link. |
+| `close_questions` | Close eligible open registrations. Skip old files. | The old record reads as closed. |
+| `close_refusal_questions` | Close open registrations. Skip old files. | The old record reads as closed. |
+| `save_studio_refusal_end` | Update the open registration with the close. | No Studio item can start this close. |
+| Staff withdrawal | Save the withdrawal with the List close. | No List item can start this close. |
+| Delivery recovery | Resume the saved delivery. Send an unclaimed message to the item owner. | Resume the saved delivery or file a task for the unclaimed message. |
+| `move_question_history` | Save the history on the item. | Skip the record. |
+
+New staff questions, refusals and page questions use List paths.
+The outstanding list reserves a source name before it allocates the List path.
+
+An old address of a withdrawn change opens the item in the Item column of its row. With no item, it shows the stored change.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.
 It still checks the current item state and action requirements.

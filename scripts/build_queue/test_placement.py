@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 from typing import Literal, TextIO, cast, override
 
 from scripts.mac_test import command_capture
@@ -59,7 +60,7 @@ from scripts.production import gate as production_gate
 from scripts.production import staff
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
-from scripts.lib import atomic_file, conf, free_space, process_start
+from scripts.lib import atomic_file, conf, free_space, process_start, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
@@ -83,6 +84,56 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 candidates=(placement.PlacementCandidate(destination),)))
             _ = publish_candidate(fixture, request)
             self.assertEqual(assignment_for(fixture, request).destination, destination)
+
+    def test_a_refused_hana_aws_try_returns_to_natedev_before_a_later_step(self) -> None:
+        # An upload to AWS can outlast the remote start hold. The step then returns with its old arrival time (List 6037).
+        hold_seconds = 600
+        with PlacementFixture() as fixture:
+            fixture.configure(estimate_refresh_seconds=hold_seconds + 60, remote_start_hold_seconds=hold_seconds)
+            fixture.free(0)
+            local = local_candidate(fixture)
+            box = placement.PlacementCandidate(placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
+                RepositoryScope("hana", HANA_REPOSITORY), 1))
+            step = placement_request(fixture, since=fixture.clock.now() - 60)
+            step = replace(step, constraints=replace(step.constraints, candidates=(box, local)))
+            _ = publish_candidate(fixture, step)
+            remote = assignment_for(fixture, step)
+            self.assertEqual(remote.destination, box.destination)
+            claim = adopt_assignment(fixture, step, remote)
+            authorized, = fixture.server.handle_request(consume_permission("hana-aws", remote, claim))
+            self.assertIsInstance(authorized, wire.FirstAuthorization)
+
+            later = placement_request(fixture)
+            later = replace(later, constraints=replace(later.constraints, candidates=(local,)))
+            _ = publish_candidate(fixture, later)
+            self.assertIsInstance(fixture.server.handle_request(later)[0], wire.PlacementWait)
+            fixture.clock.advance(hold_seconds + 1)
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.queue_pids(), [later.owner.pid])
+
+            reported, = fixture.server.handle_request(wire.ExecutionReport("daily-limit", remote, claim,
+                execution_identity.ExecutionEvidenceUnavailable("daily_limit", fixture.clock.now()),
+                placement.AttemptDeclined("daily_limit"), placement.DispatchPathSettled()))
+            self.assertIsInstance(reported, wire.DispatchStatus)
+            # The next reading has no claim of the try, so the queue ends the try.
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("daily_limit"))
+            _ = fixture.run_pass()
+            self.assertNotIn(step.episode, fixture.server.current_assignments)
+            for request in (step, later):
+                local_only = replace(request, constraints=replace(request.constraints, candidates=(local,)))
+                _ = publish_candidate(fixture, local_only)
+            waiting, = fixture.server.handle_request(step)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.since, step.since)
+            self.assertEqual(fixture.queue_pids(), [step.owner.pid, later.owner.pid])
+
+            fixture.free(64 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            started, = fixture.server.handle_request(step)
+            assert isinstance(started, wire.LocalPlacementGranted), started
+            self.assertEqual((started.assignment.destination, started.assignment.since), (local.destination, step.since))
 
     def test_hana_gpu_waits_for_both_assignment_limits(self) -> None:
         with PlacementFixture() as fixture:
@@ -3871,7 +3922,7 @@ class PlacementTests(unittest.TestCase):
                     later = replace(later, profile=replace(later.profile,
                         peak=replace(later.profile.peak, bytes=50 * GIB)))
                 if stale_local:
-                    fixture.clock.advance(records.read_memory_config().waiting_pass_seconds + 1)
+                    fixture.clock.advance(2 * records.read_memory_config().waiting_pass_seconds + 1)
                     _ = publish_candidate(fixture, later)
                     key = fixture.server.host_evidence_key(local_only, local_only.constraints.candidates[0].destination)
                     self.assertIsInstance(fixture.server.host_evidence(key), placement.StaleHostEvidence)
@@ -8247,6 +8298,60 @@ class MacOrderTests(unittest.TestCase):
             row = next(row for row in view.reading.view.waiting if row.pid == younger.owner.pid)
             self.assertEqual(row.placement_candidates, (placement.CandidateEligibility(destination,
                 placement.TemporaryExclusion("the target is busy")),))
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_waiter_names_the_lost_run_that_holds_the_mac_and_the_reason(self) -> None:
+        with PlacementFixture() as fixture:
+            hana = RepositoryScope("hana", HANA_REPOSITORY)
+            paths = claim_state.state_paths("mac")
+            mirror = claim_state.MacMirrorIdentity(HANA_REPOSITORY, "hana", "hana.json", "hana", fence_generation="a" * 32)
+            identity = claim_state.ClaimIdentity("lost-claim", "lost-episode", "lost-attempt")
+            fence = claim_state.lost_mac_fence_path(paths, identity, mirror.claim_file)
+            fence.parent.mkdir(parents=True)
+            record: claim_state.RemoteJobClaim = {
+                "claim_id": identity.claim_id, "episode": identity.episode, "attempt": identity.attempt,
+                "remote_host": "fixture-mac", "submitting_session": "lost-session", "pid": os.getpid(),
+                "proc_start": "ended-start", "what": "clippy hana", "worktree": str(fixture.root),
+                "since": "2026-12-22T10:05:00+00:00", "repo_name": "hana", "repo_key": HANA_REPOSITORY,
+                "mac_repository": mirror.record(),
+                "mac_watch_origin": {"mirror_root": "mirror", "machine_id": "11111111-2222-3333-4444-555555555555"},
+            }
+            mac_test.write_json(fence, record)
+            claims = claim_state.read_lost_mac_fences(paths)
+
+            waiter, other = (placement_request(fixture, session=OwningSession(f"{scope.name}-session"), scope=scope)
+                             for scope in (hana, RepositoryScope("other", "https://github.com/fixture/other")))
+
+            def shown() -> dict[str, tuple[str, str]]:
+                """Read the wait reason of each request from its own reply and from the queue view."""
+                fixture.clock.advance(1)
+                reasons: dict[str, tuple[str, str]] = {}
+                for request in (waiter, other):
+                    _ = publish_candidate(fixture, request, placement.TemporaryExclusion("busy"))
+                    reply, = fixture.server.handle_request(request)
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    view, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(view, wire.ViewReply)
+                    row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
+                    states = [entry[0].eligibility for entry in (reply.eligibility, row.placement_candidates)]
+                    own, listed = (state.reason for state in states if isinstance(state, placement.TemporaryExclusion))
+                    reasons[request.episode] = own, listed
+                return reasons
+
+            # The watcher gave no reason yet, so the present text stays.
+            busy = ("busy", "the target is busy")
+            self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
+            key = claim_state.pending_start_key(identity)
+            with (mock.patch.object(gate, "priority_labels", return_value={"lost-session": UnitLabels("director", unit="organon")}),
+                  mock.patch.object(user_zone, "user_zone", return_value=ZoneInfo("Asia/Ho_Chi_Minh"))):
+                mac_test.save_lost_claim_reasons(paths, claims, {key: "the Mac does not answer"})
+                line = "Mac held by a lost run of organon since 17:05: the Mac does not answer"
+                self.assertEqual(shown(), {waiter.episode: (line, line), other.episode: busy})
+            self.assertTrue(placement.waits_for_capacity(line))
+
+            mac_test.save_lost_claim_reasons(paths, claims, {})
+            self.assertFalse((paths.directory / mac_test.LOST_CLAIM_REASONS).exists())
+            self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_mac_only_waiter_names_the_ended_run_until_cleanup_settles(self) -> None:

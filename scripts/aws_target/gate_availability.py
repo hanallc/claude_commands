@@ -130,7 +130,7 @@ def availability(mode: gate_routes.SuiteMode = gate_routes.SuiteMode.GATE, daily
             return Unavailable(NO_GATE_RUN_TIME_VARIANT)
         quotas = gate_quota_capacity(directory, snapshot.evidence, checked_at,
                                      max_age=policy.whole('price_max_age_seconds'), pause_seconds=quota_pause_seconds)
-        ready = [variant for variant in eligible.variants if (fit := quotas.fit(variant)).known
+        ready = [variant for variant in eligible.variants if (fit := quotas.fit(variant, values)).known
                  and not fit.full and not fit.recently_refused]
         if not ready:
             return Unavailable('No gate variant has current Spot quota room')

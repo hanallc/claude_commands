@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.review_links import (
     accounts_page, alerts_page, go_ledger, page_frame, pause_actions, review_page, save_log, send_hold, serve, settings_page,
@@ -404,6 +404,9 @@ holds.result("f"*24, wait=10)
                 raise OSError("Receipt temporarily unavailable")
             return send_hold.NotDone()
 
+        config = self.folder.parent / "config"
+        _ = write_config_fixture(config / "review_links.conf", "save.retry_seconds=7\n")
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
         holds = RetryTimers(folder, replay, check=check)
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
@@ -414,12 +417,11 @@ holds.result("f"*24, wait=10)
         recovered.join(3)
         self.assertFalse(recovered.is_alive())
         self.assertEqual(holds.result(other, wait=3), OK)
-        delay = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("save.retry_seconds")
         for retry in range(8):
             with self.subTest(retry=retry):
                 self.assertTrue(scheduled.wait(3))
                 scheduled.clear()
-                self.assertEqual(delays[-1], delay)
+                self.assertEqual(delays[-1], 7)
                 self.assertIs(holds.result(same, wait=0), HoldState.PENDING)
                 self.assertTrue(holds.send_now(first))
         self.assertEqual(holds.result(first, wait=3), OK)
@@ -556,7 +558,9 @@ holds.result("f"*24, wait=10)
             assert isinstance(action, send_hold.DirectSave)
             with holds.direct("/images", {}, body + b"delete", second) as later:
                 self.assertNotIsInstance(later, send_hold.DirectSave)
+            self.assertEqual(holds.active_bodies("/images"), (body + b"feedback", body + b"delete"))
             action.result = HeldResponse(409, "text/plain", b"Changed")
+            self.assertEqual(holds.active_bodies("/images"), (body + b"delete",))
         self.assertEqual(holds.result(second, wait=5), OK)
         self.assertEqual(replays.sent, [("/images", {}, body + b"delete")])
         log = (self.folder.parent / save_log.FILE).read_text()

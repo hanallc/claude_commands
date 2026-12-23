@@ -21,6 +21,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
 from scripts.review_links import save_outbox, send_hold, setting_controls
+from scripts.review_links.console_paths import console_place_url
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
@@ -234,6 +235,9 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
     content = content.replace(b'</head>', style + b'</head>', 1)
     if recipient is not OwnerNewItem.UNAVAILABLE:
         markup = dialog()
+        for asset in re.finditer(r'<(script|style|template) data-shared[^>]*>(.*?)</\1>', markup, re.S):
+            if asset[2].encode() in content:
+                markup = markup.replace(asset[0], '', 1)
         if CONSOLE_DIALOG_ASSETS.encode() in content:
             markup = markup.replace(CONSOLE_DIALOG_ASSETS, '', 1)
         content = content.replace(b'</body>', markup.encode() + b'</body>', 1)
@@ -514,22 +518,6 @@ def warning_box(words: str) -> str:
     if not words:
         return ''
     return f'<div class="page-warning" role="alert" data-page-warning><b>Warning</b><span>{html.escape(words)}</span></div>'
-
-
-def reading_view(text: str, shell_tokens: str) -> str:
-    """Show the frame status until the browser can open the same address."""
-    return ('''<meta http-equiv="refresh" content="2"><style>''' + shell_tokens + '''
-:root{scrollbar-gutter:auto}
-body{--bg:var(--page);--ink:var(--text);--ink-2:var(--muted)}
-body main{display:grid;place-content:center;justify-items:center;min-height:100dvh;padding:0}
-main .page-title{margin:0 0 16px}
-main .page-status{margin:0}
-main .page-status>span.page-status-state{gap:10px}
-.page-status-state [data-status-word]{font-weight:400;color:var(--ink-2)}
-</style>''' + f'<h1 class="page-title">{html.escape(text)}</h1>'
-            + '<p class="page-status" data-state="Reading" role="status"><span class="page-status-state">'
-            + '<span data-status-icon="Reading">' + icon_svg("loader-circle") + '</span>'
-            + '<span data-status-word>Reading…</span></span></p>')
 
 
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
@@ -1849,6 +1837,19 @@ function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
 const SEND_MESSAGE_MS=3000;
+let undoSeconds=0;
+function showMovedItem(result){
+ if(!result?.studio_url) return;
+ const address=new URL(result.studio_url,location.href);
+ const key=new URLSearchParams(address.hash.slice(1)).get('item');
+ const {host,toast,text}=createSendToast();
+ const link=host.createElement('a');
+ link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
+ link.textContent=key.split('/').pop().slice(1);
+ text.append('Saved on List item ',link,'.');
+ toast.dataset.reportReceipt='';
+ fadeSendToast(toast,undoSeconds*1000 || SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
+}
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
@@ -2006,7 +2007,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnPageHide);
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
- const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
+ const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const control=clicked || document.activeElement;
  const row=control?.closest('[data-item],[data-list-item]');
  const item=itemName ?? row?.dataset.key ?? row?.dataset.item ?? document.title;
@@ -2018,8 +2019,9 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});
- let undo=false;
+ let undo=false,heldSeconds=0;
  async function held({hold,seconds}){
+  heldSeconds=seconds;
   const resumable=Boolean(holdId);
   if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
   request.hold=hold;
@@ -2056,6 +2058,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
    return true;
   }),window);
   if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
+  undoSeconds=heldSeconds;
   if(typeof undo==='function') await undo(response);
   if(filedReceipt && !undo) await showImmediateReceipt(response,filedReceipt,()=>!request.closed);
   return response;
@@ -2107,6 +2110,7 @@ function updateSendLabel(button){
  if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
  else button.removeAttribute('aria-label');
 }
+window.showMovedItem=showMovedItem;
 window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
 window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();

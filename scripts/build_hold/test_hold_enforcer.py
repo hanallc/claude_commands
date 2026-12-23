@@ -63,6 +63,9 @@ class HoldEnforcerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.build_hold.build_hold_test_support import terminal_fixture
+
+        terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.proc, self.holders = self.root / "proc", self.root / "holders"
         self.proc.mkdir()

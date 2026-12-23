@@ -327,6 +327,7 @@ class CommandConfiguration:
     """Configuration reads retained only during one short command."""
 
     configurations: dict[Path, conf.ConfigRead] = field(default_factory=dict)
+    settings_paths: dict[Path, Path] = field(default_factory=dict)
 
 
 COMMAND_CONFIGURATION: ContextVar[LiveConfiguration | CommandConfiguration] = ContextVar(
@@ -435,10 +436,15 @@ def _target_platform(value: str) -> Platform:
 def _settings_path(value: str, registry: Path) -> Path:
     if not value:
         raise ValueError("expected a settings file")
+    current = COMMAND_CONFIGURATION.get()
+    paths = current.settings_paths if isinstance(current, CommandConfiguration) else {}
     try:
-        return (registry.parent / Path(value).expanduser()).resolve()
+        path = registry.parent / Path(value).expanduser()
+        if path not in paths:
+            paths[path] = path.resolve()
     except RuntimeError as error:
         raise ValueError(str(error)) from error
+    return paths[path]
 
 
 def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[[str], Value],

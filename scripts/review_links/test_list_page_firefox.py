@@ -471,8 +471,9 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  let release;
  const held=new Promise(resolve=>{release=resolve;});
  window.fetch=async (url,options)=>{
-  if(options?.body?.get?.('action')!=='remove-tag') return fetchPage(url,options);
-  removed.push(options.body.get('words'));
+  const fields=new URLSearchParams(options?.body);
+  if(fields.get('action')!=='remove-tag') return fetchPage(url,options);
+  removed.push(fields.get('words'));
   if(removed.length===1) await held;
   return fetchPage(url,options);
  };

@@ -71,6 +71,8 @@ def test_environment(value: object) -> dict[str, str]:
 
 def request(repo: Path, commit: str, folder: Path, arguments: Sequence[str], environment: Mapping[str, str],
             *, guest: Path = GUEST_REPO) -> dict[str, object]:
+    from scripts.production import gate
+
     _ = nextest_name_filters(arguments)
     tests = test_environment(dict(environment))
     release = version(subprocess.check_output(['cargo-nextest', 'nextest', '--version'], text=True))
@@ -87,7 +89,7 @@ def request(repo: Path, commit: str, folder: Path, arguments: Sequence[str], env
         for pack in (source, folder):
             (pack / gate_source.SOURCE_ARCHIVE).unlink(missing_ok=True)
         raise
-    return {'task': 'cargo', 'attempt': folder.name, 'commit': head, 'tree': tree, 'head': head,
+    return {'task': 'cargo', 'unit': gate.aws_run_unit(repo), 'attempt': folder.name, 'commit': head, 'tree': tree, 'head': head,
             'origin_main': head, 'origin_main_tree': tree, 'origin': 'local', 'source_key': '',
             'source_form': gate_source.SOURCE_FORM, 'modules': [], 'mode': 'test-affected', 'split': True,
             'cargo_commit': candidate, 'cargo_tree': candidate_tree, 'nextest_version': release,
@@ -233,7 +235,8 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
     next_sample = 0.
     private = {name: str(root / name) for name in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR')}
     env = {name: os.environ[name] for name in ('PATH', 'LANG', 'LC_ALL', 'LOCALE_ARCHIVE', 'USER', 'LOGNAME',
-           'XDG_RUNTIME_DIR', 'NIX_PATH', 'NIX_REMOTE', 'NIX_SSL_CERT_FILE', 'SSL_CERT_FILE', 'TZDIR') if name in os.environ}
+           'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'NIX_PATH', 'NIX_REMOTE', 'NIX_SSL_CERT_FILE',
+           'SSL_CERT_FILE', 'TZDIR') if name in os.environ}
     env.update(private)
     env['PATH'] = os.pathsep.join(path for path in env['PATH'].split(os.pathsep)
                                   if path and Path(path).name != 'build-tool-tripwires')
