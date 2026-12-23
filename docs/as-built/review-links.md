@@ -5617,7 +5617,7 @@ A repeat with the same body uses the same ID.
    Early release updates the due time on disk. If that write fails, the server still starts the send.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
-3. In `released`, the file holds the response. A failed result write leaves the request on disk. The page can read the result from memory.
+3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
 4. In `confirmed`, the file keeps only the request digest and the confirmation time. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.

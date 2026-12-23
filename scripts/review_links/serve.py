@@ -5004,12 +5004,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def moved_action(self, key: str, fields: dict[str, list[str]], request: str, attempt: str = "", *,
                      message_only: bool = False) -> bool:
         """Keep an accepted form in the hold log until the save and delivery have a receipt."""
+        holds = cast(ReviewLinksServer, self.server).send_holds
         try:
-            if message_only:
-                self.save_moved(key, fields, request, attempt)
-            elif not self.apply_moved_action(key, fields, request, attempt):
+            decision = (moved_saves.Decision(moved_saves.Action.MESSAGE, send_hold.NotDone()) if message_only
+                        else self.moved_decision(key, fields, request, attempt))
+            if decision.action is moved_saves.Action.ORDINARY:
                 return False
-            self.clear_review_save_fault(self.review_save_page())
+            # The reply leaves before the clear. The result of a held send waits for both.
+            with holds.replay_handler(self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")):
+                self.apply_moved_decision(decision, key, fields, request, attempt)
+                self.clear_review_save_fault(self.review_save_page())
             return True
         except (OSError, ValueError, RuntimeError, conf.Unusable, update_registration.RegistrationFailure,
                 update_registration.InputError, change_page.Refusal, change_review.ChangeReviewError) as error:
@@ -5022,8 +5026,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(202, {"outcome": "pending"})
             return True
 
-    def apply_moved_action(self, key: str, fields: dict[str, list[str]], request: str, attempt: str) -> bool:
-        """Return False only when the ordinary handler must run."""
+    def moved_decision(self, key: str, fields: dict[str, list[str]], request: str, attempt: str) -> moved_saves.Decision:
+        """Read the records to choose the action. It is ORDINARY only when the ordinary handler must run."""
         server = cast(ReviewLinksServer, self.server)
         decide = cast(Callable[[Path, str, dict[str, str], str, str, str, float], moved_saves.Decision],
                       import_module("scripts.review_links.save_receipts").decide)
@@ -5031,11 +5035,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             since = server.send_holds.received(request)
         except KeyError:
             since = 0.0
-        decision = decide(server.review_attempts.folder.parent, urlsplit(self.path).path,
-                          {name: values[0] for name, values in fields.items()},
-                          key, request, attempt or self.answer_request(), since)
-        if decision.action is moved_saves.Action.ORDINARY:
-            return False
+        return decide(server.review_attempts.folder.parent, urlsplit(self.path).path,
+                      {name: values[0] for name, values in fields.items()},
+                      key, request, attempt or self.answer_request(), since)
+
+    def apply_moved_decision(self, decision: moved_saves.Decision, key: str, fields: dict[str, list[str]],
+                             request: str, attempt: str) -> None:
+        server = cast(ReviewLinksServer, self.server)
         receipt = decision.receipt
         if isinstance(receipt, send_hold.Done):
             response = receipt.response
@@ -5053,7 +5059,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {"outcome": "saved", "words_saved": True})
         else:
             self.save_moved(key, fields, request, attempt)
-        return True
 
     def save_moved(self, key: str, fields: dict[str, list[str]], request: str, attempt: str = "") -> None:
         server = cast(ReviewLinksServer, self.server)
