@@ -367,6 +367,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.go_posts: HandlerCalls = HandlerCalls()
+        self.held_replies: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
 
     @property
@@ -482,6 +483,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
         go_posts = self.go_posts
+        held_replies = self.held_replies
         self.new_item_deliveries.clear()
         start_delivery = server.start_new_item_delivery
 
@@ -535,6 +537,16 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 with go_posts.running():
                     super().go_post()
 
+            @override
+            def saved_reply(self, held: send_hold.HeldFields, *, stopped: bool = False) -> None:
+                with held_replies.running():
+                    super().saved_reply(held, stopped=stopped)
+
+            @override
+            def hold_result(self, hold_id: str) -> None:
+                with held_replies.running():
+                    super().hold_result(hold_id)
+
         server.RequestHandlerClass = ReviewFixtureHandler
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -547,6 +559,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
         # A held send goes through this server, so each one finishes before the server stops, as in the live server.
         # A browser can still post after the stop. Such a post gets its answer at once, not after half the page limit.
         with patch.object(send_hold, "result_wait", return_value=0):
+            # A reply that began before the test end waits for its send. A stop first would keep that send unsent.
+            self.assertTrue(self.held_replies.wait_until_none_run(), "A reply to a held send did not finish.")
             self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
             # Finish writes before test cleanups restore the state folders.
             self.server.shutdown()
