@@ -2292,9 +2292,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             stop.assert_not_called()
             status, hold, fields = self.held_http("POST", kill_action.PATH, form, headers=marked)
             self.assertEqual((status, hold), (202, "held"))
-            # The operator check ran when the hold started. The replay from this server does not repeat it.
+            # The operator and token checks ran when the hold started. The replay from this server does not repeat them.
             operator.return_value = False
-            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            with patch.object(self.server, "new_item_token", "token-of-a-later-start"):
+                status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
             stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
