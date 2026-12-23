@@ -6305,13 +6305,18 @@ If that holder is the failed recipient or is absent, the time limit starts again
 Each open save uses the same time limit, which starts when the server stores the save.
 Saves that must keep their order give one alert, for the oldest open save.
 A save that waited behind another starts its time limit when it becomes the oldest.
+The limit is `save.failed_alert_minutes` (5 minutes) when the server fails to apply the save.
+It starts at the first failed try. A reply that only waits for a delivery ends it.
+That alert names the item with its title, the button and the count of the later saves that wait behind the save.
+Each save gives one alert, so the later limit gives no second alert.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Queue moves, Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
-An open save gets no added write before its alert. The end of a List stop starts a new hour for it.
+An open save gets no added write before its alert, except the time of its first failed try.
+A restart keeps that time. The end of a List stop starts each limit again.
 The hold keeps the alert key across a restart. The server continues to retry the save.
 
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.

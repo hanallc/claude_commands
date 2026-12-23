@@ -78,6 +78,10 @@ class IncompleteHold(StoreError):
     """Keep a request whose saved fields do not permit replay."""
 
 
+class MessagePending(OSError):
+    """The server handled the save. Only its message to the producer waits."""
+
+
 class AlertRoute(TypedDict):
     """Keep one recipient and key for all attempts to send an alert."""
 
@@ -98,6 +102,8 @@ class PendingFile(TypedDict):
     approval_since: NotRequired[float]
     approval_alert: NotRequired[str]
     approval_route: NotRequired[AlertRoute]
+    # The first of the tries in a row that the server could not apply.
+    failed_since: NotRequired[float]
     accepted_list: NotRequired[Literal[True]]
     # The console token was valid when the server saved the send. A later server has another token.
     token_checked: NotRequired[Literal[True]]
@@ -228,6 +234,15 @@ class HeldResponse:
             return fields.get("outcome") in ("pending", "unknown") or fields.get("pending") is True
         except ValueError:
             return False
+
+
+@dataclass(frozen=True)
+class FirstSave:
+    """The oldest open save of an order group."""
+    start: float
+    saved: PendingFile
+    failed_since: float | None
+    waiting: int
 
 
 @dataclass
@@ -386,6 +401,8 @@ class Holds:
         # A save that waited behind another save starts its alert time when it comes first.
         self._behind: set[str] = set()
         self._first_since: dict[str, float] = {}
+        # The alert check copies these times to the hold files, so a restart keeps them.
+        self._failed_since: dict[str, float] = {}
         self.list_stopped: bool = False
         self._unwritten: dict[str, ReleasedFile] = {}
         self._confirmed_during_release: set[str] = set()
@@ -427,7 +444,9 @@ class Holds:
                 if saved["state"] == "applying" and active is not None and active["state"] == "pending":
                     # Preserve approval changes that arrived while the replay waited for the fixture.
                     kept = {**active, "state": "applying", "request_id": hold_id}
-                elif ("approval_since" in saved or "approval_route" in saved) and saved is not active:
+                elif saved is not active and (
+                        any(name in saved for name in ("approval_since", "approval_route", "failed_since"))
+                        or (active is not None and "failed_since" in active)):
                     if active is None or not self._unfinished(hold_id):
                         return
                     current = self._read_hold(self._file(hold_id))
@@ -609,8 +628,7 @@ class Holds:
                 if isinstance(action.result, HeldResponse) and action.finished():
                     self._record_replay(key, action.result)
                 else:
-                    with self._lock:
-                        self._retrying.add(key)
+                    self._retry_later(key, failed=not isinstance(action.result, HeldResponse) or action.result.status >= 500)
             finally:
                 with self._lock:
                     del self._direct[key]
@@ -679,18 +697,34 @@ class Holds:
             return {key: saved.copy() for key, saved in self._active.items()
                     if self._unfinished(key)}
 
-    def first_saves(self) -> dict[str, tuple[float, PendingFile]]:
+    def _retry_later(self, hold_id: str, *, failed: bool = True) -> None:
+        """Repeat the save. A reply that waits for a delivery proves that the server applied the save."""
+        with self._lock:
+            self._retrying.add(hold_id)
+            if failed:
+                _ = self._failed_since.setdefault(hold_id, time.time())
+            else:
+                _ = self._failed_since.pop(hold_id, None)
+
+    def first_saves(self) -> dict[str, FirstSave]:
         """Return the oldest open save of each order group and the start of its alert time."""
         with self._lock:
             keys = sorted((key for key in self._active if self._unfinished(key)), key=lambda key: self._active[key]["due"])
-            first = [key for number, key in enumerate(keys)
-                     if not any(self._shares_order(key, earlier) for earlier in keys[:number])]
+            groups: dict[str, list[str]] = {}
+            for key in keys:
+                before = [group for group in groups.values() if any(self._shares_order(key, earlier) for earlier in group)]
+                for group in before:
+                    group.append(key)
+                if not before:
+                    groups[key] = [key]
+            first = list(groups)
             now = time.time()
             self._first_since = {key: self._first_since.get(key, now if key in self._behind else self.received(key))
                                  for key in first}
             self._behind = set(keys) - set(first)
-            return {key: (max(self._first_since[key], self._active[key].get("approval_since", 0.0)), self._active[key].copy())
-                    for key in first}
+            return {key: FirstSave(max(self._first_since[key], self._active[key].get("approval_since", 0.0)),
+                                   self._active[key].copy(), self._failed_since.get(key), len(group) - 1)
+                    for key, group in groups.items()}
 
     def _shares_order(self, key: str, other: str) -> bool:
         """An order value that ends with `*` stands for each value with its prefix until its owner can be read."""
@@ -796,6 +830,8 @@ class Holds:
         if hold_id not in self._targets:
             self._targets[hold_id] = save_log.target(saved["path"], base64.b64decode(saved["body"]))
         self._order[hold_id] = self.order_values(hold_id, saved)
+        if "failed_since" in saved:
+            _ = self._failed_since.setdefault(hold_id, saved["failed_since"])
         if saved["state"] == "applying":
             self._recovering.add(hold_id)
         self._start_timer(hold_id, 0 if saved["state"] == "applying" else max(0.0, saved["due"] - time.time()))
@@ -826,6 +862,7 @@ class Holds:
                 self._lock.notify_all()
                 del self._timers[hold_id]
                 _ = self._retry_delays.pop(hold_id, None)
+                _ = self._failed_since.pop(hold_id, None)
                 del self._active[hold_id]
                 del self._order[hold_id]
                 timer.cancel()
@@ -906,7 +943,7 @@ class Holds:
                 if self._stopping or hold_id not in self._timers or hold_id in self._waiting_for_list:
                     return
                 self._recovering.discard(hold_id)
-                self._retrying.add(hold_id)
+                self._retry_later(hold_id)
                 self._finish_release(hold_id)
                 self._lock.notify_all()
 
@@ -1004,8 +1041,7 @@ class Holds:
                 answered = self._send(hold_id)
         except Exception as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-            with self._lock:
-                self._retrying.add(hold_id)
+            self._retry_later(hold_id)
         finally:
             with self._lock:
                 if answered:
@@ -1033,6 +1069,7 @@ class Holds:
             self._start_timer(hold_id, delay)
             return
         _ = self._retry_delays.pop(hold_id, None)
+        _ = self._failed_since.pop(hold_id, None)
         del self._active[hold_id]
         del self._targets[hold_id]
         del self._order[hold_id]
@@ -1064,8 +1101,7 @@ class Holds:
                 self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-            with self._lock:
-                self._retrying.add(hold_id)
+            self._retry_later(hold_id, failed=not isinstance(error, MessagePending))
             return False
         try:
             if self._check is not None:
@@ -1085,15 +1121,14 @@ class Holds:
         except (OSError, http.client.HTTPException, ValueError) as error:
             outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
         if not isinstance(outcome, HeldResponse):
-            with self._lock:
-                if self._check is not None:
-                    self._retrying.add(hold_id)
-                else:
+            if self._check is not None:
+                self._retry_later(hold_id)
+            else:
+                with self._lock:
                     self._failed[hold_id] = replay_response(hold_id, outcome)
             return False
         if self._check is not None and outcome.needs_retry():
-            with self._lock:
-                self._retrying.add(hold_id)
+            self._retry_later(hold_id, failed=outcome.status >= 500)
             return True
         self._record_replay(hold_id, outcome)
         return True
