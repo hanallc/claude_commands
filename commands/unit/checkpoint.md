@@ -37,7 +37,9 @@ Loop/verbose only:
    Order. Refuse the checkpoint if an earlier `done` phase still has a Work Order.
    Repair its shrink before the checkpoint.
 3. Formatting is covered by <PhaseChecks/>; do not rerun it here.
-4. Mark the phase `status: done`.
+4. For a sequenced plan, omit `status: done`. The List keeps the item state.
+   The checkpoint, `finish-phase` and the next start do not wait for delivery.
+   For a phased plan, mark the phase `status: done`.
 5. First record a first touch no hook recorded. When the state is still
    `EnrolledAwaitingFirstTouch`, this checks every path of this phase changed
    since `${PHASE_DIR}/phase_baseline` and writes `Active` from the clear

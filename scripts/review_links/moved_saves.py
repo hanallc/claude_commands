@@ -6,10 +6,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
+from urllib.parse import urlencode
 
 from scripts.lib import conf
 from scripts.production import investigation, list_exchange, list_records, staff, the_list, update_registration
-from scripts.review_links import change_page, family_routes, item_links, list_page, new_item_dialog
+from scripts.review_links import change_page, family_routes, item_links, list_page, new_item_dialog, page_frame
 from scripts.review_links import list_question_delivery, review_actions, review_items, review_page, review_submissions, send_hold
 
 
@@ -36,15 +37,22 @@ def deliver_direct(delivery: review_actions.ListFeedbackDelivery) -> None:
     list_page.deliver(delivery)
 
 
+def _family_key(key: str) -> str:
+    name = key.removeprefix(new_item_dialog.KEY_PREFIX)
+    if name.startswith("bug/"):
+        return "investigation/" + name.removeprefix("bug/")
+    return name
+
+
 def is_moved(key: str) -> bool:
-    return family_routes.is_moved(key.removeprefix(new_item_dialog.KEY_PREFIX))
+    return family_routes.is_moved(_family_key(key))
 
 
 def destination(key: str) -> list_records.ScannedListRow | StoredRecord:
     """Use the map from the stop even when the Review snapshot still shows the old card."""
     from scripts.production import family_move, obsolete_records
 
-    family = family_routes.family_of(key.removeprefix(new_item_dialog.KEY_PREFIX))
+    family = family_routes.family_of(_family_key(key))
     if family is not None and family_move.plan_path(family).is_file():
         plan = family_move.read_plan(family)
         for row in plan.records:
@@ -58,6 +66,15 @@ def destination(key: str) -> list_records.ScannedListRow | StoredRecord:
     else:
         known = obsolete_records.old_records()
     return known.targets.get(key, StoredRecord.WITHOUT_ITEM)
+
+
+def stored_efficiency(key: str) -> bool:
+    from scripts.production import family_move, list_settings
+
+    family = list_settings.Family.EFFICIENCY
+    if not key.startswith("efficiency/") or not is_moved(key) or not family_move.plan_path(family).is_file():
+        return False
+    return any(row["key"] == key and row["item"] == family_move.STORED for row in family_move.read_plan(family).records)
 
 
 def item_names(key: str) -> frozenset[str]:
@@ -74,6 +91,8 @@ def link(key: str, snapshot: review_page.ReviewSnapshot) -> str:
         row = destination(key)
         if isinstance(row, list_records.ScannedListRow):
             return studio_url(row)
+        if stored_efficiency(key):
+            return page_frame.STUDIO_PAGE_PATH + "#" + urlencode({"stored-question": key})
     return snapshot.saved_item_url(key)
 
 

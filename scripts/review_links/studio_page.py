@@ -259,6 +259,7 @@ border-radius:5px;background:none;color:var(--ink-3);cursor:grab;touch-action:no
 .org-item .list-state{flex:none;height:20px;padding:0 8px;font-size:11.5px}
 .org-end{display:flex;gap:6px;min-width:124px}
 .org-eta{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ink-2);white-space:nowrap}
+.org-when{white-space:normal;overflow-wrap:anywhere;max-width:clamp(18rem,45vw,42rem)}
 .org-end button{display:inline-flex;align-items:center;height:28px;margin:0;padding:0 10px;border:1px solid var(--line);
 border-radius:7px;background:transparent;font-size:13px;font-weight:500;line-height:1;color:var(--ink-2);white-space:nowrap}
 .org-end button:hover{background:var(--hover);color:var(--ink)}
@@ -420,8 +421,11 @@ if(orgSwitch && orgView){{
   if(queue && !orgView.querySelector('.org-queue')) orgView.append(queue);
   chartFailure='The queue could not be read. Try again.';showChartError();
  }}
+ function movableRows(list){{
+  return Array.from(list.querySelectorAll('[data-org-grip]'),grip=>grip.closest('[data-org-row]'));
+ }}
  function orgPlaces(list){{
-  list.querySelectorAll('.org-place').forEach((place,index)=>{{place.textContent=String(index+1);}});
+  movableRows(list).forEach((row,index)=>{{row.querySelector('.org-place').textContent=String(index+1);}});
  }}
  function orgCounts(){{
   for(const part of orgView.querySelectorAll('[data-org-part]')){{
@@ -520,12 +524,17 @@ if(orgSwitch && orgView){{
   if(later) later.before(part); else orgView.querySelector('.org-queue').append(part);
   return [list,part];
  }}
- const ORG_PARTS=['Working','Queued','New'];
+ const ORG_PARTS=['Working','Queued','Scheduled','New'];
  // A queue button moves its row at the press. A failed save puts the row back.
  function moveByAction(row,action){{
   const back=orgPlace(row);
   const [list,made]=orgPart(action==='queue-start' ? 'Working' : 'Queued');
-  if(action==='queue-top') list.prepend(row); else list.append(row);
+  if(action==='queue-start') list.append(row);
+  else if(action==='queue-top') list.prepend(row);
+  else{{
+   const last=movableRows(list).at(-1);
+   if(last) last.after(row); else list.prepend(row);
+  }}
   row.setAttribute('data-org-moved','');
   orgPlaces(list);orgCounts();
   return ()=>{{
@@ -564,8 +573,12 @@ if(orgSwitch && orgView){{
   // An item number opens the item in the List view.
   if(event.target.closest('.org-num[href]')) showStudioView('list');
  }});
+ function adjacentQueued(row,direction){{
+  const rows=movableRows(row.parentElement);
+  return rows[rows.indexOf(row)+direction];
+ }}
  function moveQueued(row,restore){{
-  const after=row.nextElementSibling;
+  const after=adjacentQueued(row,1);
   orgPlaces(row.parentElement);
   void saveQueue(row,'queue-move',after?.dataset.orgRow || '',restore);
  }}
@@ -574,7 +587,7 @@ if(orgSwitch && orgView){{
   if(!grip || !['ArrowUp','ArrowDown'].includes(event.key)) return;
   event.preventDefault();
   const row=grip.closest('[data-org-row]');
-  const other=event.key==='ArrowUp' ? row.previousElementSibling : row.nextElementSibling;
+  const other=adjacentQueued(row,event.key==='ArrowUp' ? -1 : 1);
   if(!other) return;
   const restore=orgPlace(row);
   if(event.key==='ArrowUp') other.before(row); else other.after(row);
@@ -592,15 +605,15 @@ if(orgSwitch && orgView){{
   row.classList.add('org-held');
   Object.assign(row.style,{{left:box.left+'px',width:box.width+'px',top:box.top+'px'}});
   grip.setPointerCapture(event.pointerId);
-  orgDrag={{row,slot,grip,next:row.nextElementSibling,restore,offset:event.clientY-box.top}};
+  orgDrag={{row,slot,grip,next:adjacentQueued(row,1),restore,offset:event.clientY-box.top}};
  }});
  orgView.addEventListener('pointermove',event=>{{
   if(!orgDrag) return;
   const {{row,slot,offset}}=orgDrag;
   row.style.top=(event.clientY-offset)+'px';
-  const rows=[...slot.parentElement.children].filter(node=>node!==row && node!==slot);
+  const rows=movableRows(slot.parentElement).filter(node=>node!==row);
   const below=rows.find(node=>{{const box=node.getBoundingClientRect();return event.clientY<box.top+box.height/2;}});
-  if(below) below.before(slot); else slot.parentElement.append(slot);
+  if(below) below.before(slot); else rows.at(-1)?.after(slot);
  }});
  function dropQueued(save){{
   const {{row,slot,grip,next,restore}}=orgDrag;
@@ -608,7 +621,7 @@ if(orgSwitch && orgView){{
   row.classList.remove('org-held');row.removeAttribute('style');
   slot.replaceWith(row);
   grip.focus();
-  if(save && row.nextElementSibling!==next) moveQueued(row,restore);
+  if(save && adjacentQueued(row,1)!==next) moveQueued(row,restore);
   else restore();
  }}
  orgView.addEventListener('pointerup',()=>{{if(orgDrag) dropQueued(true);}});

@@ -375,7 +375,7 @@ class CopyOrderFixture(unittest.TestCase):
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 0, output + errors)
 
-    def start_shell_cargo(self, runtime: Path) -> Launcher:
+    def start_shell_cargo(self, runtime: Path, *, shell: bool = True) -> Launcher:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         _ = config.write_text(config.read_text().replace("folders.check=report", "folders.check=enforce"))
         self.assertEqual(conf.read("build_folders").text("folders.check"), "enforce")
@@ -393,6 +393,7 @@ class CopyOrderFixture(unittest.TestCase):
 
             assert sys.argv[1:] == ["build", "--manifest-path", str(Path.cwd() / "Cargo.toml")]
             assert Path(sys.argv[-1]).is_file()
+            assert os.environ.get("MOLD_JOBS") == "1", os.environ.get("MOLD_JOBS")
             assert os.environ["CARGO_FOLDER_CHECKED"] == "1"
             target = Path(os.environ["CARGO_TARGET_DIR"])
             assert target == Path.cwd() / "target"
@@ -408,12 +409,16 @@ class CopyOrderFixture(unittest.TestCase):
             "PATH": os.pathsep.join((str(front), str(tools), os.environ["PATH"])),
             "BUILD_HOLD_DIR": str(self.root / "holds"),
             "CARGO_WRAPPER_CGROUP_FILE": str(self.root / "unscoped-cgroup"),
+            "CARGO_MAKEFLAGS": f"--jobserver-auth=fifo:{self.root}/pool",
+            "MOLD_JOBS": "4",
             "BUILDLOG_SCOPE": "0",
             "BUILDLOG_STEP_SCOPE": "",
             "CARGO_FOLDER_CHECKED": "",
             "XDG_RUNTIME_DIR": str(runtime),
         }
         with mock.patch.dict(os.environ, environment):
+            if not shell:
+                return self.start(("cargo", "build", "--manifest-path", "{tree}/Cargo.toml"))
             return self.start(("bash", "-c", 'cargo build --manifest-path "$PWD/Cargo.toml" && ./target/debug/app'),
                               "--publish", "target/debug/app")
 

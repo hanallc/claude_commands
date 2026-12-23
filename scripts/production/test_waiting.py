@@ -35,7 +35,7 @@ from typing import BinaryIO, ClassVar, TextIO, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.git_exclude import ensure_excluded
 from scripts.lib.atomic_file import write_text_atomic
@@ -330,7 +330,7 @@ class WaitingTests(unittest.TestCase):
 
     def claude(self, name: str, pane: str, *, member: staff.StaffRow | None = None) -> None:
         """Record a live Claude called `name` in the fixture pane."""
-        path = Path(self.enterContext(short_socket_directory())) / f"claude-{pane.removeprefix("w").split(":")[0]}.sock"
+        path = Path(self.enterContext(shared_socket_directory())) / f"claude-{pane.removeprefix("w").split(":")[0]}.sock"
         if not path.exists():
             held = socket.socket(socket.AF_UNIX)
             held.bind(str(path))

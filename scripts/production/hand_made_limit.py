@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 
 from scripts.build_hold import cargo_folder
@@ -191,6 +192,25 @@ def write_binds(checkout: Path, environment: Mapping[str, str]) -> Iterator[Path
     """The paths that the run reads and writes, the checkout first, the output folder last."""
     yield from written_paths(checkout, environment)
     yield bound_output(checkout, environment)
+
+
+def bind_mold_lock(command: list[str], runtime: str, held: ExitStack) -> tuple[int, ...]:
+    """Share only the lock file from the runtime folder. Return its descriptor for bwrap."""
+    if not os.path.isabs(runtime):
+        return ()
+    path = Path(runtime) / "mold-lock"
+    try:
+        # Bind the open file so a change to the path cannot redirect the bind.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        _ = held.callback(os.close, fd)
+        info = os.fstat(fd)
+    except OSError:
+        return ()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        return ()
+    end = command.index("--remount-ro")
+    command[end:end] = ["--bind-fd", str(fd), str(path)]
+    return (fd,)
 
 
 def limit_argv(bwrap: str, program: Program, temp: Path, environment: Mapping[str, str], status_fd: int) -> list[str]:

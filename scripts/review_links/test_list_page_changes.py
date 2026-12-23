@@ -30,6 +30,7 @@ from scripts.review_links import (
     page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions,
 )
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
@@ -3850,6 +3851,16 @@ class ListPageTests(ListPageFixture):
                          f'<p>javascript:{second}</p>')
         self.assertEqual(list_page.item_text_html('See **proof** http://console.test/end.', paragraphs=True),
                          f'<p>See <strong>proof</strong> {second}.</p>')
+
+    def test_item_text_routes_action_cards_and_keeps_change_cards(self) -> None:
+        origin = "https://console.test"
+        for key in (f"action/{uuid4()}", "rebuild/mac", "action/C1", "rebuild/C1"):
+            expected = (console_paths.console_place_url("studio", review_actions.studio_card_url(key))
+                        if key.endswith("/C1") else "/console/" + FOR_YOU_QUERY)
+            for field in ("body", "item", "jump"):
+                with self.subTest(key=key, field=field):
+                    url = origin + review_page.PAGE_PATH + "?" + urlencode({field: key, "view": "card"})
+                    self.assertIn(f'href="{html.escape(origin + expected)}"', list_page.item_text_html(url))
 
     def test_item_text_splits_adjacent_urls_and_keeps_bold(self) -> None:
         first, second = "https://one.test/a,b", "https://two.test/b"

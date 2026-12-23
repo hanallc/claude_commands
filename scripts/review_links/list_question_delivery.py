@@ -144,7 +144,8 @@ def ask_question(
                        for question in item.questions):
                     return claim_saved_question(keeper, item, original, status, retry=back)
         if (item.question_kind is not list_records.NoQuestionItem.ORDINARY
-                and item.state is not list_records.ItemState.WORKING and not followup):
+                and not followup and (item.state is not list_records.ItemState.WORKING
+                                      or the_list.working_question_to_nate(keeper, item))):
             working = workflow.read().word(list_records.ItemState.WORKING)
             raise the_list.ActionChanged(f"Ask the question while the item is {working}.")
         for pending in item.questions:

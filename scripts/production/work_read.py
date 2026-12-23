@@ -8,8 +8,8 @@ from enum import Enum, auto
 
 from scripts.production import plan_state, staff
 from scripts.production.list_records import (
-    AFTER_CONDITION, DesignNeeded, DesignStarted, ItemState, ItemType, ListItem, NoStep, WorkStep,
-    is_question_type, item_type, shown_step,
+    AFTER_CONDITION, DesignNeeded, DesignStarted, ItemState, ItemType, ListItem, ListSummary, NoStep, WorkStep,
+    UnassignedOwner, is_question_type, item_type, shown_step,
 )
 from scripts.production.readiness import HOLDING_MARKS, HoldingMark, NotReady, Reason, readiness
 
@@ -41,8 +41,8 @@ class NoPlace(Enum):
 
 
 @dataclass(frozen=True)
-class WorkRow:
-    item: ListItem
+class WorkRow[T: ListItem | ListSummary]:
+    item: T
     state: ItemState
     case: WorkCase
     action: WorkAction
@@ -55,16 +55,25 @@ _NO_STYLE_ITEMS: frozenset[int] = frozenset()
 _STATE_ORDER = (ItemState.WORKING, ItemState.QUEUED, ItemState.SCHEDULED, ItemState.NEW)
 
 
-def work_read(owner: staff.StaffId, items: Iterable[ListItem], *, order: tuple[str, ...],
-              now: datetime, zone: tzinfo, style_items: frozenset[int] = _NO_STYLE_ITEMS,
-              ) -> tuple[WorkRow, ...]:
-    """Use the whole List for After links and Plan counts. Show only the owner's work."""
+@dataclass(frozen=True)
+class WorkList[T: ListItem | ListSummary]:
+    states: dict[int, ItemState]
+    after: dict[int, tuple[int, ...]]
+    by_owner: dict[staff.StaffId, list[T]]
+    open_owners: frozenset[str]
+
+
+def prepare[T: ListItem | ListSummary](items: Iterable[T]) -> WorkList[T]:
+    """Count each Plan and collect the links and owners once for the whole List."""
     states: dict[int, ItemState] = {}
     after: dict[int, tuple[int, ...]] = {}
-    members: defaultdict[int, list[ListItem]] = defaultdict(list)
-    plans: list[ListItem] = []
-    mine: list[ListItem] = []
+    members: defaultdict[int, list[T]] = defaultdict(list)
+    plans: list[T] = []
+    by_owner: defaultdict[staff.StaffId, list[T]] = defaultdict(list)
+    open_owners: set[str] = set()
     for item in items:
+        if item.state is not ItemState.CLOSED:
+            open_owners.add(str(item.owner))
         states[item.number] = item.state
         kind = item_type(item)
         after[item.number] = tuple(link.number for link in item.blocked_by
@@ -73,24 +82,38 @@ def work_read(owner: staff.StaffId, items: Iterable[ListItem], *, order: tuple[s
             members[item.part_of].append(item)
         if kind is ItemType.PLAN:
             plans.append(item)
-        if item.owner == owner and item.state is not ItemState.ANSWERED and not is_question_type(item):
-            mine.append(item)
+        if not isinstance(item.owner, UnassignedOwner) and item.state is not ItemState.ANSWERED and not is_question_type(item):
+            by_owner[item.owner].append(item)
     # After links use the counted state of Plans from every owner.
     for plan in plans:
         states[plan.number] = plan_state.counted(plan, members[plan.number]).state
 
+    return WorkList(states, after, by_owner, frozenset(open_owners))
+
+
+def work_read[T: ListItem | ListSummary](owner: staff.StaffId, items: Iterable[T], *, order: tuple[str, ...],
+                                         now: datetime, zone: tzinfo, style_items: frozenset[int] = _NO_STYLE_ITEMS,
+                                         ) -> tuple[WorkRow[T], ...]:
+    return owner_rows(owner, prepare(items), order=order, now=now, zone=zone, style_items=style_items)
+
+
+def owner_rows[T: ListItem | ListSummary](owner: staff.StaffId, work: WorkList[T], *, order: tuple[str, ...],
+                                          now: datetime, zone: tzinfo, style_items: frozenset[int] = _NO_STYLE_ITEMS,
+                                          ) -> tuple[WorkRow[T], ...]:
+    states, after = work.states, work.after
+    mine = work.by_owner.get(owner, [])
     positions = {identity: index for index, identity in enumerate(order)}
     visible = [(states[item.number], item) for item in mine
                if states[item.number] not in (ItemState.DELIVERED, ItemState.CLOSED)]
 
-    def sort_key(entry: tuple[ItemState, ListItem]) -> tuple[int, int, int]:
+    def sort_key(entry: tuple[ItemState, T]) -> tuple[int, int, int]:
         state, item = entry
         rank = 0
         if state is ItemState.QUEUED:
             rank = len(order) + 1 if item_type(item) is ItemType.PLAN else positions.get(item.id, len(order))
         return _STATE_ORDER.index(state), rank, item.number
 
-    rows: list[WorkRow] = []
+    rows: list[WorkRow[T]] = []
     queued = 0
     found_ready = False
     for state, item in sorted(visible, key=sort_key):

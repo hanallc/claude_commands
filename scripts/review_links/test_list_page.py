@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     repeat_rule, showrunners, staff, the_list, update_registration, workflow,
 )
 from scripts.agents.remote import local_machine
@@ -54,6 +54,20 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_a_video_link_has_no_thumbnail(self) -> None:
+        root = self.root / "reviews"
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = image_store.register_file(video, image_store.images_root(root), "Movement", allow_video=True)
+        link = f"/console/images.html#image={record['id']}"
+        item = self.add("Check the video", evidence=link)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertIn(f'data-list-picture="{record["id"]}"', links)
+        self.assertIn(f'href="{link}"', links)
+        self.assertNotIn("<img", links)
+
     def test_item_log_shows_unit_values_as_owners(self) -> None:
         folder = list_records.folder(MORTY.id)
         other_unit = replace(OTHER, kind="unit")
@@ -748,12 +762,14 @@ class ListPageTests(ListPageFixture):
                 if words:
                     self.assertIn(words, cast(str, send.call_args_list[1].args[2]))
                 self.assertEqual(self.priority_number(item.producer), item.number)
-                log = list_records.load(MORTY.id, item.id).log
-                self.assertEqual(len(log), len(started.log) + int(bool(words)))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(len(saved.log), len(started.log))
                 if words:
-                    receipt = log[-1].what
-                    assert isinstance(receipt, list_records.PageFeedback)
-                    self.assertEqual((receipt.state, receipt.form_words), ("sent", words))
+                    # The words keep their place in the log. The sent start notice can come after them.
+                    prepared, = (notice for notice in the_list.feedback_requests(started).values() if notice.typed_words)
+                    receipt = the_list.feedback_requests(saved)[prepared.request]
+                    self.assertEqual((prepared.state, receipt.state, receipt.form_words), ("pending", "sent", words))
+                    self.assertIsInstance(receipt.delivered_at, datetime)
 
     def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
         root = self.root / "reviews"
@@ -2005,6 +2021,80 @@ window.fetch=(path,options)=>{
 </script>'''.replace('OWNER_ID', json.dumps(OWNER.id))
         self.browser_actions(markup, setup, probe)
 
+    def check_queue_moves(self, actions: str) -> None:
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        fragment = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
+        setup = r'''<script>
+localStorage.setItem('studio-view','org-chart');
+localStorage.setItem('studio-org-person',OWNER_ID);
+const studioFetch=window.fetch.bind(window),moves=[];
+window.fetch=async(path,options)=>{
+ if(new URL(path,location.href).searchParams.has('org-chart')) return {ok:true,text:async()=>ORG_MARKUP};
+ if(options?.method==='POST'){
+  moves.push(Object.fromEntries(options.body));
+  return {ok:true,json:async()=>({})};
+ }
+ return studioFetch(path,options);
+};
+</script>'''.replace('ORG_MARKUP', json.dumps(fragment).replace('<', r'\u003c')).replace('OWNER_ID', json.dumps(OWNER.id))
+        probe = r'''<script>
+(async()=>{
+ const failures=[],chart=document.querySelector('[data-org-view]');
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ try{
+  for(let i=0;i<300 && !chart.querySelector('.org-queue');i++) await new Promise(resolve=>setTimeout(resolve,10));
+  ACTIONS
+ }catch(error){failures.push(String(error));}
+ const result=parent.document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);parent.document.body.append(result);
+})();
+</script>'''.replace('ACTIONS', actions)
+        self.browser_actions(markup, setup, probe)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to move queue rows.")
+    def test_browser_queue_moves_stop_before_a_plan(self) -> None:
+        _ = self.add("First", list_records.ItemState.QUEUED, number=51)
+        _ = self.add("Second", list_records.ItemState.QUEUED, number=52)
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED, number=53)
+        _ = self.add("New task", list_records.ItemState.NEW, number=54)
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(plan, item_type=list_records.ItemType.PLAN))
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        self.check_queue_moves(r'''
+  const list=chart.querySelector('[data-org-part="Queued"] ol');
+  const order=()=>[...list.children].map(node=>node.dataset.orgRow).join(',');
+  const [first,last]=list.querySelectorAll('[data-org-grip]');
+  const down=grip=>grip.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+  down(last);
+  check(order()==='L51,L52,L53' && !moves.length,'The last item must stay in place without a save.');
+  down(first);
+  check(order()==='L52,L51,L53' && moves.length===1 && moves[0].words==='','Arrow Down must send an empty target.');
+  // A synthetic pointer has no capture in the browser.
+  last.setPointerCapture=()=>{};
+  const pointer=(type,y)=>last.dispatchEvent(new PointerEvent(type,{bubbles:true,clientY:y,pointerId:1}));
+  pointer('pointerdown',last.getBoundingClientRect().top);
+  pointer('pointermove',list.lastElementChild.getBoundingClientRect().bottom+10);
+  pointer('pointerup',0);
+  check(order()==='L51,L52,L53' && moves.length===2 && moves[1].words==='','The drop must end before the Plan.');
+  chart.querySelector('[data-org-action="queue-bottom"]').click();
+  check(order()==='L51,L52,L54,L53','Bottom of queue must keep the Plan last.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check queue sections.")
+    def test_browser_queue_opens_before_scheduled(self) -> None:
+        _ = self.add("New task", list_records.ItemState.NEW)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = the_list.add(MORTY.id, "Check the page", owner=OWNER.id, source="nate", changes={
+            "item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+            "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the page")})
+        self.check_queue_moves(r'''
+  chart.querySelector('[data-org-action="queue-bottom"]').click();
+  const parts=[...chart.querySelectorAll('[data-org-part]')].map(node=>node.dataset.orgPart);
+  check(parts.join(',')==='Queued,Scheduled,New','Queued must open before Scheduled.');
+''')
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"
@@ -2612,6 +2702,127 @@ addEventListener('load',async()=>{
         hub_sequence = sequence_section(hub_markup)
         self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
         self.assertNotIn("data-linked-items", hub_sequence.attrib)
+
+    def test_moved_investigations_keep_their_sources_and_use_the_studio_form(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        root = self.root / "reviews"
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        _ = settings_page.save_studio_closed(root, "on")
+        first = investigation.write_record(OWNER.id, "First study", "Which menu?", waiting_why="Check the size.")
+        second = investigation.write_record(OTHER.id, "Second study", "Which button?", waiting_why="Check the label.",
+                                             kind=investigation.InvestigationKind.BUG)
+        first_path = investigation.review_record_path(first.owner, first.id)
+        _ = investigation.review_action(first.owner, first.id, "read", "Keep this choice.",
+            path=investigation.InvestigationReviewCopy(first_path, first))
+        paths = (first_path, investigation.review_record_path(second.owner, second.id))
+        old = {path: path.read_bytes() for path in paths}
+        keys = tuple(map(investigation.investigation_record_key, (first, second)))
+        study = self.add("Study the menu", owner=DWIGHT.id, item_type=list_records.ItemType.INVESTIGATION,
+                         marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            report = list_records.ListReport(list_records.ReportKind.INVESTIGATION, keys[0], "Menu size report.")
+            the_list.save_item(store, replace(study, reviews=keys, report=report))
+        family = list_settings.Family.INVESTIGATIONS
+        plan = family_move.make_plan(family)
+        family_move.write_plan(plan)
+        family_move.missing_words(plan)[study.id].save()
+        # Another owner can have the same old number.
+        other = self.add("Other problem", state=list_records.ItemState.NEW, owner=OWNER.id, item_type=list_records.ItemType.BUG)
+        earlier = datetime(2026, 11, 1, 9, 20)
+        duplicate = replace(second, id=first.id, owner=MORTY.id,
+                            log=(review_events.ReviewLog(earlier, "nate", "Keep the menu."),))
+        key = investigation.investigation_record_key(duplicate)
+        bug = the_list.report_from_investigation(duplicate, list_records.ReportKind.BUG, key)
+        the_list.save_moved_investigations(MORTY.id, other.id, the_list.MovedInvestigations(
+            (bug,), {key: investigation.history_fields(duplicate, bug)}, ()))
+        list_settings.write_routes(folder, {family: list_settings.Route.MOVED})
+        investigation.record_review_log(second.owner, second.id, "Check the position.")
+        _ = investigation.answer(second.owner, second.id, "Use the top button.")
+        study = list_records.load(MORTY.id, study.id)
+        with patch.object(investigation, "read_review_record", side_effect=AssertionError("Read the old file")):
+            for search, found in ((first.id, {study.id, other.id}), (f"{OWNER.name}/{first.id}", {study.id}),
+                                  (f"{MORTY.name} {first.id}", {other.id}), (OWNER.name, {study.id, other.id}),
+                                  (study.id, {study.id})):
+                page = list_page.render(root, include_counts=False, rows_from=list_page.StudioRows.PUBLISHED,
+                                        query=urlencode({"q": search})).decode()
+                visible = {match[1] for match in re.finditer(r'<tbody data-list-item data-key="[^"]+/(L\d+)"([^>]*)>', page)
+                           if not match[2].endswith(" hidden")}
+                self.assertEqual(visible, found, search)
+            query = urlencode({"owner": OWNER.id, "type": "investigation"})
+            page = list_page.render(root, include_counts=False, query=query).decode()
+            self.assertIn('data-filter-value="investigation" aria-pressed="true" data-filter-count="0"', page)
+            query = urlencode({"type": "investigation", "owner": DWIGHT.id, "show": "needs-me"})
+            page = list_page.render(root, include_counts=False, query=query).decode()
+            self.assertRegex(page, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
+            self.assertRegex(page, r'data-filter-value="investigation"[^>]*data-filter-count="1"')
+            self.assertRegex(page, rf'data-key="{MORTY.id}/{study.id}"[^>]*data-needs-me="true"')
+            detail = self.render_sequence_detail(study)
+            self.assertIn('value="turn-into" data-target="Plan"', detail)
+            for words in ("Menu size report.", first.question, second.question, "Keep this choice.",
+                          "Check the position.", "Use the top button.", OWNER.name, OTHER.name):
+                self.assertIn(words, detail)
+            self.assertNotIn("original evidence is unavailable", detail)
+        if shutil.which("google-chrome"):
+            self.browser_row_expansion(r"""
+ const currentOwner=chip('owner','staff:'+CURRENT_ID);
+ currentOwner.click();
+ check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===BUG,'The owner selects only the bug.');
+ check(currentOwner.dataset.filterCount==='1','The owner counts only the bug.');
+ chip('owner','all').click();
+ const words=document.querySelector('#list-search');
+ words.value=SOURCE;
+ words.dispatchEvent(new Event('input'));
+ chip('show','needs-me').click();
+ check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===STUDY,'The source selects the study.');
+ words.value=OTHER_SOURCE;
+ words.dispatchEvent(new Event('input'));
+ chip('show','all').click();
+ check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===BUG,'The other owner selects the bug.');
+""".replace("CURRENT_ID", json.dumps(OWNER.id)).replace("OTHER_SOURCE", json.dumps(f"{MORTY.name}/{first.id}"))
+                .replace("SOURCE", json.dumps(f"{OWNER.name} {first.id}"))
+                .replace("STUDY", json.dumps(str(study.number))).replace("BUG", json.dumps(str(other.number))))
+        body = urlencode(self.fields(study, "turn-into", target="Plan"))
+        with self.studio_review_server() as origin:
+            results: list[list_records.ListItem] = []
+            for _ in range(2):
+                with closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                    connection.connect()
+                    with connection.sock.dup() as stream:
+                        connection.request("POST", studio_page.PAGE_PATH, body, {
+                            "Origin": origin, "Accept": "application/json",
+                            "Content-Type": "application/x-www-form-urlencoded"})
+                        response = connection.getresponse()
+                        reply = response.read()
+                        self.assertEqual(response.status, 200, reply)
+                        # The server sends the notice after its reply. It closes the connection when the request ends.
+                        self.assertEqual(stream.recv(1), b"")
+                results.append(list_records.load(MORTY.id, study.id))
+            self.assertEqual(results[0], results[1])
+            self.assertIs(results[0].item_type, list_records.ItemType.PLAN)
+            self.assertEqual(results[0].record_details, study.record_details)
+        other = list_records.load(MORTY.id, other.id)
+        self.assertIn('value="add-to-queue"', self.render_sequence_detail(other))
+        queue = urlencode(self.fields(other, "add-to-queue"))
+        _ = list_page.save_action(root, queue)
+        queued = list_records.load(MORTY.id, other.id)
+        self.assertIs(queued.state, list_records.ItemState.QUEUED)
+        self.assertEqual(queued.record_details, other.record_details)
+        _ = list_page.save_action(root, queue)
+        self.assertEqual(list_records.load(MORTY.id, other.id), queued)
+        closed = the_list.close(MORTY.id, other.id, "Finished.", source="nate")
+        with patch.object(investigation, "read_review_record", side_effect=AssertionError("Read the old file")):
+            detail = self.render_sequence_detail(closed)
+            self.assertIn(f'datetime="{earlier.replace(tzinfo=user_zone()).isoformat()}"', detail)
+            self.assertIn(duplicate.question, detail)
+            self.assertIn(MORTY.name, detail)
+            query = urlencode({"q": f"{MORTY.name}/{first.id}", "show": "closed", "owner": OWNER.id, "type": "bug"})
+            page = list_page.render(root, include_counts=False, query=query, rows_from=list_page.StudioRows.PUBLISHED).decode()
+            self.assertRegex(page, r'data-filter-value="closed" aria-pressed="true" data-filter-count="1"')
+            self.assertRegex(page, r'data-filter-value="bug" aria-pressed="true" data-filter-count="1"')
+            self.assertIn(f'data-investigations="{MORTY.name}/{first.id.lower()}"', list_page.render_closed_rows(root).decode())
+        self.assertEqual({path: path.read_bytes() for path in old}, old)
 
     def test_detail_reads_only_the_linked_investigation(self) -> None:
         review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")

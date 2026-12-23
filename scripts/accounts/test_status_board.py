@@ -238,6 +238,8 @@ class StatusBoardTests(unittest.TestCase):
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
             observed = read(accounts.GroupAccounts(units="claude1"), include_workers=False)
+            retry = read(accounts.GroupAccounts(), include_workers=False, include_activity=False)
+        self.assertEqual(retry.live_claude_accounts, frozenset({(old, "claude1")}))
         self.assertEqual(observed.counts, {})
         self.assertEqual(observed.members["units"], [])
 
@@ -474,6 +476,81 @@ class StatusBoardTests(unittest.TestCase):
             after_models = accounts.models_board(completed, {})
             self.assertEqual(int(text(before_models.rows[-1]["cells"]["total"])),
                              int(text(after_models.rows[-1]["cells"]["total"])) + 1)
+
+    def test_directors_use_the_live_codex_thread_before_the_group_account(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        codex, claude = root / ".codex2", root / ".claude1"
+        codex.mkdir()
+        _ = (codex / "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol"}]}))
+        groups = accounts.GroupAccounts(units="claude1", showrunners="claude1", producers="claude1")
+        read = cast(Callable[..., accounts.LocalRoleSessions], getattr(accounts, "_read_local_role_sessions"))
+        encode = cast(Callable[[accounts.LocalRoleSessions], dict[str, object]], getattr(accounts, "_encode_page_sessions"))
+        decode = cast(Callable[[object], accounts.LocalRoleSessions], getattr(accounts, "_decode_page_sessions"))
+        project = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
+                       getattr(accounts, "_count_role_sessions"))
+        cases: tuple[tuple[staff.Kind, str, Literal["busy", "idle", "starting"], str], ...] = (
+            ("producer", "producers", "busy", "busy"), ("unit", "units", "idle", "idle"),
+            ("showrunner", "showrunners", "starting", "busy"))
+        members = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), kind, "fixture-" + kind, staff.STAFF_ROOT,
+                                       current_session=staff.StaffId(str(uuid4()))) for kind, _, _, _ in cases)
+        stopped = replace(members[0], name="stopped", id=staff.StaffId(str(uuid4())),
+                          current_session=staff.StaffId(str(uuid4())), home=staff.SessionHome(root / ".codex1"))
+        denied = replace(members[1], name="denied", id=staff.StaffId(str(uuid4())), current_session=staff.StaffId(str(uuid4())))
+        processes = accounts.CodexRoleProcesses()
+        for pid, (member, (_, _, activity, _)) in enumerate(zip(members, cases, strict=True), 101):
+            processes[member.current_session] = accounts.CodexRoleProcess(pid, activity)
+        processes.duplicates.add(members[1].current_session)
+        processes.unproved_launch_ids.add(members[1].current_session)
+        processes[denied.current_session] = accounts.CodexRoleProcess(104, "idle")
+        footers: dict[str, tuple[bool, tuple[str, ...]]] = {
+            member.current_session: (True, ("  GPT-6.2-Sol high | fixture/worktree",)) for member in members}
+
+        def home(pid: int) -> account.ProcessCodexHome | account.ProcessEnvironmentUnread:
+            return account.ProcessEnvironmentUnread("denied") if pid == 104 else account.ProcessCodexHome(codex)
+
+        profiles: tuple[tuple[Literal["claude", "codex"], bool], ...] = (
+            ("claude", False), ("codex", False), ("claude", True))
+        for family, unreadable in profiles:
+            with (self.subTest(family=family, unreadable=unreadable), scratch_account_home(root, {}),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((*members, stopped, denied))),
+                  patch.object(sessions, "read_registry", return_value=session_records.RegistryRead(
+                      (), (root / "denied",) if unreadable else ())),
+                  patch.object(sessions, "running_sessions", return_value=[]),
+                  patch.object(pane_launch, "record_directory", return_value=root / "launches"),
+                  patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+                  patch.object(accounts, "producer_settings", return_value=models_registry.LaunchSettings(
+                      family, "other-model", "low", "")),
+                  patch.object(accounts, "_local_codex_processes", return_value=processes) as scan,
+                  patch.object(account, "process_codex_home", side_effect=home), shown_footers(footers)):
+                _ = read(groups, include_activity=False)
+                scan.assert_not_called()
+                observed = read(groups, include_models=True, include_workers=False)
+                scan.assert_called_once_with()
+                saved = decode(cast(object, json.loads(json.dumps(encode(observed)))))
+                expected = {(codex, role): {member.current_session: state}
+                            for member, (_, role, _, state) in zip(members, cases, strict=True)}
+                if not unreadable:
+                    expected[claude if family == "claude" else root / ".codex1", "producers"] = {
+                        stopped.current_session: "exited"}
+                self.assertEqual(saved.counts, expected)
+                status = "unknown" if unreadable else "exited"
+                self.assertEqual(observed.session_lines, () if family == "codex" else
+                                 (f"session {stopped.current_session} (stopped): claude1; {status}",))
+                self.assertEqual(saved.models, {(codex, member.current_session):
+                    accounts.ObservedSessionModel("gpt-6.2-sol", "high") for member in members})
+                initial = replace(row("codex2", ("spare",), (), None, None, None), folder=str(codex), tool="codex")
+                rows, _ = project((initial,), saved)
+                reading = accounts.StatusReading(rows, (), (), ZONE, NOW, claude_registry_unreadable=unreadable)
+                document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
+                result, = document["accounts"]
+                model = accounts.models_board(reading, {}).rows[0]
+                for member, (_, role, _, state) in zip(members, cases, strict=True):
+                    self.assertEqual(result["role_counts"][result["roles"].index(role)],
+                                     {"busy": int(state == "busy"), "idle": int(state == "idle"),
+                                      "paused": 0, "exited": 0, "total": 1})
+                    self.assertEqual(model["session_names"][role], (member.name,))
+                    self.assertEqual(text(model["cells"][role]), "1")
 
     def test_an_effort_change_with_no_new_turn_shows_the_new_effort(self) -> None:
         footers = {"fixture": (False, ("  fixture | Opus 5.5 high | 1,000 | weekly 80% left",))}

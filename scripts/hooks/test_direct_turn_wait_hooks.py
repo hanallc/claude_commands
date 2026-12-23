@@ -22,7 +22,7 @@ from typing import Literal, cast
 from unittest import mock
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.hooks.conversation_pause_test_support import ConversationPauseFixture, retain_children
 from scripts.message import send
@@ -112,7 +112,7 @@ class DirectorWaitFixture:
 
 @contextmanager
 def director_wait_fixture(*, execution: Literal["direct", "process"] = "direct") -> Generator[DirectorWaitFixture]:
-    with short_socket_directory("turn-wait-") as temporary, ExitStack() as resources:
+    with shared_socket_directory() as temporary, ExitStack() as resources:
         root = Path(temporary)
         state_home = root / "state"
         state_home.mkdir()

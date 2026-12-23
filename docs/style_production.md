@@ -998,7 +998,10 @@ decision. `held list` shows `followed from <path>:<line> at <commit>` for a
 followed finding, and `--json` adds `followed_from`, `followed_at` and
 `declaration_gone_at`.
 
-One style decision covers one rule and crate under one rule blob. An answer
+The rule, crate and rule blob identify a decision on each route.
+On `moved`, the tool searches the List items by these three values, including Closed items.
+A repeat of a declined decision uses the saved words.
+A refresh updates the report and style fields under the List lock. An answer
 also covers later findings under that rule text: a declined decision waives
 them with its stored words and records the person actor `user`; `file` prints
 `waived <n> findings in <decision>: declined: <words>`. An approved decision
@@ -1015,10 +1018,12 @@ new answer. Each decision shows counts and up to three examples from different
 files. The ledger holds its full site list. Show decisions only when the user
 asks through `/showrunner:proposals` or `/adhoc_review`.
 
-Approve with `proposal_issue.py approve <issue> --by user --showrunner <parent>
---unit <unit> --plan <unit's own plan copy>`. Do not add phase numbers.
-Approval sets the decision's stage active (in progress), so it leaves the
-footer's proposal count.
+Run `proposal_issue.py approve <issue> --by user --unit <unit>` in the showrunner session.
+On `source`, approval sets the active stage.
+On `moved`, the original path and the List path select the same item.
+Use either path for `sites` or `decline`. The ledger keeps the original path for a decision that moved.
+Approval saves the unit, approver and production. The item keeps its state and queue position.
+
 A rule with `approval: always` creates approved decisions through `file` without asking the user.
 The `Style units` table names the family owner. Staff supplies its unit id, and `.unit.toml` supplies its plan.
 The decision's `unit` field names the unit that filed it; no reader routes work by that field.

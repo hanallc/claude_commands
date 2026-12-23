@@ -1,6 +1,6 @@
 """The proof of the actions that wait in a List stop, on the real data of a sealed copy. It runs only in the box:
 
-`list_copy.py run -- /sealed/code/scripts/lib/py /sealed/code/scripts/list_stop/held_proof.py`
+`list_copy.py run --new-base -- /sealed/code/scripts/lib/py /sealed/code/scripts/list_stop/held_proof.py`
 
 In a stop, the proof does a send, an item action and a queue drag on the page, and starts a List tool command.
 Then it restarts the page server, and ends the stop with a release. A second round ends it with a restore.
@@ -24,8 +24,9 @@ from typing import cast
 
 from scripts.list_copy import manifest
 from scripts.list_copy.box import INSTALLED, SEALED
-from scripts.list_copy.inside import LIST_TOOL, PY, PageServer, ScriptedRole, box_browser
-from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, Page, need, wait_for
+from scripts.list_copy.inside import LIST_TOOL, PY, PageServer, box_browser, proof_roles
+from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, Page, need
+from scripts.list_copy.wait import wait_for
 from scripts.list_stop import admission, list_stop
 from scripts.production import list_records, the_list
 from scripts.review_links import send_hold
@@ -216,8 +217,7 @@ class HeldProof:
 
 @contextmanager
 def held_proof(checks: Checks) -> Generator[HeldProof]:
-    settings = manifest.read_proof()
-    producer, member = ScriptedRole.named(settings.producer), ScriptedRole.named(settings.member)
+    producer, member = proof_roles()
     operations = Operations(checks, "heldproof" + secrets.token_hex(4), producer, member)
     server = PageServer()
     try:
