@@ -42,7 +42,7 @@ from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, folder_publication, operation_deadline, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
+from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory
 from scripts.message import review_hold, send
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
@@ -8576,7 +8576,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(short_socket_directory()))
+        self.root = Path(self.enterContext(shared_socket_directory()))
         self.homes = (self.root / ".codex", self.root / ".codex2")
         notes = self.root / "agents"
         self.queue_contents, self.queued = {}, []

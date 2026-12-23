@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory, short_socket_directory
 from scripts.message import codex_daemon
 from scripts.production import fake_unit_host
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -31,9 +31,7 @@ class CodexDaemonTests(unittest.TestCase):
     def setUp(self) -> None:
         with (tempfile.TemporaryDirectory() as configuration,
               mock.patch.dict(os.environ, {"CONF_DIR": configuration}, clear=True)):
-            directory = short_socket_directory()
-            self.addCleanup(directory.cleanup)
-            self.root = Path(directory.name)
+            self.root = Path(self.enterContext(shared_socket_directory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fake_unit_host.environment(self.root), "HOME": str(self.root)}, clear=True)))
 
