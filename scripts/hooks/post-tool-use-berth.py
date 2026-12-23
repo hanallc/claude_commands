@@ -556,8 +556,9 @@ def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
     # An overlap can be one of the causes of a stop, so the next check reads each path again.
     found = _run_step(lambda: _forget_checked(fields, cwd), fields, cwd, ends, _not_forgotten) if stop else None
     if stop and not _is_overlap_only(_names(verdict, "stop_causes"), text):
-        return _stop_answer(f"cargo-berth stopped this shell command's change: {text or 'it gave no reason.'} Do not retry "
-                            + "around it; tell your unit director, who answers berth overlaps.")
+        told = (f"cargo-berth stopped this shell command's change: {text or 'it gave no reason.'} Do not retry "
+                + "around it; tell your unit director, who answers berth overlaps.")
+        return _stop_answer(told if found is None else f"{told} {found['systemMessage']}")
     if found is None:
         silent = stop is not None or _found_no_change(result)
         found = _run_step(lambda: _legacy_check(fields, cwd, silent=silent, protected=protected), fields, cwd, ends)

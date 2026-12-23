@@ -1099,6 +1099,18 @@ class BerthHookTests(unittest.TestCase):
                     self.assert_overlap_notice(f"{new}: held by /tmp/worker")
                     self.hook_answer(text, stop=True)
 
+    def test_a_stop_says_that_the_clear_of_the_record_did_not_end(self) -> None:
+        from scripts.lib import atomic_file
+
+        _ = self.checked_file()
+        cause = "DRIFT ATTRIBUTION REQUIRED: src/lib.rs needs one of two reservations."
+        self.hook_answer(cause, stop=True, stop_causes=["attribution_required"])
+        with mock.patch.object(atomic_file, "write_text_atomic", wait_for_the_limit):
+            answer = self.shell_hook_here(seconds=6)
+        self.assertEqual((answer["continue"], answer["decision"]), (False, "block"))
+        for text in (cause, "did not finish in 1 seconds. The next shell command can skip a file"):
+            self.assertIn(text, str(answer["stopReason"]))
+
     def test_a_fault_in_the_check_reaches_the_worker(self) -> None:
         # List 6006: check_edit can raise OldRecorderState. The hook ended with a traceback and no answer.
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
