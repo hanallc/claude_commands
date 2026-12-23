@@ -40,7 +40,7 @@ from scripts.review_links import image_store, images, item_links, new_item_dialo
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
-from scripts.review_links import picture_links, question_record, schedule_controls
+from scripts.review_links import picture_links, plan_panel, question_record, schedule_controls
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
 from scripts.statusline import rebuild_row
 
@@ -1642,7 +1642,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[list_records.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '',
-                  definition: workflow.Definition) -> str:
+                  definition: workflow.Definition, approval_buttons: str = '') -> str:
     question = the_list.question_item(entry.item) is not list_records.NoQuestionItem.ORDINARY
     menu = work_item_menu(entry, members, definition=definition)
     unread = (bool(change_read or unread_answers) or list_records.ItemMark.NEW_ANSWER in entry.item.marks
@@ -1734,7 +1734,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
             + mockup_setting(entry) + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + '<div class="list-composer-bar"><div class="list-actions">' + work_buttons(entry)
+            + '<div class="list-composer-bar"><div class="list-actions">' + (approval_buttons or work_buttons(entry))
             + close + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
@@ -3782,19 +3782,36 @@ def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: lis
     return '<div data-unread-replies>' + list_replies + linked_html + '</div>'
 
 
+def plan_item_cells(row: the_list.ListProjection, today: datetime, members: staff.StaffSnapshot,
+                    definition: workflow.Definition) -> str:
+    item = row.studio.display
+    parked = the_list.parking_active(item.parked_until, today) and not row.studio.facts["asked_after_park"]
+    reply = item_reply(item, parked=parked, unread_reply=row.summary.has_unread_reply,
+                       open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
+                       open_ask=bool(the_list.needs_me_asks(item, members)),
+                       agent_question=the_list.has_open_question_to_nate(item), open_followup=row.studio.facts["followup"])
+    badge = item_state_badges(item, reply.state_pill, show_saved_answer=False, definition=definition)
+    return plan_panel.cells(row.summary, badge, item_link_target(row.summary.keeper, row.summary).fragment())
+
+
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
             names: staff_names.StaffNames, visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
             replies: UnreadItemReplies, *, parking_label: str, schedule: DisplayedSchedule, mark: TopPriorityMark,
             progress: ListProgress, routing: the_list.ListQuestionRouting,
             root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
             change_keys: frozenset[str] = NO_CHANGE_KEYS, links: ListLinks | None = None,
-            definition: workflow.Definition) -> str:
+            definition: workflow.Definition, plan: plan_panel.PlanDetail | plan_panel.NoPanel = plan_panel.NoPanel.ABSENT) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is list_records.ItemState.CLOSED:
         return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
                              changes_html=changes_html, change_keys=change_keys, definition=definition)
+    approval_buttons = ""
+    panel = ""
+    if isinstance(plan, plan_panel.PlanDetail):
+        approval_buttons = plan_panel.buttons(entry.keeper, item, definition)
+        panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition))
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -3825,12 +3842,12 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
                              today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read,
-                             definition=definition)
+                             definition=definition, approval_buttons=approval_buttons)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
         ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
         linked_items=linked_items, changes_html=changes_html,
-        change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
+        change_keys=change_keys, description=description_section(entry, secret, links, names) + panel, links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
         failed_questions=failed, report_evidence=report_evidence(item, reviews), definition=definition)
 
@@ -4001,7 +4018,10 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     held = () if held_unlinks is None else held_unlinks.get(folder, ())
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
     model = list_settings.read_model(list_records.folder(entry.keeper))
-    body = details(entry, today, secret, reviews, names, visibility, replies,
+    plan = plan_panel.load(entry.keeper, item, model)
+    if isinstance(plan, plan_panel.PlanDetail):
+        entry = ListRecord(entry.keeper, plan.view.shown(item))
+    body = details(entry, today, secret, reviews, names, visibility, replies, plan=plan,
                    parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing, root=root,
@@ -4074,6 +4094,8 @@ OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-t
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, model: list_settings.Model, pictures: PictureLinkStore,
               step: list_records.WorkStep | list_records.NoStep,
+              plan: plan_panel.PlanView | plan_panel.NoPanel = plan_panel.NoPanel.ABSENT,
+              document_version: tuple[int, int] | tuple[()] = (),
               owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_followup: bool, open_ask: bool, needs_me: bool, asked_after_park: bool = False,
               agent_question: bool = False,
@@ -4098,7 +4120,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     scheduled = not isinstance(schedule, list_records.NoSchedule)
     eta, _ = displayed_work(item, schedule)
     due = the_list.eta_due(eta)
-    timed = shows_eta(item, eta, scheduled=scheduled)
+    timed = isinstance(plan, plan_panel.NoPanel) and shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
     change_unread = replies.change_time
     values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
@@ -4126,7 +4148,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["conversation-chip"] = reply.chip.value
     if item.conversation is not None:
         attributes["has-conversation"] = "true"
-    if delivery := delivered_key(key, item.state, facts["state_entered"]):
+    if isinstance(plan, plan_panel.NoPanel) and (delivery := delivered_key(key, item.state, facts["state_entered"])):
         attributes["delivery-key"] = delivery
     for name, active in (
         ("keeper-produces", item.producer == entry.keeper), ("open-followup", open_followup),
@@ -4174,6 +4196,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["step"] = word
     state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late,
                               step=word, definition=definition)
+    if isinstance(plan, plan_panel.PlanView) and plan.text:
+        state += f'<small data-plan-count>{plan.text}</small>'
     state += waits_html(item, links, model)
     if late_reason:
         attributes["late-reason"] = late_reason
@@ -4229,6 +4253,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
                     closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
+    if isinstance(plan, plan_panel.PlanView):
+        version_data += (plan.revisions, document_version)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""
@@ -4385,11 +4411,15 @@ class SavedPlanLine(TypedDict):
     made: bool
     result: Literal["started", "queued", "unchanged", "failed"]
     reason: str
+    text: str
 
 
 class SavedActionState(TypedDict):
     plan_lines: NotRequired[list[SavedPlanLine]]
     plan_approved: NotRequired[bool]
+    plan_heading: NotRequired[str]
+    plan_rows: NotRequired[dict[int, str]]
+    plan_count: NotRequired[str]
     task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
     step: NotRequired[str]
@@ -4475,6 +4505,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
                  include_top_band: bool = False,
                  model: list_settings.Model | Literal["read"] = "read",
+                 approval: plan_approval.PlanApprovalResult | Literal["none"] = "none",
                  read_closed_detail: bool = False, definition: workflow.Definition | Literal["read"] = "read") -> SavedActionState:
     if definition == "read":
         definition = workflow.read()
@@ -4483,6 +4514,10 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     zone = user_zone()
     today = the_list.now()
     local_today = today.astimezone(zone)
+    saved_item = item
+    plan = plan_panel.load(owner, item, model)
+    if isinstance(plan, plan_panel.PlanDetail):
+        item = plan.view.shown(item)
     parking = item.parked_until
     parked_until = (parked_label(parking, zone)
                     if parking is not list_records.NoTimestamp.UNSET and the_list.parking_active(parking, today) else "")
@@ -4511,7 +4546,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
-                               "late_reason": the_list.late_reason(item, local_today, zone=zone),
+                               "late_reason": "" if isinstance(plan, plan_panel.PlanDetail) else the_list.late_reason(saved_item, local_today, zone=zone),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
                                "needs_me": str(the_list.needs_nate(item, members, parked=parked, asked_after_park=asked_after_park)).lower(),
                                "unpark_needs_me": str(the_list.needs_nate(item, members, parked=False, asked_after_park=False)).lower(),
@@ -4532,7 +4567,26 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
     if model is list_settings.Model.NEW:
-        saved["step"] = step_word(list_records.shown_step(item), definition)
+        saved["step"] = step_word(list_records.shown_step(saved_item), definition)
+        if list_records.item_type(saved_item) is list_records.ItemType.PLAN:
+            saved["plan_count"] = plan.view.text if isinstance(plan, plan_panel.PlanDetail) else ""
+    if isinstance(approval, plan_approval.PlanApprovalResult):
+        summaries: dict[int, list_records.ListSummary] = {}
+        if isinstance(plan, plan_panel.PlanDetail):
+            summaries = {number: row.summary for number, row in plan.rows.items()}
+            outside = {line.number for line in approval.lines} - {member.number for member in plan.members}
+            saved["plan_rows"] = {number: plan_item_cells(plan.rows[number], local_today, members, definition)
+                                  for number in outside if number in plan.rows}
+        links = ListLinks(the_list.SequenceLinkIndex(()), summaries.get, {})
+
+        def after(member: list_records.ListSummary) -> str:
+            numbers = waiting_befores(member, links)
+            return ". After " + item_names(numbers) if numbers else ""
+
+        words = plan_panel.results(approval, summaries, members, after, definition=definition,
+                                   complete=isinstance(plan, plan_panel.PlanDetail) and plan.complete)
+        saved["plan_lines"] = [_saved_plan_line(line, words[line.number]) for line in approval.lines]
+        saved["plan_approved"] = approval.approved
     if item.conversation is not None:
         saved["conversation_chip"] = reply.chip.value if conversation_membership(item) is not None else ""
     if open_question and (item.question_kind is list_records.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
@@ -4546,8 +4600,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if include_detail:
-        eta, _ = displayed_work(item, schedule)
-        timed = shows_eta(item, eta, scheduled=scheduled)
+        eta, _ = displayed_work(saved_item, schedule)
+        timed = isinstance(plan, plan_panel.NoPanel) and shows_eta(saved_item, eta, scheduled=scheduled)
         saved.update(eta_short=eta_cell_text(eta, local_today) if timed else "—",
                      eta_full=eta_text(eta, local_today) if timed else "—",
                      eta_sort=eta_sort_value(eta, local_today, timed=timed))
@@ -4579,7 +4633,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     names = staff_names.StaffNames(members)
     progress = item_progress(item, names, schedule)
     if report:
-        saved["state_time_html"] = report_state_time(item, local_today)
+        saved["state_time_html"] = report_state_time(saved_item, local_today)
     if report or include_detail:
         saved["next_step_html"] = progress.next_step_cell(item)
         saved["next_step_sort"] = progress.next_step.casefold()
@@ -4610,7 +4664,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
         if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
             linked_items = sequence_html(entry, ListLinks.loaded(owner).group(item, local_today), members, secret, definition=definition)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, replies, linked_items=linked_items, parking_label=parked_until,
+                       visibility, replies, plan=plan, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
                        routing=the_list.ListQuestionRouting(members), root=reading.root,
                        changes_html=changes_html, change_keys=changes.keys, definition=definition)
@@ -5026,7 +5080,7 @@ def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]
     raise refusal
 
 
-def _saved_plan_line(line: plan_approval.LineResult) -> SavedPlanLine:
+def _saved_plan_line(line: plan_approval.LineResult, text: str) -> SavedPlanLine:
     match line.result:
         case plan_approval.Started():
             result, reason = "started", ""
@@ -5036,7 +5090,7 @@ def _saved_plan_line(line: plan_approval.LineResult) -> SavedPlanLine:
             result = "unchanged"
         case plan_approval.Failed(reason):
             result = "failed"
-    return SavedPlanLine(number=line.number, title=line.title, made=line.made, result=result, reason=reason)
+    return SavedPlanLine(number=line.number, title=line.title, made=line.made, result=result, reason=reason, text=text)
 
 
 def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: plan_approval.ApprovalButton,
@@ -5237,10 +5291,10 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                              include_detail=include_detail and not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
+                             approval=approval if approval is not None else "none",
                              read_closed_detail=action == "read", definition=definition)
         if approval is not None:
-            state["plan_lines"] = [_saved_plan_line(line) for line in approval.lines]
-            state["plan_approved"] = approval.approved
+            state["plan_heading"] = plan_panel.heading(words, definition, short_list_time(the_list.now(), user_zone()))
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -6517,6 +6571,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     model = studio_model(members)
     work = model is list_settings.Model.NEW
     steps: dict[str, list_records.WorkStep | list_records.NoStep] = {}
+    plans: dict[str, plan_panel.PlanView] = {}
     if rows_from is StudioRows.PUBLISHED:
         fields = parse_qs(query)
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
@@ -6526,6 +6581,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
         if work:
             steps = {row.summary.key: row.summary.step for row in scan.rows}
+            plans = plan_panel.page_views(((row.summary.key, row.summary.keeper, row.summary, row.studio.facts["revision"])
+                                           for row in scan.rows), folder_identity)
         requested = set(fields.get("item", []) + fields.get("key", []))
         for keeper, identities in imports.items():
             aliases_for_folder = folder_aliases.get(folder_identity(keeper), [keeper])
@@ -6550,10 +6607,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                  for entry in snapshot}
         if work:
             steps = {entry.key: list_records.shown_step(entry.item) for entry in snapshot}
+            plans = plan_panel.page_views(((entry.key, entry.keeper, entry.item, facts[entry.key]["revision"])
+                                           for entry in snapshot), folder_identity)
         folder_links = ListLinks.of_records(snapshot, held_unlinks)
         request_text = row_search_words(snapshot)
         search_url = ""
         unindexed = False
+    if plans:
+        snapshot = [ListRecord(entry.keeper, plans[entry.key].shown(entry.item)) if entry.key in plans else entry
+                    for entry in snapshot]
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
@@ -6649,7 +6711,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        late_reason = the_list.late_reason(entry.item, today, zone=zone)
+        late_reason = "" if entry.key in plans else the_list.late_reason(entry.item, today, zone=zone)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
             and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill,
@@ -6679,6 +6741,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         hidden=not (visible or linked),
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                         step=steps[entry.key] if work else list_records.NoStep.ABSENT,
+                        plan=plans.get(entry.key, plan_panel.NoPanel.ABSENT),
+                        document_version=plan_panel.document_version(
+                            entry.keeper, entry.item, published=rows_from is StudioRows.PUBLISHED, sources=source_stamps
+                        ) if entry.key in plans else (),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
                         reply=reply, unparked_reply=unparked_reply, facts=row_facts, late_reason=late_reason, definition=definition)
@@ -6763,7 +6829,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     if definition != workflow.FIXED:
         script = list_script(definition, work=work)
         version = list_script_version(script, work=work)
-    content = (STYLE + studio_page.STYLE + (MOCKUP_STYLE if work else "") + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
+    content = (STYLE + studio_page.STYLE + (MOCKUP_STYLE + plan_panel.STYLE if work else "") + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
                + (f' data-delivery-seen-token="{html.escape(request_token, quote=True)}"' if request_token else '')
@@ -8980,7 +9046,7 @@ function syncUnread(item,form,unread,unreadSort){
 }
 const approvalStates=new WeakMap();
 const answerNotices=new Map();
-function installListDetail(item,view=tableView){
+''', WorkPreview(plan_panel.SCRIPT), r'''function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
@@ -9000,7 +9066,8 @@ function installListDetail(item,view=tableView){
   }
   void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
-  if(item.hasAttribute('data-focus-answer')){
+''', WorkPreview(r'''  showPlanResult(item,detail);
+'''), r'''  if(item.hasAttribute('data-focus-answer')){
    const source=item.dataset.focusAnswer;
    const target=source && detail.querySelector('[data-studio-question-card="'+CSS.escape(source)+'"]');
    form?.querySelector('textarea[name=words]')?.focus();
@@ -9183,7 +9250,9 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const sequenceChanged=shown.querySelector('[data-sequence]')?.dataset.sequenceVersion!==
    incoming.querySelector('[data-sequence]')?.dataset.sequenceVersion;
   const asks=detail=>[...detail.querySelectorAll('[data-ask]')].map(box=>box.dataset.ask).join();
-  const replaceDetails=answersChanged || sequenceChanged || proseChanged || asks(shown)!==asks(incoming);
+  const replaceDetails=answersChanged || sequenceChanged || proseChanged || ''', WorkPreview(r'''
+   (incoming.querySelector('[data-plan-items]') && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion) ||
+   '''), r'''asks(shown)!==asks(incoming);
 ''', WorkPreview(r'''  if(!replaceDetails && snapshot.dataset.step!==item.dataset.step){
    if('step' in snapshot.dataset) item.dataset.step=snapshot.dataset.step;
    else delete item.dataset.step;
@@ -9228,7 +9297,10 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
      else delete row.dataset[name];
     }
     showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
-    syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
+''', WorkPreview(r'''    if(detail.querySelector('[data-plan-items]')){
+     showPlanCount(row.querySelector('.list-row [data-label="State"]'),snapshot.querySelector('[data-plan-count]')?.textContent);
+    }
+'''), r'''    syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
     installListDetail(row,view);
     return;
    }
@@ -9313,7 +9385,7 @@ function applyListReply(item,result){
 function showListState(item,value,marks=item.dataset.marks){
  item.dataset.state=value;
  if(marks!==undefined) item.dataset.marks=marks;
- if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
+ if(value==='Closed' || ''', WorkPreview("item.dataset.itemType!=='plan' && "), r'''value==='Delivered') item.dataset.marks='[]';
  const cell=item.querySelector('.list-row [data-label="State"]');
  const {reply:visibleReply,hiddenState:hiddenStateMark,marks:shownMarks}=rowMarks(item.dataset);
  const primary=primaryMark(value,shownMarks);
@@ -9630,7 +9702,16 @@ function presentListDetail(item,result,view=tableView){
 // Keep the default order for the return from Needs me. A refresh can change the unread ranks.
 let beforeWaiting;
 function waitingPriority(active,items){
- if(active.show!=='needs-me'){
+''', WorkPreview(r''' if(closedRowsSelection){
+  const plan=tableView.openItem;
+  if(plan?.dataset.itemType==='plan' && plan.dataset.keptShow){
+   const previous=closedRowsSelection.active;
+   if(!tableView.opened.has(plan.dataset.key) || active.show!==previous.show || active.type!==previous.type ||
+      active.owner!==previous.owner || active.query!==previous.query || active.filters.producer!==previous.filters.producer ||
+      active.filters.tag!==previous.filters.tag) releaseFromShow(plan);
+  }
+ }
+'''), r''' if(active.show!=='needs-me'){
   beforeWaiting=undefined;
   return;
  }
@@ -10312,7 +10393,8 @@ function bindFeedbackForm(form,view=tableView){
     const currentStep=recordDetails(item).querySelector('[data-sequence-number][aria-current="true"] .sequence-state');
     if(currentStep) currentStep.innerHTML=result.sequence_state_html;
    }
-   const lastPill=lastStateBadge(stateCell);
+''', WorkPreview(r'''   if(typeof result.plan_count==='string') showPlanCount(stateCell,result.plan_count);
+'''), r'''   const lastPill=lastStateBadge(stateCell);
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
    const sortValues=JSON.parse(item.dataset.sortValues);
@@ -10476,7 +10558,9 @@ function bindFeedbackForm(form,view=tableView){
   const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
   const scheduleEditor=form.querySelector('[data-schedule-template]')
    ? bindScheduleFields(form,until,zone,draft?.schedule,edit,onParkClose) : null;
-  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
+  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>''', WorkPreview(r'''
+   attempt.action==='approve-plan' ? action===attempt.action && scheduleKey===attempt.scheduleKey :
+   '''), r'''attempt.words===words.value &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
@@ -10621,7 +10705,8 @@ function bindFeedbackForm(form,view=tableView){
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
    const workAction=['work-on-now','add-to-queue','choose-mockup'].includes(action);
    const choice=submitter?.dataset.target ?? submitter?.dataset.choice ?? '';
-   const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : choice;
+   const scheduleKey=''', WorkPreview(r'''action==='approve-plan' ? submitter.dataset.revision+choice :
+    '''), r'''scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : choice;
    const clearsPriority=action==='clear-top';
    const changesPriority=clearsPriority || action==='top';
    const retry=changesPriority || (preset && !parkForDelivery) ? undefined : matching(action,scheduleKey);
@@ -10656,7 +10741,13 @@ function bindFeedbackForm(form,view=tableView){
     data.set('schedule_words',schedule.words);
     if(schedule.repeat!==undefined) data.set('repeat',schedule.repeat);
    }
-   let repair;
+''', WorkPreview(r'''   if(action==='approve-plan'){
+    data.set('revision',submitter.dataset.revision);
+    data.set('words',choice);
+    data.set('until','');
+    attempt.planPending=true;
+   }
+'''), r'''   let repair;
    if(rejectsRepair){
     data.set('words',submittedWords);
     retainDraft();
@@ -10779,7 +10870,11 @@ function bindFeedbackForm(form,view=tableView){
    // An answer to a request in Needs me leaves the list. Other words keep the item in its place.
    const staysInPlace=(action==='tell' || asksQuestion) && !['needs-me','question'].includes(listRowChip(item.dataset));
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const showAnswering=()=>{
+''', WorkPreview(r'''   if(action==='approve-plan'){
+    if(view===tableView) keepInShow(item);
+    view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:'success',message:submitter.textContent+' runs.'});
+   }
+'''), r'''   const showAnswering=()=>{
     // Keep the row in the selected Show filter until the save result arrives.
     if(view===tableView) keepInShow(item);
     const data=item.dataset,question=data.questionItem!==undefined || data.itemType===questionType;
@@ -10840,7 +10935,7 @@ function bindFeedbackForm(form,view=tableView){
     hold.preview(words);
     showAnswering();
    }else if(action==='tell' && view===tableView) hold.preview(words);
-   else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
+   else if(''', WorkPreview(r'''action!=='approve-plan' && '''), r'''!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
       workAction || action==='unpause' || action==='works')) hold.preview();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
@@ -10936,7 +11031,9 @@ function bindFeedbackForm(form,view=tableView){
     const options={method:'POST',body:data};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
-    const response=await (action==='works' || usesWords || heldSave
+    const response=await (''', WorkPreview(r'''action==='approve-plan'
+     ? hold.post(actionPath,{...options,requestTimeoutSeconds,allowUndo:false},null)
+     : '''), r'''action==='works' || usesWords || heldSave
      ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
      : fetch(actionPath,{...options,signal:listRequestSignal()}));
     if(!questionRead){
@@ -11010,7 +11107,12 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!latestRequest()) return;
     saved=true;
-    if(makesWorkItem){
+''', WorkPreview(r'''    if(action==='approve-plan'){
+     attempt.planPending=result.plan_approved!==true;
+     const message=result.plan_lines ? rememberPlanResult(key,result,submitter) : '';
+     view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:message ? 'failure' : 'success',message});
+    }
+'''), r'''    if(makesWorkItem){
      closedKeys.delete(key);
      item.removeAttribute('data-closed-row');
      if(result.task_assignment){
@@ -11099,12 +11201,13 @@ function bindFeedbackForm(form,view=tableView){
       scheduleEditor?.retainDate();
      }
      if(hasDetail){
-      if(!rejectsRepair) unconfirmed.delete(attempt);
+      if(!rejectsRepair''', WorkPreview(r''' && !attempt.planPending'''), r''') unconfirmed.delete(attempt);
       retainDraft();
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     const show=item.dataset.keptShow;
+''', WorkPreview(r'''     if(action==='approve-plan' && !hasDetail) showPlanResult(item,recordDetails(item));
+'''), r'''     const show=item.dataset.keptShow;
      keptByFilter=unparking && show!==undefined && show===item.dataset.keptMatch &&
       show===closedRowsSelection?.active.show && !listFilterChips(item.dataset).includes(show);
      if(wasVisible && (item.hidden || keptByFilter) && view.opened.has(key)){
@@ -11235,7 +11338,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    finally{
     if(hold.restore()) view.applyAction();
-    if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
+    if(!rejectsRepair''', WorkPreview(r''' && !attempt.planPending'''), r''' && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
@@ -12036,7 +12139,14 @@ function replaceListRows(fresh){
  const linkedArrives=missingLink && rowIn(fresh,linked);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
- if(nextItem && !recordDetails(nextItem).firstElementChild){
+''', WorkPreview(r''' if(nextItem?.dataset.itemType==='plan' && nextItem.dataset.state!=='Closed' && tableView.opened.has(key)){
+  const previous=tableView.openItem.dataset;
+  if(previous.keptShow){
+   nextItem.dataset.keptShow=previous.keptShow;
+   nextItem.dataset.keptMatch=previous.keptMatch;
+  }
+ }
+'''), r''' if(nextItem && !recordDetails(nextItem).firstElementChild){
   const item=tableView.openItem;
   nextItem.dataset.detailRevision=item.dataset.detailRevision;
   if(recordDetails(item).querySelector('[data-list-item-content]'))
@@ -13561,7 +13671,7 @@ def list_script(definition: workflow.Definition, *, work: bool) -> str:
 
 
 def list_script_version(script: str, *, work: bool) -> str:
-    return page_version.script_version(*VERSION_PARTS[:-1], *((MOCKUP_STYLE,) if work else ()), script)
+    return page_version.script_version(*VERSION_PARTS[:-1], *((MOCKUP_STYLE, plan_panel.STYLE) if work else ()), script)
 
 
 SCRIPT = list_script(workflow.FIXED, work=False)

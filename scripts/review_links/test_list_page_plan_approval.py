@@ -1,18 +1,24 @@
 """Check signed Plan approvals and the delivery of saved notices."""
 
 import hashlib
+import json
 import unittest
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.list_stop import admission
 from scripts.production import list_records, list_settings, plan_approval, staff, the_list
 from scripts.production.list_records import ItemState, ListItem
 from scripts.production.staff_rows_test_support import OWNER, RUNNER
 from scripts.production.test_plan_approval import KEEPER, line, load, private_plan, saved_items
-from scripts.review_links import change_page, list_page, question_record
+from scripts.review_links import change_page, list_page, question_record, send_hold, studio_page
+from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, OTHER, OWNER as PAGE_OWNER
 
 
 def form(plan: ListItem, text: str, button: str = "Work on now") -> dict[str, str]:
@@ -56,9 +62,11 @@ class PlanActionTests(unittest.TestCase):
             self.assertIs(load(plan.number).unread_at, list_records.NoTimestamp.UNSET)
             self.assertIs(state.get("plan_approved"), True)
             self.assertEqual(state.get("plan_lines"), [
-                {"number": 2, "title": "Draft", "made": True, "result": "started", "reason": ""},
-                {"number": 3, "title": "Review", "made": True, "result": "queued", "reason": ""},
-                {"number": 4, "title": "Proof", "made": True, "result": "unchanged", "reason": "No owner"},
+                {"number": 2, "title": "Draft", "made": True, "result": "started", "reason": "", "text": "Started"},
+                {"number": 3, "title": "Review", "made": True, "result": "queued", "reason": "",
+                 "text": "Rank 1. After item 2"},
+                {"number": 4, "title": "Proof", "made": True, "result": "unchanged", "reason": "No owner",
+                 "text": "No owner"},
             ])
             started = load(2)
             self.assertIs(started.state, ItemState.WORKING)
@@ -147,12 +155,25 @@ class PlanActionTests(unittest.TestCase):
             self.assertIs(state.get("plan_approved"), False)
             self.assertEqual(state.get("plan_lines"), [
                 {"number": 99, "title": "Unreserved", "made": False, "result": "failed",
-                 "reason": "L99: the number is not reserved"},
-                {"number": 2, "title": "Draft", "made": True, "result": "queued", "reason": ""},
+                 "reason": "L99: the number is not reserved", "text": "L99: the number is not reserved"},
+                {"number": 2, "title": "Draft", "made": True, "result": "queued", "reason": "", "text": "Rank 1"},
             ])
             self.assertIs(load(2).state, ItemState.QUEUED)
             list_page.deliver(delivery)
             self.assertEqual(attempts, [])
+
+    def test_queue_places_and_an_unchanged_working_item(self) -> None:
+        with private_plan() as plan:
+            active = the_list.add(KEEPER, "Active", owner=OWNER.id, source="nate",
+                                  changes={"state": ItemState.WORKING, "item_type": list_records.ItemType.BUG})
+            _ = the_list.reserve_numbers(KEEPER, 2)
+            text = line(active.number, "Active") + line(4, "Review") + line(3, "Publish")
+            _, state = list_page.save_action(Path.home() / "reviews", urlencode(form(plan, text, "Add to queue")))
+            assert state is not None
+            rows = the_list.owner_queue(OWNER.id, saved_items().values(), staff.snapshot())
+            ranks = {row.item.number: f"Rank {row.place}" for row in rows if row.place is not None}
+            self.assertEqual({entry["number"]: entry["text"] for entry in state.get("plan_lines", [])},
+                             {active.number: "No change", 4: ranks[4], 3: ranks[3]})
 
     def test_old_model_keeps_the_list_and_sends_nothing(self) -> None:
         with private_plan() as plan, deliveries() as attempts:
@@ -181,3 +202,50 @@ class PlanActionTests(unittest.TestCase):
                 with self.subTest(field=field, value=value), self.assertRaisesRegex(
                         question_record.AnswerRefused, "^use the form on this page$"):
                     _ = list_page.save_action(root, urlencode({**fields, field: value}))
+
+
+class PlanStopTests(ListPageFixture):
+    def test_release_starts_each_item_and_sends_each_notice_once(self) -> None:
+        keeper = MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        plan = self.add("Approve the release", ItemState.NEW, item_type=list_records.ItemType.PLAN)
+        _ = the_list.reserve_numbers(keeper, 2)
+        text = line(2, "Draft", owner=PAGE_OWNER.name) + line(3, "Review", owner=OTHER.name)
+        revision = hashlib.sha256(text.encode()).hexdigest()
+        path = plan_approval.approved_text(keeper, revision)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(text, encoding="utf-8")
+        with (deliveries() as attempts, patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              self.studio_review_server() as origin):
+            request, token = list_page.signed_item_request(list_page.ListRecord(keeper, plan),
+                                                           list_page.form_secret(self.root / "reviews"))
+            body = urlencode({"keeper": keeper, "id": plan.id, "request": request, "token": token,
+                              "action": "approve-plan", "revision": revision, "words": "Work on now", "until": ""})
+            headers = {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+            connection = HTTPConnection(origin.removeprefix("http://"), timeout=TEST_HANG_GUARD_SECS)
+            self.addCleanup(connection.close)
+            admission.prepare()
+            admission.write(admission.StopRecord("test", admission.StopState.STOPPED, self.root / "backup"))
+            try:
+                with patch.object(send_hold, "result_wait", return_value=0.1):
+                    connection.request("POST", studio_page.PAGE_PATH, body, headers)
+                    response = connection.getresponse()
+                    data = response.read()
+                    self.assertEqual(response.status, 202, data)
+                    held = cast(send_hold.HeldFields, json.loads(data))
+                self.assertEqual(attempts, [])
+                self.assertEqual(the_list.records(keeper), [plan])
+            finally:
+                admission.write(admission.StopRecord("test", admission.StopState.RELEASED, self.root / "backup"))
+            connection.request("GET", f"{send_hold.HOLD_PATH}/{held['hold']}", headers=headers)
+            response = connection.getresponse()
+            result = response.read()
+            self.assertEqual(response.status, 200, result)
+            self.assertIs(cast(dict[str, object], json.loads(result))["plan_approved"], True)
+        expected: list[tuple[staff.StaffId, str]] = []
+        for identity, owner in (("L2", PAGE_OWNER.id), ("L3", OTHER.id)):
+            item = list_records.load(keeper, identity)
+            self.assertEqual((item.state, item.working_count), (ItemState.WORKING, 1))
+            notice, = the_list.feedback_requests(item).values()
+            expected.append((owner, notice.words))
+        self.assertCountEqual(attempts, expected)

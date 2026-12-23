@@ -2751,13 +2751,29 @@ A segment wraps within a word only if the segment exceeds the available width.
 The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
-The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+The State column shows the saved state except for an approved, open Plan in the new model.
+For that Plan, the member states determine the state and the Needs me mark.
+The count of closed items appears below the pills. A Paused mark replaces the Working pill.
 With the new model, only the List row shows the current step beside the Working pill.
 The State cell omits the step when its word matches Working.
 When another pill replaces Working, the browser removes the step label and keeps the word on the row.
 When Working returns, the browser draws the label from the current word.
 A refresh can update the step in a linked item without replacing its open details.
 State sorting and search use the displayed state for paused work.
+
+With the new model, an open Plan shows **Work on now** and **Add to queue** for a readable document that needs approval.
+The page compares the document revision with the last `PlanApproved` event and saves the exact text for the action.
+The labels come from `workflow.conf`. A label change keeps the action value.
+During approval, both buttons stay disabled. The Plan stays open and the text box keeps the draft.
+During a List stop, the page keeps the status until the server returns the final result or an error.
+Automatic refreshes keep the Plan open in the current filter until nate closes it or changes the filter.
+The Items table follows Description. Its Result column names the button and the local time with its zone.
+Each line shows the outcome, the queue rank and any unfinished predecessors, or the error.
+If the queue rank is unknown, the page shows the configured word for Queued.
+Each existing item has a link and a state pill, even when it belongs to another Plan.
+A failed line without an item has its own row. The same button retries the same request for that revision.
+The last results stay through a refresh of the open item. A page load clears them.
+
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.

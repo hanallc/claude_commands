@@ -828,7 +828,19 @@ It uses `~/` for paths under the home folder and an absolute path elsewhere.
 The same write sets the design to ready only if the design still names the run.
 `plan_document.document` expands `~` on the local machine and returns `NoDocument.ABSENT` when the item has no text path.
 
-The signed List action `approve-plan` uses the Undo hold and the List stop.
+With the new model, the List groups members by List folder and `part_of`.
+For an approved, open Plan, `plan_state.counted` supplies the state, Needs me mark and count of closed items.
+The row and the filters use the same state and marks. The count changes only the Needs me mark.
+A counted delivery gives no New mark to the Plan. Each member keeps its own delivery key.
+The Plan row shows no ETA or late reason.
+An unapproved New Plan shows New without a count. A Closed Plan keeps its saved state.
+The published page uses the member summaries from its scan.
+The open Plan lists each member by number with its title and state.
+The row version includes the member revisions and the size and modification time of the Plan document.
+The page reads the document path from the Plan header and checks the file metadata.
+A member change or a document edit updates the page without a write to the Plan.
+
+The signed List action `approve-plan` respects the List stop. The page offers no Undo for approval.
 The `revision` field names the saved document. The `words` field selects **Work on now** or **Add to queue**.
 The action reads the saved text from `plan_approval.approved_text`. With the new model off, it changes nothing and sends nothing.
 

@@ -84,6 +84,10 @@ class WorkflowTests(unittest.TestCase):
                 definition = workflow.read()
         self.assertEqual(warnings.getvalue(), "")
         self.assertEqual(definition, workflow.FIXED)
+        for key in ("work_on_now", "add_to_queue"):
+            saved_word = re.search(rf"(?m)^buttons\.{key}\.shown=(.+)$", text)
+            assert saved_word is not None
+            self.assertEqual(definition.shown("buttons", key), saved_word[1])
         for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
                                  ("types", list_records.ItemType), ("steps", list_records.WorkStep)):
             with self.subTest(section=section):
@@ -101,7 +105,8 @@ class WorkflowTests(unittest.TestCase):
             _ = path.write_text(text, encoding="utf-8")
             first = workflow.read()
             changed = with_words(text, {"states.scheduled": "Later", "marks.needs_me": "My turn", "types.bug": "Defect",
-                                        "steps.reviewing": "Checking"})
+                                        "steps.reviewing": "Checking", "buttons.work_on_now": "Start",
+                                        "buttons.add_to_queue": "Queue"})
             _ = path.write_text(changed, encoding="utf-8")
             second = workflow.read()
             self.assertEqual(first.shown("states", "scheduled"), "Scheduled")
@@ -114,6 +119,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(first.shown("types", "bug"), "Bug")
             self.assertEqual(second.shown("types", "bug"), "Defect")
             self.assertEqual(second.word(list_records.WorkStep.REVIEWING), "Checking")
+            self.assertEqual(second.shown("buttons", "work_on_now"), "Start")
+            self.assertEqual(second.shown("buttons", "add_to_queue"), "Queue")
 
     def test_recovery(self) -> None:
         saved = re.search(r"(?m)^types\.bug\.shown=(.+)$", repository_text())

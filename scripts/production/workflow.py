@@ -3,19 +3,27 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal
 
 from scripts.lib import cancellation, conf
 from scripts.production.item_words import ItemMark, ItemState, ItemType, WorkStep
 
-type Section = Literal["states", "marks", "types", "steps"]
-type Member = ItemState | ItemMark | ItemType | WorkStep
+
+class Button(StrEnum):
+    WORK_ON_NOW = "Work on now"
+    ADD_TO_QUEUE = "Add to queue"
+
+
+type Section = Literal["states", "marks", "types", "steps", "buttons"]
+type Member = ItemState | ItemMark | ItemType | WorkStep | Button
 _SECTIONS: Mapping[Section, tuple[Member, ...]] = {
     "states": tuple(ItemState),
     "marks": tuple(ItemMark),
     "types": tuple(ItemType),
     "steps": tuple(WorkStep),
+    "buttons": tuple(Button),
 }
 
 
@@ -33,6 +41,8 @@ class Definition:
             return self.shown("marks", member.name.lower())
         if isinstance(member, WorkStep):
             return self.shown("steps", member.value)
+        if isinstance(member, Button):
+            return self.shown("buttons", member.name.lower())
         return self.shown("types", member.name.lower())
 
 
