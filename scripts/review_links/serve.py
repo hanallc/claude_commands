@@ -2117,10 +2117,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     card = parse_qs(urlsplit(place).query, keep_blank_values=True)
                     if card.keys() == {"body"} and len(card["body"]) == 1:
                         try:
-                            url = server.review_cache.for_page().saved_item_url(card["body"][0])
-                        except review_page.ReviewStarting:
-                            self.review_starting(body=False)
-                            return None
+                            url = server.review_cache.get().saved_item_url(card["body"][0])
                         except (OSError, ValueError):
                             self.html_response(503, change_page.document("<p>The Review page is not available.</p>"))
                             return None
@@ -2327,7 +2324,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             media = "text/html; charset=utf-8"
             filed: dict[str, object] | None = None
             try:
-                snapshot = server.review_cache.for_page()
+                snapshot = self.review_snapshot(body=bool(fields.keys() & {"body", "filed", "index", "version"}))
                 if 'filed' in fields:
                     item = fields['filed'][0]
                     url = snapshot.saved_item_url(item)
@@ -2401,7 +2398,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         prepared = snapshot.page_gzip if page is snapshot.page and content is page else b""
                         cache_gzip = True
             except review_page.ReviewStarting:
-                self.review_starting(body=bool(fields.keys() & {"body", "filed", "index", "version"}))
+                self.review_starting()
                 return None
             except review_page.OpenStudioReport as target:
                 location = target.url
@@ -3988,7 +3985,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
                     and self.may_open_document()
-                    and (url := server.review_cache.for_page().saved_item_url(fields["key"][0]))):
+                    and (url := self.review_snapshot(body=True).saved_item_url(fields["key"][0]))):
                 if self.is_document_navigation():
                     self.redirect(url)
                 else:
@@ -4000,7 +3997,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid attachment query.")
             key = fields["key"][0]
-            snapshot = server.review_cache.for_page()
+            snapshot = self.review_snapshot(body=True)
             if "list-copy" in fields:
                 copy = fields["list-copy"][0]
                 if not re.fullmatch(r"[0-9a-f]{20}", copy):
@@ -4031,19 +4028,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not 0 < len(content) <= limit:
                 raise FileNotFoundError()
         except review_page.ReviewStarting:
-            self.review_starting(body=True)
+            self.review_starting()
             return None
         except (LookupError, OSError, ValueError):
             self.html_response(404, change_page.document("<p>This attachment is not available.</p>", "Review attachment"))
             return None
         return self.attachment_response(content, media)
 
-    def review_starting(self, *, body: bool) -> None:
-        if body and not self.may_open_document() and self.headers.get("Sec-Fetch-Dest") != "iframe":
-            self.json_response(503, {"code": "starting"})
-        else:
-            content = page_frame.reading_view("Review", console.SHELL_TOKENS)
-            self.html_response(200, change_page.document(content, "Review"))
+    def review_snapshot(self, *, body: bool) -> review_page.ReviewSnapshot:
+        """Let a page read repeat while the first Review build runs. A document waits for the build."""
+        cache = cast(ReviewLinksServer, self.server).review_cache
+        repeats = body and not self.may_open_document() and self.headers.get("Sec-Fetch-Dest") != "iframe"
+        return cache.for_page() if repeats else cache.get()
+
+    def review_starting(self) -> None:
+        self.json_response(503, {"code": "starting"})
 
     def studio_card_document(self, query: str) -> None:
         """Read the card or inline question for a Studio item."""
@@ -4052,13 +4051,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             key = fields["stored-question"][0]
             started = time.monotonic()
             try:
-                snapshot = cast(ReviewLinksServer, self.server).review_cache.for_page()
+                snapshot = self.review_snapshot(body=True)
                 question = snapshot.stored_question(key)
                 if question is None:
                     raise LookupError(key)
                 body = snapshot.render_list_history(question, review_page.list_review_copy(question))
             except review_page.ReviewStarting:
-                self.review_starting(body=True)
+                self.review_starting()
             except LookupError:
                 self.send_detail(key, b"Question unavailable.", started, status=404)
             except (OSError, ValueError):
@@ -4088,7 +4087,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         media = "text/html; charset=utf-8"
         saved_link = ""
         try:
-            snapshot = server.review_cache.for_page()
+            snapshot = self.review_snapshot(body=True)
             if item is None and list_copy is None and list_item is None and self.may_open_document():
                 saved_link = snapshot.saved_item_url(key)
                 if saved_link and self.is_document_navigation():
@@ -4110,7 +4109,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                 allow_shown_id=allow_shown_id, selection=selection,
                                                 list_item=list_item or "", surface=review_page.CardSurface.STUDIO_LINKED)
         except review_page.ReviewStarting:
-            self.review_starting(body=True)
+            self.review_starting()
             return
         except review_page.OpenStudioReport as target:
             self.redirect(target.url)
@@ -4202,7 +4201,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value]
                             else review_page.StudioReportView.PAGE)
                     try:
-                        report = server.review_cache.for_page().studio_report(server.root, fields["report"][0], view=view)
+                        report = self.review_snapshot(
+                            body=view is review_page.StudioReportView.LINKED_CARD).studio_report(
+                                server.root, fields["report"][0], view=view)
                     except review_page.OpenStudioReport as target:
                         self.redirect(target.url)
                     except LookupError:
@@ -4216,7 +4217,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 else:
                     page = self.studio_kept_page(query, fields)
         except review_page.ReviewStarting:
-            self.review_starting(body=fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value])
+            self.review_starting()
             return
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)

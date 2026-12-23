@@ -1674,18 +1674,9 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
               patch.object(self.server, 'review_cache', server.review_cache)):
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
-                waiting = self.request(review_page.PAGE_PATH + "?show=open")
-                self.assertEqual(waiting.status, 200)
-                self.assertIn(b'http-equiv="refresh" content="2"', waiting.body)
-                self.assertIn("Reading…", waiting.body.decode())
                 card = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
                 attachment = review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "000000000001"})
                 report = studio_page.PAGE_PATH + "?" + urlencode({"report": key})
-                frame = "/console/?" + urlencode({"page": "studio", "at.studio": card})
-                for path in (frame, attachment, report):
-                    response = self.request(path, headers=DOCUMENT_NAVIGATION)
-                    self.assertEqual(response.status, 200, path)
-                    self.assertIn(b'http-equiv="refresh" content="2"', response.body)
                 for path in (attachment, report + "&view=linked-card", card):
                     response = self.request(path)
                     self.assertEqual((response.status, json.loads(response.body)), (503, {"code": "starting"}))

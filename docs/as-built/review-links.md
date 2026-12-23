@@ -5475,7 +5475,7 @@ A message that the sender keeps for later still needs confirmation.
 `ReviewSaveAttempts` uses the saved delivery intent and result to clear a stale failure during recovery.
 
 During the first Review build, `ReviewSnapshotCache.for_page` can raise `ReviewStarting`.
-The waiting page opens the same address every two seconds. A data request gets HTTP 503 with `starting`.
+A data request then gets HTTP 503 with `starting`. A document waits for the build through `ReviewSnapshotCache.get`.
 `readReviewPage` retries with a fresh timeout. A failed build keeps its error until publication succeeds.
 
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
