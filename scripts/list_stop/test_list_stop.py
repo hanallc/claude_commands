@@ -238,7 +238,7 @@ class ListStopTest(unittest.TestCase):
         kept = stop.record.backup
         before = {path: path.lstat().st_mode for path in kept.rglob("*")}
         shown = io.StringIO()
-        with redirect_stdout(shown), list_stop.list_stop("second") as stop:
+        with redirect_stderr(shown), list_stop.list_stop("second") as stop:
             stop.back_up()
         self.assertEqual({path: path.lstat().st_mode for path in kept.rglob("*")}, before)
         self.assertEqual((kept / "list/owner/list/L1.md").read_text(encoding="utf-8"), "old")
