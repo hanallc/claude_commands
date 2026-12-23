@@ -241,7 +241,8 @@ window.fetch = async (url, options) => {
   const failures = [], check = (passed, label) => { if (!passed) failures.push(label); };
   const showReport = async name => { reportName = name; await pageRefresh.refresh(true); };
   const state = () => document.querySelector("#drives > .card:first-child .root-state")?.textContent;
-  const cells = path => [...document.querySelector(`td[title="${path}"]`).parentElement.cells].map(cell => cell.textContent.trim());
+  const cells = path => [...document.querySelector(`td[title="${path}"]`).parentElement.cells]
+    .map(cell => (cell.querySelector(".mobile-age") ? cell.firstChild : cell).textContent.trim());
   try {
     await showReport("first-walk");
     check(state() === "Folder sizes are being measured now." && cells("/build").slice(1, 3).join("|") === "not measured yet|",
@@ -302,6 +303,95 @@ window.fetch = async (url, options) => {
     check(cells("/build/cargo/target")[0] === "target", "A tracked child remains under its tracked parent.");
     await showReport("additive-fields");
     check(state() === undefined && cells("/build")[1] === "600 GiB", "Additive fields leave the reported root size intact.");
+    const long = "/build/cargo-liner/tonnage/berth-answer";
+    const sample = {bytes: 28 * GIB, measured_at: reports.completed.updated_at};
+    const children = ["nested-folder-with-a-long-name", "leaf", "three", "four", "five", "six", "seven", "eight  spaces"];
+    const folders = {
+      "/build": {...sample, bytes: 60 * GIB}, "/build/a": sample, "/build/a/sub": sample,
+      [long]: sample,
+    };
+    const parents = [];
+    let path = long;
+    for (const child of children) {
+      parents.push(path);
+      path += "/" + child;
+      folders[path] = sample;
+    }
+    const tree = sampleTree({path: "/build", folders});
+    driveViews.get("/build")({...data.drives.find(drive => drive.mount === "/build"), tree});
+    for (const path of parents) document.querySelector(`tr[data-path="${path}"]`).click();
+    document.getElementById("sessions").hidden = false;
+    updateSessions({root: "/session", sessions: [
+      {name: "cargo-liner-tonnage-berth-answer", state: "running", size: sample.bytes,
+       measured_at: sample.measured_at, held: [{name: "scratch/phase-review/long-folder-name"}, {name: "run"}]},
+      {name: "active", state: "running", size: sample.bytes, measured_at: Date.now() / 1000, held: []},
+    ]});
+    for (const [width, font] of [[390, 16], [390, 32], [500, 16], [700, 16], [1400, 16]]) {
+      document.documentElement.style.fontSize = font + "px";
+      frameElement.style.width = width + "px";
+      const page = document.documentElement;
+      const table = document.querySelector("#drives .tree");
+      const names = [...table.querySelectorAll(".folder-name")];
+      const expected = ["/build", "/build/a", long, ...children];
+      const sessionRow = document.querySelector(".sessions tbody tr");
+      const sessionBlock = width <= 700;
+      if (sessionBlock) {
+        names.push(...sessionRow.querySelectorAll("td.path, .names"));
+        expected.push("cargo-liner-tonnage-berth-answer", "scratch/phase-review/long-folder-name, run");
+      }
+      if (width <= 560) {
+        check(table.rows[1].cells[0].clientWidth > table.rows[1].cells[1].clientWidth,
+              "The name has more room than the size and age.");
+        const deep = table.querySelector(`td[title="${path}"] .folder-name`);
+        check(getComputedStyle(deep).whiteSpace === "pre-wrap", "The deep name keeps both spaces.");
+      }
+      for (const value of expected) {
+        check(names.some(name => name.textContent === value && name.clientWidth > 0 && name.clientHeight > 0),
+              width + "/" + font + " shows " + value);
+      }
+      for (const [row, block] of [[table.rows[1], width <= 560], [sessionRow, sessionBlock]]) {
+        const mobile = row.querySelector(".mobile-age");
+        const age = row.querySelector(".sample-age");
+        check(mobile.textContent === "1 minute ago" && mobile.textContent === age.textContent &&
+              (block ? mobile.clientHeight > 0 && !age.clientHeight : !mobile.clientHeight && age.clientHeight > 0),
+              width + "/" + font + " shows one age for " + row.cells[0].textContent);
+      }
+      const active = sessionRow.nextElementSibling;
+      const age = active.querySelector(sessionBlock ? ".mobile-age" : ".sample-age");
+      check(age.textContent === "less than a minute ago", "The active session shows the longest age.");
+      const parts = {name: active.querySelector(".path"), size: active.querySelector(".n").firstChild,
+                     age, state: active.lastElementChild.firstChild};
+      const boxes = [];
+      for (const [label, node] of Object.entries(parts)) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const box = range.getBoundingClientRect();
+        check(box.width > 0 && box.height > 0, width + "/" + font + " shows " + label);
+        for (const other of boxes) {
+          check(box.right <= other.box.left || box.left >= other.box.right ||
+                box.bottom <= other.box.top || box.top >= other.box.bottom,
+                width + "/" + font + " " + label + " overlaps " + other.label);
+        }
+        boxes.push({label, box});
+      }
+      for (const name of names) {
+        const label = width + " " + name.textContent;
+        check(name.scrollWidth <= name.clientWidth && name.scrollHeight <= name.clientHeight, label + " fits.");
+        const arrow = name.querySelector(".twist svg");
+        if (!arrow) continue;
+        const text = document.createRange();
+        text.selectNodeContents(name.lastChild);
+        const lines = [...text.getClientRects()].filter(rect => rect.width > 0)
+          .filter((rect, i, parts) => !i || rect.top !== parts[i - 1].top);
+        const icon = arrow.getBoundingClientRect();
+        check(icon.top >= lines[0].top - 1 && icon.bottom <= lines[0].bottom + 1, label + " starts beside the arrow.");
+        check(lines.every(line => Math.abs(line.left - lines[0].left) < 1), label + " keeps the same indent.");
+      }
+      for (const cell of document.querySelectorAll(".tree td.n, .tree td.sample-age, .sessions td.n, .sessions .count")) {
+        check(cell.scrollWidth <= cell.clientWidth, width + " fits " + cell.textContent);
+      }
+      check(innerWidth === width && page.scrollWidth === page.clientWidth, width + "/" + font + " has no horizontal scroll.");
+    }
   } catch (error) {
     failures.push(String(error));
   }
@@ -887,7 +977,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
              "task": "phase:disksdesign/1", "ended": index % 2 == 0} for index in range(40)]
         reading = json.dumps({"version": 2, "updated_at": NOW, "render_seconds": .01, "roots": [],
                               "sessions": {"root": "/session", "sessions": [
-                                  session("report", 28 * GIB, "running", held), session("other", 9 * GIB, "ended")]}}).encode()
+                                  session("report", 28 * GIB, "running", held),
+                                  {**session("x" * 40, 9 * GIB, "ended"), "measured_at": NOW - 600}]}}).encode()
         probe = """
 async function checkSessionLayout() {
   const failures = [];
@@ -910,6 +1001,23 @@ async function checkSessionLayout() {
             'The count is at the right edge of the cell.');
       check(getComputedStyle(names).textOverflow === 'ellipsis',
             'The cell shortens the list with an ellipsis.');
+    }
+    if (innerWidth === 390) {
+      const row = rows[1];
+      const name = row.querySelector('.path');
+      const size = row.querySelector('.n');
+      const age = row.querySelector('.mobile-age');
+      const lines = node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getClientRects().length;
+      };
+      check(name.scrollWidth <= name.clientWidth && name.scrollHeight <= name.clientHeight
+            && bounds(name).right <= bounds(size).left, 'The full name fits beside the size.');
+      check(lines(size.firstChild) === 1 && lines(age.firstChild) === 1 && size.scrollWidth <= size.clientWidth,
+            'The size and age each fit on one line.');
+      check(!row.querySelector('.held').clientHeight && close(bounds(row).bottom, bounds(row.lastElementChild).bottom),
+            'The row ends after the state when no folder is held.');
     }
     rows[0].scrollIntoView({block: 'center'});
     rows[0].dispatchEvent(new PointerEvent('pointermove', {

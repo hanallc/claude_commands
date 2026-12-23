@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import list_records, staff, the_list, workflow
+from scripts.production import list_records, list_settings, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
@@ -644,17 +644,24 @@ class NewsItemCache:
         self._root: Path = root
         self._lock: Lock = Lock()
         self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+        self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
                read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
-        with self._lock:
+        def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+            view = record_store.list_view()
+            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
-                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+                interval = NewsItemInterval(pages, monotonic(), item_sets)
+            return view, interval
+
+        with self._lock:
+            self._view, self._interval = record_store.stable_list_read(collect)
+            interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
             return _record_news(self._root, pages, opened, interval.item_sets)
 
@@ -1006,6 +1013,9 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     content = content.replace("<!-- CLOSE -->", icon_svg("panel-left-close"))
     content = content.replace("<!-- OPEN -->", icon_svg("panel-left-open"))
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
+    if any(map(list_settings.is_moved, list_settings.Family)):
+        content = content.replace('/* resolve old addresses */',
+                                  "if (identity === 'review' || legacyTypes.has(identity)) return;")
     content = content.replace('<script>', '<script>'+save_outbox.SCRIPT+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
@@ -1609,6 +1619,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     if (url.origin !== location.origin || url.pathname !== '/console/') return;
     studioPlace(url);
     const identity = url.searchParams.get('page');
+    /* resolve old addresses */
     if (reviewEntry && legacyTypes.has(identity)) {
       event.preventDefault();
       select(identity, true, url);

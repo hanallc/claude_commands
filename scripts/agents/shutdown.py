@@ -137,6 +137,7 @@ from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import (
     pause_tree,
     producer_map,
+    retired_units,
     staff,
     staff_sources,
     session_staff,
@@ -2165,6 +2166,11 @@ def cleanup_retired_copies_here(request: staff.RetiredCopyCleanupRequest) -> sta
         return staff.finish_retired_copy_cleanup(request)
 
 
+def report_missing_retirement_record(identity: staff.StaffId) -> None:
+    if not any(item.staff_id == identity for item in retired_units.read_records().records):
+        print(f"{identity}: no retirement record. The old cleanup data has no unit names. Build folders stay.")
+
+
 def resume_retired_copy_cleanup(identity: staff.StaffId, receipt: staff.RetiredUnitCopyCleanup) -> RetirementResult:
     request = staff.RetiredCopyCleanupRequest(identity, receipt.token, receipt.machine)
     try:
@@ -2787,7 +2793,7 @@ def unit_local_command() -> int:
                     with build_folders.hold_publication_names(names):
                         if isinstance(saved, LegacyRetirementJournal) and not complete_legacy_retirement(row, record, saved):
                             raise RetirementRefused("pane cleanup is incomplete")
-                    result["publication_required"] = bool(names)
+                    result["publication_required"] = bool(names) or isinstance(saved, LegacyRetirementJournal)
                 elif isinstance(saved, LegacyRetirementJournal):
                     _ = forget_retirement_journal(row.id, row.name)
                 result["code"] = 0
@@ -2809,6 +2815,7 @@ def unit_local_command() -> int:
                     check_retired_checkout(location)
                     saved = read_legacy_retirement_journal(row, location)
                     check_peer_retired_branch(location, saved, merge_tips)
+                    retired_units.record_legacy_retirement(row)
                     result["retirement_removal"] = staff.remove_retired_unit(row, origin).to_json()
                 result["code"] = 0
             elif fields["action"] == "retire-complete":
@@ -3302,6 +3309,7 @@ def forget_retirement_journal(identity: staff.StaffId, name: str) -> bool:
             return False
         if not isinstance(saved, LegacyRetirementJournal):
             raise ValueError("the journal does not contain old retirement facts")
+        report_missing_retirement_record(identity)
         journal.unlink()
     except FileNotFoundError:
         return False
@@ -4004,8 +4012,9 @@ def retirement_complete(row: staff.StaffRow) -> int:
         if outcome["code"] or outcome.get("cleanup_pending"):
             return outcome["code"]
         try:
+            retired_units.record_retirement(row)
             retirement_journal(row).unlink(missing_ok=True)
-        except OSError as error:
+        except (OSError, ValueError, staff.StaffRefused) as error:
             report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
             return 0
         if outcome.get("work_kept"):
@@ -4075,22 +4084,56 @@ def missing_retirement_journal(identity: staff.StaffId, record: staff.StaffSnaps
     return RetirementResult.COMPLETE
 
 
-def remove_test_unit_output(output: Path) -> None:
+def report_kept_folder(folder: Path, reason: str | Exception) -> None:
+    detail = reason if isinstance(reason, str) else " ".join(str(reason).splitlines()).rstrip(".")
+    print(f"Keeping {folder}. {detail}. It stays.")
+
+
+def unit_workspace_use(folder: Path, names: tuple[build_folders.PublicationName, ...]) -> str:
+    from scripts.agents import staff_folders
+
+    if reason := build_folders.publication_removal_use(names):
+        return reason
+    resolved = folder.resolve()
+    for home in staff_folders.authority_published_folders():
+        if home.is_relative_to(folder) or home.resolve().is_relative_to(resolved):
+            return "an active staff home uses this folder"
+    return ""
+
+
+def remove_test_unit_folders(folders: tuple[Path, ...], *, kind: Literal["output", "workspace"]) -> None:
     from scripts.lib import session_move
 
-    checked = worktrees.checked_output(worktrees.RecordedWorktreeOutput(output.parent.name, output.name, output))
-    folders = (checked, checked.parent)
-    with build_folders.hold_publication_names(build_folders.publication_names(folders)):
+    names = build_folders.publication_names(folders)
+    with build_folders.hold_publication_names(names):
         for folder in folders:
             try:
-                reason = build_folders.staff_home_output_use(folder, build_folders.build_root())
+                reason = (build_folders.staff_home_output_use(folder, build_folders.build_root())
+                          if kind == "output" else unit_workspace_use(folder, names))
                 if not reason:
                     session_move.remove_retired_folder(folder.parent, folder.name, allowed=frozenset())
                     continue
             except session_move.UnexpectedEntry as error:
-                reason = " ".join(str(error).splitlines()).rstrip(".")
-            print(f"Keeping {folder}. {reason}. It stays.")
+                reason = error
+            report_kept_folder(folder, reason)
             return
+
+
+def remove_test_unit_output(output: Path) -> None:
+    checked = worktrees.checked_output(worktrees.RecordedWorktreeOutput(output.parent.name, output.name, output))
+    remove_test_unit_folders((checked, checked.parent), kind="output")
+
+
+def remove_test_unit_workspace(checkout: Path, unit: str, folder: Path) -> None:
+    try:
+        managed = build_folders.worktree_path(build_folders.repo_word(checkout), unit, worktrees.UNIT_WORKTREE_NAME).parent
+    except (OSError, ValueError) as error:
+        report_kept_folder(folder, error)
+        return
+    # The removal helper refuses a linked parent, and the workspace root can be a link.
+    managed = managed.parent.resolve() / managed.name
+    if folder.resolve() == managed:
+        remove_test_unit_folders((managed,), kind="workspace")
 
 
 def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
@@ -4141,10 +4184,13 @@ def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
             report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
             return RetirementResult.PENDING
     try:
-        if row.kind == "test_unit" and not saved.get("kept_work") and "build_output" in saved:
-            remove_test_unit_output(Path(str(saved["build_output"])))
+        if row.kind == "test_unit" and not saved.get("kept_work"):
+            if "build_output" in saved:
+                remove_test_unit_output(Path(str(saved["build_output"])))
+            remove_test_unit_workspace(Path(str(saved["checkout"])), row.name, location.path.parent)
+        retired_units.record_retirement(row)
         retirement_journal(row).unlink(missing_ok=True)
-    except (OSError, staff.StaffRefused) as error:
+    except (OSError, ValueError, staff.StaffRefused) as error:
         report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
         return RetirementResult.PENDING
     if isinstance(reason := saved.get("kept_work"), str) and reason:
@@ -4324,6 +4370,7 @@ def remove_showrunner_retired_units(row: staff.StaffRow, record: staff.StaffSnap
             if resume_retired_copy_cleanup(identity, receipt) is not RetirementResult.COMPLETE:
                 print(f"{row.name}: cannot complete cleanup for retired unit {identity}.")
                 return False
+            report_missing_retirement_record(identity)
     if not retired:
         return True
     settings = conf.read("production")
@@ -4621,6 +4668,7 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
         origin = staff.RetiredUnitOrigin(local_machine(), unit.production.checkout,
                                         tips.origin.commit if isinstance(tips.origin, merged_branch.PresentTip)
                                         else staff.OriginBranchAbsent())
+        retired_units.record_legacy_retirement(row)
         if peer is not None and peer.get("publication_required"):
             outcome = unit_remote_command("retired-remove", row, record, origin=origin, merge_tips=merge_tips)
             if outcome["code"]:
@@ -4685,6 +4733,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     if isinstance(receipt, staff.RetiredUnitCopyCleanup):
         result = resume_retired_copy_cleanup(identity, receipt)
         if result is RetirementResult.COMPLETE:
+            report_missing_retirement_record(identity)
             print(f"{identity}: copy cleanup complete. The staff record is absent.")
         return result.code
     if isinstance(receipt, staff.ShowrunnerRetirementReceipt):

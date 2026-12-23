@@ -41,6 +41,18 @@ The prefix also applies after leading spaces. Generated stamp lines keep their o
 Queue records and logs keep the raw caller text.
 These fields do not change the recipient, reply name, or message key.
 
+### A send to a former name
+
+A name can have no live session and no current staff row. If exactly one staff row has it as a former name, Send refuses the message.
+The refusal is `<old> is now <new>; send to <new>`, with exit 2. Send saves no text, because the sender still has it.
+This also applies when a machine does not answer or a session list is incomplete.
+At that moment, a session without a staff record on the other machine can have the old name. The staff record decides.
+The sender can address that session with `--machine` or its session ID.
+A name that is a former name of two rows, or of no row, keeps the usual result of a missing or failed lookup.
+With `--machine`, the named machine does the lookup.
+A kept message uses the staff ID, so a rename does not change its recipient.
+Send saves no queue row for a name without a staff row.
+
 ### Shared ad hoc reviews
 
 `/adhoc_review join <staff name>` opens the owner's review on the same machine.
@@ -206,8 +218,8 @@ The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
-The worker allows up to `release_request_attempts` attempts, including the first attempt.
-It reserves one equal share of the remaining release interval for the lock waits.
+The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
+If the release finds the shared lock busy again, the worker pauses before the next lock check.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
@@ -216,7 +228,35 @@ If the wait expires before acceptance, Send checks the key again and saves the u
 Send reports `KEPT` after the save. The group timer controls delivery.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
-If a record changes, Send replaces the key file atomically and preserves all other records.
+Send includes all changes in each full write of `keys.json`.
+With `APPEND_KEY_CHANGES` off, Send always writes the full file.
+With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
+Send appends one line under the shared lock.
+Each line contains all edits from one write. A null value removes a key.
+Readers always apply the changes to the current base. The last edit for each key takes precedence.
+If the base changes during a read, the reader tries again up to three reads in total.
+Readers ignore an incomplete final line. The next writer removes that part.
+A strict reader reports damage to a complete line.
+When the changes reach the limit, Send combines both files.
+Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
+The same rules apply in `notice-recovery`.
+
+Send uses the caller’s clock to check for old event keys.
+The modification time of the empty file `keys.pruned` beside `keys.json` records the last check.
+Send checks when this file is missing, its time is at least 24 hours old or its time is in the future.
+Send converts large files with the old layout even when the check is not due.
+Only keys with the prefixes `worker-completion:`, `producer-batch:` and `detached-run:` can expire.
+Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
+Send permits `pending` only when it contains an empty object. It keeps even resolved entries in `pending`.
+Send also permits `once_accepted` and `once_confirmed`. Each flag must be true if present.
+Send keeps records with unreadable data, open work or other fields.
+Send prepares the replacement outside the shared lock.
+It replaces the file only if it can take the lock immediately and the original file has not changed.
+Send retries on the next call if the lock is busy or the file changes during the check.
+Send records a completed check even if no key expires or the data is unreadable.
+It leaves `keys.json` intact unless it removes a key or converts the layout.
+The normal reader reports damaged data. Readers still use the latest edit in `keys.changes`.
+
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
 If the wait expires, the producer keeps the group for retry.
@@ -363,7 +403,8 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
-Send checks the key, recipient and text of a saved copy in a queue or batch.
+For ordinary messages, Send checks the key, recipient and text of a saved copy in a queue or batch.
+For a detached result, Send matches the source ID and the director staff ID across queue files.
 During a pause, Send checks only the latest saved text for that key and recipient in the current pause.
 For a match, even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
 The first sender still owns an active send. A retry returns `PENDING` with exit 5.
@@ -376,6 +417,8 @@ Send retries a valid native address after a temporary lookup or socket error.
 A known staff member keeps the timer while offline.
 Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
 Each check requires complete staff data, both machine rosters and no live session.
+The release worker reads both rosters once for all absence checks in a release cycle.
+Each mailbox keeps its own deadline. If one mailbox stops waiting, the read continues for the others.
 An incomplete read or an unreachable peer resets the observation window.
 Send checks the original peer address after SSH recovers. The peer reports socket errors separately from absence.
 An incomplete staff read cannot consume a notice attempt for a missing row.
@@ -403,7 +446,8 @@ For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
 Send checks the saved receipts before it submits another copy.
 If Send cannot read a kept receipt, it retries in the same turn when it owns the claim or the previous owner released it.
 The recipient can receive a duplicate. A readable confirmation prevents another submission.
-The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
+For the first director copy, Send builds the Sent line from the queue timestamp.
+The receipt uses the relay start time to search the transcript. Each retry has its own start time.
 Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
 After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
 Each delay doubles up to four minutes or the batch interval, whichever is shorter.
@@ -946,7 +990,15 @@ New escalate holds retain their registered template and values.
 
 ### Repeated machine messages
 
-`repeat_guard` counts a resolved recipient once across send.py and detached result routes. A director fallback counts at the director boundary. The first two exact copies pass. Later exact copies to the same receiver are held. Arbitrary prose compares literally, including times, timestamps, PIDs, socket paths, message IDs and placeholders: these may be meaningful. Counter identity version 2 retires the old masked counters without dropping unfinished notices. Exact-text replay retained all 746 historical watchdog holds, so no producer-specific repeat key is needed.
+`repeat_guard` counts a new send once per resolved recipient across `send.py` and the detached result routes.
+An ordinary director fallback counts when the message reaches the director route.
+A director handoff for a saved detached result skips the guard, even if the old guard held the row.
+An updated peer recognizes the handoff from the result context. An older peer can still count the handoff.
+A producer needs no separate repeat key.
+The guard passes the first two exact copies and holds later copies to the same receiver.
+It compares all text literally, including times, timestamps, PIDs, socket paths, message IDs and placeholders.
+Counter identity version 2 retires the old masked counters and keeps unfinished notices.
+Exact-text replay retained all 746 historical watchdog holds.
 A held copy with a `--key` keeps its key claim. Thus the key window skips the next copies with that key, and the sender reads `SKIPPED`.
 
 `config/send_repeat_guard.conf` owns holding policy and notice deadlines.

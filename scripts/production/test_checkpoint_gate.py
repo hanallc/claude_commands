@@ -44,7 +44,7 @@ from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_private_build_roots
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
-from scripts.production import checkpoint_gate, gate, merge_checkpoint
+from scripts.production import checkpoint_gate, gate, merge_bisect, merge_checkpoint, staff
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -1242,6 +1242,60 @@ class BatchProbeTests(GateSuitesFixture):
         gate_run = merge_checkpoint.BatchGateRun(production, self.base, self.base, self.base, record)
         failure = checkpoint_gate.RedCheckpointTests("red fixture", "red fixture", (red,))
         return merge_checkpoint.BatchRed(failure, (), gate_run, pinned_main, log, {})
+
+    def test_merge_children_receive_the_main_gate_mark(self) -> None:
+        observed = self.state / "gate-origins"
+        self.write(self.checkout / GATE[1], dedent(f"""\
+            import os, sys
+            from pathlib import Path
+            observed = Path({str(observed)!r})
+            with observed.open("a") as output:
+                print(os.getenv({checkpoint_gate.MAIN_GATE_ENV!r}, "unmarked"), file=output)
+            if os.getenv("RETRY_FIXTURE") and "--module" not in sys.argv:
+                print({RED_OUTPUT.replace("known_flake", "hooks/test_first.py")!r})
+                raise SystemExit(1)
+            """))
+        tip = self.commit(self.checkout, "gate fixture")
+        log = self.state / "merge.log"
+        production = ProductionDocument(self.quiet_production, "quiet", "integration", self.checkout,
+                                        self.state / "production.log", ZoneInfo("UTC"))
+        command = ("env", "RETRY_FIXTURE=1", *GATE)
+        step = checkpoint_gate.CheckpointTestStep("merge test 1", list(GATE), self.checkout)
+        red = checkpoint_gate.RedStep(step, frozenset({"hooks/test_first.py"}))
+        with mock.patch.dict(os.environ, self.probe_environment(), clear=True):
+            _ = os.environ.pop(checkpoint_gate.MAIN_GATE_ENV, None)
+            for case in ("checkpoint and retry", "base", "batch", "group", "pinned main", "batch probe"):
+                with self.subTest(case=case):
+                    self.write(observed, "")
+                    if case == "checkpoint and retry":
+                        _ = merge_checkpoint.run_checkpoint_tests(
+                            production, (), (command,), frozenset(), red.names, log, tip, self.base,
+                            checkpoint=tip, base_tip="")
+                    elif case == "base":
+                        failure = checkpoint_gate.RedCheckpointTests("fixture", "fixture", (red,))
+                        _ = merge_checkpoint.base_red_check(production, failure, log, tip, (), (GATE,), None,
+                                                            checkpoint=tip, tested_tip=tip)
+                    elif case == "batch":
+                        owner = next(row for row in staff.find(kind="showrunner") if row.name == "probe-owner")
+                        unit = merge_checkpoint.Unit("fixture", self.root / "plan", self.unit, "unit-phase", owner.id)
+                        request = merge_checkpoint.MergeRequest._make([None] * len(merge_checkpoint.MergeRequest._fields))
+                        request = request._replace(production=production.for_owner(owner), unit=unit, phase="l1",
+                            commit=tip, staff_parent=merge_checkpoint.StaffParentIsDestination(), list_item="L1",
+                            merge_tests=(GATE,), flakes=frozenset(), flaky_tests=frozenset())
+                        record = merge_checkpoint.BatchResumeRecord(self.state / "batch", (), ())
+                        rollback = merge_checkpoint.BatchGateRun(production, self.base, tip, self.base, record)
+                        _ = merge_checkpoint.run_batch_tests(request, (), (request,), lambda row: (), log, rollback)
+                    elif case == "batch probe":
+                        batch = self.make_probe_batch(red, tip)
+                        probe, = merge_checkpoint.run_batch_probes(batch, ("",))
+                        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+                    else:
+                        run = (merge_bisect.Run(merge_bisect.Purpose.MAIN, tip, ()) if case == "pinned main"
+                               else merge_bisect.Run(merge_bisect.Purpose.BISECT, tip, (self.checkpoint,)))
+                        result = merge_checkpoint.run_tree(run, frozenset(), self.checkout, merge_tests=(GATE,), log=log)
+                        self.assertIsInstance(result, merge_bisect.GateResult)
+                    self.assertEqual(observed.read_text().splitlines(),
+                                     ["1", "1"] if case == "checkpoint and retry" else ["1"], log.read_text())
 
     def test_parent_only_interrupt_reaps_the_probe_gate_and_releases_the_copy(self) -> None:
         pid_file = self.state / "probe-gate-pid"

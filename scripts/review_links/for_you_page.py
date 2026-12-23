@@ -11,13 +11,13 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import NamedTuple
 
-from scripts.for_you.action import REVIEW_PATH, ActionListItem
+from scripts.for_you.action import ActionListItem
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
-from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, page_frame, staff_names, unapplied_saves
+from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, staff_names, unapplied_saves
 from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
@@ -485,7 +485,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
 def stops_section() -> str:
     """Place the empty group of rows that stop work now. The Studio script reads the rows from PAGE_PATH."""
     return (f'<section class="stops-now" data-stops-now data-stops-path="{PAGE_PATH}" data-clear-path="{CLEAR_PATH}" '
-            + f'data-review-path="{REVIEW_PATH}" aria-labelledby="stops-now-heading" hidden>'
+            + f'data-card-path="{new_item_dialog.STUDIO_CARD_PATH}" aria-labelledby="stops-now-heading" hidden>'
             + '<h2 class="stops-group" id="stops-now-heading">Stops work now · <span data-stops-count>0</span> · oldest first</h2>'
             + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
             + '<p data-for-you-answer-sent role="status" hidden>Answer sent.</p>'
@@ -652,7 +652,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
  const partial=unavailable.querySelector('[data-for-you-partial]');
  const sources=unavailable.querySelector('[data-for-you-sources]');
  const countLabel=section.querySelector('[data-stops-count]');
- const path=section.dataset.stopsPath,reviewPath=section.dataset.reviewPath;
+ const path=section.dataset.stopsPath,cardPath=section.dataset.cardPath;
  const pending=new Set(),cleared=new Set(),loadingFailures=new WeakSet();
  let count=0,reading=null,applied=0;
  function drawUnavailable(){
@@ -765,7 +765,9 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
     const reply=await response.json().catch(()=>null);
     throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
-   if((await response.json().catch(()=>null))?.applied===false) return;
+   const reply=await response.json().catch(()=>null);
+   if(reply?.applied===false) return;
+   if(closing) showMovedItem(reply);
    cleared.add(id);
    void refresh();
   }catch(error){
@@ -787,7 +789,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   if(pending.has(key) || pending.has(card.dataset.clearId)) return;
   const link=card.querySelector('[data-refusal-control]');
   const item=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
-  const query=new URLSearchParams({body:key,view:'studio-inline',item});
+  const query=new URLSearchParams({body:key,item});
   pending.add(key);
   sent.hidden=true;
   buttons.forEach(choice=>choice.disabled=true);
@@ -795,7 +797,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   let saved=false;
   try{
    const signal=()=>AbortSignal.timeout(pageRequestSeconds()*1000);
-   const response=await readReviewPage(reviewPath+'?'+query,{cache:'no-store',signal:signal()},signal);
+   const response=await readReviewPage(cardPath+'?'+query,{cache:'no-store',signal:signal()},signal);
    if(!response.ok) throw new Error('This question is no longer available.');
    const template=document.createElement('template');
    template.innerHTML=await response.text();
@@ -806,13 +808,14 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(reviewPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
+   const answer=await heldFetch(cardPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
     itemName:card.querySelector('h2').textContent,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
    if(result?.applied===false){void refresh();return;}
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
+   showMovedItem(result);
    card.setAttribute('data-refusal-delivery','sending');
   }catch(error){
    status.textContent=error.message || 'The answer failed.';status.hidden=false;

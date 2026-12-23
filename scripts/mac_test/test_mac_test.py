@@ -38,13 +38,14 @@ from zoneinfo import ZoneInfo
 from scripts.lint.memory_test_support import write_config_fixture, commit_config_fixture, config_environment
 
 from scripts.production import hold_words, staff
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
+from scripts.build_hold.build_hold_test_support import TERMINAL_CHILD, fixture_hold_words
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 from scripts.lib import conf
 from scripts.lib import test_hang_guard
+from scripts.message.unit_labels import UnitLabels
 
 if TYPE_CHECKING:
     from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase
@@ -356,7 +357,11 @@ class MacTestCommandTests(NotificationGuardedTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        from scripts.build_hold.build_hold_test_support import terminal_fixture
+
+        terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "proc").mkdir()
         self.state_directory = self.root / "state"
         self.stub_directory = self.root / "stubs"
         self.bin_directory = self.root / "bin"
@@ -516,15 +521,27 @@ class MacTestCommandTests(NotificationGuardedTestCase):
             return real_run(command, capture_output=capture_output, text=text, check=check,
                             timeout=timeout, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr)
 
-        with (mock.patch.object(subprocess, "run", side_effect=run),
+        with (ExitStack() as stack, mock.patch.object(subprocess, "run", side_effect=run),
               mock.patch.object(mac_test, "start_hold_recorder", side_effect=record)):
+            if (arguments[:1] == ("block",) and not self.children
+                    and not (self.state_directory / "run.json").exists()
+                    and not (self.state_directory / "claims").exists()
+                    and not (Path(selected_environment["BUILDLOG_DIR"]) / "admission/state.json").exists()):
+                from scripts.build_hold import build_hold
+
+                # Load the enforcer before the patch so its default arguments keep the real process table.
+                _ = build_hold.hold_enforcer()
+                _ = stack.enter_context(mock.patch.object(build_hold, "PROC_ROOT", self.root / "proc"))
             return invoke_cli(mac_test, mac_test.main, list(arguments), selected_environment, self.root)
 
     def start_command(
         self, *arguments: str, environment: dict[str, str] | None = None
     ) -> subprocess.Popen[str]:
+        command = [sys.executable]
+        if arguments[0] == "unblock":
+            command.extend(["-c", TERMINAL_CHILD + "from scripts.mac_test import mac_test\nsys.exit(mac_test.main())"])
         process = subprocess.Popen(
-            [sys.executable, str(SCRIPT), *arguments],
+            [*command, str(SCRIPT), *arguments],
             cwd=self.root,
             env=self.environment if environment is None else environment,
             stdin=subprocess.DEVNULL,
@@ -1719,11 +1736,8 @@ finally:
 
     def test_blocks_within_one_second_have_distinct_since_keys_and_ordered_events(self) -> None:
         self.write_config(ci_repo="")
-        source = """
-import sys
+        source = TERMINAL_CHILD + """
 from datetime import datetime, timedelta, timezone
-from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import mac_test
 
 class Clock(datetime):
@@ -1743,7 +1757,7 @@ for arguments in (
     sys.argv = ["mac_test.py", *arguments]
     assert mac_test.main() == 0
 """
-        result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT.parent)],
+        result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT)],
                                 env=self.environment, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
                                 pass_fds=(self.writer_write_fd,))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -3657,6 +3671,27 @@ fi
             f"Lost Mac claim released: {name}",
         ])
 
+    def test_watcher_saves_the_unit_and_a_plain_reason_for_the_queue(self) -> None:
+        from scripts.lint import memory_admit
+        from scripts.mac_test import offload
+
+        saved = self.saved_lost_claim()
+        key = claim_state.pending_start_key(claim_state.claim_identity(saved.record))
+        path = self.paths.directory / mac_test.LOST_CLAIM_REASONS
+        answers = (mac_test.ClaimReleaseRefused("claim_id=fixture-claim rc=missing", plain_reason="the Mac does not answer"),
+                   mac_test.ClaimReleaseRefused("the cleanup lease is busy"), mac_test.ClaimsReleased(1, ()))
+        read: list[object] = []
+        with (mock.patch.object(offload, "mac_cleanup_lease"),
+              mock.patch.object(memory_admit, "priority_labels",
+                                return_value={"holder-session": UnitLabels("director", unit="organon")}) as labels,
+              mock.patch.object(mac_test, "release_exact_claims", side_effect=answers), redirect_stdout(io.StringIO())):
+            for _ in answers:
+                _ = mac_test.claim_watch_pass(self.paths, mac_test.read_config(), mac_test.KeptFenceHolds({}))
+                read.append(json.loads(path.read_text()) if path.exists() else None)
+        self.assertEqual(read, [{key: {"unit": "organon", "reason": "the Mac does not answer"}},
+                                {key: {"unit": "organon", "reason": "the cleanup lease is busy"}}, None])
+        labels.assert_called_once_with(["holder-session"])
+
     def interrupt_retirement(self) -> tuple[claim_state.HeldClaim, claim_state.HeldClaim]:
         path, _ = self.saved_mirror_claim()
         claim, = claim_state.read_claims(self.paths)
@@ -3722,7 +3757,8 @@ fi
             self.assertEqual(floor_claims.serve(), 0)
         self.assertEqual(cast(object, json.loads(output.getvalue())), {
             "repositories": ["hana"], "mirrors": [],
-            "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}}})
+            "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}},
+            "worktrees": [{"path": str(self.root), "session": "holder-session", "what": "alpha tests"}] * 2})
         self.assertEqual(claim_state.read_claims(self.paths), (claim,))
         self.assertEqual(claim_state.read_lost_mac_fences(self.paths), (saved,))
         with (mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()),
@@ -3790,7 +3826,9 @@ fi
             return cast(object, json.loads(output.getvalue()))
 
         self.assertEqual(reply(), {"repositories": ["hana"], "mirrors": [],
-                                   "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}}})
+                                   "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}},
+                                   "worktrees": [{"path": str(self.root), "session": "holder-session",
+                                                  "what": "alpha tests"}]})
         observed = (f"dispatch_mac_id={self.machine_id}\n"
                     + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),

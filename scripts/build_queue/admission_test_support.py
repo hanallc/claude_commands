@@ -42,7 +42,7 @@ from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import (
     admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_config_fixture, write_pressure_reading,
 )
-from scripts.build_queue import admission_protocol as wire
+from scripts.build_queue import admission_protocol as wire, approved_moves
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
@@ -60,6 +60,7 @@ GIB = records.GIB
 READING_ALERT_HOLDER = duty_alert.Recipient(staff.StaffId(str(uuid.UUID(int=303))))
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
+WORDS_APPROVAL = approved_moves.WordsApproval()
 FIXTURE_POLICY = admission_policy_fixture()
 # run_once wakes for each scheduled pass and each socket, eventfd or watch event, and loop_turn
 # wakes it for a test thread. This cap only bounds an idle turn.
@@ -156,6 +157,8 @@ class ObservedAdmissionServer(service.AdmissionServer):
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
+        # A test that reads the state files sees the last pass. A test of the write interval turns this off.
+        self.writes_files_each_pass: bool = True
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
                          job_start_reader=job_start_reader, caller_role=caller_role,
                          member_row=member_row, member_producer=member_producer,
@@ -166,6 +169,10 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def close(self) -> None:
         with self.wake_lock:
             super().close()
+
+    @override
+    def _snapshot_interval(self) -> float:
+        return 0.0 if self.writes_files_each_pass else super()._snapshot_interval()
 
     @staticmethod
     def _fixture_pin(connection: service.Connection | service.NoConnection) -> wire.MachinePin | None:
@@ -873,6 +880,19 @@ class AdmissionFixture(ExitStack):
                     self.server.run_once(float("inf"))
             with peer.makefile("rb") as stream:
                 return [wire.parse_reply(stream.readline())]
+
+    def approve_move(self, pid: int, *, words: str = "nate: move it first", actor: str = "user",
+                     agent: str = "", approval: approved_moves.WordsApproval | approved_moves.GrantApproval
+                     = WORDS_APPROVAL, unit: str = "", to_place: int = 1) -> approved_moves.MoveProgress:
+        """Record an approved move of the waiting run of this pid, then run one pass (List 408)."""
+        with self.loop_turn():
+            key = next(waiting.row.get("move_id", "") for waiting in self.server.waiters.values()
+                       if waiting.row["pid"] == pid)
+            approved_moves.save_action(self.state_dir, approved_moves.PersonAction(
+                f"move-{pid}-{uuid.uuid4().hex[:8]}", approved_moves.MoveRun(key, 0, approval, to_place),
+                unit, actor, agent, self.clock.now(), words))
+            _ = self.run_pass()
+            return self.server.moves
 
     def occupy_host(self) -> wire.Admitted:
         """Keep one measured run active without another memory keep-aside.

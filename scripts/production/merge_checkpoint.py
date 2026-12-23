@@ -19,6 +19,7 @@ import bisect
 import fcntl
 import hashlib
 import json
+from io import StringIO
 import os
 import re
 import shlex
@@ -32,7 +33,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
@@ -46,7 +47,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_records
-from scripts.lib import step_report
+from scripts.lib import recorder_snapshot, step_report
 
 
 def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | None,
@@ -639,7 +640,9 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         raise Refusal(refusal)
     git_dir, top = Path(directory), Path(toplevel)
     owner = git_dir / worktrees.CHECKPOINT_GATE_OWNER
-    registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
+    listing = worktree_records.read_worktree_list(
+        source, lambda: local_git(source, "worktree", "list", "--porcelain", "-z"))
+    registered = good(listing, "gate checkout").split("\0")
     if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
             or owner.is_symlink()):
         raise Refusal(refusal)
@@ -2784,39 +2787,45 @@ def notify_style(checkout: Path, branch: str, tip: str) -> bool:
         return False
 
 
+def _record_wait(action: Callable[[], str], fallback: str) -> str:
+    # Staff and configuration readers can write warnings to stderr.
+    errors = StringIO()
+    try:
+        with redirect_stderr(errors):
+            result = action()
+        if result:
+            return result
+    except SystemExit as error:
+        if error.code is not None and not isinstance(error.code, int):
+            print(error.code, file=errors)
+    except recorder_snapshot.OldRecorderState as error:
+        print(error, file=errors)
+    except Exception as error:
+        import traceback
+        traceback.print_exception(error, file=errors, chain=False)
+    message = errors.getvalue().encode("utf-8", "backslashreplace").decode("utf-8")
+    checkpoint_gate.report("wait", "NotRecorded", message.strip() or fallback)
+    return ""
+
+
 @contextmanager
-def _external_merge_wait(arguments: list[str]) -> Generator[None, None, None]:
+def _external_merge_wait(start: Callable[[], str]) -> Generator[None, None, None]:
     if os.environ.get(PROBE_ENV) == "1":
         yield
         return
-    recorder = [PYTHON, str(Path(progress_history.__file__))]
-    wait_id = ""
-    try:
-        started = subprocess.run([*recorder, *arguments], capture_output=True, text=True, check=False)
-        wait_id = started.stdout.strip() if started.returncode == 0 else ""
-        if not wait_id:
-            checkpoint_gate.report("wait", "NotRecorded", started.stderr.strip() or "recorder returned no wait id")
-    except OSError as error:
-        checkpoint_gate.report("wait", "NotRecorded", str(error))
+    wait_id = _record_wait(start, "recorder returned no wait id")
     try:
         yield
     finally:
         if wait_id:
-            try:
-                finished = subprocess.run([*recorder, "finish-external-wait", "--wait-id", wait_id],
-                                          capture_output=True, text=True, check=False)
-                if finished.returncode:
-                    checkpoint_gate.report("wait", "NotRecorded", finished.stderr.strip() or "cannot close the gate wait")
-            except OSError as error:
-                checkpoint_gate.report("wait", "NotRecorded", str(error))
+            _ = _record_wait(partial(progress_history.finish_external_wait, wait_id), "cannot close the gate wait")
 
 
 @contextmanager
 def gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Generator[None, None, None]:
     """Resolve the full checkpoint in durable history, including finished runs."""
-    with _external_merge_wait(["start-checkpoint-wait", "--commit", checkpoint,
-        "--working-dir", str(worktree), "--phase-id", phase_id, "--unit", unit,
-        "--reason", "checkpoint merge tests"]):
+    with _external_merge_wait(partial(progress_history.start_checkpoint_wait, checkpoint, worktree,
+                                      phase_id, unit, "checkpoint merge tests")):
         yield
 
 
@@ -2824,8 +2833,8 @@ def gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Gene
 def child_handoff_wait(production: str, checkpoint: str) -> Generator[None, None, None]:
     """A child branch checkpoint belongs to its production, with no phase."""
     owner = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
-    with _external_merge_wait(["start-handoff-wait", "--production", production,
-        "--commit", checkpoint, "--owner-session", owner, "--reason", "child production merge tests"]):
+    with _external_merge_wait(partial(progress_history.start_handoff_wait, production, checkpoint,
+                                      owner, "child production merge tests")):
         yield
 
 
@@ -4131,7 +4140,7 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
                 # Check the targets before starting the probes.
                 _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
                 with checkpoint_gate.merge_test_run():
-                    submitted = checkpoint_gate.gate_step_command(command, tree, locks)
+                    submitted = checkpoint_gate.gate_step_command(checkpoint_gate.main_gate_command(command), tree, locks)
                 probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
                                checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
             results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
@@ -5326,9 +5335,11 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
                 assert plan is not None
                 if not moved:
                     running = {entry.run for entry in live.values()}
-                    for run in merge_bisect.search_runs(plan):
-                        cancellation.check()
-                        if run not in running:
+                    waiting = [run for run in merge_bisect.search_runs(plan) if run not in running]
+                    # The group returns the row when the live runs end, and tests the other rows together.
+                    if waiting and _requested_return(group) is None:
+                        for run in waiting:
+                            cancellation.check()
                             start(run, 1)
                 if not live:
                     break
@@ -5366,6 +5377,25 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
         upstream = fetch_gate_base(batch.production, "return")
         return _resume_group_base(batch, group, upstream, _group_main(batch.production))
     return group.begin(merge_group_record.Step.PLANNING)
+
+
+def _untested_move(checkout: Path, plan: merge_bisect.Plan, run: merge_bisect.Run,
+                   merge_tests: tuple[tuple[str, ...], ...]) -> str:
+    """Say why a green whole group needs no new test on its new base, or "" when it needs one (List 5961)."""
+    tested = merge_bisect.tested_whole(plan, run)
+    if tested is None or not batch_ancestor(checkout, tested[0], run.base_commit):
+        return ""
+    base, tip = tested
+    trees = good(git(checkout, "rev-parse", f"{base}^{{tree}}", f"{run.base_commit}^{{tree}}"), "test").splitlines()
+    if trees[0] == trees[1]:
+        return "with no file change"
+    if settings_commits_only(checkout, run.base_commit, base):
+        return "only by settings commits"
+    paths = docs_only_paths(checkout, ((run.base_commit, base),), merge_tests)
+    # A row of the group can add a test that names the document.
+    if paths and not _tests_name_paths(checkout, (tip,), paths):
+        return "only by documents"
+    return ""
 
 
 def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
@@ -5419,6 +5449,9 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
         if formatted:
             paths = paths.union(good(git(checkout, "diff", "--name-only", "--no-renames", run.base_commit, formatted), "test").splitlines())
         commands = tuple(dict.fromkeys(command for request in gate_rows for command in request.merge_tests))
+        if plan is not None and not formatted and (move := _untested_move(checkout, plan, run, commands)):
+            checkpoint_gate.report("test", "ok", f"main moved {move}; the green group merges with no retest")
+            gate_rows, paths, commands = tuple[MergeRequest, ...](), frozenset[str](), ()
         gate_items: dict[CheckpointCommand, list[MergeRequest]] | None = None
         items: dict[str, ItemRecord] = {}
 

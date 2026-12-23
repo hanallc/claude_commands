@@ -1647,7 +1647,8 @@ window.fetch=async(url,options)=>{
  let releaseRefresh;
  const refreshResponse=new Promise(resolve=>{releaseRefresh=resolve;});
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===answered && options.body.get('outcome')==='question')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===answered && fields.get('outcome')==='question')
    return Promise.resolve(Response.json(SAVED_RESPONSE));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body')) return refreshResponse;
@@ -1844,7 +1845,8 @@ window.fetch=async(url,options)=>{
  };
  const fetchPage=window.fetch;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='answer')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===question && fields.get('outcome')==='answer')
    return Promise.resolve(Response.json({answer:'Use wide cards.',words_saved:true,state:'Done'}));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body'))
@@ -2165,7 +2167,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertFalse(review_items.on_list(card))
         self.assertIn(key, {entry["key"] for entry in fresh.entries})
         self.assertIn(key, {entry["key"] for entry in review_page.build_snapshot(self.root).entries})
-        with self.assertRaisesRegex(review_items.ReviewRecordChanged, "A move to the List is pending"):
+        # An OSError keeps the action in the store, and the server repeats it after the repair.
+        with self.assertRaisesRegex(OSError, "A move to the List is pending"):
             _ = review_page.submit(self.root, request, self.status, snapshot=fresh)
         with self.assertRaisesRegex(list_destination.InvestigationError, "A move to the List is pending"):
             _ = investigation.mark_read(native.owner, native.id)

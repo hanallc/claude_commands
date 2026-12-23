@@ -224,6 +224,18 @@ class DirectSave:
     """The original HTTP handler owns this request until it finishes."""
     hold: str
     result: HeldResponse | HoldState = field(default_factory=lambda: HoldState.PENDING)
+    # A request with no ID ends with its reply. Its next press is a new save.
+    repeats_failure: bool = True
+    follow_hold: bool = False
+    reply_started: bool = False
+
+    def defer_reply(self, response: HeldResponse) -> bool:
+        self.result = response
+        return self.follow_hold and response.needs_retry()
+
+    def finished(self) -> bool:
+        return (isinstance(self.result, HeldResponse)
+                and not (self.repeats_failure and self.result.needs_retry()))
 
 
 @dataclass(frozen=True)
@@ -364,6 +376,7 @@ class Holds:
         self._waiting_for_list: set[str] = set()
         self._releasing: set[str] = set()
         self._active: dict[str, PendingFile] = {}
+        self._direct: dict[str, DirectSave] = {}
         self._list_commits: dict[str, ListCommit] = {}
         # A replay to one of these paths carries a proof that its handler claims with replay_handler.
         self._tracked_paths: frozenset[str] = tracked_paths
@@ -495,6 +508,24 @@ class Holds:
                 previous = _digest(existing["path"], original)
         return not previous or previous == digest
 
+    def last_other_send(self, path: str, body: bytes, items: frozenset[str]) -> str:
+        """Name the latest save of these items that is not this same form. An unread log makes the form a new send."""
+        digest = _digest(path, body)
+        try:
+            with self._lock:
+                for request in save_log.sends(self._folder.parent, (items | {save_log.target(path, body).item}) - {""}):
+                    direct = self._direct.get(request)
+                    if direct is not None and isinstance(direct.result, HeldResponse) and 400 <= direct.result.status < 500:
+                        # This refusal has no line in the log yet.
+                        continue
+                    saved = self._existing(request)
+                    if saved is BadFile.UNREADABLE or saved.get("digest") != digest:
+                        return request
+        except OSError as error:
+            print(f"review-links save log: {error}", file=sys.stderr)
+            return new_hold_id()
+        return ""
+
     def request_key(self, request: str, path: str, body: bytes, *, identity: bytes = b"") -> str:
         """Choose the hold before the server reserves an action receipt."""
         if not request:
@@ -531,17 +562,20 @@ class Holds:
             yield held
             return
         action = DirectSave(key)
+        with self._lock:
+            self._direct[key] = action
         try:
             yield action
         finally:
             try:
-                if isinstance(action.result, HeldResponse) and not action.result.needs_retry():
+                if isinstance(action.result, HeldResponse) and action.finished():
                     self._record_replay(key, action.result)
                 else:
                     with self._lock:
                         self._retrying.add(key)
             finally:
                 with self._lock:
+                    del self._direct[key]
                     self._releasing.remove(key)
                     self._finish_release(key)
                     self._lock.notify_all()
@@ -599,9 +633,14 @@ class Holds:
         return {"hold": hold_id, "seconds": seconds}
 
     def active_bodies(self, path: str) -> tuple[bytes, ...]:
-        """Return the bodies of scheduled sends and replays for this path."""
+        """Return the bodies of unfinished sends for this path.
+
+        A direct save sets its result before the reply leaves. A page read after the reply shows the card.
+        """
         with self._lock:
-            bodies = [saved.get("body", "") for saved in self._active.values() if saved.get("path") == path]
+            finished = {key for key, action in self._direct.items() if action.finished()}
+            bodies = [saved.get("body", "") for key, saved in self._active.items()
+                      if saved.get("path") == path and key not in finished]
         decoded: list[bytes] = []
         for body in bodies:
             try:
@@ -662,13 +701,18 @@ class Holds:
         del saved
         return frozenset()
 
+    def order_values(self, hold_id: str, saved: PendingFile) -> frozenset[str]:
+        """Return the values that put this request behind each earlier request with one of them."""
+        # A status request can read the saved words while the owner message waits.
+        item = "" if urlsplit(saved["path"]).path == "/console/review-save-failure" else self._targets[hold_id].item
+        shared = self.shared_values(saved)
+        return shared | {item} if item else shared
+
     def _schedule(self, hold_id: str, saved: PendingFile) -> None:
         self._active[hold_id] = saved
         if hold_id not in self._targets:
             self._targets[hold_id] = save_log.target(saved["path"], base64.b64decode(saved["body"]))
-        # A status request can read the saved words while the owner message waits.
-        item = "" if urlsplit(saved["path"]).path == "/console/review-save-failure" else self._targets[hold_id].item
-        self._order[hold_id] = self.shared_values(saved) | (frozenset((item,)) if item else frozenset())
+        self._order[hold_id] = self.order_values(hold_id, saved)
         if saved["state"] == "applying":
             self._recovering.add(hold_id)
         self._start_timer(hold_id, 0 if saved["state"] == "applying" else max(0.0, saved["due"] - time.time()))
@@ -1008,7 +1052,7 @@ class Holds:
                 self._unwritten[hold_id] = released
                 self._retrying.add(hold_id)
         state: save_log.State = ("kept by rule 3" if outcome.kept else
-                                 "refused" if 400 <= response.status < 500 else "applied")
+                                 "refused" if response.status >= 400 else "applied")
         save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"])
 
     def pictures(self, hold_id: str) -> PictureBatch:
@@ -1131,7 +1175,9 @@ class Holds:
     def expire(self) -> None:
         """Keep incomplete requests and files that the server cannot read."""
         oldest = time.time() - result_keep_seconds()
-        self._expire_refusals(oldest)
+        # A refusal stays as long as an applied result and its confirmation mark together.
+        oldest_refusal = oldest - result_keep_seconds()
+        self._expire_refusals(oldest_refusal)
         if not self._folder.is_dir():
             return
         for path in self._folder.iterdir():
@@ -1146,8 +1192,7 @@ class Holds:
                     saved = self._read_hold(path)
                     if saved is not BadFile.UNREADABLE and saved["state"] == "released":
                         if _refused(saved):
-                            # A refusal stays as long as an applied result and its confirmation mark together.
-                            if saved["released_at"] < oldest - result_keep_seconds():
+                            if saved["released_at"] < oldest_refusal:
                                 path.unlink(missing_ok=True)
                         elif saved["released_at"] < oldest:
                             self.confirm(path.stem)

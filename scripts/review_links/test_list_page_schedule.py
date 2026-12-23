@@ -30,7 +30,7 @@ from scripts.production import (
 from scripts.review_links import (
     console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
     studio_page, change_page, question_record, studio_cache, review_actions, review_items,
-    review_page,
+    review_page, send_hold,
 )
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
@@ -1280,10 +1280,10 @@ document.body.append(result);
  const fetchPage=window.fetch.bind(window);
  window.fetch=async (path,options)=>{
   if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
-  window.fetch=fetchPage;
-  window.completeDeliveredSave=async()=>(
-   await fetchPage(path,{...options,signal:undefined})
-  ).ok;
+  window.completeDeliveredSave=async()=>{
+   window.fetch=fetchPage;
+   return (await fetchPage(path,{...options,signal:undefined})).ok;
+  };
   throw new DOMException('The save timed out.','TimeoutError');
  };
 })()""")
@@ -1293,12 +1293,45 @@ document.body.append(result);
                 _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                 self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
 
+            def recover_stored_save(entry: list_records.ListItem) -> None:
+                deliver_on_open_page(entry, 8)
+                notice = "document.getElementById('delivered-seen-failure')"
+                self.studio_wait(f"!!{mark}")
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.deliveryPosts=0;
+ window.fetch=async (path,options)=>{
+  if(options?.method==='POST' && String(path).includes('delivered-seen=1')) deliveryPosts++;
+  const response=await fetchPage(path,options);
+  if(response.headers.get('X-Send-Hold')==='pending') window.deliveryPending=response.url;
+  if(response.url===window.deliveryPending && response.status===200) window.deliverySaved=true;
+  return response;
+ };
+})()""")
+                seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+                original = seen.read_bytes()
+                seen.unlink()
+                seen.mkdir()
+                try:
+                    with patch.object(send_hold, "result_wait", return_value=0.1):
+                        self.studio_click(button)
+                        self.studio_wait("window.deliveryPending")
+                        self.assertTrue(self.studio_evaluate(f"(!{mark} || {mark}.hidden) && {notice}.hidden"))
+                finally:
+                    seen.rmdir()
+                    _ = seen.write_bytes(original)
+                self.studio_wait(f"window.deliverySaved && !{mark} && {notice}.hidden && !{notice}.textContent")
+                self.assertEqual(self.studio_evaluate("window.deliveryPosts"), 1)
+                self.assertIn(list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, entry.id)).delivery_key,
+                              list_page.delivered_seen(self.root / "reviews"))
+
             repairs: tuple[tuple[str, Callable[[list_records.ListItem], None]], ...] = (
                 ("click during a save", click_during_save),
                 ("click the New icon", click_the_icon),
                 ("retry a refused save", retry_refused_save),
                 ("refresh after a timed-out save succeeds", refresh_after_late_save),
                 ("retry after a refresh omits the delivery", lambda entry: retry_refused_save(entry, omit_record=True)),
+                ("recover a stored save after a disk failure", recover_stored_save),
             )
             for action, check in repairs:
                 with self.subTest(action=action):
@@ -2704,6 +2737,7 @@ window.fetch=async(_path,options={})=>{
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": sequence})
         _ = the_list.add(MORTY.id, "Set the time zone to Eastern time", owner=OTHER.id, source="nate",
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": one_time})
+        _ = the_list.update(MORTY.id, "L1", {"related_to": (2,)}, source="morty")
         first = list_records.ScheduledSeries(start, repeat_rule.parse("FREQ=DAILY"), limit)
         _ = the_list.add(MORTY.id, "Check the first run", owner=OWNER.id, source="nate",
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": first})
@@ -2802,10 +2836,18 @@ window.fetch=async(_path,options={})=>{
   const picker=form.querySelector('[data-later-menu]');
   if(picker.hidden) form.querySelector('[data-later-toggle]').click();
   const words=picker.querySelector('[data-schedule-words]');
+  const time=picker.querySelector('[data-later-time]');
+  time.focus();time.click();
+  const times=picker.querySelector('[data-later-times]');
+  check(times.matches(':popover-open'),'The time list opens.');
+  time.click();
   words.value='';
+  check(time.getAttribute('aria-label')==='Start time','The compact time has the name Start time.');
   words.dispatchEvent(new Event('input',{bubbles:true}));
+  check(!time.hasAttribute('aria-label') && time.labels[0].textContent==='Time','Parking names the field Time.');
+  check(!times.style.left && !times.style.top && !times.style.maxHeight,'Parking clears the compact position.');
   picker.querySelector('[value=park]').click();
-  const dialog=document.querySelector('.list-schedule-dialog[open]');
+  const dialog=document.querySelector('.schedule-dialog[open]');
   return {dialog,closePicker:()=>form.querySelector('[data-later-toggle]').click(),cancel:async()=>{
    const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
    dialog.querySelector('[data-cancel]').click();
@@ -2831,11 +2873,45 @@ window.fetch=async(_path,options={})=>{
 (() => {
  const form=openItem(1);
  form.querySelector('[data-later-toggle]').click();
+ window.date=form.querySelector('[data-schedule-date]');
+ window.calendarOpen=()=>form.querySelector('[data-calendar]').matches(':popover-open');
+ date.scrollIntoView({block:'center',behavior:'instant'});
+})();
+""")
+                answer = browser.command("Runtime.evaluate", {"returnByValue": True, "expression": """
+(() => {const box=date.getBoundingClientRect();return [box.x+box.width/2,box.y+box.height/2];})()"""}, session)
+                point = cast(list[float], cast(dict[str, object], answer["result"])["value"])
+                for open_calendar in ("true", "false", "true", "false"):
+                    self.title_mouse(browser, "mousePressed", point)
+                    self.title_mouse(browser, "mouseReleased", point)
+                    evaluate(f"check(calendarOpen()==={open_calendar},'A click on the date switches the calendar.');")
+                evaluate(r"""
+(async () => {
+ const form=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ form.querySelector('[data-later-toggle]').click();
+ recordDetails(row(1)).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const card=overlay.closest('dialog');
+ overlay.querySelector('[data-later-toggle]').click();
+ const date=overlay.querySelector('[data-schedule-date]');
+ const escape=()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ date.click();
+ escape();
+ check(card.open && document.activeElement===date && !overlay.querySelector(':popover-open'),
+       'Escape closes the calendar and returns focus to the date.');
+ escape();
+ check(!card.open,'The second Escape closes the card.');
+ form.querySelector('[data-later-toggle]').click();
  const select=form.querySelector('[data-repeat]');
  check(select.value==='weekly','The saved weekly rule selects the weekly preset.');
  select.value='custom';select.dispatchEvent(new Event('change'));
- const dialog=document.querySelector('.list-schedule-dialog[open]');
+ const dialog=document.querySelector('.schedule-dialog[open]');
  check(dialog?.getAttribute('aria-label')==='Custom recurrence','Custom opens the editor.');
+ check(parseFloat(getComputedStyle(dialog).width)===26*parseFloat(getComputedStyle(document.documentElement).fontSize) &&
+  dialog.querySelector('input[value=date]').closest('label').textContent.trim()==='On a date',
+  'The List window keeps its width and its end date label.');
+ check(form.querySelector('[data-repeat-field]').checkVisibility() && select.labels[0].textContent==='Repeat',
+  'The List shows the Repeat label.');
  dialog.querySelector('[data-repeat-interval]').value='2';
  dialog.querySelector('[data-weekday="TH"]').click();
 })();
@@ -2844,7 +2920,7 @@ window.fetch=async(_path,options={})=>{
                                     {"width": 1024, "height": 1024, "deviceScaleFactor": 1, "mobile": False}, session)
                 evaluate(r"""
 (async () => {
- const dialog=document.querySelector('.list-schedule-dialog[open]');
+ const dialog=document.querySelector('.schedule-dialog[open]');
  const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
  await closed;
@@ -2855,7 +2931,10 @@ window.fetch=async(_path,options={})=>{
   check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
    'The schedule picker stays inside the viewport.');
   const instruction=picker.querySelector('[data-schedule-words]');
-  const calendar=picker.querySelector('[data-later-grid]');
+  const calendar=picker.querySelector('[data-schedule-date]');
+  const size=getComputedStyle(calendar).fontSize;
+  check(['[data-later-time]','[data-repeat]'].every(selector=>getComputedStyle(picker.querySelector(selector)).fontSize===size),
+   'The List date, time and repeat controls use the same font size.');
   const save=picker.querySelector('[value=park]');
   check(calendar.getBoundingClientRect().bottom<instruction.getBoundingClientRect().top,
    'The picker stacks the fields at this width.');
@@ -2871,7 +2950,7 @@ window.fetch=async(_path,options={})=>{
                 scope_proof = os.environ.get("LIST_PARK_SCOPE_PROOF")
                 if scope_proof:
                     evaluate("window.parkScopeProof=showParkScope(1);")
-                    capture_proof(".list-schedule-dialog[open]", Path(scope_proof))
+                    capture_proof(".schedule-dialog[open]", Path(scope_proof))
                     evaluate("parkScopeProof.cancel();")
                 evaluate(r"""
 (() => {
@@ -2886,7 +2965,7 @@ window.fetch=async(_path,options={})=>{
                     {"name": "prefers-reduced-motion", "value": "reduce"}]}, session)
                 evaluate(r"""
 (async () => {
- let dialog=document.querySelector('.list-schedule-dialog[open]');
+ let dialog=document.querySelector('.schedule-dialog[open]');
  const box=dialog.getBoundingClientRect();
  check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
   'The Custom dialog stays inside a phone viewport.');
@@ -2902,14 +2981,14 @@ window.fetch=async(_path,options={})=>{
  checkPicker(picker);
  form.querySelector('[data-later-toggle]').click();
  form.querySelector('[value=remove]').click();
- dialog=document.querySelector('.list-schedule-dialog[open]');
+ dialog=document.querySelector('.schedule-dialog[open]');
  check([...dialog.querySelectorAll('label:not([hidden])')].map(label=>label.textContent.trim()).join(',')===
   'This run,This and following runs,All runs','A later run offers all three scopes.');
  const cancelled=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
  await cancelled;
  openItem(3).querySelector('[value=remove]').click();
- dialog=document.querySelector('.list-schedule-dialog[open]');
+ dialog=document.querySelector('.schedule-dialog[open]');
  check(dialog.querySelector('[data-scope-following]').hidden,'The first run omits the following scope.');
  const firstRunClosed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
@@ -3012,8 +3091,15 @@ window.scheduleChecks=(async function*(){
  const words=form=>form.querySelector('[data-schedule-words]');
  const edit=control=>control.dispatchEvent(new Event('input',{bubbles:true}));
  const pickDate=(form,date)=>{
-  form.querySelector('[data-later-month-step="1"]').click();
-  form.querySelector('[data-date="'+date+'"]').click();
+  const calendar=form.querySelector('[data-calendar]');
+  if(!calendar.matches(':popover-open')) form.querySelector('[data-schedule-date]').click();
+  const click=selector=>{
+   const button=calendar.querySelector(selector);
+   check(button.checkVisibility() && !button.disabled,'The calendar must show an active button for '+selector);
+   button.click();
+  };
+  click('[data-later-month-step="1"]');
+  click('[data-date="'+date+'"]');
  };
  const waitForSave=async(form,save,scope,{lost=false,date,instruction,rule,repeatZone,refusal,
                                         advanceRun=false,reason,laterWords}={})=>{
@@ -3040,7 +3126,7 @@ window.scheduleChecks=(async function*(){
   });
   save.click();
   if(scope){
-   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   const dialog=document.querySelector('.schedule-dialog[open]');
    const selected=dialog.querySelector('[value='+scope+']');
    check(!selected.disabled,'The requested scope is available.');
    selected.click();
@@ -3092,6 +3178,37 @@ window.scheduleChecks=(async function*(){
   if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
   form.elements.until.value='2026-11-30T09:00';edit(form.elements.until);
   words(form).value=task;edit(words(form));
+  if(number===6){
+   const time=form.querySelector('[data-later-time]');
+   const date=form.querySelector('[data-schedule-date]');
+   const move=step=>form.querySelector('[data-later-month-step="'+step+'"]').click();
+   date.click();
+   for(let month=0;month<4;month++) move(1);
+   form.querySelector('[data-date="2027-03-14"]').click();
+   time.value='02:30';edit(time);
+   check(form.querySelector('[value=park]').disabled &&
+    form.querySelector('[data-schedule-status]').textContent==='This time does not exist on this date.',
+    'The List editor must refuse the skipped hour.');
+   const zone=form.querySelector('[data-schedule-zone]'),summary=form.querySelector('[data-later-summary]');
+   date.click();
+   for(let month=0;month<8;month++) move(1);
+   form.querySelector('[data-date="2027-11-07"]').click();
+   time.value='01:30';edit(time);
+   check(!form.querySelector('[value=park]').disabled &&
+    zone.textContent==='GMT-04 (this time occurs twice; the first is used)','A repeated time names the instant that it uses.');
+   date.click();
+   for(let month=0;month<12;month++) move(-1);
+   form.querySelector('[data-date="2026-11-16"]').click();
+   time.value='09:00';edit(time);
+   check(form.querySelector('[value=park]').disabled && summary.textContent==='Select a time in the future.' &&
+    zone.textContent==='GMT-05','The List editor gives the reason for a past time.');
+   time.value='1';edit(time);
+   check(form.querySelector('[value=park]').disabled && summary.textContent==='Type a 24-hour time, for example 09:00.',
+    'The List editor gives the reason for an incomplete time.');
+   date.click();
+   form.querySelector('[data-date="2026-11-30"]').click();
+   time.value='09:00';edit(time);
+  }
   if(task){
    const select=form.querySelector('[data-repeat]');
    check([...select.options].map(option=>option.textContent).join('|')===
@@ -3099,7 +3216,7 @@ window.scheduleChecks=(async function*(){
     'The repeat options follow the picked date.');
    select.value=repeat;select.dispatchEvent(new Event('change'));
    if(repeat==='custom'){
-    const dialog=document.querySelector('.list-schedule-dialog[open]');
+    const dialog=document.querySelector('.schedule-dialog[open]');
     const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
     dialog.querySelector('[data-repeat-interval]').value='2';
     dialog.querySelector('[data-weekday="TH"]').click();
@@ -3178,8 +3295,12 @@ window.scheduleChecks=(async function*(){
   if(options.date || options.instruction || options.repeat || (action==='park' && options.advanceRun)){
    form.querySelector('[data-later-toggle]').click();
    const select=form.querySelector('[data-repeat]');
-   if(options.savedLabel)
+   if(options.savedLabel){
     check(select.selectedOptions[0].textContent===options.savedLabel,'Repeat shows the saved rule.');
+    const custom=form.querySelector('[data-edit-custom]');
+    check(custom.checkVisibility()===options.savedLabel.startsWith('Custom') &&
+     custom.textContent==='Edit custom repeat','A custom rule shows its edit button.');
+   }
    if(options.wall){form.elements.until.value=options.wall;edit(form.elements.until);}
    else if(options.date) pickDate(form,'2026-12-01');
    if(options.label)
@@ -3191,7 +3312,7 @@ window.scheduleChecks=(async function*(){
    if(options.repeat){
     select.value=options.repeat;select.dispatchEvent(new Event('change'));
     if(options.repeat==='custom'){
-     const dialog=document.querySelector('.list-schedule-dialog[open]');
+     const dialog=document.querySelector('.schedule-dialog[open]');
      const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
      dialog.querySelector('[data-done]').click();
      await closed;
@@ -3504,17 +3625,21 @@ window.scheduleChecks=(async function*(){
  check(first?.get('until')==='2026-11-23T14:00:00.000Z','The first click sends the deadline');
  now=Date.parse('2026-11-30T14:01:00Z');
  words.value='Edited words';words.dispatchEvent(new Event('input',{bubbles:true}));
- await loseParkPost();
+ losePost();
+ lostHold=null; // The server still has the hold.
+ await waitForAction(()=>requests.length===2);
  const replay=requests[1];
  check(notice.hidden && !form.querySelector('[value="retry-park"]'),
   'The pending retry shows no failure line or Retry Park button');
  check(replay?.toString()===first.toString() && replay.get('words')==='Original words' && words.value==='Edited words',
   'The automatic retry sends the original request and keeps the edited draft');
- losePost();await flush();await finishRowMotion();
+ finishPost({parked:'true',parked_until:'Nov 23 09:00 EST'});
+ await waitForAction(()=>!form.dataset.sending);
+ await finishRowMotion();
  const above=document.querySelector('[data-hidden-action-status]');
- check(requests.length===2 && !notice.hidden &&
-  notice.textContent==='Save not confirmed: Fixture lost response' && above.hidden,
-  'The final failure shows one notice');
+ check(requests.length===2 && notice.hidden && above.hidden && words.value==='Edited words',
+  'The confirmed retry keeps the later words and shows no error.');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
  toggle.click();
  check(week.querySelector('small').textContent==='Mon 09:00','Next week stays available as a relative choice');
  week.click();
@@ -3571,7 +3696,7 @@ window.scheduleChecks=(async function*(){
  check(first?.get('until')==='2026-12-04T00:30:00.000Z','The first save sends the chosen instant');
  now=Date.parse('2026-12-05T13:00:00Z');
  finishPost({status:503,reason:'The park reply is unavailable.'});
- await flush();await flush();
+ await waitForAction(()=>requests.length===2);
  check(requests.length===2 && requests[1].toString()===first.toString(),
   'The automatic retry after a service error uses the same ID and instant');
  if(requests.length===2){finishPost({parked:'false',parked_until:''});await flush();}
@@ -4585,22 +4710,22 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
 '''.replace('REOPENED_PAGE', reopened), add_item=False, markup=before)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_shows_a_lost_remove_notice_when_its_details_are_closed(self) -> None:
+    def test_browser_shows_a_remove_refusal_when_its_details_are_closed(self) -> None:
         self.browser_action_sequence('''
  show('working');
  submit('remove');
  check(row.hidden,'the row leaves Working during Remove');
  check(document.querySelector('[data-record-motion]'),'Remove starts its exit animation');
  await finishRowMotion();
- losePost();await flush();
+ finishPost({reason:'Fixture refuses Remove'});await waitForAction(()=>!form.dataset.sending);
  await finishRowMotion();
- check(!row.hidden && row.dataset.unread==='true' && row.dataset.unread==='true',
-  'a lost Remove restores the row and unread mark');
+ check(!row.hidden && row.dataset.unread==='true',
+  'a refused Remove restores the row and unread mark');
  row.querySelector('.list-row').click();
- check(!recordIsOpen(row),'the user can close the details after a lost response');
+ check(!recordIsOpen(row),'the user can close the details after a refusal');
  const hiddenStatus=document.querySelector('[data-hidden-action-status]');
- check(!hiddenStatus.hidden && hiddenStatus.textContent==='Item 1: Save not confirmed: Fixture lost response',
-  'the table shows the lost response while the details are closed');
+ check(!hiddenStatus.hidden && hiddenStatus.textContent==='Item 1: Fixture refuses Remove',
+  'the table shows the refusal while the details are closed');
  row.querySelector('.list-toggle').click();
  check(hiddenStatus.hidden && form.querySelector('[data-send-status]').getClientRects().length>0,
   'opening the details shows the inline notice only');
@@ -4608,23 +4733,23 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  check(!hiddenStatus.hidden,'closing the details restores the notice above the table');
  row.querySelector('.list-toggle').click();
  submit('remove');finishPost({reason:'Fixture refuses Remove'});await flush();
- check(row.dataset.state==='Working' && row.dataset.unread==='true' && row.dataset.unread==='true',
+ check(row.dataset.state==='Working' && row.dataset.unread==='true',
   'a refused Remove retry restores the last saved unread state');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_switching_rows_moves_a_lost_remove_notice(self) -> None:
+    def test_browser_switching_rows_moves_a_remove_refusal(self) -> None:
         _ = self.add("Test List action retries", number=1)
         _ = self.add("Second List item", number=2)
         self.browser_action_sequence('''
  show('all');
  submit('remove');
  await finishRowMotion();
- losePost();await flush();
+ finishPost({reason:'Fixture refuses Remove'});await waitForAction(()=>!form.dataset.sending);
  await finishRowMotion();
  const above=document.querySelector('[data-hidden-action-status]');
  const inline=form.querySelector('[data-send-status]');
- const message='Save not confirmed: Fixture lost response';
+ const message='Fixture refuses Remove';
  const inlineOnly=()=>above.hidden && inline.textContent===message && inline.getClientRects().length>0;
  const aboveOnly=()=>!above.hidden && above.textContent==='Item 1: '+message && !inline.getClientRects().length;
  check(inlineOnly(),'The open row has the notice in its details.');
@@ -4644,16 +4769,16 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  for(const item of [row,second]){
   if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
   submit('remove',recordDetails(item).querySelector('[data-feedback-form]'));
-  losePost();await flush();
+  finishPost({reason:'Fixture refuses Remove'});await waitForAction(()=>!recordDetails(item).querySelector('[data-feedback-form]').dataset.sending);
   item.querySelector('.list-row').click();
  }
  const status=document.querySelector('[data-hidden-action-status]');
- const message=number=>'Item '+number+': Save not confirmed: Fixture lost response';
+ const message=number=>'Item '+number+': Fixture refuses Remove';
  const shows=number=>!status.hidden && status.textContent.includes(message(number));
  check(!shows(1) && shows(2),'only the latest hidden notice appears above the table');
  row.querySelector('.list-toggle').click();
  check(!shows(1) && shows(2),'opening row one preserves the latest notice');
- check(form.querySelector('[data-send-status]').textContent==='Save not confirmed: Fixture lost response',
+ check(form.querySelector('[data-send-status]').textContent==='Fixture refuses Remove',
   'row one shows its notice inline');
  row.querySelector('.list-toggle').click();
  check(!shows(1) && shows(2),'Closing row one does not restore the older notice.');
@@ -4667,13 +4792,17 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  form.elements.words.value='Which check passed?';
  form.elements.words.dispatchEvent(new Event('input'));
  const attempt=submit('question');
- finishPost({status:503,reason:'Fixture delivery status unavailable'});await flush();
- check(form.querySelector('[data-send-status]').textContent===
-  'Save not confirmed: Fixture delivery status unavailable','a service error leaves the save unconfirmed');
- const retry=submit('question');
- check(retry.id===attempt.id && retry.token===attempt.token,'the retry uses the original signature');
- finishPost({item_state:'Working',parked:'false'});await flush();
- check(form.elements.words.value==='','the confirmed reply clears the question');
+ finishPost({status:503,reason:'Fixture delivery status unavailable'});
+ await waitForAction(()=>requests.length===2);
+ const retry=requests[1];
+ check(!row.hidden && row.dataset.unread==='false' && form.dataset.sending &&
+  form.querySelector('[data-send-status]').hidden && document.querySelector('[data-hidden-action-status]').hidden,
+  'The question stays in progress without an error.');
+ check(retry.get('request')===attempt.id && retry.get('token')===attempt.token &&
+  retry.get('words')==='Which check passed?' && retry.toString()===requests[0].toString(),
+  'The automatic retry keeps the original signature and words.');
+ finishPost({item_state:'Working',parked:'false'});await waitForAction(()=>!form.dataset.sending);
+ check(requests.length===2 && form.elements.words.value==='','The confirmed retry clears the question.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

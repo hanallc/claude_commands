@@ -11,6 +11,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -31,6 +32,21 @@ def context(record: staff.StaffSnapshot, *, is_typed: Callable[[], bool]) -> str
 
         return goal.read_card(producers[0].id)
     except (OSError, ValueError, RecursionError):
+        return ""
+
+
+def holds_context(session_id: str, *, record: staff.StaffSnapshot) -> str:
+    """Show the worker holds for a unit director or showrunner."""
+    from scripts.hooks import conversation_pause
+
+    try:
+        if not conversation_pause.is_showrunner_or_unit_director(session_id, record=record):
+            return ""
+        from scripts.production import holds
+
+        return holds.prompt_context(datetime.now(timezone.utc))
+    except (OSError, ValueError, OverflowError) as error:
+        print(f"conversation-pause: holds: {error}", file=sys.stderr)
         return ""
 
 
@@ -63,7 +79,7 @@ def _emit_context(text: str) -> None:
 
 
 def main() -> None:
-    """Clear compaction and add the hold or goal context."""
+    """Clear the compaction marker and add the prompt context."""
     try:
         value = cast(object, json.load(sys.stdin))
     except (ValueError, RecursionError):
@@ -83,7 +99,7 @@ def main() -> None:
     if payload.get("hook_event_name") != "UserPromptSubmit":
         return
     fields = _session_fields(session_id)
-    if fields is None or ("paused" not in fields and fields.get("kind") != "producer"):
+    if fields is None or ("paused" not in fields and fields.get("kind") not in ("producer", "showrunner", "unit")):
         return
 
     from scripts.hooks import conversation_pause
@@ -93,10 +109,10 @@ def main() -> None:
         record = staff.StaffSnapshot((staff.StaffRow.from_json(fields),))
     except (OSError, ValueError, RecursionError):
         return
-    if conversation_pause.director_turn(session_id, record=record) is conversation_pause.DirectorTurn.HOLD:
-        _emit_context(conversation_pause.DIRECTOR_HOLD_CONTEXT)
-        return
+    paused = conversation_pause.director_turn(session_id, record=record) is conversation_pause.DirectorTurn.HOLD
     if "agent_id" in payload or not isinstance(prompt, str):
+        if paused:
+            _emit_context(conversation_pause.DIRECTOR_HOLD_CONTEXT)
         return
 
     def is_typed() -> bool:
@@ -111,9 +127,10 @@ def main() -> None:
         return (source is conversation_pause.PromptSource.TYPED
                 and not prompt.partition("\n")[2].startswith("Sender native id: "))
 
-    card = context(record, is_typed=is_typed)
-    if card:
-        _emit_context(card)
+    status_context = conversation_pause.DIRECTOR_HOLD_CONTEXT if paused else context(record, is_typed=is_typed)
+    extra_context = "\n\n".join(filter(None, (status_context, holds_context(session_id, record=record))))
+    if extra_context:
+        _emit_context(extra_context)
 
 
 if __name__ == "__main__":

@@ -637,6 +637,10 @@ cmd_tick() {
        [[ -n $console_host && $(hostname -s) == "$console_host" ]]; then
       launch_job "console-watch" "$PY" "${SCRIPT:h:h}/review_links/console_watch.py"
     fi
+    local -a queues=("${XDG_STATE_HOME:-$HOME/.local/state}/message/queue"/*.jsonl(N))
+    if (( ${#queues} )) && grep -Fq -e '"result_context"' -e 'Detached run result.' -e 'kept-handoff:kept' -- "${queues[@]}" >/dev/null; then
+      launch_job "message-reply-timers" "$PY" "$SEND" check-reply-timers --results-only || log_error "message timer check failed"
+    fi
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi
   local job_staff_file=${STAFF_FILE:-$HOME/.local/state/staff/staff.json}

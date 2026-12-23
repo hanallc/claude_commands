@@ -3952,6 +3952,75 @@ class LedgerTests(CostFixture):
             self.assertEqual(check(), 'daily_limit')
             self.assertEqual(priced.call_count, booked + 1)
 
+    def test_spending_check_keeps_totals_for_each_daily_limit_scope_and_moves_its_grants(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        outside = replace(request, daily_limit=OutsideDailyLimit('fixture exemption'))
+        project = ledger.GateSpendingReader._project_booking  # pyright: ignore[reportPrivateUsage]
+        reader = ledger.GateSpendingReader(book.directory)
+
+        def periods(checker: ledger.GateSpendingReader, preview: ledger.GateReservation, shift: int, grants: int
+                    ) -> tuple[str, tuple[object, ...]]:
+            preview = replace(preview, at=preview.at + shift, expires=preview.expires + shift)
+            added = tuple(replace(preview, attempt=f'granted-{number}', daily_limit=request.daily_limit)
+                          for number in range(grants))
+            with checker.locked_snapshot() as snapshot:
+                snapshot.evidence.gate_reservations.extend(added)
+                reason = checker.gate_booking_refusal(snapshot, self.settings, preview, ledger_locked=True, added=added)
+            _, totals = checker._spending_totals[type(preview.daily_limit)]  # pyright: ignore[reportPrivateUsage]
+            return reason, totals.periods
+
+        def check(shift: int, calculations: int, grants: int = 1) -> None:
+            with mock.patch.object(ledger.GateSpendingReader, '_project_booking', autospec=True, side_effect=project) as priced:
+                answers = [periods(reader, preview, shift, grants) for preview in (request, outside)]
+                self.assertEqual(priced.call_count, calculations)
+            self.assertEqual(answers, [periods(ledger.GateSpendingReader(book.directory), preview, shift, grants)
+                                       for preview in (request, outside)])
+
+        check(0, 2)
+        check(1, 0)
+        check(30, 0)
+        check(31, 2, grants=2)
+        check(32, 0, grants=2)
+
+        # A changed ended booking and a changed bill give new prices to both scopes.
+        with closing(sqlite3.connect(book.directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+            db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', '8') "
+                       + 'WHERE attempt = ?', (ended.attempt,)).close()
+        check(33, 2, grants=2)
+        self.assertEqual(periods(reader, request, 33, 2)[0], 'daily_limit')
+        bill_path, = book.bill_paths()
+        bill, = book.read_bills()
+        usage = ledger.UsageTypeCost('USE2-SpotUsage:' + request.instance_type, Decimal(3), Decimal(1), 'Hrs')
+        write_text_atomic(bill_path, json.dumps(ledger.charge_record(replace(bill, usage_types=(usage,), actual_usd=Decimal(3)))))
+        check(34, 2, grants=2)
+        check(35, 0, grants=2)
+
+        # A preview or a grant that passes midnight is priced again.
+        check(self.start + 2 * 86400 - request.at - 300, 2, grants=2)
+
+    def test_spending_check_prices_only_changed_ended_bookings(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        history = book.directory / ledger.GATE_BOOKING_HISTORY_NAME
+        reader = ledger.GateSpendingReader(book.directory)
+        rates = ledger._bill_rates  # pyright: ignore[reportPrivateUsage]
+
+        def check(shift: int, expected: str) -> set[str]:
+            preview = replace(request, at=request.at + shift, expires=request.expires + shift, instance_type='m7a.8xlarge')
+            with (mock.patch.object(ledger, '_bill_rates', side_effect=rates) as priced,
+                  reader.locked_snapshot() as snapshot):
+                self.assertEqual(reader.gate_booking_refusal(snapshot, self.settings, preview, ledger_locked=True, added=()),
+                                 expected)
+            return {cast(str, call.args[1]) for call in priced.call_args_list}
+
+        both = {ended.instance_type, 'm7a.8xlarge'}
+        self.assertEqual(check(0, ''), both)
+        os.utime(history, ns=(1, 1))
+        self.assertEqual(check(1, ''), {'m7a.8xlarge'})
+        with closing(sqlite3.connect(history)) as db, db:
+            db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', '8') "
+                       + 'WHERE attempt = ?', (ended.attempt,)).close()
+        self.assertEqual(check(2, 'daily_limit'), both)
+
     def test_compact_snapshot_releases_legacy_decoded_rows(self) -> None:
         compact, _, ended, _ = self.compact_availability_fixture()
         reader = ledger.GateSpendingReader(self.book.directory)

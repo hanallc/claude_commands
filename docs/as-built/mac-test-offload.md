@@ -264,6 +264,9 @@ A claim writer can finish a saved retirement under `state.lock` after the saved 
 The native Mac fence keeps the mirror protected after retirement.
 The watcher clears it after it confirms the exact run ended on the saved Mac.
 While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once for each change of the reason.
+It also saves the unit and the reason in plain words in `lost-claim-reasons.json`.
+While the lost claim holds the Mac, a waiting run shows `Mac held by a lost run of <unit> since <HH:MM>: <reason>` in place of the busy text.
+A run without a unit shows its step. A live claim keeps the busy text.
 
 - `free-now --settings FILE [--repo-root DIR]` reads local records without a lock or remote command.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
@@ -276,6 +279,20 @@ While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once
   A failed target probe blocks every repository.
   A version decline blocks only its repository.
   `verify.sh` passes its repository root with `--repo-root`.
+Only nate can order a clear of running work on the Mac or its guest.
+Give `--words '<quote>' --tab '<tab>' --time HH:MM` with each clear. Use the zone of `--zone`.
+
+The holder, a producer, or nate at a user terminal can end the block.
+`--holder` selects the block. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
+
 - `block --holder KEY --for TEXT --hours N [--showrunner NAME]` stores the holder key and the native session from `owning_session.owning_session()`.
   The build hold command supplies the fixed staff ID.
   A block admits its session and runs that already started on the Mac or its Linux guest.
@@ -299,8 +316,8 @@ While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once
   It also waits for live claims from other sessions and for CI.
   A queued or active run of `ci_workflow` can use the Mac until `ci_job` has status `completed`.
   The block records `ci_job` in `waiting_on` while a CI run may still use the Mac.
-  Use `/build:hold clear mac` to stop Mac steps that the queue started.
-  Use `/build:hold clear mac-linux` to stop guest gates that the queue started.
+  Only on nate’s order, use `/build:hold clear mac` to stop Mac steps that the queue started.
+  Only on nate’s order, use `/build:hold clear mac-linux` to stop guest gates that the queue started.
   Neither command stops a direct claim without a queue assignment.
 - **The message.** The block sends one free message with key `mac-free-<since>`. A staff holder receives it through the fixed staff ID. A holder outside staff uses the recorded session socket or given key. The message states which work ended and that the block remains active. A send.py exit status of 0 or 1 counts as delivery.
 - Every `gh` call is bounded by `gh_timeout_s`; the send and the session lookup by 30 s (`MAC_TEST_MESSAGE_TIMEOUT_S`). An empty `ci_repo` turns every `gh` call off.
@@ -1020,14 +1037,14 @@ The scan accepts lsof output only with exit status 0 or 1.
 
 ## Documentation copies
 
-`verify.sh doc` calls `copies.py hold` without a staged-tree argument.
-`hold` computes the staged tree and passes it to `copies.standing` through `StagedSource(tree)`.
-It prints the tree identity and checkout path on separate lines.
-`verify.sh` reads both lines.
+For a remote machine, `verify.sh doc` calls `copies.py hold --scratch` with the staged tree.
+`hold` uses the `HEAD` commit when its tree is the staged tree. Otherwise it makes a private commit of the staged tree.
+A step that already runs in a numbered copy and goes to a Linux SSH machine uses `copies.remote_step_source`, which always makes the private commit.
+Each route prints the checkout path, and `verify.sh` reads that line.
 The private index folder uses the configured `prefixes.copies-index` name through `build_folders.temporary_build_folder`.
 The copy owner holds the lease until the verify shell closes its input descriptor.
 Both routes use the staged snapshot.
-Local rustdoc keeps the original target directory. Remote rustdoc uses its mirror's build output.
+Local rustdoc uses the Cargo target of its numbered copy. Remote rustdoc uses its mirror's build output.
 The source index remains unchanged.
 A pass record still requires the original staged tree identity after the step.
 The token boundary, local repair rule, and step records remain in verify.sh.

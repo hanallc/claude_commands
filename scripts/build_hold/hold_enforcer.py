@@ -1147,12 +1147,10 @@ def protected_reason(
         return "" if drain else "verify.sh or a suite runner waits at its own hold gate"
     if any(is_sccache_server(item) for item in (process, *ancestors)):
         return "sccache server compiles for the holder too"
-    lineage = (process, *ancestors)
-    markers = {"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "UNIT_RUN_DIR", "UNIT_SESSION_DIR",
-               "PLAN_DELEGATE_BOARD_DIR", "PLAN_DELEGATE_SESSION_DIR"}
-    if (not any(build_hold.audit_command(item) in {"claude", "codex"} for item in lineage)
-            and not any(item.environment.get(marker) for item in lineage for marker in markers)
-            and any(item.tty_nr != 0 or item.desktop_app for item in lineage)):
+    from scripts.build_queue.named_machines import user_terminal
+
+    if user_terminal((build_hold.audit_command(item), item.environment, item.tty_nr != 0 or item.desktop_app)
+                     for item in (process, *ancestors)):
         return "user terminal or desktop app, with no agent ancestor or session marker"
     return ""
 
