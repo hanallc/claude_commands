@@ -26,7 +26,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
-from enum import Enum, StrEnum
+from enum import Enum, StrEnum, auto
 from functools import cache, cached_property, lru_cache, partial
 from importlib import import_module
 from pathlib import Path
@@ -51,7 +51,7 @@ from scripts.production import list_records, new_records
 from scripts.production.list_records import (
     ActionChanged as ActionChanged,
     AFTER_CONDITION as AFTER_CONDITION, AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
-    AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
+    AwaitingArrival, AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
     Eta, EtaDescription, EtaMoveRequest, EtaRange, EtaStatus, EvidenceCopyRemoved, FeedbackRecipient,
     FieldChange, GoClosedInTab, GoClosedNo, GoDone, GoGiven, GoNotDelivered, GoRefused, GoRequestDetails,
     GoResult, GoRunning, GoState, GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange,
@@ -794,12 +794,17 @@ def require_active_parking(value: Parking, moment: datetime) -> None:
 
 
 def _run_delivery_fields(delivery: RunDelivery) -> dict[str, object]:
-    confirmation = delivery.confirmation
+    match delivery.confirmation:
+        case AwaitingConfirmation(deadline):
+            confirmation, confirm_by = "waiting for confirmation", time_text(deadline)
+        case AwaitingArrival(report_at):
+            confirmation, confirm_by = "waiting for arrival", time_text(report_at)
+        case waiting_or_result:
+            confirmation, confirm_by = waiting_or_result.value, ""
     return {"key": delivery.key, **scheduled_run_fields(delivery.run),
             "title": delivery.title, "owner": delivery.owner, "producer": delivery.producer,
             "log_index": delivery.log_index,
-            "confirmation": "waiting for confirmation" if isinstance(confirmation, AwaitingConfirmation) else confirmation,
-            "confirm_by": time_text(confirmation.deadline) if isinstance(confirmation, AwaitingConfirmation) else "",
+            "confirmation": confirmation, "confirm_by": confirm_by,
             "notices": [[notice.kind, notice.state] for notice in delivery.notices]}
 
 
@@ -1699,7 +1704,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 8
+_LIST_PROJECTION_VERSION = 9
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1752,7 +1757,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1768,10 +1773,13 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 if (allowed and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or _no_work_facts(data["fields"]["kind"], content))):
-                    if older:
+                        and (not older or _no_work_facts(data["version"], data["fields"]["kind"], content))):
+                    if data["version"] < 8:
                         data["work"] = plan_state.SavedWorkFacts(
-                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False)
+                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
+                            not_before="", is_question=False)
+                    elif older:
+                        data["work"].update(not_before="", is_question=False)
                     data["version"] = _LIST_PROJECTION_VERSION
                     data["stamp"] = stamp
                 else:
@@ -1793,9 +1801,13 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
     return saved.row, saved.pending
 
 
-def _no_work_facts(kind: str, content: bytes) -> bool:
-    """A match in the item text can cause an extra decode. The log of a Plan can prove approval by a saved state."""
-    return kind != ItemType.PLAN.value and b"part_of:" not in content and b"Step started" not in content and b"Plan approved" not in content
+def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
+    """Reuse a row only when the record rules out each fact missing from that version."""
+    if kind == ItemType.QUESTION.value or any(key in content for key in (b"question_kind:", b"design:", b"not_before:")):
+        return False
+    # Version 8 already has the Plan and step facts. A saved state can prove Plan approval.
+    return version == 8 or (kind != ItemType.PLAN.value and b"part_of:" not in content
+                            and b"Step started" not in content and b"Plan approved" not in content)
 
 
 def _compatible_version_six(content: bytes) -> bool:
@@ -1848,6 +1860,8 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
     fields = data["fields"]
     work = data["work"]
     owner = fields["owner"]
+    projected = _studio_display_item(store, data)
+    tags = read_tags(cast(object, json.loads(fields["tags"])))
     summary = ListSummary(
         keeper, int(fields["number"]), fields["title"],
         UnassignedOwner(owner) if owner in UnassignedOwner else staff_id(owner, "owner"),
@@ -1861,18 +1875,17 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         read_dependencies(cast(object, json.loads(fields["blocked_by"]))), int(fields["start_delay_hours"]),
         list_records.WorkStep(work["step"]) if work["step"] is not None else list_records.NoStep.ABSENT,
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
-        work["delivered_in_plan"], work["plan_approved"])
+        work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
+        work["is_question"], tags)
     sources = tuple((target, NewItemSource(
         number, question,
         list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
         datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
         for target, number, question, answerer, recorded, answered in data["sources"])
-    tags = tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"]))))
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
-    projected = _studio_display_item(store, data)
-    return ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
-                          StudioRow(projected, data["studio_facts"]))
+    return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
+                          closed if closed is not None else NoClosedRow.OPEN, StudioRow(projected, data["studio_facts"]))
 
 
 def _cache_projection(path: Path, index_stamp: record_store.FileStamp,
@@ -1912,6 +1925,18 @@ def _projection_news(item: ListItem, replies: Mapping[UnreadAnswerId, datetime])
             and (item.parked_until is not ParkUntilDelivered.DELIVERED or replies or question_read_kept_updates(item))):
         return item.unread_since
     return NoTimestamp.UNSET
+
+
+def list_summary(keeper: staff.StaffId, item: ListItem) -> ListSummary:
+    """Give the same summary for a full record as for its saved row."""
+    replies = unread_reply_times(item)
+    work = plan_state.saved_work_facts(item)
+    return ListSummary(
+        keeper, item.number, item.title, item.owner, item.producer, item.state, item.next_check, item.eta,
+        item.unread_since, item.parked_until, item.marks, item.reviews, item_type(item), item.work_group,
+        bool(replies), _projection_news(item, replies), item.blocked_by, item.start_delay_hours,
+        list_records.shown_step(item), item.part_of, work["delivered_in_plan"], work["plan_approved"],
+        item.design, item.not_before, work["is_question"], item.tags)
 
 
 def _projection_allowance_stamp() -> record_store.FileStamp:
@@ -2304,6 +2329,8 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
                                       full: Callable[[staff.StaffId, ListItem, ListProjection | None], T], *,
                                       sources: list[Path] | None = None,
                                       aliases: dict[Path, list[staff.StaffId]] | None = None,
+                                      only_keeper: staff.StaffId | AllItems = AllItems.INCLUDED,
+                                      require_current: bool = False,
                                       on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
     """Use current projections and decode only rows that need a full read."""
     zone = kept_zone()
@@ -2323,8 +2350,8 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
             current: ListProjection | None = None
             try:
                 if zone is not None:
-                    row, _ = _read_list_projection(store, path, allowance, zone.key, limit, None)
-                    if isinstance(row, ListProjection):
+                    row, pending = _read_list_projection(store, path, allowance, zone.key, limit, None)
+                    if isinstance(row, ListProjection) and not (require_current and pending):
                         if (value := projected(row)) is not None:
                             return value
                         current = row
@@ -2341,7 +2368,19 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
 
         return [row for row in store.records(read, sources=sources) if row is not None]
 
-    return _display_list_folders(read_folder, sources=sources, aliases=aliases, on_read_error=on_read_error)
+    def folder_error(path: Path, error: Exception) -> None:
+        raise IncompleteListScan(f"{path}: {error}") from error
+
+    # A source collector makes source_paths report folder errors that glob skips.
+    if require_current and sources is None:
+        sources = []
+    if not isinstance(only_keeper, AllItems):
+        try:
+            return read_folder(only_keeper)
+        except (OSError, ValueError) as error:
+            raise IncompleteListScan(f"{folder(only_keeper)}: {error}") from error
+    return _display_list_folders(read_folder, sources=sources, aliases=aliases,
+                                 on_read_error=folder_error if require_current else on_read_error)
 
 
 @dataclass(frozen=True)
@@ -3100,6 +3139,8 @@ def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepSt
     with store.locked():
         item = list_records.load(keeper, identity)
         if list_settings.read_model(store.folder()) is list_settings.Model.OLD:
+            return item
+        if item.state is not ItemState.WORKING or item.working_count != event.working_count:
             return item
         changed = step_events.record(item, event, source=source, moment=now())
         if changed is not item:
@@ -6348,8 +6389,9 @@ def _with_run_delivery(item: ListItem, delivery: RunDelivery, moment: datetime, 
 
 def _settle_run_confirmations(item: ListItem, moment: datetime) -> ListItem:
     for delivery in item.run_deliveries:
-        if isinstance(delivery.confirmation, AwaitingConfirmation):
-            settled = replace(delivery, confirmation=RunResult.MANUALLY_SETTLED)
+        if isinstance(delivery.confirmation, (AwaitingArrival, AwaitingConfirmation)):
+            sent = delivery.end_hold() if isinstance(delivery.confirmation, AwaitingArrival) else delivery
+            settled = replace(sent, confirmation=RunResult.MANUALLY_SETTLED)
             item = _with_run_delivery(item, settled, moment)
     return item
 
@@ -6386,6 +6428,10 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
             notices = (*delivery.notices, *(ScheduledNotice(kind) for kind in list_records.TIMEOUT_NOTICES))
             expired = replace(delivery, confirmation=RunResult.NOT_CONFIRMED, notices=notices)
             item = _with_run_delivery(item, expired, moment, model=model)
+        elif (isinstance(confirmation, AwaitingArrival) and moment >= confirmation.report_at
+              and all(notice.kind is not RunNotice.PRODUCER_HELD for notice in delivery.notices)):
+            late = replace(delivery, notices=(*delivery.notices, ScheduledNotice(RunNotice.PRODUCER_HELD)))
+            item = _with_run_delivery(item, late, moment, model=model)
     due = _due_schedule(item.schedule, moment, normal_window)
     if isinstance(due, NoDueRun):
         return item
@@ -6399,7 +6445,8 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
     item = _with_working_eta(replace(item, state=ItemState.WORKING, schedule=due.remaining, log=(*item.log, *missed)))
     for run in due.starts:
         delivery = RunDelivery(secrets.token_hex(16), run, item.title, owner, item.producer, len(item.log),
-                               AwaitingInstruction.OWNER, tuple(ScheduledNotice(kind) for kind in START_NOTICES))
+                               AwaitingInstruction.OWNER, tuple(
+                                   ScheduledNotice(kind) for kind in list_records.run_start_notices(owner, item.producer)))
         item = _with_run_delivery(item, delivery, moment, model=model)
     if model is list_settings.Model.NEW:
         item = step_events.transition(before, item, moment, "the List")
@@ -6423,7 +6470,12 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
             raise ListError("the scheduled run is waiting for its owner instruction")
         if confirmation is RunResult.MANUALLY_SETTLED:
             raise ListError("a manual state change settled the scheduled run")
-        if not isinstance(confirmation, AwaitingConfirmation) or moment >= confirmation.deadline:
+        if isinstance(confirmation, AwaitingArrival):
+            # Only the instruction gives the run key, so the key proves the arrival before the next check.
+            if run_key != delivery.key:
+                raise ListError("the scheduled run is waiting for its owner instruction")
+            delivery = delivery.end_hold()
+        elif not isinstance(confirmation, AwaitingConfirmation) or moment >= confirmation.deadline:
             raise ListError("the confirmation time has passed")
         _save(store, _with_run_delivery(item, replace(delivery, confirmation=RunResult.CONFIRMED), moment,
                                         model=list_settings.read_model(store.folder())))
@@ -6445,10 +6497,29 @@ def _confirm_on_natedev(identity: str, run_key: str) -> int:
     return result.returncode
 
 
+def _scheduled_notice_key(identity: str, delivery: RunDelivery, notice: RunNotice) -> str:
+    return f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"
+
+
+def _held_copies() -> Callable[[str], bool]:
+    """Give a test for a key: does the sender still hold its copy? The first use reads the sender's records for all keys."""
+    @cache
+    def waiting_keys() -> Callable[[str], bool]:
+        from scripts.message import send
+
+        try:
+            return partial(send.copy_waits, send.read_key_states(require_readable=True))
+        except (OSError, ValueError) as error:
+            print(f"the_list: held instructions stay held, the sender's records are unreadable: {error}", file=sys.stderr)
+            return lambda _: True
+
+    return lambda key: waiting_keys()(key)
+
+
 def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> list[str]:
     due = schedule_time_text(delivery.run.start)
     number = identity[1:]
-    key = f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"
+    key = _scheduled_notice_key(identity, delivery, notice)
     repeat = ("--repeat-minutes", "52560000")
     if notice in START_NOTICES:
         heading = f"Scheduled List item {number} starts now: {delivery.title}"
@@ -6456,11 +6527,13 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
                    f"Confirm with `{_LAUNCHER} confirm --id {identity} --run {delivery.key}`.")
         message = new_item_dialog.append_feedback(message, delivery.run.start_feedback)
     else:
-        heading = f"Scheduled List item {number} has no confirmation"
-        message = f"{heading}. {delivery.title} was due at {due}."
+        problem = ("did not reach its owner yet" if notice is RunNotice.PRODUCER_HELD else "has no confirmation")
+        message = f"Scheduled List item {number} {problem}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
+    # The owner acts at the start time, so the instruction does not wait for a message group.
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message, urgent=False)
+                                  "--to", f"staff:{recipient}", "--text", message,
+                                  urgent=notice is RunNotice.OWNER_START)
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.
@@ -6504,7 +6577,8 @@ def _scheduled_send_budget_is_short(budget: float) -> bool:
 
 def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNotice,
                            capture: ScheduledNoticeCapture, on_started: Callable[[], None], *,
-                           require_full_budget: bool) -> bool:
+                           require_full_budget: bool) -> NoticeState:
+    """Return the notice state after the send. READY means that the sender did not start."""
     # Keep the sender output available even if a child keeps its descriptors open.
     report, output, errors = capture.report, capture.output, capture.errors
     try:
@@ -6518,14 +6592,14 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
         time_left = inherited_deadline - launch_time
         send_seconds = _scheduled_send_seconds()
         if time_left <= 0 or (require_full_budget and time_left < send_seconds):
-            return False
+            return NoticeState.READY
         budget = min(time_left, send_seconds)
         deadline = min(inherited_deadline, launch_time + send_seconds)
         child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
                                  stdout=output, stderr=errors, start_new_session=True,
                                  pass_fds=(report_fd,), env=environment)
     except TimeoutError:
-        return False
+        return NoticeState.READY
     timed_out = False
     with child:
         on_started()
@@ -6554,7 +6628,8 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     attempt = send_result.send_outcome(status, stdout)
     if (isinstance(attempt, send_result.ConfirmedSendOutcome)
             and attempt.header.outcome in {"sent", "queued", "kept", "skipped", "replaced"}):
-        return True
+        held = notice is RunNotice.OWNER_START and send_result.handoff_wait(attempt.header) is not None
+        return NoticeState.HELD if held else NoticeState.ACCEPTED
     detail = (stderr or stdout).strip() or "message delivery failed"
     raise ListError(detail)
 
@@ -6625,8 +6700,10 @@ def _settle_notice(store: record_store.NumberedRecords, item: ListItem, delivery
                    state: NoticeState, wait: timedelta) -> None:
     moment = now()
     delivery = _change_notice(delivery, kind, state)
-    if kind is RunNotice.OWNER_START and delivery.confirmation is AwaitingInstruction.OWNER:
-        delivery = replace(delivery, confirmation=AwaitingConfirmation(moment + wait))
+    if state is NoticeState.HELD:
+        delivery = replace(delivery, confirmation=AwaitingArrival(moment + wait))
+    elif kind is RunNotice.OWNER_START and isinstance(delivery.confirmation, (AwaitingInstruction, AwaitingArrival)):
+        delivery = replace(delivery.end_hold(state), confirmation=AwaitingConfirmation(moment + wait))
     uncertain = UncertainNotice(kind) if state is NoticeState.UNCERTAIN else DeliveryUncertainty.NONE
     _save(store, _with_run_delivery(item, delivery, moment, uncertain=uncertain, model=list_settings.read_model(store.folder())))
 
@@ -6642,47 +6719,82 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
         delivery = next((run for run in item.run_deliveries if run.key == run_key), None)
         if delivery is None:
             return False
-        notice = next(entry for entry in delivery.notices if entry.kind is kind)
+        notice = next((entry for entry in delivery.notices if entry.kind is kind), None)
+        if notice is None:
+            return False
         if notice.state is NoticeState.SENDING:
             _settle_notice(store, item, delivery, kind, NoticeState.UNCERTAIN, wait)
             return False
-        if notice.state is not NoticeState.READY:
+        if notice.state not in (NoticeState.READY, NoticeState.HELD):
             return False
         capture = ScheduledNoticeCapture(capture_files.enter_context(TemporaryFile()),
                                          capture_files.enter_context(TemporaryFile()),
                                          capture_files.enter_context(TemporaryFile()))
         operation_deadline.check()
-        _save(store, _with_run_delivery(item, _change_notice(delivery, kind, NoticeState.SENDING), now()))
-        result = NoticeState.ACCEPTED
+        # The same key gives the result of the earlier send. The sender adds no second copy.
+        saved = NoticeState.HELD if notice.state is NoticeState.HELD else NoticeState.SENDING
+        if saved is NoticeState.SENDING:
+            _save(store, _with_run_delivery(item, _change_notice(delivery, kind, saved), now()))
         try:
-            started = _send_scheduled_notice(identity, delivery, kind, capture, preparing.close,
+            result = _send_scheduled_notice(identity, delivery, kind, capture, preparing.close,
                                              require_full_budget=require_full_budget)
         except (ListError, OSError, subprocess.SubprocessError) as error:
             print(f"the_list: {identity}: {kind}: {error}", file=sys.stderr)
             result = NoticeState.UNCERTAIN
-        else:
-            if not started:
-                # A restore failure before replacement leaves SENDING, so the next pass records UNCERTAIN.
+        if result is NoticeState.READY:
+            # A restore failure before replacement leaves SENDING, so the next pass records UNCERTAIN.
+            if saved is NoticeState.SENDING:
                 _save(store, item)
-                return True
+            return True
+        if result is saved:
+            return False
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
             return False
         item = list_records.load(store.owner, identity)
         current = next((run for run in item.run_deliveries if run.key == run_key), None)
-        if current is not None and ScheduledNotice(kind, NoticeState.SENDING) in current.notices:
+        if current is not None and ScheduledNotice(kind, saved) in current.notices:
             _settle_notice(store, item, current, kind, result, wait)
     return False
 
 
+WORKFLOW_SCAN_SOURCE = "Workflow scan"
+WORKFLOW_SCAN_TITLE = "Check List items against the workflow rules"
+
+
+class FiringResult(Enum):
+    COMPLETE = auto()
+    DEFERRED = auto()
+    WORKFLOW_SCAN = auto()
+
+
+def _is_workflow_scan(item: ListItem) -> bool:
+    """Read the first log entry. Without a repeat, the item is an ordinary Scheduled item."""
+    return isinstance(item.schedule, ScheduledSeries) and any(
+        entry.source == WORKFLOW_SCAN_SOURCE and isinstance(entry.what, FieldChange)
+        and entry.what.fields.get("title") == WORKFLOW_SCAN_TITLE for entry in item.log[:1])
+
+
+def _run_workflow_scan(keeper: staff.StaffId, identity: str) -> None:
+    """Report each fault of the scan. The run stays due."""
+    try:
+        run_due = cast(Callable[[staff.StaffId, str, datetime], None],
+                       import_module("scripts.production.workflow_scan_job").run_due)
+        run_due(keeper, identity, now())
+    except Exception as error:
+        print(f"the_list: {identity}: {type(error).__name__}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
 def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, moment: datetime,
-                         normal_window: timedelta) -> bool:
-    """Return whether the item has notices deferred by a deadline."""
+                         normal_window: timedelta, held_copy: Callable[[str], bool]) -> FiringResult:
+    """COMPLETE ends the work of this pass, not the run. A held instruction keeps its run open for the next pass."""
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
-            return False
+            return FiringResult.COMPLETE
         item = list_records.load(store.owner, identity)
         model = list_settings.read_model(store.folder())
+        if _is_workflow_scan(item):
+            return FiringResult.COMPLETE if model is list_settings.Model.OLD else FiringResult.WORKFLOW_SCAN
         prepared = _prepare_scheduled_runs(item, moment, normal_window, model)
         if prepared != item:
             _save(store, prepared)
@@ -6699,26 +6811,28 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
         except (OSError, ValueError, ListError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"the_list: {identity}: {' '.join(str(error).splitlines())}", file=sys.stderr)
     if not any(notice.needs_check() for run in prepared.run_deliveries for notice in run.notices):
-        return False
+        return FiringResult.COMPLETE
     wait = _confirmation_wait()
     attempted = deferred = False
     try:
         with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SENDS * _scheduled_send_seconds()):
             for delivery in prepared.run_deliveries:
                 for notice in delivery.notices:
-                    if not notice.needs_check():
+                    if not notice.needs_check() or (
+                            notice.state is NoticeState.HELD
+                            and held_copy(_scheduled_notice_key(identity, delivery, notice.kind))):
                         continue
-                    if (attempted and notice.state is NoticeState.READY
+                    if (attempted and notice.state is not NoticeState.SENDING
                             and _scheduled_send_budget_is_short(operation_deadline.remaining())):
                         deferred = True
                         continue
                     if _deliver_scheduled_notice(store, identity, delivery.key, notice.kind, wait,
                                                  require_full_budget=attempted):
                         deferred = True
-                    attempted = attempted or notice.state is NoticeState.READY
+                    attempted = attempted or notice.state is not NoticeState.SENDING
     except TimeoutError:
-        return True
-    return deferred
+        return FiringResult.DEFERRED
+    return FiringResult.DEFERRED if deferred else FiringResult.COMPLETE
 
 
 def fire_scheduled(interval: timedelta) -> None:
@@ -6759,6 +6873,8 @@ def fire_scheduled(interval: timedelta) -> None:
         last_inspected = previous
         resume_after = previous
         deferred_after = ""
+        workflow_scan = ""
+        held_copy = _held_copies()
         for index, path in enumerate(ordered):
             try:
                 operation_deadline.check()
@@ -6773,7 +6889,11 @@ def fire_scheduled(interval: timedelta) -> None:
                     fields = record_store.read_header(path, keys=_SCHEDULED_CHECK_FIELDS)
                     moment = now()
                     due = _schedule_due(fields, moment, lambda name: store.field(path.stem, name))
-                if due and _fire_scheduled_item(store, path.stem, moment, 2 * interval) and index and not deferred_after:
+                result = (_fire_scheduled_item(store, path.stem, moment, 2 * interval, held_copy) if due
+                          else FiringResult.COMPLETE)
+                if result is FiringResult.WORKFLOW_SCAN:
+                    workflow_scan = path.stem
+                if result is FiringResult.DEFERRED and index and not deferred_after:
                     deferred_after = ordered[index - 1].name
             except TimeoutError:
                 resume_after = last_inspected
@@ -6790,6 +6910,9 @@ def fire_scheduled(interval: timedelta) -> None:
             members = staff.snapshot()
             remind_unanswered_questions(store, members)
             remind_late_producers(store, members, now())
+        if workflow_scan:
+            # The scan comes last so that it cannot delay another item.
+            _run_workflow_scan(keeper, workflow_scan)
 
 
 def remind_late_producers(store: record_store.NumberedRecords, members: staff.StaffSnapshot, moment: datetime) -> None:
@@ -13370,9 +13493,12 @@ def _parser(prog: str, argv: list[str]) -> argparse.ArgumentParser:
         _ = options.add_argument("--keeper", type=staff.StaffId)
         selected, _ = options.parse_known_args(argv[1:])
         chosen = cast(staff.StaffId | None, selected.keeper)
-        if chosen:
-            return _model_parser(prog, list_settings.read_model(folder(chosen)))
-    keepers = _list_keeper_if_set()
+        return _parser_for_keeper(prog, chosen)
+    return _parser_for_keeper(prog, None)
+
+
+def _parser_for_keeper(prog: str, chosen: staff.StaffId | None) -> argparse.ArgumentParser:
+    keepers = (chosen,) if chosen else _list_keeper_if_set()
     model = list_settings.read_model(folder(keepers[0])) if keepers else list_settings.Model.OLD
     return _model_parser(prog, model)
 
@@ -13797,7 +13923,15 @@ def main(argv: list[str] | None = None) -> int:
             if entered is admission.Admission.STOPPED:
                 return 0
             return _run_command(parser, argv, args)
-    return admitted(_run_command)(parser, argv, args)
+    return _after_admission(parser, argv, args)
+
+
+@admitted
+def _after_admission(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:
+    chosen = cast(staff.StaffId | None, args.keeper) if cast(str, args.command) == "update" else None
+    current = _parser_for_keeper(parser.prog, chosen)
+    # The cache gives the same parser until the model changes.
+    return _run_command(current, argv, args if current is parser else current.parse_args(argv))
 
 
 def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:

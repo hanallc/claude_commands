@@ -385,7 +385,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         tier = settings.service_tier
         group = moves.member_group(row)
         pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group,
-                               test_pin=development_roles.is_test_kind(row.kind))
+                               test_member=development_roles.is_test_kind(row.kind))
         if isinstance(pin, NumberedAccountLabel):
             return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(), group, claude_worker=base_kind(row.kind) == "worker",
@@ -463,7 +463,7 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
             return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         if not isinstance(member, LaunchWithoutStaff):
             member_id = member.id if isinstance(member, staff.StaffRow) else member
-            pin = moves.member_pin(member_id, group, test_pin=test_role)
+            pin = moves.member_pin(member_id, group, test_member=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return live_worker_account(settings, service_tier=tier)
