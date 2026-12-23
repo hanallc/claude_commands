@@ -248,6 +248,7 @@ TASK_OPEN = "its task is open and it changed in the last 7 days"
 SMALL_IN_LIVE_SESSION = "under 1 GiB in a running session's folder"
 UNLISTED_REASONS = (RECENT, RECENT_WIDE, SMALL_IN_LIVE_SESSION, TASK_OPEN,
                     *(reason.value for reason in ended_work.WorkKeepReason if reason not in ended_work.FAULTS))
+LIST_COPY = "no record proves that the run of this List copy ended"
 UNREADABLE = "it cannot be read"
 PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
@@ -2090,6 +2091,9 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
                 continue
             if entry.path in recorded:
                 continue
+            if scratch.LIST_COPY_NAME.fullmatch(entry.name):
+                yield KeptEntry(entry.path, LIST_COPY)
+                continue
             reason = owner_reason(entry, root, roots, temp_live,
                                   record=pane_use.record if isinstance(pane_use, PaneRunUse) else pane_use,
                                   scratch_settings=scratch_settings)
@@ -2299,6 +2303,8 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
 
     def recheck(tree: build_folders.CheckedRemovalTree) -> None:
         nonlocal current_size
+        if reason := scratch.borrower_reason(path):
+            raise ValueError(reason)
         if isinstance(entry, EndedScratch):
             entries = judge_entries(default_roots(), now, proc, scope=entry,
                                     ignored_self_fds=frozenset(tree.child_lease_fds))

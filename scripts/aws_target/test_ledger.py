@@ -7010,15 +7010,17 @@ class LedgerTests(CostFixture):
         with mock.patch.object(time, 'time', side_effect=lambda: now):
             with self.subTest('midnight while writing'):
                 with mock.patch.object(os, 'fchmod', side_effect=cross_midnight):
-                    ledger.record_limit_alert(daily, 'Daily notice')
+                    ledger.record_limit_alert(daily)
                 self.assertEqual(now, midnight)
                 self.assertFalse((active.folder() / '21.json').exists())
 
             with self.subTest('live monthly alert'):
                 now = midnight - 1
-                ledger.record_limit_alert(monthly, 'Monthly notice')
+                ledger.record_limit_alert(monthly)
                 saved = active.active(now)[21]
-                ledger.record_limit_alert(daily, 'Daily notice')
+                until = int(datetime(2026, 2, 1, tzinfo=UTC).timestamp())
+                self.assertIn(f"The monthly limit applies until [time:{until}].", saved.notice)
+                ledger.record_limit_alert(daily)
                 self.assertEqual(active.active(now)[21], saved)
 
     def test_saved_hana_limit_notice_uses_the_spending_alert_switch(self) -> None:
@@ -7045,6 +7047,8 @@ class LedgerTests(CostFixture):
                     self.assertEqual(alert[0], 21)
                     self.assertEqual(alert[1].sent_to, f"staff:{LIMIT_HOLDER.id}" if sends else event.recipient)
                     self.assertEqual(alert[1].until, self.start + 86400)
+                    self.assertIn(f"The daily Hana limit applies until [time:{int(self.start) + 86400}].", alert[1].notice)
+                    self.assertNotIn("limit for", alert[1].notice)
                     if calls:
                         arguments, = calls
                         self.assertEqual(arguments[arguments.index("--key") + 1], "aws-limit:daily Hana:2026-01-15")

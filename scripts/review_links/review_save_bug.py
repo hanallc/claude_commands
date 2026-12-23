@@ -208,7 +208,7 @@ def _repeat() -> int:
     return settings.whole("save_fault.repeat_minutes") * 60
 
 
-def _retry_seconds() -> float:
+def retry_seconds() -> float:
     return conf.read_or_repository("review_links", missing_keys_from_repository=True).number("unrouted_alert_retry_seconds")
 
 
@@ -265,7 +265,7 @@ def _deliver(key: str, now: datetime | None) -> None:
                 fault = _read(path)["faults"].get(key)
             if fault is None or not (message := _message(key, fault)):
                 return
-            if fault["tried"] and (now or datetime.now(UTC)).timestamp() < fault["tried"] + _retry_seconds():
+            if fault["tried"] and (now or datetime.now(UTC)).timestamp() < fault["tried"] + retry_seconds():
                 if switch.allowed(SAVE_FAULT_ALERT):
                     return
                 status = DISABLED

@@ -593,6 +593,7 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         timer = self.root / f"{unit}.timer"
         service = self.root / f"{unit}.service"
         legacy = "/old/python shutdown.py _recover-director-groups director-fixed"
+        arguments: list[str] = [*legacy.split()[2:]]
         _ = service.write_text(legacy)
         timer.touch()
         service.with_suffix(".running").touch()
@@ -604,14 +605,14 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         refusal = self.root / "refuse-producer-timer"
         refusal.touch()
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertNotEqual(shutdown.main(legacy.split()[2:]), 0)
+            self.assertNotEqual(shutdown.main(arguments), 0)
         self.assertIn(identity, errors.getvalue())
         self.assertTrue(timer.exists())
         self.assertEqual(service.read_text(), legacy)
         self.assertTrue(review_hold.has_producer_batch(key))
 
         refusal.unlink()
-        self.assertEqual(shutdown.main(legacy.split()[2:]), 0)
+        self.assertEqual(shutdown.main(arguments), 0)
         self.assertFalse(timer.exists())
         callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks(include_scan=True)
                      if timer.callback == ["_retry-director-groups"])
@@ -820,16 +821,22 @@ class DirectorBatchNoticeSizeTests(unittest.TestCase):
 
 
 class MessageKeyTests(unittest.TestCase):
+    root: Path = Path()
+    at: datetime = datetime(2026, 1, 10, tzinfo=timezone.utc)
+    checked: Path = Path()
+    base: Path = Path()
+    changes: Path = Path()
+    initial: dict[str, object] = {}
+
     @override
     def setUp(self) -> None:
-        self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.at: datetime = datetime(2026, 1, 10, tzinfo=timezone.utc)
-        self.checked: Path = self.root / "keys.pruned"
-        self.base: Path = self.root / "keys.json"
-        self.changes: Path = self.root / "keys.changes"
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.checked = self.root / "keys.pruned"
+        self.base = self.root / "keys.json"
+        self.changes = self.root / "keys.changes"
         _ = self.enterContext(mock.patch.object(review_hold, "APPEND_KEY_CHANGES", True))
         self.limit(512)
-        self.initial: dict[str, object] = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * 1024}}
+        self.initial = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * 1024}}
         review_hold.write_message_keys(self.root, self.initial)
         review_hold.prepare_message_keys(self.root, self.at - timedelta(days=1))
 
