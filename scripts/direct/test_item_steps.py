@@ -87,14 +87,16 @@ class ItemStepTests(unittest.TestCase):
         calls, fake = self.session / "calls", self.session / "ssh"
         _ = fake.write_text("""#!/bin/sh
 if [ "$OFFLINE" = yes ]; then echo "natedev unavailable" >&2; exit 255; fi
-printf '%s\\n' "$4" >> "$CALLS"
+for word; do :; done
+printf '%s\\n' "$word" >> "$CALLS"
 """)
         fake.chmod(0o700)
         with patch.object(staff, "is_owner", return_value=False), patch.dict(os.environ, {
                 "ZONE_SSH": str(fake), "CALLS": str(calls), "OFFLINE": "yes"}):
             with redirect_stderr(io.StringIO()) as errors:
                 pass_record.record_pass_step(self.session, "review")
-            self.assertEqual(errors.getvalue(), "natedev unavailable\n")
+            self.assertEqual(errors.getvalue(), "item_steps: natedev: natedev unavailable. The result is not known. "
+                                                "Read the record before you repeat the command.\n")
             os.environ["OFFLINE"] = "no"
             with redirect_stderr(io.StringIO()) as errors:
                 pass_record.record_pass_step(self.session, "review")

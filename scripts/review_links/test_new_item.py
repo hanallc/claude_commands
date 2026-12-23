@@ -32,7 +32,7 @@ from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, real_review_question
-from scripts.lib import conf, file_lock, main_publish, prompt_ledger, transcripts
+from scripts.lib import conf, file_lock, main_publish, prompt_ledger, ssh_command, transcripts
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
@@ -829,6 +829,20 @@ class NewItemTests(ServerFixture):
         self.assertEqual(len(self.server.posts), 1)
         self.assertEqual(self.server.posts[0]["notice"], {"kind": "bug", "from_command": True,
                          "filing": {"filer": {"staff_id": filer.id}, "words": "nate"}})
+
+    def test_the_mac_says_if_natedev_did_not_get_the_filing(self) -> None:
+        refused = "ssh: connect to host natedev port 22: Connection timed out"
+        lost = "client_loop: send disconnect: Broken pipe"
+        for error, words in ((refused, "Nothing was sent."), (lost, new_item.MAY_BE_FILED)):
+            shown = io.StringIO()
+            with (self.subTest(error=error), mock.patch("platform.system", return_value="Darwin"),
+                  mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "mac-session"}),
+                  mock.patch.object(new_item, "_filing_words", return_value=new_item_dialog.FilingWords.NATE),
+                  mock.patch.object(ssh_command, "run_command", return_value=subprocess.CompletedProcess(
+                      [], 255, "", error + "\n")) as run, redirect_stderr(shown)):
+                self.assertEqual(new_item.main(["bug", "models", "Fix the chart."]), new_item.Outcome.FAILED)
+            self.assertEqual(shown.getvalue(), f"new_item: natedev: {error}. {words}\n")
+            run.assert_called_once()
 
     def test_the_mac_forwards_a_prefixed_live_caller_without_reading_the_authority(self) -> None:
         session = staff.StaffId(str(uuid4()))

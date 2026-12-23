@@ -119,14 +119,16 @@ class StyleItemTests(LedgerTestCase):
         calls, fake = self.root / "calls", self.root / "ssh"
         _ = fake.write_text("""#!/bin/sh
 if [ "$OFFLINE" = yes ]; then echo "natedev unavailable" >&2; exit 255; fi
-printf '%s\\n' "$4" >> "$CALLS"
+for word; do :; done
+printf '%s\\n' "$word" >> "$CALLS"
 """)
         fake.chmod(0o700)
         os.environ.update({"ZONE_SSH": str(fake), "CALLS": str(calls), "OFFLINE": "yes"})
         with patch.object(staff, "is_owner", return_value=False):
             with redirect_stderr(io.StringIO()) as errors:
                 tickets.ticket_assign("1", "main")
-            self.assertEqual(errors.getvalue(), "natedev unavailable\n")
+            self.assertEqual(errors.getvalue(), "style_item: natedev: natedev unavailable. The result is not known. "
+                                                "Read the record before you repeat the command.\n")
             self.assertEqual(tickets.ticket_get("1")["state"], "assigned")
             os.environ["OFFLINE"] = "no"
             with redirect_stderr(io.StringIO()) as errors:

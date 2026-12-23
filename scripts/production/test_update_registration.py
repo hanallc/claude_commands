@@ -40,7 +40,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_browser, change_page
 from scripts.statusline import counts_row
-from scripts.lib import urgency
+from scripts.lib import peer_reach, urgency
 from scripts.lint.memory_test_support import write_config_fixture
 
 
@@ -553,7 +553,8 @@ exit 7
                                     self.checkout, production_state=True)
                 self.assertEqual(record.path.read_bytes(), before)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
-                                 (255, "", "natedev unavailable\n") if offline else (7, "received\n", "detail\n" + (
+                                 (255, "", "update_registration: natedev: natedev unavailable. The result is not known. "
+                                  "Read the record before you repeat the command.\n") if offline else (7, "received\n", "detail\n" + (
                                      "natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.\n"
                                      if str(state) in expected else "")))
                 names = "CODEX_THREAD_ID=mac-thread CLAUDE_CODE_SESSION_ID=''" if caller is codex else (
@@ -561,7 +562,7 @@ exit 7
                 script = Path(str(module.__file__))
                 command = (f'cd / && {names} "$HOME/.claude/scripts/lib/py" '
                            + f'"$HOME/.claude/scripts/{script.parent.name}/{script.name}" {expected}')
-                self.assertEqual(calls.read_text().splitlines(), ["-o", "BatchMode=yes", "natedev", command])
+                self.assertEqual(calls.read_text().splitlines(), [*peer_reach.ssh_options(), "natedev", command])
                 calls.unlink()
         with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(remote, "other_machine", return_value="natedev"):
             self.assertTrue(env["STAFF_FILE"])

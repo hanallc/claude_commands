@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.list_stop.admission import admitted
 from scripts.production import list_records, list_settings
 from scripts.agents import catch_up, staff_record
-from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
+from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, ssh_command, transcripts
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
@@ -1249,12 +1249,12 @@ def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
                + shlex.join(arguments))
     limit = main_publish.CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
     result = main_publish.ssh(f"{environment} {command}", ssh_program=ssh_program, host="natedev", time_limit=limit)
-    if isinstance(result, str):
-        print(f"new_item: natedev: {result}", file=sys.stderr)
+    failure = main_publish.no_answer(result, "" if "--preview" in arguments else MAY_BE_FILED)
+    if failure is not None:
+        print(f"new_item: natedev: {failure}", file=sys.stderr)
         return Outcome.FAILED
-    print(result.stdout, end="")
-    print(result.stderr, end="", file=sys.stderr)
-    return result.returncode
+    assert not isinstance(result, str)
+    return ssh_command.show(result)
 
 
 def main(arguments: list[str] | None = None) -> int:

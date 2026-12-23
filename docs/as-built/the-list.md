@@ -17,7 +17,9 @@ A production with its document on the Mac cannot ask a question, because natedev
 The console of the Mac shows the Studio, the questions, the pictures and Settings of natedev, and saves there.
 The Mac also keeps a copy of the theme and the Undo time for its own pages, for example Accounts and Builds.
 If natedev does not answer, the command prints the error and exits with a nonzero code.
-After the time limit the result is not known. Read the record before you repeat the command.
+If the Mac cannot connect to natedev, the command ends after the short connect limit and says that nothing was sent.
+For one minute after that, each command gives the same answer at once (`peer.not_reached_seconds`).
+After the time limit, or when the connection breaks, the result is not known. Read the record before you repeat the command.
 It leaves local records unchanged.
 The session start text, the stop hook, the units table and `plan_tool.py format` ask natedev for the work of an owner.
 When natedev is off, the session start text and the stop hook show nothing and use the short connect limit.
@@ -27,7 +29,6 @@ A wrap on the Mac first moves the open filings on natedev. Then it removes the l
 A fast track on the Mac saves its delivery and its changes on natedev before main moves. natedev gets the commit from the Mac copy.
 The style tools of the Mac send each decision write to natedev.
 A decision that natedev makes comes to the Mac with the notes. Until then the finding stays held, and the next run adds it.
-A production with its document on the Mac cannot ask a question, because natedev cannot read the document.
 See [Unit work queue](showrunner-automation.md#unit-work-queue).
 `item_steps.py` sends each step of a Mac unit to natedev. `style_item.py` sends the ticket count from the Mac ledger.
 If this send fails, the unit tool prints the error and continues.
