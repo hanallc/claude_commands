@@ -3202,6 +3202,12 @@ type StepCandidates = Callable[[wire.PlacementRequest, str], tuple[placement.Pla
 type GateRequestMaker = Callable[[wire.PlacementRequest], wire.PlacementRequest | str]
 
 
+def _macos_exclusion(request: wire.PlacementRequest, target: str) -> placement.FixedExclusion | None:
+    if target == "cargo-aws" and "macos" in request.identity.facts:
+        return placement.FixedExclusion("macOS tests run on the Mac")
+    return None
+
+
 def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: RepositoryReaders | None = None
                            ) -> tuple[placement.PlacementCandidate, ...] | str:
     """The step's candidates from the queue's own configuration, or why the queue cannot read them (List 2760).
@@ -3224,13 +3230,15 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: Re
             constraints.command, constraints.session, constraints.source_key, routing,
             step_selection.Pinned(pin) if pin else step_selection.ROUTED,
             writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu,
-            merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts,
             readers=readers if readers is not None else build_targets.GIT_REPOSITORY_READERS)
     except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
         return str(error)
     if gpu and not built.candidates:
         return "no configured candidate matches gpu_test_targets"
-    return built.candidates
+    # Keep the candidate so a producer pin receives the reason for the refusal.
+    return tuple(replace(candidate, eligibility=exclusion)
+                 if (exclusion := _macos_exclusion(request, candidate.destination.target)) else candidate
+                 for candidate in built.candidates)
 
 
 def _configured_gate_request(request: wire.PlacementRequest) -> wire.PlacementRequest | str:
@@ -7004,7 +7012,11 @@ class AdmissionServer:
             return key
         with conf.report_key_changes():
             try:
-                return self._request_target_evidence(request, key)
+                evidence = self._request_target_evidence(request, key)
+                # The evidence key omits step facts. Keep the shared claims and apply the rule to this request only.
+                if isinstance(evidence, placement.FreshHostEvidence) and (exclusion := _macos_exclusion(request, destination.target)):
+                    return replace(evidence, eligibility=exclusion)
+                return evidence
             except conf.Unusable as error:
                 return placement.HostEvidenceUnavailable(key, self.clock.now(), str(error))
 
@@ -7725,8 +7737,7 @@ class AdmissionServer:
             if isinstance(transport, BoxTransport):
                 from scripts.aws_target.hana_placement_adapter import read_gpu_evidence
 
-                return read_gpu_evidence(transport, key, request, configuration=configuration,
-                    merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts)
+                return read_gpu_evidence(transport, key, request, configuration=configuration)
         cycle = _MAC_HOST_PROBE_CYCLE.get()
         shared: _MacHostReading | _ReadProviderPerKey = _ReadProviderPerKey()
         if destination.provider == "mac" and isinstance(cycle, _MacHostProbeCycle):
@@ -8642,7 +8653,10 @@ done
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
             current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route,
-                self.repository_identities, merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts)
+                self.repository_identities)
+        # A later request for the same episode can add the macOS fact.
+        if exclusion := _macos_exclusion(request, "cargo-aws"):
+            return {**current, "cargo-aws": exclusion}
         return current
 
     @staticmethod

@@ -508,7 +508,7 @@ def mac_run_bypasses_repository_policy(target: LocalTarget | SshTarget, kind: st
 def fixed_placement_constraints(
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...],
     session: SubmittingSession, source_key: str | execution_identity.SourceIdentity, routing: Routing = ANY_ELIGIBLE_TARGET,
-    selection: TargetSelection = ROUTED, *, writes_tree: bool = False, merge_test: bool = False,
+    selection: TargetSelection = ROUTED, *, writes_tree: bool = False,
     provider_settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS,
     gpu_test_targets: tuple[str, ...] = (), readers: RepositoryReaders = GIT_REPOSITORY_READERS,
 ) -> placement.PlacementConstraints:
@@ -539,7 +539,7 @@ def fixed_placement_constraints(
                 target = replace(target, settings=provider_settings.path)
                 settings = provider_settings
             candidates.extend(fixed_remote_candidates(
-                target, settings, repository, repo_root, package, kind, command, rule, selection=selection, readers=readers, merge_test=merge_test))
+                target, settings, repository, repo_root, package, kind, command, rule, selection=selection, readers=readers))
     source = execution_identity.SourceKeyKnown(source_key) if isinstance(source_key, str) else source_key
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
@@ -564,7 +564,7 @@ def routed_gpu_targets() -> tuple[SshTarget, ...]:
 
 
 def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
-                              readers: RepositoryReaders = GIT_REPOSITORY_READERS, *, merge_test: bool = False
+                              readers: RepositoryReaders = GIT_REPOSITORY_READERS
                               ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
     """Read the fixed eligibility of each target again from the live configuration (List 2602).
 
@@ -587,7 +587,7 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
                   if isinstance(selection, placement.MacOnlyHost) else "")
         fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
             constraints.command, constraints.session, constraints.source_key, routing,
-            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE, readers=readers, merge_test=merge_test)
+            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE, readers=readers)
         # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
         from scripts.aws_target import hana_placement
         hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
@@ -602,7 +602,7 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
 def fixed_remote_candidates(
     target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,
-    *, selection: TargetSelection, readers: RepositoryReaders = GIT_REPOSITORY_READERS, merge_test: bool = False,
+    *, selection: TargetSelection, readers: RepositoryReaders = GIT_REPOSITORY_READERS,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
     from scripts.build_queue import placement
@@ -627,7 +627,7 @@ def fixed_remote_candidates(
                 from scripts.aws_target.cargo_placement import cargo_policy
 
                 policy = (placement.FixedExclusion(rule.reason) if isinstance(rule, NatedevOnly)
-                          else cargo_policy(repository, kind, command, merge_test=merge_test))
+                          else cargo_policy(repository, kind, command))
             elif not isinstance(selection, Pinned):
                 # A routed step gets the Hana GPU place only when it can use it (List 132). An excluded place would
                 # make the step's route local, and a producer's later hana-gpu pin would then refuse the step.
@@ -1210,7 +1210,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
     transport = target_config.read_execution_transport(target, configuration=settings)
     if isinstance(transport, CargoNextestTransport):
-        return ExcludedTarget(target, "This target requires a direct cargo-liner merge test")
+        return ExcludedTarget(target, "This target requires a direct cargo-liner nextest run")
     if isinstance(transport, HanaGpuNextestTransport):
         from scripts.build_queue.placement import FixedExclusion
 
