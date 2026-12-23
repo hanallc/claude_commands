@@ -2656,7 +2656,8 @@ class SendTests(SendFixture):
         prefix = "director-attempt:" + send.result_proof(row) + ":"
         row["handoff_history"] = [prefix + str(i) for i in range(203)]
         send._rewrite_queue(path, [send._new_queue_row(row)])
-        current = time.monotonic()
+        # This start makes the scan cross 512 seconds, where float spacing doubles.
+        current = 495.1
 
         def miss(*args: object, **kwargs: object) -> bool:
             nonlocal current
@@ -2689,7 +2690,7 @@ class SendTests(SendFixture):
               mock.patch.object(send, "relay_transcript_received", scan),
               send.operation_deadline.within(start + 30)):
             send.deliver_kept(director)
-        self.assertLessEqual(current - start, 10)
+        self.assertLessEqual(current, start + 10)
 
     def test_director_and_reader_retry_independently(self) -> None:
         director = self.result_mailboxes()
