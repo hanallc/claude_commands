@@ -1510,7 +1510,7 @@ class ListPageTests(ListPageFixture):
   };
   const changeRow='sdlc/C'+number;
   window.fetch=async(url,options)=>{
-   if(url===reviewSaveFailurePath && options.body.get('row')===changeRow){
+   if(url===reviewSaveFailurePath && new URLSearchParams(options.body).get('row')===changeRow){
     const response=await fetchPage(url,{...options,headers:{'X-Fixture-Change':'C'+number}});
     const receipt=await response.clone().json();
     if(receipt?.outcome==='pending') sawPending=true;
@@ -2521,7 +2521,7 @@ class ListPageTests(ListPageFixture):
    const send=panel.querySelector('[value="work-item-task"]');
    const fetch=window.fetch;
    let refuse;
-   window.fetch=(path,options)=>options?.body?.get?.('action')==='work-item-task'
+   window.fetch=(path,options)=>new URLSearchParams(options?.body).get('action')==='work-item-task'
     ? new Promise(resolve=>{refuse=()=>resolve(new Response(JSON.stringify({reason:'Disk full.'}),{status:400}));})
     : fetch(path,options);
    send.click();
@@ -2538,7 +2538,7 @@ class ListPageTests(ListPageFixture):
    panel.querySelector('[data-task-choice]').click();
    check(who()==='dwight','The retry keeps the assignee.');
    window.fetch=(path,options)=>{
-    if(options?.body?.get?.('action')==='work-item-task'){
+    if(new URLSearchParams(options?.body).get('action')==='work-item-task'){
      window.fetch=fetch;
      const body=new URLSearchParams(options.body);
      repeatTask=()=>fetch(path,{method:'POST',body});

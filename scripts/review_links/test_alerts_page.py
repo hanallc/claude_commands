@@ -273,9 +273,10 @@ class AlertsPageTests(unittest.TestCase):
  const q=selector=>document.querySelector(selector);
  const nativeFetch=fetch,requests=[];
  window.fetch=async(url,options)=>{
-  if(options?.body instanceof URLSearchParams){
-   if(options.body.has('switch')) return new Response(JSON.stringify({reason:'The switch is held.'}),{status:400});
-   requests.push(Object.fromEntries(options.body));
+  if(options?.method==='POST' && url===location.pathname){
+   const form=new URLSearchParams(options.body);
+   if(form.has('switch')) return new Response(JSON.stringify({reason:'The switch is held.'}),{status:400});
+   requests.push(Object.fromEntries(form));
    if(requests.length===1) return new Response(JSON.stringify({reason:'bob: choose an active unit, showrunner, or producer'}),
     {status:400});
    return new Response(JSON.stringify({receiver:'bob'}));

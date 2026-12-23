@@ -1521,7 +1521,7 @@ window.fetch=async(url,options)=>{
   window.fetch=async(url,options)=>{
    if(String(url).endsWith('/confirm')) return Response.json({});
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
-   const attempt=options.body.get('failure_attempt');
+   const attempt=new URLSearchParams(options.body).get('failure_attempt');
    if(attempt===blocked){
     blockedReports++;
     return new Promise(resolve=>{finishBlocked=()=>resolve(Response.json({outcome:'undone'}));});
@@ -1564,7 +1564,7 @@ window.fetch=async(url,options)=>{
   window.fetch=async(url,options)=>{
    if(String(url).endsWith('/confirm')) return Response.json({});
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
-   const attempt=options.body.get('failure_attempt');
+   const attempt=new URLSearchParams(options.body).get('failure_attempt');
    counts.set(attempt,(counts.get(attempt) || 0)+1);
    if(attempt!==unfinished) return Response.json({}, {status:attempt===wrong ? 400 : 403});
    return replies[stage++]?.() ?? Response.json({outcome:'undone'});
@@ -1891,7 +1891,7 @@ function installCardTransport(view){
     if(attempts.length===1) return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
     return Response.json({reason,failure_attempt:attempts[0]},{status:400});
    }
-   if(url==='/send-hold/'+hold) return Response.json({reason,hold_state:'missing'},
+   if(url==='/send-hold/'+hold) return Response.json({reason,hold_state:'missing',keep_seconds:2592000},
     {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
    return fixtureFetch(url,options);
   };

@@ -6001,7 +6001,7 @@ class ChangePageTests(unittest.TestCase):
    window.fetch=async(url,request)=>{
     if(request.method!=='POST') return {headers:new Headers(),ok:false};
     if(String(url).endsWith('/confirm')) return Response.json({});
-    sent=request.body;return Response.json({answer:outcome});
+    sent=new URLSearchParams(request.body);return Response.json({answer:outcome});
    };
    return ()=>sent;
   };
@@ -6243,7 +6243,7 @@ class ChangePageTests(unittest.TestCase):
   if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
   if(request.method!=='POST') return new Promise(()=>{});
   const held=new Headers(request.headers).get('X-Undo-Hold');
-  posts.push([request.body.get('outcome'),held]);
+  posts.push([new URLSearchParams(request.body).get('outcome'),held]);
   if(held==='1') return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   return Response.json({answer:''});
  };
@@ -6425,7 +6425,7 @@ class ChangePageTests(unittest.TestCase):
  const failures=[],realFetch=window.fetch.bind(window),row=current,form=row.querySelector('form');
  let reply,release;
  const response=new Promise(resolve=>{release=resolve;});
- window.fetch=async(url,options={})=>options.method==='POST' ? (reply=options.body,response) : realFetch(url,options);
+ window.fetch=async(url,options={})=>options.method==='POST' ? (reply=new URLSearchParams(options.body),response) : realFetch(url,options);
  const skipping=save(row,form,'skip');
  if(current!==null || waiting().length) failures.push('Skip hides the last question while it saves.');
  release(Response.json({answer:''}));

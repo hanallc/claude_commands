@@ -412,7 +412,7 @@ class ListPageFixture(unittest.TestCase):
  let responseType,etag,requestedTag,requestedDelta,change,reportFirst;
  const firstResponse=new Promise(resolve=>reportFirst=resolve);
  window.fetch=async(path,options)=>{
-  if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
+  if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='edit-title') titlePosts.push(new URLSearchParams(options.body));
   const response=await fetchPage(path,options);
   if(path===location.pathname && options?.method!=='POST' && !options?.headers?.['X-Studio-Rows']){
    responseType=response.headers.get('Content-Type');
@@ -967,7 +967,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   if(url==='/results') return serverFetch(url,options);
   if(options?.method==='POST'){
    posts++;
-   post=options.body;
+   post=new URLSearchParams(options.body);
    if(lost) return Promise.reject(new Error('The Remove reply was lost.'));
    if(closed) return new Promise(resolve=>{reply=()=>resolve(Response.json(saved));});
    return Promise.resolve(Response.json(testCase==='missing-state' ? {detail_unavailable:true} : saved));
@@ -1168,7 +1168,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
   if(options?.method==='POST'){
-   posts.push(options.body);
+   posts.push(new URLSearchParams(options.body));
    if(lost && (posts.length===1 || testCase==='lost-twice'))
     return Promise.reject(new Error('The Clear reply was lost.'));
    if(posts.length>(lost ? 2 : 1)) return new Promise(()=>{});
@@ -3186,6 +3186,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>{frame.src=frame.dataset.src
         setup = '<script>' + DELIVERED_SEEN_FETCH_STUB + '''
 const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
+let replies=0,results=0;
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
 function studioFixtureMarkup(node){
@@ -3227,7 +3228,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
  const hold=new Headers(options.headers).get('X-Undo-Request');
  if(lostHold && hold===lostHold && !options.keepalive){
   lostHold=null;
-  return Response.json({hold_state:'missing'},{status:404});
+  return Response.json({hold_state:'missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
  }
  requests.push(new URLSearchParams(options.body));
  return new Promise((resolve,reject)=>{
@@ -3237,7 +3238,11 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
    top.addEventListener('console-save-failed',()=>queueMicrotask(()=>dispatchEvent(new Event('online'))),{once:true});
   };
   failPostBody=()=>resolve(new Response('{',{status:200}));
-  finishPost=result=>resolve(Response.json({unread:'true',...result},{status:result.status ?? (result.reason ? 400 : 200)}));
+  finishPost=result=>{
+   const status=result.status ?? (result.reason ? 400 : 200);
+   if(status<500 && status!==202) replies++;
+   resolve(Response.json({unread:'true',...result},{status}));
+  };
  });
 });
 </script>'''
@@ -3254,7 +3259,21 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   return {id:request.get('request'),token:request.get('token')};
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
- const flush=()=>new Promise(resolve=>setTimeout(resolve,0));
+ const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
+ // The page gets a reply after the outbox reads all its bytes.
+ const flush=async()=>{
+  await turn();
+  const deadline=performance.now()+2000;
+  while(results<replies && performance.now()<deadline) await turn();
+  if(!replies) return;
+  results=replies=0;
+  for(let turns=0;turns<5;turns++) await turn();
+ };
+ if(window.saveOutbox){
+  const send=saveOutbox.send;
+  const ended=()=>{results++;};
+  saveOutbox.send=(...values)=>{const answer=send(...values);answer.then(ended,ended);return answer;};
+ }
  const waitForAction=async ready=>{
   const deadline=performance.now()+8000;
   while(!ready()){
@@ -3424,11 +3443,11 @@ function until(condition,message,handled){
   if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
   const intercept=async(path,options={})=>{
    const url=new URL(path,win.location.href),data=new URLSearchParams(options.body);
-   if(url.pathname===missingConfirmation) return Response.json({hold_state:'missing'},{status:404});
+   if(url.pathname===missingConfirmation) return Response.json({hold_state:'missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
    if(data.get('action')==='top'){
     if(mode==='retry-first' && data.get('request')===topRequests[0]){
      missingConfirmation='/send-hold/'+new Headers(options.headers).get('X-Undo-Request')+'/confirm';
-     return Response.json({hold_state:'missing'},{status:404});
+     return Response.json({hold_state:'missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
     }
     topRequests.push(data.get('request'));
     // Only the first priority POST uses the short timeout. Its timer runs now.

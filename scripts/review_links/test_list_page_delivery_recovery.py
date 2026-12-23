@@ -270,7 +270,7 @@ class ListPageDeliveryTests(ListPageFixture):
   }
   if(String(path).startsWith('/send-hold/')){
    resultSignal=options.signal;
-   return Response.json({reason:'The hold result is unavailable.'},
+   return Response.json({reason:'The hold result is unavailable.',keep_seconds:2592000},
     {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
   }
   if(new URL(path,location.href).searchParams.has('not-fixed-request')){

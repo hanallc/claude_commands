@@ -18,7 +18,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function sender(entry){return senders.get(entry) || window;}
  const canceled=new WeakSet();
  const unavailable=Symbol('storage unavailable');
- const keepMs=KEEP_MS;
  let order=0;
  const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
  let draftDatabase;
@@ -317,9 +316,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const response=await exchange(entry,base+entry.hold,{cache:'no-store',headers},'result');
    const outcome=response.headers.get('X-Send-Hold-Outcome');
    if(outcome==='missing'){
+    const {keep_seconds:keep}=await response.clone().json();
     const stored=read(entry.key);
     if(entry.final || stored?.final || replies.has(entry.key) ||
-       entry.pressedAt && Date.now()-entry.pressedAt>keepMs){
+       entry.pressedAt && Date.now()-entry.pressedAt>keep*1000){
      const reply=saved(entry);
      if(entry.pictures?.length && reply.ok) sendPictures(entry);
      else remove(entry);
@@ -409,4 +409,4 @@ SCRIPT = r'''window.saveOutbox || (() => {
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
-'''.replace("KEEP_MS", str(send_hold.result_keep_seconds()*1000)).replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))
+'''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))

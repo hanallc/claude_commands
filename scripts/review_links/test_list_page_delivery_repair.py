@@ -238,7 +238,7 @@ class ListPageDeliveryTests(ListPageFixture):
   }
   if(String(path).startsWith('/send-hold/')){
    if(undoOutcome==='undone') return Response.json(delivered,{headers:{'X-Send-Hold-Outcome':'result'}});
-   return Response.json({reason:'The hold result is unavailable.'},
+   return Response.json({reason:'The hold result is unavailable.',keep_seconds:2592000},
     {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
   }
   if(options.method==='POST'){
@@ -358,7 +358,7 @@ class ListPageDeliveryTests(ListPageFixture):
     return Response.json({reason:'The fixture lost the result.'},{status:503});
    }
    resumedRead=timeout;
-   return Response.json({}, {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   return Response.json({keep_seconds:2592000}, {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
   }
   if(new URL(path,location.href).searchParams.has('not-fixed-request')){
    receiptRead=timeout;

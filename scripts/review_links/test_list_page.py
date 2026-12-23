@@ -362,9 +362,9 @@ class ListPageTests(ListPageFixture):
  const fetchOriginal=window.fetch;
  const requests=[];
  window.fetch=(path,options)=>{
-  if(options?.body?.get?.('action')!=='turn-into') return fetchOriginal(path,options);
-  requests.push(options.body);
-  const reason='Cannot convert to '+options.body.get('target');
+  if(new URLSearchParams(options?.body).get('action')!=='turn-into') return fetchOriginal(path,options);
+  requests.push(new URLSearchParams(options.body));
+  const reason='Cannot convert to '+requests.at(-1).get('target');
   return Promise.resolve(new Response(JSON.stringify({reason}),{status:400}));
  };
  for(const target of ['Bug','Enhancement','Investigation','Proposal','Task','Plan']){
@@ -3432,7 +3432,7 @@ addEventListener('load',async()=>{
  const original=window.fetch;
  let release;
  const reply=new Promise(resolve=>{{release=resolve;}});
- window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title' ? reply : original(url,options);
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='edit-title' ? reply : original(url,options);
  const button={undo};
  button.click();
  const immediate=titleText(1);
@@ -3447,7 +3447,7 @@ addEventListener('load',async()=>{
  const original=window.fetch;
  let release;
  const reply=new Promise(resolve=>{{release=resolve;}});
- window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title'
+ window.fetch=(url,options)=>new URLSearchParams(options?.body).get('action')==='edit-title'
   ? reply.then(()=>original(url,options)) : original(url,options);
  {undo}.click();
  const immediate=titleText(1);
@@ -5111,8 +5111,8 @@ window.fetch=()=>new Promise(resolve=>{
  let refuseLayout;
  const layoutRefusal=new Promise(resolve=>{refuseLayout=resolve;});
  window.fetch=(url,settings)=>{
-  if(settings?.body?.get?.('action')!=='add-tag') return fetchPage(url,settings);
-  attempts.push(settings.body.get('words'));
+  if(new URLSearchParams(settings?.body).get('action')!=='add-tag') return fetchPage(url,settings);
+  attempts.push(new URLSearchParams(settings.body).get('words'));
   if(attempts.length===1) return layoutRefusal.then(()=>new Response(JSON.stringify({reason:'Try again.'}),{status:400}));
   return fetchPage(url,settings);
  };
@@ -5138,7 +5138,7 @@ window.fetch=()=>new Promise(resolve=>{
   'Enter retries the same tag and saves no tag from the query.');
  let releaseRemove;
  const holdRemove=new Promise(resolve=>{releaseRemove=resolve;});
- window.fetch=(url,settings)=>settings?.body?.get?.('action')==='remove-tag'
+ window.fetch=(url,settings)=>new URLSearchParams(settings?.body).get('action')==='remove-tag'
   ? holdRemove.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  const previous=input().getBoundingClientRect().left;
  editor().querySelector('[data-value-pill] button').click();
@@ -5181,7 +5181,7 @@ window.fetch=()=>new Promise(resolve=>{
   fullEditor().querySelector('[data-tag-pending]').hidden;
  let releaseAdd;
  const holdAdd=new Promise(resolve=>{releaseAdd=resolve;});
- window.fetch=(url,settings)=>settings?.body?.get?.('action')==='add-tag'
+ window.fetch=(url,settings)=>new URLSearchParams(settings?.body).get('action')==='add-tag'
   ? holdAdd.then(()=>fetchPage(url,settings)) : fetchPage(url,settings);
  fullInput().focus();
  typeFull('fourth tag');
@@ -6223,7 +6223,7 @@ window.fetch=()=>new Promise(resolve=>{
         setup = """<script>
 let holdChartRead=false;
 window.fetch=async(path,options)=>{
- if(options?.body?.get('action')==='edit-title')
+ if(new URLSearchParams(options?.body).get('action')==='edit-title')
   return Response.json({title:'Camera view',title_sort:'camera view'},{status:200});
  if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
  return {ok:true,text:async()=>ORG_MARKUP};

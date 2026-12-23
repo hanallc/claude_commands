@@ -47,7 +47,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const posts=[],earlyReleases=[];
  const request=window.fetch;
  window.fetch=(path,options)=>{
-  if(options?.body?.get?.('action')==='sequence-unlink') posts.push(options);
+  if(new URLSearchParams(options?.body).get('action')==='sequence-unlink') posts.push(options);
   if(String(path).startsWith('/send-hold/') && String(path).endsWith('/send')) earlyReleases.push(path);
   return request(path,options);
  };
@@ -74,7 +74,7 @@ class ListPageFirefoxTests(ListPageFixture):
  check(earlyReleases.length===0 && (await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
   'Closing the page leaves the timed server hold in place.');
  await wait(()=>!button() && !notice());
- check(posts.length===2 && JSON.parse(posts[1].body.get('words'))[0]===667 && heading()==='STEP 2',
+ check(posts.length===2 && JSON.parse(new URLSearchParams(posts[1].body).get('words'))[0]===667 && heading()==='STEP 2',
   'The server saves the removal once and the page keeps the new heading.');
  check(!(await detail(325)).querySelector('[data-sequence-number="667"]'),
   'The saved unlink is visible from another member.');
@@ -247,7 +247,7 @@ class ListPageFirefoxTests(ListPageFixture):
   if(url==='/results') return serverFetch(url,options);
   if(options?.method==='POST'){
    posts++;
-   post=options.body;
+   post=new URLSearchParams(options.body);
    return new Promise((resolve,reject)=>{
     finishPost=()=>lostReply ? reject(new Error('The Remove reply was lost.')) :
      resolve(Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));

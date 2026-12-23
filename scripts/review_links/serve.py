@@ -7120,8 +7120,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
                                hold_outcome="undone")
         elif result is send_hold.HoldState.MISSING:
-            self.json_response(404, {"reason": "This send was undone or its result expired.", "hold_state": result.value},
-                               hold_outcome="missing")
+            self.json_response(404, {"reason": "This send was undone or its result expired.", "hold_state": result.value,
+                                     "keep_seconds": send_hold.result_keep_seconds()}, hold_outcome="missing")
         else:
             if server.pause_actions.status(hold_id):
                 server.reset_accounts_cache()

@@ -545,7 +545,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  let release;
  const held=new Promise(resolve=>{release=resolve;});
  window.fetch=async (url,options)=>{
-  if(options?.body?.get?.('words')==='bad,tag') await held;
+  if(new URLSearchParams(options?.body).get('words')==='bad,tag') await held;
   return fetchPage(url,options);
  };
  enter('bad,tag');
@@ -564,7 +564,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.check_collapsed_row_tags(r"""
  const calls=[],fetchPage=window.fetch;
  window.fetch=async (url,options)=>{
-  if(options?.body?.get?.('action')==='remove-tag'){
+  if(new URLSearchParams(options?.body).get('action')==='remove-tag'){
    calls.push('remove');
    const response=await fetchPage(url,options);
    check(response.ok,'The server saved the removal.');

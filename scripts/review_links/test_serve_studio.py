@@ -1063,7 +1063,7 @@ new Promise((resolve,reject)=>{
  const post=window.fetch;
  window.fetch=async(url,options)=>{
   const response=await post(url,options);
-  if(options?.body?.get?.('action')==='edit-title'){
+  if(new URLSearchParams(options?.body).get('action')==='edit-title'){
    window.fetch=post;
    resolve([response.status,response.headers.get('X-Send-Hold')]);
   }
@@ -3337,7 +3337,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         with patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING):
             status, hold, expired = self.held_http('GET', f"{send_hold.HOLD_PATH}/{fields['hold']}")
         self.assertEqual((status, hold, expired), (404, '', {
-            'reason': 'This send was undone or its result expired.', 'hold_state': 'missing'}))
+            'reason': 'This send was undone or its result expired.', 'hold_state': 'missing',
+            'keep_seconds': send_hold.result_keep_seconds()}))
         status, report = self.review_save_report(form, attempt, cast(str, expired['reason']))
         self.assertEqual(status, 200)
         self.assertEqual(report, {"outcome": "saved", "words_saved": True, "hold": fields["hold"]})

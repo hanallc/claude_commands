@@ -224,7 +224,7 @@ class ListPageTests(ListPageFixture):
  const original=window.fetch,hold='a'.repeat(24);
  let release;
  window.fetch=(url,options)=>{
-  if(options?.body?.get?.('action')==='edit-title')
+  if(new URLSearchParams(options?.body).get('action')==='edit-title')
    return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
   if(url==='/send-hold/'+hold) return new Promise(resolve=>{
    release=()=>resolve(Response.json({title:'Second title',title_sort:'second title'}));

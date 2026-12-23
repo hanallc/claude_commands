@@ -7,13 +7,14 @@ from pathlib import Path
 import tempfile
 from unittest.mock import patch
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast, final, override
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import latest_save, new_item_dialog, page_frame, save_outbox
+from scripts.review_links import latest_save, new_item_dialog, page_frame, save_outbox, send_hold
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox, write_workflow_fixture
 
 SEND = r"""
@@ -105,7 +106,7 @@ class SaveOutboxTests(unittest.TestCase):
                     if request in case.completed:
                         self.reply("{}", 404, outcome="confirmed")
                     elif request not in case.replies:
-                        self.reply("{}", 404, outcome="missing")
+                        self.reply(json.dumps({"keep_seconds": send_hold.result_keep_seconds()}), 404, outcome="missing")
                     elif case.pending and case.reads == 1:
                         self.reply("{}", 403)
                     elif case.pending and case.reads == 2:
@@ -222,7 +223,8 @@ class SaveOutboxTests(unittest.TestCase):
         self.assertTrue(self.first.wait(10))
 
     def until(self, condition: str) -> None:
-        result = self.browser.command("WebDriver:ExecuteAsyncScript", {"script": """
+        deadline = time.monotonic() + 10
+        script = """
 const done=arguments[0],end=performance.now()+10000;
 function check(){
  if(CONDITION) done(true);
@@ -230,7 +232,16 @@ function check(){
  else requestAnimationFrame(check);
 }
 check();
-""".replace("CONDITION", condition), "args": []})
+""".replace("CONDITION", condition)
+        while True:
+            try:
+                result = self.browser.command("WebDriver:ExecuteAsyncScript", {"script": script, "args": []})
+                # Firefox can still show the old page after Navigate returns. Its unload gives no value.
+                if cast(dict[str, object], result)["value"] is not None or time.monotonic() > deadline:
+                    break
+            except RuntimeError as error:
+                if "Document was unloaded" not in str(error) or time.monotonic() > deadline:
+                    raise
         self.assertTrue(cast(dict[str, object], result)["value"], condition)
 
     def check_result(self) -> None:
@@ -435,6 +446,7 @@ Storage.prototype.setItem=Storage.prototype.getItem=()=>{throw new DOMException(
 indexedDB.open=()=>{throw new DOMException('Denied','SecurityError');};
 </script>""" + dialog
         with self.browser.page(self.origin + "/new", 1000, 760):
+            self.until("document.readyState==='complete' && document.querySelector('[data-owner-new]')")
             _ = self.browser.script("document.querySelector('[data-owner-new]').click();", [])
             self.until("document.querySelector('dialog[open] [data-recipients] input:checked')")
             _ = self.browser.script("""
