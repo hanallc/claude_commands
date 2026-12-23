@@ -19,9 +19,8 @@ from scripts.herdr.fake_herdr import CommandResponse, herdr_listener
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 PANE_RESULT = herdr.Herdr.result
-# Linux gives each process an id below this limit. Host ids start here, so a real process id never equals one.
-KERNEL_PID_LIMIT = 4_194_304
-FIRST_SERVER = KERNEL_PID_LIMIT
+# Linux gives each process an id below 4194304. Host ids start there, so a real process id never equals one.
+FIRST_SERVER = 4_194_304
 FIRST_SHELL = FIRST_SERVER + 1
 
 

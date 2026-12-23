@@ -128,7 +128,7 @@ class UnitLookupTests(unittest.TestCase):
         fake_unit_host.write(self.environment, [HostedUnit("first", "w1:p1", {}), HostedUnit("second", "w2:p1", {})])
         hosts = [int(path.name) for path in (self.root / "proc").iterdir() if path.name.isdigit()]
         self.assertEqual(len(hosts), 4)
-        self.assertGreaterEqual(min(hosts), fake_unit_host.KERNEL_PID_LIMIT)
+        self.assertGreaterEqual(min(hosts), 4_194_304)
 
     def test_session_labels_under_a_wrapped_parent_are_left_out_without_hiding_other_units(self) -> None:
         historical = unit_membership("wrapped", "historical")
