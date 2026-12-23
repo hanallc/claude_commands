@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 from scripts.adhoc_review import simplify_report
+from scripts.message import session_send
 from scripts.production import staff
 from scripts.production.staff_test_support import duty_holder_fixture
 
@@ -65,7 +66,7 @@ class SimplifyReportTests(unittest.TestCase):
         fixture = ReviewFixture(self)
         self.assertEqual(fixture.report(), 0)
         fixture.sender.assert_called_once_with(
-            [sys.executable, str(simplify_report.SEND_SCRIPT), f"--to={RECIPIENT}", f"--from={SENDER}"],
+            [sys.executable, str(session_send.SEND_SCRIPT), f"--to={RECIPIENT}", f"--from={SENDER}"],
             input=(f"Ad hoc review simplify report {REPORT_ID}\n\n"
                    f"Why the first item failed\n{FAILURE}\n\n"
                    f"Before\n{BEFORE}\n\nAfter\n{AFTER}"),
@@ -81,7 +82,7 @@ class SimplifyReportTests(unittest.TestCase):
         fixture.sender.reset_mock()
         self.assertEqual(fixture.feedback(report_id), 0)
         fixture.sender.assert_called_once_with(
-            [sys.executable, str(simplify_report.SEND_SCRIPT), f"--to={RECIPIENT}", f"--from={SENDER}"],
+            [sys.executable, str(session_send.SEND_SCRIPT), f"--to={RECIPIENT}", f"--from={SENDER}"],
             input=(f"Ad hoc review simplify feedback for report {REPORT_ID}\n\n"
                    f"Simplified item\n{AFTER}\n\nUser feedback\n{FEEDBACK}"),
             encoding="utf-8", stdout=PIPE, stderr=DEVNULL, check=False,

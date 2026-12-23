@@ -6562,6 +6562,8 @@ class Ledger:
                 if row["id"] != finding.finding_id or json_object(reply["observed"])["ledger_revision"] != expected:
                     raise ChangedBeforeLock("the ledger changed while Rust read finding proofs; rerun")
                 return style_finding.applied_check(row["rename_applied"])
+            except ChangedBeforeLock:
+                raise
             except (KeyError, ValueError, style_reader.ReaderError) as error:
                 raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
         rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
@@ -6654,6 +6656,8 @@ class Ledger:
         try:
             reply = style_finding.rename_proofs(self.repo, self.database, ids, commit,
                                                 ticket=self._proof_read if self._ticket_writer is not None else None)
+        except ChangedBeforeLock:
+            raise
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(str(error)) from error
         self._check_finding_reply(reply, revision)
@@ -13032,9 +13036,9 @@ class Ledger:
         source = (_decision(self._ticket_writer, "search-follow", ids)
                   if locked and self._ticket_writer is not None else None)
 
-        def follow(rules: Path, approvals: Path) -> dict[str, object]:
+        def follow(rules: Path, approvals: Path, pending: Sequence[str]) -> dict[str, object]:
             request: dict[str, object] = {
-                "operation": "follow", "ids": ids, "tip": at, "rules": str(rules),
+                "operation": "follow", "ids": pending, "tip": at, "rules": str(rules),
                 "approvals": str(approvals), "outcomes_only": self._follow_outcomes_only, "revalidate": locked,
             }
             if endpoints is not None:
@@ -13057,7 +13061,11 @@ class Ledger:
 
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
-                                                recheck=recheck, follow=follow if self._ticket_writer is not None else None)
+                                                recheck=recheck, follow=follow if self._ticket_writer is not None else None,
+                                                scope="batch" if endpoints is not None or changes is not None else "rows",
+                                                changed=ChangedBeforeLock)
+        except ChangedBeforeLock:
+            raise
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:
