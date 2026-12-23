@@ -543,7 +543,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
 | `scripts/production/new_item_answer.py` | read | StaffId type for the List producer that the new item check passes on |
-| `scripts/production/new_records.py` | read | StaffId (type) names the keeper, the owner, the producer and the author of a new record. |
 | `scripts/production/next_item.py` | read | snapshot |
 | `scripts/production/obsolete_records.py` | read | `StaffId` types the List keeper and the owner of each Closed import item. |
 | `scripts/production/old_changes.py` | read | StaffId type for the List producer whose finished items get old changes; `snapshot` for `producer_names.producer_names`, whose names mark a close note |
@@ -634,6 +633,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
 | `scripts/review_links/pause_actions.py` | read | `StaffRow` and `StaffSnapshot` (types) name the unit and the staff file. `member_machine` finds the machine of a stopped worker. |
 | `scripts/review_links/picture_saves.py` | read | `snapshot` finds the item of a Review reply that gets a picture. `StaffId` names the recipient of a picture. |
+| `scripts/review_links/receipt_alert.py` | read | `delivery_recorded` checks each receipt. `snapshot`, `by_id` and `active` identify the producer or the duty holder for an alert. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |

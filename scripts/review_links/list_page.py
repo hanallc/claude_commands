@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
+from itertools import chain
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, override
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
@@ -24,8 +25,9 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
 from scripts.message import review_hold, send as message_send
-from scripts.production import investigation, issues, list_destination
-from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, unrouted_alert, workflow
+from scripts.production.readiness import Ready, item_names
+from scripts.production import followers, investigation, issues, list_destination
+from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, owner_work, unrouted_alert, workflow
 from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
 from scripts.lib import conf, file_lock
@@ -81,6 +83,7 @@ FIELD_LABELS = {
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], FIELD_LABELS["eta"], "Item",
            FIELD_LABELS["state"], FIELD_LABELS["next_step"])
+RANK_HEADERS = (*HEADERS[:2], "Rank", *HEADERS[2:])
 RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?|\?page=(?:review|studio)&)[^\s<>]+)[ \t]*$")
 
 
@@ -2736,7 +2739,10 @@ class ListLinks:
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
-    _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
+    done_plans: Callable[[], frozenset[int]] = frozenset
+    closed_imports: Collection[int] = ()
+    _sequences: dict[tuple[list_settings.Model, int | tuple[the_list.SequenceLink, ...]], SequenceGroup] = field(
+        default_factory=dict, init=False)
 
     @cached_property
     def _held_by_edge(self) -> dict[the_list.SequenceLink, list[HeldSequenceUnlink]]:
@@ -2751,10 +2757,11 @@ class ListLinks:
         # Keep the removed links in the view until the server finishes the write.
         return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
 
-    def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime) -> SequenceGroup:
+    def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime, *,
+              model: list_settings.Model) -> SequenceGroup:
         index = self._sequence_with_holds
         edges = index.group(item.number)
-        key = edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number
+        key = (model, edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number)
         cached = self._sequences.get(key)
         if cached is not None and cached.today == today:
             return cached
@@ -2762,7 +2769,7 @@ class ListLinks:
         steps = index.steps(item.number)
         items = {number: found for step in steps for number in step
                  if (found := item if number == item.number else self.read(number)) is not None}
-        group = SequenceGroup(steps, items, {number: waiting_befores(found, self) for number, found in items.items()},
+        group = SequenceGroup(steps, items, {number: waiting_befores(found, self, model) for number, found in items.items()},
                               edges, held, today)
         self._sequences[key] = group
         return group
@@ -2783,8 +2790,15 @@ class ListLinks:
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
                     () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
-                    frozenset(tag.text for item in items.values() for tag in item.tags))
+                    frozenset(tag.text for item in items.values() for tag in item.tags), cache(partial(followers.done_plans, items)))
                 for folder, items in folders.items()}
+
+    @staticmethod
+    def projected(index: the_list.ListProjectionLinks, held_unlinks: tuple[HeldSequenceUnlink, ...],
+                  closed_imports: Collection[int] = ()) -> ListLinks:
+        # Only the new model counts the Plans.
+        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags,
+                         lambda: index.done_plans, closed_imports)
 
     @staticmethod
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
@@ -2800,7 +2814,7 @@ class ListLinks:
             if version := dict(scan.link_versions).get(folder):
                 with _link_lock:
                     _published_links[folder] = version, index
-        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags)
+        return ListLinks.projected(index, held_unlinks)
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
@@ -2814,42 +2828,53 @@ def sequence_note(definition: workflow.Definition) -> str:
 SEQUENCE_NOTE = sequence_note(workflow.FIXED)
 
 
-def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks) -> tuple[int, ...]:
-    """Give the items before this item that are not done yet."""
+def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks,
+                    model: list_settings.Model) -> tuple[int, ...]:
+    """Give the open items before this item."""
     if item.state is list_records.ItemState.CLOSED:
         return ()
-    return tuple(number for number in the_list.after_numbers(item)
-                 if (before := links.read(number)) is None or not the_list.before_done(before))
+
+    def done(number: int) -> bool:
+        if number in links.closed_imports:
+            return True
+        before = links.read(number)
+        if before is None:
+            return False
+        if model is list_settings.Model.NEW and list_records.item_type(before) is list_records.ItemType.PLAN:
+            return number in links.done_plans()
+        return the_list.before_done(before)
+
+    return tuple(number for number in the_list.after_numbers(item) if not done(number))
 
 
-def item_names(numbers: Sequence[int]) -> str:
-    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
-    return (f"item {numbers[0]}" if len(numbers) == 1
-            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
+def shows_after(item: list_records.ListItem | list_records.ListSummary) -> bool:
+    return (not the_list.before_done(item)
+            and (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+                 or list_records.ItemMark.BLOCKED in item.marks))
 
 
-def queued_task(item: list_records.ListItem | list_records.ListSummary, model: list_settings.Model) -> bool:
-    return (item.state is list_records.ItemState.QUEUED and list_records.item_type(item) is list_records.ItemType.TASK
-            and model is list_settings.Model.NEW and bool(the_list.after_numbers(item)))
-
-
-def waits_line_html(numbers: Sequence[int], delay_hours: int = 0, *, task: bool = False) -> str:
-    """Name the items that an item still waits for, and the wait after them (List 1126)."""
+def waits_line_html(numbers: Sequence[int], delay_hours: int = 0, *, model: list_settings.Model) -> str:
+    """Name the open items and the delay after them."""
     if not numbers:
         return ''
-    attribute = "data-start-delay-note" if task else "data-list-waits"
     if delay_hours:
         complete = "is complete" if len(numbers) == 1 else "are complete"
-        return (f'<small {attribute}>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
+        return (f'<small data-list-waits>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
                 + f' {complete}</small>')
-    return f'<small {attribute}>Waits for {item_names(numbers)}</small>'
+    prefix = "After" if model is list_settings.Model.NEW else "Waits for"
+    return f'<small data-list-waits>{prefix} {item_names(numbers)}</small>'
 
 
-def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settings.Model) -> str:
-    task = queued_task(item, model)
-    if not task and list_records.ItemMark.BLOCKED not in item.marks:
-        return ''
-    return waits_line_html(waiting_befores(item, links), item.start_delay_hours, task=task)
+def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settings.Model,
+               queued: owner_work.QueuedWork | owner_work.NoWork) -> str:
+    if isinstance(queued, owner_work.QueuedWork):
+        delayed = waiting_befores(item, links, model) if item.start_delay_hours else ()
+        text = queued.text(delay_items=delayed)
+        ready = ' data-ready' if isinstance(queued.result, Ready) else ''
+        note = f'<small data-list-readiness{ready}>{html.escape(text)}</small>' if text else ''
+        return note + waits_line_html(delayed, item.start_delay_hours, model=model)
+    show = shows_after(item) if model is list_settings.Model.NEW else list_records.ItemMark.BLOCKED in item.marks
+    return waits_line_html(waiting_befores(item, links, model), item.start_delay_hours, model=model) if show else ''
 
 
 def delay_note_html(item: list_records.ListItem) -> str:
@@ -2934,11 +2959,13 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
             label = imported_owner_name(members, record.reviews)
         owner = html.escape(label)
         waiting = sequence.waits[number]
+        if group_model is list_settings.Model.NEW and not shows_after(found):
+            waiting = ()
         if here:
             delay = start_delay_html(found, waiting)
         else:
-            show_wait = found.start_delay_hours or state_pill_hidden(found) or queued_task(found, group_model)
-            waits = waits_line_html(waiting, found.start_delay_hours) if show_wait else ''
+            show_wait = group_model is list_settings.Model.NEW or found.start_delay_hours or state_pill_hidden(found)
+            waits = waits_line_html(waiting, found.start_delay_hours, model=group_model) if show_wait else ''
             delay = f'<div class="sequence-start">{CLOCK_ICON}{waits}</div>' if waits else ''
         check = sequence.checks.get(number, '')
         return (container + f'<span class="sequence-top">{icon}{link}{you}{remove}</span>'
@@ -4159,7 +4186,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                        parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
                        schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                        progress=item_progress(item, names, schedule), routing=routing, root=root,
-                       linked_items=sequence_html(entry, links.group(item, today), names.members, secret,
+                       linked_items=sequence_html(entry, links.group(item, today, model=model), names.members, secret,
                                                   model=model, definition=definition), links=links,
                        # List 2929: a Closed item shows its changes too; most old finished items are Closed.
                        changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
@@ -4262,7 +4289,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
               reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "",
-              definition: workflow.Definition, closed_row: bool = False) -> str:
+              definition: workflow.Definition, closed_row: bool = False,
+              queued: owner_work.QueuedWork | owner_work.NoWork = owner_work.NoWork.NOT_IN_WORK) -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
@@ -4279,9 +4307,12 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
     change_unread = replies.change_time
-    values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
+    values: tuple[object, ...] = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
               shown_state(item, pill).casefold(), progress.next_step.casefold(),
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
+    rank = queued.place if isinstance(queued, owner_work.QueuedWork) and isinstance(queued.place, int) else None
+    if model is list_settings.Model.NEW:
+        values += ((rank, owner_sort) if rank is not None else None,)
     parking = (list_records.ParkUntilDelivered.DELIVERED.value
                if item.parked_until is list_records.ParkUntilDelivered.DELIVERED else str(parked).lower())
     key = entry.key
@@ -4358,7 +4389,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
     state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late, definition=definition)
-    state += waits_html(item, links, model)
+    waits = waits_html(item, links, model, queued)
+    state += waits
     if late_reason:
         attributes["late-reason"] = late_reason
         state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
@@ -4405,11 +4437,14 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
+    sequence = links.group(item, today, model=model).version if links.has_sequence(item.number) else ""
     # The Late mark turns on when the producer order is sent, so the card version carries it.
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
                     closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
+    if model is list_settings.Model.NEW:
+        cells = (*cells[:2], str(rank) if rank is not None else "", *cells[2:])
+        version_data = (*version_data, rank, waits)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""
@@ -4418,25 +4453,30 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             approval=partial(approval_form, entry, secret=secret), owner_name=partial(owner_name, names.members),
             text=item_text_html)
         attributes["wait-start"] = start
-        extra = f'<td colspan="{len(HEADERS)}" data-wait-cell>{waits}</td>'
-    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra)
+        extra = f'<td colspan="{len(cells)}" data-wait-cell>{waits}</td>'
+    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra,
+                           labels=RANK_HEADERS if model is list_settings.Model.NEW else HEADERS,
+                           queued_work=isinstance(queued, owner_work.QueuedWork))
 
 
 def list_row_markup(attributes: Mapping[str, str], panel: str, cells: tuple[str, ...], card_version: str,
-                    prose_version: str, *, hidden: bool, extra: str = "") -> str:
+                    prose_version: str, *, labels: tuple[str, ...], hidden: bool, extra: str = "",
+                    queued_work: bool = False) -> str:
     attrs = ''
     for name, value in attributes.items():
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
                    else html.escape(value, quote=True))
         attrs += f' data-{name}="{escaped}"'
     panel = html.escape(panel)
-    row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
-                  + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
+    marker = ' data-queued-work' if queued_work else ""
+    row = ''.join('<td' + (' class="record-id"' if label == '#' else '')
+                  + (f' data-list-rank="{cell}"{marker}' if label == "Rank" else '')
+                  + f' data-label="{label}">{cell}</td>' for label, cell in zip(labels, cells))
     hidden_attr = ' hidden' if hidden else ''
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
             + f' data-list-prose-version="{prose_version}"'
             + f'{hidden_attr}><tr class="list-row">' + row + extra
-            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
+            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(cells)}"></td></tr></tbody>')
 
 
 def detail_revision(item: list_records.ListItem, body: str, secret: str) -> str:
@@ -4784,7 +4824,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
         linked_items = ""
         if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
-            linked_items = sequence_html(entry, ListLinks.loaded(owner).group(item, local_today), members, secret, definition=definition)
+            sequence = ListLinks.loaded(owner).group(item, local_today, model=list_settings.Model.NEW)
+            linked_items = sequence_html(entry, sequence, members, secret, model=list_settings.Model.NEW, definition=definition)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
@@ -5484,9 +5525,10 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if edits_links:
             entry = ListRecord(keeper, item)
             today = the_list.now().astimezone(user_zone())
-            sequence = ListLinks.loaded(keeper).group(item, today)
+            model = list_settings.read_model(list_records.folder(keeper))
+            sequence = ListLinks.loaded(keeper).group(item, today, model=model)
             state["sequence_key"] = entry.key
-            state["sequence_html"] = sequence_html(entry, sequence, staff.snapshot(), form_secret(root), definition=definition)
+            state["sequence_html"] = sequence_html(entry, sequence, staff.snapshot(), form_secret(root), model=model, definition=definition)
             reload = f'{PAGE_PATH}?item={quote(str(keeper) + "/" + item.id, safe="")}&amp;reveal=1'
             state["linked_items_html"] = ('<section data-linked-items><h3>Sequence</h3>'
                                           + f'<a href="{reload}">'
@@ -6834,8 +6876,10 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     producer = owner_name(names.members, item.producer)
     unread = display["unread_at"]
     pill = ListChip.CLOSED if display["question_kind"] or item.kind is list_records.ItemType.QUESTION else None
-    values = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
+    values: tuple[object, ...] = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
               item.state.value.casefold(), "", datetime.fromisoformat(unread).timestamp() if unread else 0)
+    if model is list_settings.Model.NEW:
+        values += (None,)
     attributes = {
         "key": item.key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(item.kind), "state": item.state.value, "marks": "[]", "unread": str(bool(unread)).lower(),
@@ -6886,10 +6930,13 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
              title + row_tags(row.tags), state, "—")
     targets = resolve_prose_targets(item.keeper, links, display["prose_numbers"], display["prose_tags"])
     prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
+    sequence = links.group(item, today, model=model).version if links.has_sequence(item.number) else ""
     version_data = (display["revision"], sequence, closed_picture_versions(pictures, display["picture_urls"]), prose_version)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
-    return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True)
+    if model is list_settings.Model.NEW:
+        cells = (*cells[:2], "", *cells[2:])
+    return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True,
+                           labels=RANK_HEADERS if model is list_settings.Model.NEW else HEADERS)
 
 
 def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Model,
@@ -6971,7 +7018,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     secret = form_secret(root)
     owner_display = owner_displays(names, {})
     folder_identity = cache(list_records.list_folder_identity)
-    folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
+    folder_links = projected_folder_links(scan, held_unlinks, folder_identity, {})
     pictures = PictureLinkStore(root)
     changes, verdicts = closed_reviews(root, closed, members, zone)
     linked = ((row, _linked_changes(row.summary.keeper, row.summary, changes)) for row in closed)
@@ -6989,7 +7036,8 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
 
 def projected_folder_links(scan: the_list.ListProjectionScan,
                            held_unlinks: HeldSequenceUnlinks | None,
-                           folder_identity: Callable[[staff.StaffId], Path]) -> dict[Path, ListLinks]:
+                           folder_identity: Callable[[staff.StaffId], Path],
+                           closed_imports: Mapping[Path, Collection[int]]) -> dict[Path, ListLinks]:
     by_folder: dict[Path, list[the_list.ListProjection]] = {}
     versions = dict(scan.link_versions)
     published: dict[Path, tuple[the_list.ListLinkVersion, the_list.ListProjectionLinks]] = {}
@@ -7001,7 +7049,7 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         if folder in versions:
             published[folder] = versions[folder], index
         held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
-        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
+        links[folder] = ListLinks.projected(index, held, closed_imports.get(folder, ()))
     with _link_lock:
         _published_links.clear()
         _published_links.update(published)
@@ -7012,7 +7060,7 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
     + '<a data-record-jump></a><div class="list-top-next"></div></div>'
     + '<div class="list-top-meta"><small></small></div>')
 # The Item column takes the remaining width.
-LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col class="list-producer-column">'
+LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owner-column">{}<col class="list-producer-column">'
                 '<col class="list-eta-column"><col><col class="list-state-column"><col class="list-next-step-column">'
                 '</colgroup>')
 
@@ -7040,12 +7088,20 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_identity = cache(list_records.list_folder_identity)
     show_closed = settings_page.studio_shows_closed(root)
     imports: the_list.DeferredImports = {}
+    model = studio_model(members)
+    work = model is list_settings.Model.NEW
+    summaries: list[list_records.ListSummary] = []
+    closed_imports: dict[Path, set[int]] = {}
     if rows_from is StudioRows.PUBLISHED:
         fields = parse_qs(query)
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
                                          defer_imports=None if show_closed else imports)
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
+        if work:
+            summaries = [row.summary for row in scan.rows]
+            for keeper, identities in imports.items():
+                closed_imports.setdefault(folder_identity(keeper), set()).update(int(identity[1:]) for identity in identities)
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
         requested = set(fields.get("item", []) + fields.get("key", []))
         for keeper, identities in imports.items():
@@ -7058,12 +7114,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 entry = ListRecord(keeper, item)
                 snapshot.append(entry)
                 facts[entry.key] = project_studio_row(keeper, item, hashlib.sha256(repr(item).encode()).hexdigest())[0]
-        folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
+        folder_links = projected_folder_links(scan, held_unlinks, folder_identity, closed_imports)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
         search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
         unindexed = scan.unindexed
     else:
         snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
+        if work:
+            summaries = [the_list.list_summary(entry.keeper, entry.item) for entry in snapshot]
         facts = {entry.key: project_studio_row(entry.keeper, entry.item,
                                               hashlib.sha256(repr(entry.item).encode()).hexdigest())[0]
                  for entry in snapshot}
@@ -7117,7 +7175,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
     untyped = any(isinstance(list_records.item_type(entry.item), list_records.NoItemType) for entry in (*items, *closed))
-    model = studio_model(members)
+    queued = (owner_work.queued_work(summaries, today, zone, closed_imports=chain.from_iterable(closed_imports.values()))
+              if work else {})
     selection = ListQuery.read(query, items, producers, aliases, untyped=untyped, model=model)
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
@@ -7194,7 +7253,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         open_question=open_question, open_followup=open_followup,
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility, source_stamps=source_stamps,
                         replies=replies, schedule=schedule, mark=mark,
-                        hidden=not (visible or linked),
+                        hidden=not (visible or linked), queued=queued.get(entry.key, owner_work.NoWork.NOT_IN_WORK),
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
@@ -7241,16 +7300,18 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     producer_label = FIELD_LABELS["producer"]
     eta_label = FIELD_LABELS["eta"]
     producer_color = names.label_color("producer")
+    headings = RANK_HEADERS if work else HEADERS
+    columns = LIST_COLUMNS.format('<col class="list-rank-column">' if work else '')
     headers = ''.join(
         f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}'
         + f'{" data-list-eta" if label == eta_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
-        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS)
+        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(headings)
     )
     colored_producer = names.role_label("producer", producer_label)
     linked_headers = ''.join(f'<th scope="col"{" data-list-eta" if label == eta_label else ""}>'
                              + f'{colored_producer if label == producer_label else label}</th>'
-                             for label in HEADERS)
+                             for label in headings)
     request_timeout = settings.whole("page_request_timeout_seconds")
     action_hover_hold = settings.whole("studio_action_hover_hold_ms")
     undo_seconds = settings_page.undo_seconds(root, settings)
@@ -7276,7 +7337,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    work = model is list_settings.Model.NEW
     script, version = (WORK_SCRIPT, WORK_VERSION) if work else (SCRIPT, SCRIPT_VERSION)
     if definition != workflow.FIXED:
         script = list_script(definition, work=work)
@@ -7322,11 +7382,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
                + for_you_page.stops_section()
                + '<h2 class="stops-group" data-waits-heading hidden>Waits for you · <span data-waits-count>0</span> · oldest first</h2>'
-               + '<div class="list-table">' + studio_page.LIST_TABLE_START + LIST_COLUMNS + '<thead><tr>' + headers + '</tr></thead>'
+               + '<div class="list-table">' + studio_page.LIST_TABLE_START + columns + '<thead><tr>' + headers + '</tr></thead>'
                + ''.join(rows) + '</table>'
                + f'<p data-empty{hide_empty}>No items in this view.</p></div>'
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
-               + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + LIST_COLUMNS
+               + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + script + '</script>')
@@ -7820,6 +7880,8 @@ width:max-content;max-width:min(28rem,calc(100vw - 4rem));padding:6px 8px;backgr
 border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta:focus-visible .list-eta-full{display:block}
 /* List 1088: the approved Studio design of the List rows and the open item. */
+.list-rank-column{width:76px}
+.list-table td[data-list-rank]{font-variant-numeric:tabular-nums}
 .list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:103px}
 @media(min-width:961px){
 .list-number-column{width:70px}
@@ -7891,9 +7953,10 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-table .list-row td[data-label="Producer"]{font-size:inherit}.list-table .list-row td[data-label="Item"]{font-size:17px}
 .list-table .list-row td:is([data-label="Item"],[data-label="State"])::before{content:none}
 .list-table [data-keeper-produces=true] .list-row td[data-label="Producer"]{display:none}
+.list-table .list-row td[data-list-rank]:empty{display:none}
 .list-table .list-row td[data-label="ETA"]{display:flex;gap:4px}
 .list-eta-text{white-space:normal;overflow:visible}
-.list-table .list-row td:is([data-label="Producer"],[data-label="ETA"],[data-label="Next step"])::before{
+.list-table .list-row td:is([data-list-rank],[data-label="Producer"],[data-label="ETA"],[data-label="Next step"])::before{
 content:attr(data-label) ': ';color:var(--ink-3)}
 .list-table .list-row td[data-label="Producer"]::before{color:var(--producer-label-color,var(--ink-3))}
 }
@@ -8396,11 +8459,12 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
 function listItemName(key){
  return rowIn(content,key)?.querySelector('[data-label="Item"] strong')?.textContent.trim() || key;
 }
-async function readTagResult(response){
+async function readTagResult(response,receipt=false){
  const result=await response.json();
  if(result.applied===false) return result;
  if(response.status===202 && result.reason) return {held:result.reason};
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+ if(receipt && result.state==='saved' && result.tags===undefined) return result;
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
  return result;
@@ -8409,14 +8473,14 @@ async function saveListTag(key,edit,draft,undo){
  const [keeper,id]=key.split('/');
  const {action,words,query}=edit;
  const fields=tagRequest(key,keeper,id);
- let request='',result,saved=false;
+ let request='',result,saved=false,message;
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
   request=freshListRequest(signed.request);
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
-   slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}));
+   slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
   if(result.applied===false) return false;
   if(result.held){
    if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
@@ -8424,19 +8488,21 @@ async function saveListTag(key,edit,draft,undo){
   }
   saved=true;
  }catch(error){
-  let message=error.message;
-  if(request){
-   const query=new URLSearchParams({'item-state':id,keeper});
-   if(action==='remove-tag'){
-    query.set('tag-removal-request',request);
-    query.set('tag-removal',words);
-   }
-   try{
-    result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
-   }catch{
-    message+=' The current tags could not be read.';
-   }
+  message=error.message;
+ }
+ if(request && !result?.tags){
+  const query=new URLSearchParams({'item-state':id,keeper});
+  if(action==='remove-tag'){
+   query.set('tag-removal-request',request);
+   query.set('tag-removal',words);
   }
+  try{
+   result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
+  }catch{
+   if(!saved) message+=' The current tags could not be read.';
+  }
+ }
+ if(!saved){
   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
@@ -9516,7 +9582,7 @@ function rowSearchValues(data){
 }
 function loadRowSearch(active){
  const url=content.dataset.rowSearchUrl,version=content.dataset.rowSearchVersion;
- const nextStep=content.querySelector('#list-sort-6')?.parentElement;
+ const nextStep=content.querySelector('thead th:last-child [data-sort]')?.parentElement;
  if(!url || rowSearchRead || rowSearch?.version===version ||
     !(active.query || closedRowsLoaded && nextStep?.getAttribute('aria-sort')!=='none')) return;
  rowSearchRead=(async()=>{
@@ -9881,7 +9947,8 @@ function bindLinkedChange(card,view){
     pendingChangeVerdicts.delete(key);undoAll();
     return view===tableView ? undefined : refreshListOverlay(item,view);
    },
-   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
+   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view,
+    !saved && focus?.dataset.changeVerdict==='works' ? {focusButton:focus,changeKey:key} : undefined),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
@@ -9919,6 +9986,23 @@ function bindLinkedChange(card,view){
  void load();
 }
 
+function refreshQueuedWork(item,snapshot){
+ const rank=item.querySelector('.list-row [data-list-rank]'),next=snapshot.querySelector('.list-row [data-list-rank]');
+ if(!rank || !next) return;
+ const state=row=>row.querySelector('.list-row [data-label="State"]');
+ const lines=row=>[...state(row).querySelectorAll('[data-list-readiness],[data-start-delay-note],[data-list-waits]')];
+ const before=lines(item),after=lines(snapshot);
+ const values=JSON.parse(item.dataset.sortValues),value=JSON.parse(snapshot.dataset.sortValues)[8];
+ if(rank.isEqualNode(next) && before.length===after.length && before.every((line,i)=>line.isEqualNode(after[i])) &&
+    JSON.stringify(values[8])===JSON.stringify(value)) return;
+ rank.replaceWith(next.cloneNode(true));
+ for(const line of before) line.remove();
+ const cell=state(item),anchor=cell.querySelector(':scope > :not(.list-state)');
+ for(const line of after) cell.insertBefore(line.cloneNode(true),anchor);
+ values[8]=value;
+ item.dataset.sortValues=JSON.stringify(values);
+}
+
 async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){
  if(view.openItem!==item) return;
  const request=view.startItemRequest(item.dataset.key);
@@ -9941,7 +10025,10 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    incoming.querySelector('[data-sequence]')?.dataset.sequenceVersion;
   const asks=detail=>[...detail.querySelectorAll('[data-ask]')].map(box=>box.dataset.ask).join();
   const replaceDetails=answersChanged || sequenceChanged || proseChanged || asks(shown)!==asks(incoming);
-  if(!replaceDetails && !changesChanged && !linksChanged) return;
+  if(!replaceDetails && !changesChanged && !linksChanged){
+   refreshQueuedWork(item,snapshot);
+   return;
+  }
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
    overlayParkRefreshes.add(item);
@@ -9965,6 +10052,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const restoreFocus=focusChanged ? restoreFocusAfterRefresh() : null;
   const revision=replaceDetails || linksChanged ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
   view.installOwnItemResult(request,revision,(row,detail)=>{
+   refreshQueuedWork(row,snapshot);
    restoreLinkedChanges(next,openLinkedChanges(previous));
    if(replaceDetails){
     form?.retainDraft?.();
@@ -10095,10 +10183,17 @@ function showListState(item,value,marks=item.dataset.marks){
  cell.prepend(pills);
  const note=cell.querySelector('[data-state-note]');
  if(note) note.hidden=!shownMarks.includes(note.dataset.stateNote);
+ const rank=item.querySelector('.list-row [data-queued-work]');
  const waits=cell.querySelector('[data-list-waits]');
- if(waits) waits.hidden=!itemMarks(item.dataset).includes('Blocked');
+ if(waits) waits.hidden=''', WorkPreview(r'''value!=='New' && value!=='Queued' && '''), r'''!itemMarks(item.dataset).includes('Blocked');
  syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
+ if(rank){
+  rank.textContent=value==='Queued' ? rank.dataset.listRank : '';
+  sortValues[8]=rank.textContent ? [Number(rank.textContent),sortValues[1]] : null;
+  for(const line of cell.querySelectorAll('[data-list-readiness]'))
+   line.hidden=value!=='Queued' || (line.hasAttribute('data-ready') && Boolean(hiddenStateMark));
+ }
  sortValues[5]=(visibleReply?.[0] ?? primary ?? hiddenStateMark ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return cell;
@@ -10418,6 +10513,10 @@ const tableView=createRecordTable({content:()=>content,
  sortValues:data=>{
   const values=Array.isArray(data.sortValues) ? data.sortValues : JSON.parse(data.sortValues);
   if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
+  if(values.length===9){
+   const rank=values[8];
+   return [values[0],values[1],rank && {value:rank[0],secondary:rank[1]},...values.slice(2,8)];
+  }
   return values;
  },
  shows,
@@ -10628,13 +10727,14 @@ function sizeListColumns(){
  }
  // Studio redesign: the Item column is the widest. Owner, State and Next step share the room
  // that the fixed columns leave, so Item stays the widest at each desktop width.
+ const rankWidth=table.querySelector('.list-rank-column')?.getBoundingClientRect().width ?? 0;
  const fixedWidth=['number','producer','eta'].reduce((sum,name)=>
-  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,0);
+  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,rankWidth);
  const ownerWidth=Math.min(ownerName,(tableWidth-fixedWidth)*.25);
  const room=tableWidth-fixedWidth-ownerWidth;
  content.style.setProperty('--list-owner-width',ownerWidth+'px');
- content.style.setProperty('--list-state-width',room*.24+'px');
- content.style.setProperty('--list-next-width',room*.36+'px');
+ content.style.setProperty('--list-state-width',room*(rankWidth ? .20 : .24)+'px');
+ content.style.setProperty('--list-next-width',room*(rankWidth ? .29 : .36)+'px');
 }
 addEventListener('resize',sizeListColumns);
 const seenDeliveries=new Set();
@@ -13008,21 +13108,25 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   loadClosedReviews();
   const revision=item.dataset.detailRevision;
   const overlayCurrent=()=>current() && saveAllowsApply() && view.openItem===item &&
-   item.dataset.detailRevision===revision && !listEditorOpen(item);
+   item.dataset.detailRevision===revision;
   let snapshot=fresh && rowIn(fresh,item.dataset.key);
   if(!snapshot && fresh && hasClosedRow(fresh,item.dataset.key)){
    try{snapshot=await readListRow(item.dataset.key,signal);}catch(_){return;}
   }
   if(!snapshot || !overlayCurrent()) return;
+  if(listEditorOpen(item)){
+   refreshQueuedWork(item,snapshot);
+   return;
+  }
   restoreAnswerFailures([snapshot]);
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
    if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
    try{recordDetails(snapshot).innerHTML=await readListDetail(snapshot.dataset.key,snapshot.dataset.listCardVersion);}
    catch(_){return;}
-   if(!overlayCurrent()) return;
+   if(!overlayCurrent() || listEditorOpen(item)) return;
   }
-  await refreshListOverlay(item,view,{snapshot,current:overlayCurrent});
+  await refreshListOverlay(item,view,{snapshot,current:()=>overlayCurrent() && !listEditorOpen(item)});
   return;
  }
  const held=()=>!saveAllowsApply() || editorHoldsRefresh() ||

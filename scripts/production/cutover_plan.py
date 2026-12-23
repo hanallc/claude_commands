@@ -5,10 +5,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum, auto
 
+from scripts.production import followers
 from scripts.production.list_records import (
     FieldChange, ItemChange, ItemState, ItemType, ListItem, LogFields, NoSchedule,
     NoQuestionItem, NoStep, QuestionItemKind, StepStarted, WorkStep, is_question_type, item_type, schedule_fields,
-    shown_step,
+    shown_step, with_marks,
 )
 from scripts.production.step_events import first_step_for_item, record, working_count
 from scripts.production.the_list import follow_scheduled
@@ -19,6 +20,7 @@ _SOURCE = "the List cutover"
 class ChangeReason(Enum):
     FIRST_STEP = auto()
     AFTER_RUN = auto()
+    LINK_MARK = auto()
     QUESTION_WORKING = auto()
 
 
@@ -68,11 +70,19 @@ def plan_changes(items: Iterable[ListItem], moment: datetime) -> tuple[PlannedCh
             after = record(after, event, source=_SOURCE, moment=moment)
             reasons.append(ChangeReason.FIRST_STEP)
 
+        fields: LogFields = {}
         run = follow_scheduled(before)
         if run is not None and item_type(before) is not ItemType.TASK:
             after = replace(after, state=ItemState.QUEUED, not_before=run.start, schedule=NoSchedule.UNSET)
-            after = _updated(after, {"state": after.state, "not_before": run.start, "schedule": after.schedule}, moment)
+            fields = {"state": after.state, "not_before": run.start, "schedule": after.schedule}
             reasons.append(ChangeReason.AFTER_RUN)
+
+        if after.state is ItemState.QUEUED and followers.blocked_by_links_only(after):
+            after = with_marks(after, followers.wait_marks(after.marks, waits=False))
+            fields["marks"] = after.marks
+            reasons.append(ChangeReason.LINK_MARK)
+        if fields:
+            after = _updated(after, fields, moment)
 
         if before.state is ItemState.NEW and is_question_type(before):
             kind = before.question_kind

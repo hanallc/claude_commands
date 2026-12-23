@@ -608,7 +608,8 @@ def _filing(root: Path, request: str, *, pictures: bool = False) -> Receipt:
             assignment = submission.details.assignment
             if isinstance(assignment, new_item_dialog.ChosenAssignee) and assignment.id != submission.owner:
                 return Partly("assignee-message")
-    reply: dict[str, object] = {"id": saved.id, "key": review_items.submission_review_key(submission)}
+    reply: dict[str, object] = {"id": saved.id, "key": review_items.submission_review_key(submission), "reply_owner": submission.owner,
+                                **review_actions.submission_list_receipt(submission, staff.snapshot())}
     if pictures:
         reply["picture_submission"] = submission.key
     return Done(reply)

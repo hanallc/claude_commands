@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 from urllib.parse import urlencode
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import staff, the_list
 from scripts.review_links import list_question_delivery
@@ -23,6 +23,30 @@ from scripts.review_links.list_page_test_support import (
 
 
 class ListPageFirefoxTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_phone_labels_the_rank_only_for_a_number(self) -> None:
+        _ = self.add("Check the page", list_records.ItemState.QUEUED, number=1)
+        _ = self.add("Read the result", number=2)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ try{
+  const cell=(number,name)=>document.querySelector('[data-number="'+number+'"] [data-label="'+name+'"]');
+  for(const name of ['Rank','ETA']){
+   const box=cell(1,name),label=getComputedStyle(box,'::before').content;
+   if(!box.getClientRects().length || !(label.includes(name) || label.includes('attr(data-label)')))
+    failures.push('The phone must show the '+name+' label.');
+  }
+  if(cell(1,'Rank').textContent!=='1') failures.push('The queued item must show rank 1.');
+  if(cell(2,'Rank').getClientRects().length) failures.push('An empty rank must use no space.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.browser_answer_visibility(markup, "", probe, viewport_width=390)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_phone_state_box_keeps_marks_and_notes_when_the_state_pill_is_hidden(self) -> None:
         before = self.add("Complete the first item", number=1)
