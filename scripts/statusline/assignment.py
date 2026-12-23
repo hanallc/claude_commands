@@ -62,23 +62,24 @@ def _login_unreadable(home: Path) -> bool:
 def codex_accounts(saved: dict[str, str]) -> dict[str, str]:
     """Give the account label of each Codex home. A home that this read cannot use keeps its saved label.
 
+    A home with no label has an empty text, so that its footer does not start a read at each draw.
+
     A home outside ~/.codex* comes from the footer that uses it, and stays while its folder exists.
     """
-    homes = {home for home in (*Path.home().glob(".codex*"), *map(Path, saved)) if home.is_dir()}
+    homes = {home for home in (*map(str, Path.home().glob(".codex*")), *saved) if Path(home).is_dir()}
+    # The footer finds its label with the exact text of the variable.
     if named := os.environ.get(CODEX_HOME_VARIABLE, ""):
-        homes.add(Path(named))
+        homes.add(named)
     if not homes:
         return {}
     from scripts.whoami.agent_accounts import codex_home_role_label
 
     labels: dict[str, str] = {}
     for home in sorted(homes):
-        label = saved.get(str(home), "")
-        if not label or not _login_unreadable(home):
+        labels[home] = saved.get(home, "")
+        if not labels[home] or not _login_unreadable(Path(home)):
             with suppress(OSError, ValueError):
-                label = codex_home_role_label(home)
-        if label:
-            labels[str(home)] = label
+                labels[home] = codex_home_role_label(Path(home))
     return labels
 
 

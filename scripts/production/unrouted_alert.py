@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import time
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.alerts import switch
-from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock, operation_deadline
 from scripts.message import send_result, session_send
 from scripts.production import duty_alert, staff
 
@@ -42,6 +43,9 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
     command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
+    if timeout is None:
+        remaining = operation_deadline.remaining()
+        timeout = None if math.isinf(remaining) else remaining
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout,
                             env=session_send.notice_environment())
     error = (result.stderr or result.stdout).strip() or "message delivery failed"

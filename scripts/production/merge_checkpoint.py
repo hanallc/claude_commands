@@ -4133,7 +4133,7 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
                 # Check the targets before starting the probes.
                 _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
                 with checkpoint_gate.merge_test_run():
-                    submitted = checkpoint_gate.gate_step_command(command, tree, locks)
+                    submitted = checkpoint_gate.gate_step_command(checkpoint_gate.main_gate_command(command), tree, locks)
                 probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
                                checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
             results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
@@ -5328,9 +5328,11 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
                 assert plan is not None
                 if not moved:
                     running = {entry.run for entry in live.values()}
-                    for run in merge_bisect.search_runs(plan):
-                        cancellation.check()
-                        if run not in running:
+                    waiting = [run for run in merge_bisect.search_runs(plan) if run not in running]
+                    # The group returns the row when the live runs end, and tests the other rows together.
+                    if waiting and _requested_return(group) is None:
+                        for run in waiting:
+                            cancellation.check()
                             start(run, 1)
                 if not live:
                     break

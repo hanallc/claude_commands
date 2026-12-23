@@ -515,6 +515,29 @@ if not changed.exists():
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             self.assertEqual(land_queue.read_items(), [])
 
+    def test_a_return_requested_during_a_search_level_starts_no_further_level(self) -> None:
+        # Group g-20261222T124131-80a1c61b (Dec 22): the search held the request until its last level.
+        alpha, beta, delta, epsilon = (self.row(name, number) for number, name in
+                                       enumerate(("alpha", "beta", "delta", "epsilon"), start=1))
+        asked: list[str] = []
+
+        def gate(call: GroupGateCall) -> tuple[int, str]:
+            if not asked and call.present == frozenset({"delta", "epsilon"}):
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    asked.append(land_queue.return_member("delta 2"))
+            return self.red(GROUP_X) if "beta" in call.present else self.red()
+
+        with self.gate(gate):
+            _ = self.batch(alpha, beta, delta, epsilon)
+        self.assertEqual(len(asked), 1)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK,
+                      delta=merge_bisect.Outcome.SENT_BACK, epsilon=merge_bisect.Outcome.MERGED)
+        level = {call.present for call in self.gates[1:4]}
+        self.assertEqual(level, {frozenset(), frozenset({"alpha", "beta"}), frozenset({"delta", "epsilon"})})
+        self.assertEqual(self.gates[4].present, frozenset({"alpha", "beta", "epsilon"}))
+        requested = [entry.row.commit for entry in self.group().returns if entry.requested]
+        self.assertEqual(requested, [delta.commit])
+
     def test_a_push_validation_failure_in_one_row_returns_that_row_and_the_rest_merge(self) -> None:
         # Group 52 (Dec 13): a cargo-mend warning in the row's own file stopped the group at adding_entries.
         alpha = self.row("alpha", 1)
