@@ -104,10 +104,8 @@ class NoticeStates(ReviewLinksServerFixture):
         _ = path.write_text(json.dumps({"id": proof, "outcome": "delivered", "sha256": "a" * 64,
             "detail": "Delivered.", "claimed_ms": 1, "finished_ms": 2, "session_id": session}))
 
-    def test_worker_deadlines(self) -> None:
-        from scripts.alerts import switch
-        from scripts.build_queue import kill_action
-
+    def worker_go(self) -> tuple[test_send_batches.SendTests, staff.StaffRow, str, str]:
+        """Save one Go for a worker. The result has the key and the Go id."""
         worker = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "impl", staff.ReportsTo(staff.StaffId("parent")),
                                 current_session=staff.StaffId(str(uuid4())))
         keeper, _, item, _, body = self.go_fixture(target=worker)
@@ -121,26 +119,92 @@ class NoticeStates(ReviewLinksServerFixture):
         fixture.staff_member("parent", "parent")
         fixture.staff_rows[keeper.id] = keeper
         _ = write_send_config(conf.path("send"), "session_batch_minutes=15\ndelivery_copy_limit=3")
+        source = list_records.folder(keeper.id) / f"{item.id}.md"
+        return fixture, worker, change_page.review_delivery_key(source, item.id, go_id), go_id
+
+    @staticmethod
+    def go_bridge(key: str, person: str) -> Mock:
+        def bridge(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if key not in command or person not in command:
+                return subprocess.CompletedProcess(command, 0, "SENT: ok", "")
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                code = send.main(command[2:])
+            return subprocess.CompletedProcess(command, code, output.getvalue(), errors.getvalue())
+
+        return Mock(run=Mock(side_effect=bridge), TimeoutExpired=subprocess.TimeoutExpired)
+
+    def test_worker_copy_count_continues_in_the_next_queue_row(self) -> None:
+        _, worker, key, go_id = self.worker_go()
+        with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
+              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
+              patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")) as copies,
+              patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent,
+              patch.object(send, "now", return_value=send.now()) as clock):
+            for count in (1, 2, 3):
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                self.assertEqual((copies.call_count, send.review_copies(key, worker.id)), (count, count))
+                clock.return_value = send.now() + timedelta(minutes=16)
+                self.assertEqual(send.deliver_kept(worker.id), 0)
+                self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(worker.id))), [])
+            for _ in range(2):
+                clock.return_value = send.now() + timedelta(minutes=16)
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                self.assertEqual(copies.call_count, 3)
+                self.assertIsInstance(list_page.go_words_status(self.root, go_id), change_page.FailedDelivery)
+            # The sender accepts each alert key one time.
+            self.assertEqual(len({cast(tuple[object, ...], call.args)[-1] for call in parent.call_args_list}), 1)
+            with unrouted_alert.list_timer_sends(), change_page.retry_saved_words():
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+            self.assertEqual((copies.call_count, send.review_copies(key, worker.id)), (4, 1))
+
+    def test_a_worker_with_no_open_pane_keeps_the_words_and_its_holder_gets_one_alert(self) -> None:
+        fixture, worker, key, go_id = self.worker_go()
+        mailbox = send.queue_path(send.staff_queue_key(worker.id))
+        with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
+              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
+              patch.object(send, "deliver_worker_text", return_value=send.Result("retry", "The pane is closed.")),
+              patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent,
+              patch.object(send, "now", return_value=send.now()) as clock):
+            notices: set[str | None] = set()
+            for minute in range(1, 16):
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                row, = send.read_queue(mailbox)
+                notices.add(row.get("review_notice"))
+                self.assertEqual((row["key"], row["reason"]), (key, send.WORKER_UNCONFIRMED))
+                self.assertEqual(send.review_copies(key, worker.id), 0)
+                parent.assert_called_once()
+                self.assertNotIsInstance(list_page.go_words_status(self.root, go_id), change_page.DeliveryConfirmed)
+                clock.return_value = send.now() + timedelta(minutes=1)
+                if minute < 15:
+                    self.assertEqual(send.deliver_kept(worker.id), send.EXIT["failed"])
+            self.assertEqual((send.deliver_kept(worker.id), send.read_queue(mailbox)), (0, []))
+            _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+            self.assertIsInstance(list_page.go_words_status(self.root, go_id), change_page.FailedDelivery)
+            again, = send.read_queue(mailbox)
+            self.assertEqual(notices, {again.get("review_notice")})
+            # The sender accepts each alert key one time.
+            self.assertEqual(len({cast(tuple[object, ...], call.args)[-1] for call in parent.call_args_list}), 1)
+        logs = [cast(dict[str, str], json.loads(line)) for line in (fixture.root / "log.jsonl").read_text().splitlines()]
+        self.assertEqual({row["outcome"] for row in logs if row["key"] == key} - {"skipped", "retry"}, {"kept"})
+
+    def test_worker_deadlines(self) -> None:
+        from scripts.alerts import switch
+        from scripts.build_queue import kill_action
+
+        _, worker, go_key, go_id = self.worker_go()
         address = send.staff_queue_key(worker.id)
         kill_id = uuid4().hex
         action = Mock(spec=kill_action.SavedKillAction, id=kill_id, recipient=worker.id, message="Build stopped.")
-        source = list_records.folder(keeper.id) / f"{item.id}.md"
-        for kind, key, person in (("Kill", "builds-kill:" + kill_id, address),
-                                  ("Go", change_page.review_delivery_key(source, item.id, go_id), worker.id)):
+        for kind, key, person in (("Kill", "builds-kill:" + kill_id, address), ("Go", go_key, worker.id)):
             with (self.subTest(kind=kind), patch.object(review_hold, "request_kept_delivery"),
                   patch.object(review_hold, "start_kept_delivery"),
                   patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
                   patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")),
                   patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent,
                   patch.object(send, "now", return_value=send.now()) as clock):
-                def bridge(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                    if key not in command or person not in command:
-                        return subprocess.CompletedProcess(command, 0, "SENT: ok", "")
-                    with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
-                        code = send.main(command[2:])
-                    return subprocess.CompletedProcess(command, code, output.getvalue(), errors.getvalue())
-
-                wire = Mock(run=Mock(side_effect=bridge), TimeoutExpired=subprocess.TimeoutExpired)
+                wire = self.go_bridge(key, person)
                 if kind == "Kill":
                     with patch.object(switch, "allowed", return_value=True), patch.object(kill_action, "subprocess", wire):
                         _ = kill_action.deliver(action)
@@ -387,6 +451,9 @@ class NoticeStates(ReviewLinksServerFixture):
                 replacement, = send.read_queue(path)
                 self.assertEqual(replacement.get("review_notice"), original.get("review_notice"))
                 self.assertEqual(replacement.get("kept_notice_at"), original.get("kept_notice_at"))
+                lost, = [row for line in (fixture.root / "log.jsonl").read_text().splitlines()
+                         if (row := cast(dict[str, str], json.loads(line))).get("kept_event") == "lost"]
+                self.assertEqual((lost["key"], lost["to"], lost["outcome"]), (key, owner.id, "kept"))
                 check(False, 0, 0)
             if place == "A":
                 for count in (2, 3, 4):
@@ -420,7 +487,11 @@ class NoticeStates(ReviewLinksServerFixture):
                 self.assertIn(words, notice["text"])
                 self.assertIn("Not delivered yet", notice["text"])
                 self.assertIn(words, send.pending(send.staff_queue_key(reader.id)))
-            elif place in ("A", "B", "lost"):
+            elif place == "A":
+                # The List alert also covers the sender.
+                _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                self.assertEqual(len(fixture.relayed), 1)
+            elif place in ("B", "lost"):
                 member = send.kept_member(staff.StaffId(address))
                 _ = send.check_kept_notices(member)
                 _ = send.check_kept_notices(member)
@@ -429,7 +500,7 @@ class NoticeStates(ReviewLinksServerFixture):
                 self.assertIn(words, alert.text)
                 self.assertIn("Not delivered yet", alert.text)
             self.server.resend_list_words()
-            check(True, 0, {"A": 2, "B": 2, "lost": 1}.get(place, 0))
+            check(True, 0, {"A": 1, "B": 2, "lost": 1}.get(place, 0))
             logs = [cast(dict[str, str], json.loads(line)) for line in (fixture.root / "log.jsonl").read_text().splitlines()]
             self.assertIn("queued" if place in ("A", "B", "lost") else "kept", [row["outcome"] for row in logs if row["key"] == key])
             if place == "C":

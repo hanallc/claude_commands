@@ -28,7 +28,7 @@ from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, unrouted_alert, workflow
 from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_item_answer, plan_approval, record_store
@@ -5582,7 +5582,11 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
             page = change_page.ReviewPage(source, source.parent, (row,), "")
             saved = change_page.MessageDelivery(page, row, recipients, message, attempt)
             owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-            targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            try:
+                with file_lock.wait_limit(NOTICE_LOCK_SECONDS):
+                    targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            except file_lock.LockWaitExpired:
+                return False
             return bool(targets)
         return change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
             recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
@@ -5766,8 +5770,12 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             status = studio.alert_status
             if status.closeout_path(page, row).exists():
                 saved = change_page.MessageDelivery(page, row, recipients, message, feedback.request)
-                with status.locked():
-                    status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                try:
+                    with file_lock.wait_limit(NOTICE_LOCK_SECONDS), status.locked():
+                        status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                except file_lock.LockWaitExpired:
+                    # The next check closes the alert. It sends no second copy to a confirmed recipient.
+                    return replace(feedback, state="pending")
         outcome = change_page.DeliveryConfirmed()
         return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
 
@@ -5965,9 +5973,12 @@ def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     return change_page.DeliveryUnconfirmed()
 
 
-def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
+               wait_seconds: float | None = None) -> change_page.DeliveryOutcome:
     """Serialize delivery of one Go across browser retries, startup and timer recovery."""
-    with go_ledger.delivery_lock(ledger, go_id):
+    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=wait_seconds) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return change_page.DeliveryUnconfirmed()
         return _deliver_go(ledger, go_id, retry_words=retry_words)
 
 
@@ -6072,7 +6083,7 @@ type ItemAdmission = Callable[[], AbstractContextManager[object]]
 
 def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
                  admit: ItemAdmission = nullcontext) -> None:
-    """Retry unsent Go messages and unconfirmed words.
+    """Retry unsent Go messages and unconfirmed words. The next check retries a Go that another send holds.
 
     Remove each record whose item a read shows with no ask that holds its go id.
     """
@@ -6085,7 +6096,7 @@ def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
                     keeper, _, identity = go_ledger.read(ledger, go_id)["item"].partition("/")
                     if _remove_unheld_go(ledger, staff.StaffId(keeper), identity, go_id):
                         continue
-                _ = deliver_go(ledger, go_id, retry_words=True)
+                _ = deliver_go(ledger, go_id, retry_words=True, wait_seconds=NOTICE_LOCK_SECONDS)
         except ListRecoveryStopped:
             raise
         except Exception as error:
@@ -6150,6 +6161,9 @@ def clear_closed_alerts(ledger: Path) -> None:
                 if path not in _reported_go_errors:
                     _reported_go_errors.add(path)
                     print(f"List alert cleanup: {path}: {error}", file=sys.stderr)
+                if isinstance(error, ValueError):
+                    # No send uses a damaged record.
+                    continue
                 return
             owner, _, identity = record["item"].partition("/")
             source = list_records.folder(staff.StaffId(owner)) / f"{identity}.md"
