@@ -1686,6 +1686,13 @@ The worker ignores invalid Spot price evidence when it resumes a box.
 A fallback records the offer in `launch_unknown` if an inconclusive EC2 reply prevents a retry before the deadline.
 Every launch, refusal, fallback, and finish row in this file includes `gate_job`.
 It uses the queue's tagged `StepJob` record with `step`, `unit`, `branch`, and `modules`.
+For AWS tests, `unit` contains the name of the unit that starts the run.
+If the run has no unit, the gate uses the caller's name from the staff list.
+For example, a merge test can have the name of the showrunner that starts it.
+If the caller has no unit and no entry in the staff list, the gate leaves `unit` empty.
+CPU trials, including Cargo trials, save the name in `cpu-gate-trial-launches.jsonl`. GPU trials and other Cargo runs save it in `cloud-gate-launches.jsonl`.
+The daily cost report reads both files and groups charges by this name.
+The gate leaves unknown branches empty.
 When the job is unknown, the field contains `{"kind":"GateJobNotRecorded"}`.
 Readers accept rows with missing or unreadable `gate_job` values.
 The controller saves the job with the attempt ID in `current.json`.

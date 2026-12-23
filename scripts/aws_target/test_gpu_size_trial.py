@@ -1884,7 +1884,8 @@ hashlib.file_digest = slow_archive_checksum
 
     def test_prepare_uses_admitted_worker(self) -> None:
         folder = aws_config.gpu_trial_root() / 'trial'
-        with (mock.patch.object(trial, 'checked', return_value='a' * 40),
+        with (mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', CLAUDE_SESSION_NAME='impl'),
+              mock.patch.object(trial, 'checked', return_value='a' * 40),
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={'vulkaninfo': '/nix/store/fixture/bin/vulkaninfo'}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
@@ -1900,6 +1901,7 @@ hashlib.file_digest = slow_archive_checksum
         argv = cast(list[str], popen.call_args.args[0])
         self.assertIn('--prepare-worker', argv)
         self.assertEqual(argv[-1], str(folder))
+        self.assertNotIn('unit', gpu_trial_records.read_json(folder / 'request.json'))
         self.assertEqual(gpu_trial_records.read_json(folder / 'request.json')['commit'], 'a' * 40)
         self.assertEqual(gpu_trial_records.read_json(folder / 'request.json')['tools'],
                          {'vulkaninfo': '/nix/store/fixture/bin/vulkaninfo'})
@@ -3574,7 +3576,8 @@ print('\n200', end='')
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
         self.fake.launch_timeout = True
-        code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT='tools'):
+            code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
         self.assertEqual(output, '')
         *transfers, failure = errors.strip().splitlines()
@@ -3591,6 +3594,11 @@ print('\n200', end='')
         self.assertNotIn('subnet-fixture', (folder / 'online.json').read_text())
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.state, ledger.GateLaunchPending)
+        row, = self.book.launches()
+        self.assertEqual((row['attempt'], row['mode'], row['result']), (booking.attempt, 'gpu-size-trial', 'fallback'))
+        self.assertEqual(gpu_trial_records.mapping(row['gate_job'])['unit'], 'tools')
+        self.assertNotIn('error_code', row)
+        self.assertNotIn('reason', row)
 
     def test_nextest_allows_open_cpu_gate_and_refuses_open_gpu_trial(self) -> None:
         size = 'g6.2xlarge'
@@ -7750,6 +7758,25 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
             duration = ended_at[instance] - (launch_at + self.fake.launch_seconds)
             self.assertGreater(duration, 0)
             self.assertEqual(hours[booking.instance_type, booking.region, day.date().isoformat()], Decimal(duration) / 3600)
+
+    def test_gpu_launch_records_the_team_that_starts_the_service(self) -> None:
+        self.fake.manifest['unit'] = 'builds'
+        trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
+        commands: list[list[str]] = []
+
+        def service(command: Sequence[str]) -> int:
+            commands.append(list(command))
+            return 0
+
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT='tools'):
+            self.assertEqual(trial.start_service(self.folder, self.state, self.settings, service), 0)
+        command, = commands
+        setting, = [arg for arg in command if arg.startswith('--setenv=BUILDLOG_UNIT=')]
+        self.assertEqual(setting, '--setenv=BUILDLOG_UNIT=tools')
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT=setting.split('=', 2)[2]):
+            self.execute()
+        units = [row.get('unit') for row in self.book.launches() if row['result'] == 'launched']
+        self.assertEqual(units, ['tools'] * len(self.fake.types))
 
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
