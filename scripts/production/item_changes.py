@@ -228,6 +228,8 @@ class Index:
         self.preview: int = 1
         for saved in self.items.values():
             self.update(saved)
+        for identity in set(_kept_changes) - self.items.keys():
+            _ = _kept_changes.pop(identity, None)
 
     def update(self, saved: ScannedListRow) -> None:
         item = saved.item
@@ -295,6 +297,22 @@ def moved() -> bool:
 
 def index() -> Index:
     return (_current.get() or _Request()).entries
+
+
+type ShownChanges = tuple[dict[str, str], dict[str, tuple[object, ...]]]
+
+
+def shown_changes() -> ShownChanges:
+    """Give the facts of each change on the Review page: its item, its row, its details and its questions."""
+    if not moved():
+        return {}, {}
+    entries = index()
+    facts: dict[str, tuple[object, ...]] = {}
+    for identity, saved in entries.items.items():
+        if rows := _item_changes(saved.item).rows:
+            details = saved.item.record_details
+            facts[identity] = rows, details, tuple(pair for pair in saved.item.filed_exchanges if pair.source_key in details)
+    return entries.holders, facts
 
 
 def drop_index() -> None:

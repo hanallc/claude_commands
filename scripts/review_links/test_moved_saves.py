@@ -276,6 +276,58 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.build_snapshot(case)
         return list_page.ListRecord(row.keeper, list_records.load(row.keeper, row.item.id))
 
+    def test_a_page_build_and_a_press_read_the_full_list_once(self) -> None:
+        kinds = ("review", "studio", "changes")
+        case, row, keys = self.filed_changes(len(kinds))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        row = self.link_changes(case, row, keys[1:2])
+        forms = {kind: self.old_form(case, row, kind, key, "works", "") for kind, key in zip(kinds, keys, strict=True)}
+        self.move_change(case, row, keys)
+        with (patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as scans,
+              patch.object(list_records, "read_item", wraps=list_records.read_item) as reads,
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "feature_review_id", return_value="")):
+            self.build_snapshot(case)
+            _ = self.server.review_cache.get()
+            self.assertEqual((scans.call_count, reads.call_count), (1, 0))
+            for number, (kind, form) in enumerate(forms.items()):
+                with self.subTest(form=kind):
+                    scans.reset_mock()
+                    status, body = self.post(*form, origin=f"http://127.0.0.1:{self.port}",
+                                             headers={send_hold.REQUEST_HEADER: send_hold.new_hold_id(),
+                                                      review_page.SAVE_ATTEMPT_HEADER: f"{number:032x}"})
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(scans.call_count, 1)
+
+    def test_a_change_from_another_process_starts_a_full_page_build(self) -> None:
+        """The short page update reads the List links and not the change cards."""
+        case, row, keys = self.filed_changes(2)
+        self.move_change(case, row, keys)
+        path, production = case.fixture.review_list, case.fixture.production
+        root, index = record_store.list_root(), the_list.handoff_index_path()
+
+        def short_update(snapshot: review_page.ReviewSnapshot) -> bool:
+            moved = {source: stamp for source, stamp in snapshot.source_watch.moved().items()
+                     if review_page.list_handoff_path(source, root, index)}
+            self.assertTrue(moved)
+            return review_page.only_list_handoffs(snapshot, moved)
+
+        def edit() -> None:
+            _ = change_review.edit_row(path, "C1", change_review.Visible("New words", "Open the page", "The page opens."),
+                                       date(2026, 11, 2), production)
+
+        def verdict() -> None:
+            _ = change_review.record_verdict(path, "C2", "works", date(2026, 11, 2), production)
+
+        snapshot = review_page.build_snapshot(case.root)
+        list_records.item_store(row.keeper).path(row.item.id).touch()
+        self.assertTrue(short_update(snapshot))
+        for write in (edit, verdict):
+            with self.subTest(write.__name__):
+                snapshot = review_page.build_snapshot(case.root)
+                write()
+                self.assertFalse(short_update(snapshot))
+
     def test_verdict_from_an_old_page_needs_no_second_press(self) -> None:
         """The Studio form serves the desktop and the phone."""
         cases = [(kind, way, outcome) for kind in ("review", "studio", "changes") for way in ("direct", "stop", "undo")

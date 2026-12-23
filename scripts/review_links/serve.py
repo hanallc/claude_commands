@@ -49,7 +49,7 @@ from scripts.review_links import loaded_revision
 
 LOADED_REVISION = loaded_revision.read(Path(__file__).resolve().parents[2], STARTED_NS)
 
-from scripts.production import list_records, unrouted_alert, update_registration, workflow
+from scripts.production import item_changes, list_records, unrouted_alert, update_registration, workflow
 from scripts.production.production_doc import Production
 from scripts.review_links import review_events
 from scripts.accounts import accounts, moves, next_moves
@@ -3057,6 +3057,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.apply_post(route)
 
+    @item_changes.session
     def apply_post(self, route: SplitResult) -> None:
         server = cast(ReviewLinksServer, self.server)
         if route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY:

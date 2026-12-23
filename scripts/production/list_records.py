@@ -3125,8 +3125,9 @@ _kept_items_lock = threading.Lock()
 def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
     """Read the full List. Keep its items in this process for the next full read.
 
-    One press reads the full List many times, and the detail cache keeps only a part of it. Threads that read
-    at the same time wait for one read of the files. Each read still looks at each file.
+    A page build and each press read the full List, and the detail cache keeps only a part of it. Threads that
+    read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
+    item uses the kept item too.
     """
     if _held_items.get() is not None:
         return read()
@@ -3199,7 +3200,7 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
     held = _held_items.get()
-    if held is not None and (saved := _held_item(held, str(path), zone)) is not None:
+    if (saved := _held_item(_kept_items if held is None else held, str(path), zone)) is not None:
         if sources is not None:
             sources.append(path)
         return saved

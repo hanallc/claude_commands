@@ -375,6 +375,7 @@ class SnapshotListHandoffs:
     keys: answer_sources.ReviewHandoffKeys
     rows: dict[str, answer_sources.ReviewHandoffRows]
     investigation_history: review_items.LinkedInvestigationHistory
+    changes: item_changes.ShownChanges
 
 
 class NoSnapshotListHandoffs(Enum):
@@ -1732,8 +1733,13 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
             return assemble_snapshot(root, fresh)
 
 
+@item_changes.session
 def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSnapshot:
     sources, zone, actions, read_at = prepared.sources, prepared.zone, prepared.actions, prepared.read_at
+    if item_changes.moved():
+        # One index of the List serves this build. A write after these stamps starts the next build.
+        track_list_folders(sources)
+        item_changes.drop_index()
     folder = root / change_page.CONSOLE_FOLDER
     token,initial = change_browser.browser_manifest(folder)
     members = actions.members
@@ -1756,7 +1762,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     handoff_index = the_list.ReviewHandoffIndex(zone)
     handoff_rows = keys.read(sources, zone, handoff_index)
     items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
-    handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history)
+    handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history, item_changes.shown_changes())
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     for item in items:
@@ -1854,7 +1860,10 @@ def only_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileStamp]
     if not moved or snapshot.partial or isinstance(snapshot.list_handoffs, NoSnapshotListHandoffs):
         return False
     root, index = record_store.list_root(), the_list.handoff_index_path()
-    return all(list_handoff_path(path, root, index) or (path == root and index in moved) for path in moved)
+    if not all(list_handoff_path(path, root, index) or (path == root and index in moved) for path in moved):
+        return False
+    # The items hold the changes. The short refresh does not read the change cards again.
+    return snapshot.list_handoffs.changes == item_changes.shown_changes()
 
 
 @record_store.shared_record_folders()

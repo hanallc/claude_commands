@@ -1,8 +1,11 @@
 """Exercise the change writers with a temporary List and a fixed source table."""
 from __future__ import annotations
 
+import gc
 import json
 import os
+import shutil
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from contextvars import Context
@@ -10,6 +13,7 @@ from dataclasses import replace
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import cast, override
 from unittest.mock import patch
@@ -92,6 +96,57 @@ class ItemWrites(ListPageFixture):
             self.assertEqual(third.entries[self.path.name][KEY]["Change"], "Words of another process.")
             store.path(other.id).unlink()
             self.assertEqual(item_changes.index().items.keys(), third.items.keys() - {other.id})
+
+    def words(self) -> str:
+        return item_changes.index().entries[self.path.name][KEY]["Change"]
+
+    def test_index_shows_a_restored_file_with_the_old_time_and_size(self) -> None:
+        path = records.item_store(MORTY.id).path(self.identity)
+        text, state, words = path.read_text(), path.stat(), self.words()
+        other = words.swapcase()
+        self.assertNotEqual(words, other)
+        for way in ("same file", "new file"):
+            with self.subTest(way):
+                self.assertEqual(self.words(), words)
+                target = path if way == "same file" else self.root / "restored.md"
+                _ = target.write_text(text.replace(words, other))
+                os.utime(target, ns=(state.st_atime_ns, state.st_mtime_ns))
+                _ = target.replace(path)
+                self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (state.st_size, state.st_mtime_ns))
+                self.assertEqual(self.words(), other)
+                _ = path.write_text(text)
+
+    def test_index_shows_the_new_folder_of_an_item(self) -> None:
+        path = records.item_store(MORTY.id).path(self.identity)
+        self.assertEqual(item_changes.index().items[self.identity].keeper, MORTY.id)
+        target = records.item_store(OWNER.id).path(self.identity)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.rename(target)
+        self.assertEqual(item_changes.index().items[self.identity].keeper, OWNER.id)
+
+    def test_index_reads_the_copy_during_a_list_stop(self) -> None:
+        path = records.item_store(MORTY.id).path(self.identity)
+        root = record_store.state_root()
+        text, words = path.read_text(), self.words()
+        with TemporaryDirectory() as folder:
+            copy = Path(shutil.copytree(root, Path(folder) / "copy"))
+            _ = (copy / path.relative_to(root)).write_text(text.replace(words, "Words of the copy."))
+            release = record_store.show_lists_from(lambda: record_store.ListView(backup=copy))
+            self.addCleanup(release)
+            self.assertEqual(self.words(), "Words of the copy.")
+            _ = path.write_text(text.replace(words, "Words of the stop."))
+            self.assertEqual(self.words(), "Words of the copy.")
+            release()
+            self.assertEqual(self.words(), "Words of the stop.")
+
+    def test_a_deleted_item_leaves_the_memory(self) -> None:
+        other = self.add("Check the other switch")
+        kept = weakref.ref(item_changes.index().items[other.id].item)
+        self.assertIsNotNone(kept())
+        records.item_store(MORTY.id).path(other.id).unlink()
+        _ = item_changes.index()
+        _ = gc.collect()
+        self.assertIsNone(kept())
 
     def test_indexes_of_two_threads_share_one_read(self) -> None:
         _ = self.native()
