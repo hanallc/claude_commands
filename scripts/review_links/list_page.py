@@ -12477,11 +12477,13 @@ function applyLinkedReviewUpdate(row,update,view,latest){
  const summary=row.querySelector('[data-list-review-summary]');
  const version=row.dataset.listReviewVersion ?? row.dataset.listReviewRead;
  if(!update || update.dataset.listReviewVersion!==version){
-  if(latest && summary) summary.textContent=summary.dataset.listReviewSummary;
+  if(latest && summary?.dataset.listReviewSummary) summary.textContent=summary.dataset.listReviewSummary;
   return;
  }
  if(summary){
-  summary.replaceChildren(...update.content.querySelector('[data-list-review-summary]').cloneNode(true).childNodes);
+  const status=update.content.querySelector('[data-list-review-summary]').innerHTML;
+  // The same status keeps the link that has the focus.
+  if(summary.innerHTML!==status) summary.innerHTML=status;
   if(latest) summary.dataset.listReviewSummary='';
  }
  presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);

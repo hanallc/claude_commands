@@ -1976,6 +1976,7 @@ window.fetch=async url=>{
         self.assertNotEqual(list_page.review_version(before), list_page.review_version(changed))
         saved = add_linked(5)
         later = complete_studio_detail(self.linked_review_update(first, "New status")
+                                       + self.linked_review_update(absent, "Status 3")
                                        + self.linked_review_update(saved, "Status 5"))
         answers = [answer(first, same, before), answer(absent, changed, saved), later]
         setup = """<script>
@@ -2011,9 +2012,11 @@ window.fetch=url=>String(url).includes('?counts=') ?
   check(done(3) && done(4),'The rows of the read take its answer.');
   check(waits(5),'A row that comes during the read waits after a save.');
   check(reads.length===3,'The waiting row starts the next read.');
+  const status3=row(3).querySelector('[data-list-review-summary]').firstChild;
   await answer(ANSWERS[2]);
   check(done(5) && reads.length===3,'The read after the save completes the row.');
   check(status(1)==='New status' && !row(1).hasAttribute('data-list-review-version'),'A later answer replaces the status.');
+  check(done(3) && status3===row(3).querySelector('[data-list-review-summary]').firstChild,'The same status keeps its content.');
   check(done(2),'A row that the later answer does not have keeps its status.');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');
