@@ -2127,6 +2127,8 @@ The card shows the model ID and its swatch at the start of each consecutive grou
 The model ID and swatch use the theme ink color when no model color is set.
 The two tables have the same total.
 Each total tooltip lists one name per session, including sessions with the same name.
+A worker, a designer and a reviewer show the unit or showrunner that runs them before their name, for example `gomez/impl` (List 574).
+The **not running** tooltip of the Roles card names them the same way.
 The designer and reviewer tooltips remain available for verified counts when the Claude session registry is unreadable.
 The Tokens card below Models shows the renewal steps of each token in a closed `details` element.
 Each `details` element carries its token key in `data-token`.
