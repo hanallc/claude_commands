@@ -8,13 +8,18 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from typing import cast, override
 
+from scripts.build_queue import admission_protocol as wire, admission_service as service
+from scripts.build_queue.admission_jobs import VerifyCall
+from scripts.build_queue.admission_test_support import caller_admission
+from scripts.build_queue.test_place_take import UNIT, REPLACED, run_since, unit_request
 from scripts.direct.verify_doc_test_support import VERIFY, PrivateVerifyDocFixture
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_marker import TEST_RUN_FOLDER_ENV
-from scripts.lint.memory_test_support import write_private_build_roots
+from scripts.lint.memory_test_support import write_pressure_reading, write_private_build_roots
 
 
 CARGO = """
@@ -55,7 +60,7 @@ class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
         _ = self.git("worktree", "add", "--quiet", "--detach", str(path), "HEAD")
         return path
 
-    def verify_cargo(self, checkout: Path, verb: str = "build") -> subprocess.CompletedProcess[str]:
+    def verify_cargo(self, checkout: Path, verb: str = "build", *options: str) -> subprocess.CompletedProcess[str]:
         env = self.environment.copy()
         _ = env.setdefault(TEST_RUN_FOLDER_ENV, str(self.root))
         _ = env.pop("CARGO_TARGET_DIR", None)
@@ -64,7 +69,7 @@ class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
         metadata = cast(dict[str, object], json.loads(env["TEST_METADATA"].replace(str(self.repo), str(checkout))))
         env["TEST_METADATA"] = json.dumps(metadata)
         flags = ["--attached"] if verb == "build" else []
-        return subprocess.run(["bash", str(self.verify_script), verb, "alpha", *flags], cwd=checkout,
+        return subprocess.run(["bash", str(self.verify_script), verb, "alpha", *flags, *options], cwd=checkout,
                               env=env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def cargo_events(self) -> list[tuple[str, Path, Path]]:
@@ -73,6 +78,49 @@ class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
             command, target, build = cast(list[str], json.loads(line))
             events.append((command, Path(target), Path(build)))
         return events
+
+    def test_replace_refusal_starts_no_build(self) -> None:
+        self.environment["BUILDLOG_UNIT"] = UNIT
+        result = self.verify_cargo(self.repo, "build", "--replace", "111:222")
+        self.assertEqual(result.stderr.count("--replace 111:222 names no waiting run"), 1, result.stderr)
+        self.assertNotIn("admission service unavailable", result.stderr)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.events.exists() and any(event[0] == "build" for event in self.cargo_events()))
+
+    def test_replace_takes_the_first_of_two_places_without_changing_the_call(self) -> None:
+        self.environment["BUILDLOG_UNIT"] = UNIT
+        fixture = caller_admission(self, self.root, self.environment)
+        with fixture.loop_turn():
+            fixture.hold_starts()
+            runs = (fixture.run_owner(), fixture.run_owner())
+            requests = [unit_request(fixture, run, repository="workspace", since=fixture.clock.now() - age)
+                        for run, age in zip(runs, (10, 20))]
+            for old in requests:
+                self.assertIsInstance(fixture.server.handle_request(old)[0], wire.Wait)
+        handle = fixture.server.handle_request
+        seen: list[tuple[wire.Identity, float]] = []
+
+        def observe(request: wire.Request,
+                    connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
+            replies = handle(request, connection)
+            if isinstance(request, wire.PlacementRequest) and isinstance(request.run, wire.RunIdentity):
+                write_pressure_reading(fixture.readings.pressure_path)
+                if not seen and not isinstance(replies[0], wire.Refused):
+                    seen.append((request.identity, run_since(fixture, request.run)))
+            return replies
+
+        options = [word for run in runs for word in ("--replace", f"{run.pid}:{run.start_time}")]
+        with mock.patch.object(fixture.server, "handle_request", side_effect=observe):
+            result = self.verify_cargo(self.repo, "build", *options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        identity, since = seen[0]
+        self.assertEqual(since, requests[1].since)
+        self.assertEqual(identity.replaces, runs)
+        assert isinstance(identity.verify, VerifyCall)
+        self.assertNotIn("--replace", identity.verify.call)
+        with fixture.loop_turn():
+            for old in requests:
+                self.assertEqual(handle(old), [REPLACED])
 
     def test_detached_checkout_gets_a_reusable_target_that_the_sweep_sees(self) -> None:
         checkout = self.detached_checkout(self.root / "session/warm/hana")
