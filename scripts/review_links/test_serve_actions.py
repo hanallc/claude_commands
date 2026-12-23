@@ -5410,6 +5410,8 @@ const until=async(test,message)=>{
                     before = list_records.load(morty.id, item.id)
                     self.assertEqual(self.post(list_page.PAGE_PATH, urlencode({**fields, "token": "bad"}))[0], 400)
                     self.assertEqual(list_records.load(morty.id, item.id), before)
+                    # A refused save can end after its reply. The next save of the item then goes through a hold.
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     sent.clear()
                     completed.clear()
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))

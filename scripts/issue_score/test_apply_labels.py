@@ -1,7 +1,10 @@
 """Approved-field edits use a real temporary review and never the user's vault."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
+from dataclasses import replace
+from datetime import date
 import io
 import json
 import os
@@ -13,6 +16,9 @@ from unittest import mock
 from scripts.issue_score import apply_labels, records, score_issues, vault
 from scripts.issue_score.apply_labels import apply_labels as apply_approved_labels
 from scripts.issue_score.test_reassess import ReassessmentFixture
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_records, new_records, proposal_issue, test_proposal_move
+from scripts.review_links.list_page_test_support import MORTY, OWNER
 
 
 class ApplyLabelsTests(ReassessmentFixture):
@@ -34,6 +40,79 @@ class ApplyLabelsTests(ReassessmentFixture):
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = apply_labels.main([str(approvals)])
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def proposal_fixture(self) -> test_proposal_move.ProposalMoveTests:
+        fixture = test_proposal_move.ProposalMoveTests()
+        fixture.setUpClass()
+        self.addCleanup(fixture.doClassCleanups)
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        _ = self.enterContext(mock.patch.object(Path, "home", return_value=fixture.root))
+        _ = write_config_fixture(fixture.root / "config/issue_score.conf")
+        self.issues: Path = fixture.folder
+        return fixture
+
+    def test_labels_follow_the_proposal_across_the_move(self) -> None:
+        fixture = self.proposal_fixture()
+        ordinary = self.issue("Ordinary")
+        style, item = fixture.source("Names", extra="category: idea\narea: rendering\n")
+        closed, _ = fixture.source("Closed", closed=True)
+        stored = {path: path.read_bytes() for path in (style, closed)}
+        fields = {"backlog_impact": "⭐⭐⭐", "area": "tooling", "category": "feature"}
+        approval = self.approvals([self.judgment(path) for path in (ordinary, style)], [
+            {"issue_path": str(path), "fields": fields} for path in (ordinary, style)])
+        _ = fixture.move_records()
+        before = list_records.load(MORTY.id, item.id)
+        self.assertEqual(self.apply(approval), [ordinary, style])
+        key = f"proposal/{style}"
+        details = cast(new_records.ProposalDetails, before.record_details[key])
+        expected = {**details["fields"], "backlog_impact": ["⭐⭐⭐"], "area": ["[[tooling]]"],
+                    "category": ["[[issue structure#feature|feature]]"]}
+        self.assertEqual(list_records.load(MORTY.id, item.id),
+                         replace(before, record_details={key: {**details, "fields": expected}}))
+        self.assertEqual(self.apply(approval), [])
+        self.assertEqual({name: self.loaded(ordinary).labels[name] for name in fields}, fields)
+        new = proposal_issue.NewProposal(OWNER.id, "New label", "Use the menu.",
+            {"fields": {"project": ["hana"], "proposed_by": [OWNER.id]}}).file()
+        self.assertEqual({issue.path for issue in vault.load_open_issues(self.issues)}, {ordinary, new.path})
+        self.assertCountEqual([issue.path for issue in vault.load_scoring_issues(self.issues)], [style, ordinary, new.path])
+        self.assertIn(vault.SkippedIssue(closed, "not open"), vault.load_rated_issues(self.issues).skipped)
+        approval = self.approvals([self.judgment(new.path)], [{"issue_path": str(new.path), "fields": fields}])
+        self.assertEqual(self.apply(approval), [new.path])
+        self.assertEqual({name: self.loaded(new.path).labels[name] for name in fields}, fields)
+        self.assertEqual({path: path.read_bytes() for path in stored}, stored)
+
+    def test_stale_list_approval_keeps_the_item_and_files(self) -> None:
+        fixture = self.proposal_fixture()
+        ordinary = self.issue("First")
+        style, item = fixture.source("Names")
+        original = {path: path.read_bytes() for path in (ordinary, style)}
+        _ = fixture.move_records()
+        change: dict[str, object] = {"issue_path": str(style), "fields": {"backlog_impact": "⭐⭐⭐"}}
+        approval = self.approvals([self.judgment(style)], [change])
+        edit = proposal_issue.edit
+
+        def concurrent_edit(path: Path, fields: dict[str, str], today: date, *,
+                            check: Callable[[], object] | None = None) -> list[str]:
+            _ = edit(path, {"backlog_effort": "⭐⭐"}, today)
+            return edit(path, fields, today, check=check)
+
+        with mock.patch.object(proposal_issue, "edit", concurrent_edit), self.assertRaisesRegex(
+                ValueError, "issue changed during approval; rescore needed"):
+            _ = self.apply(approval)
+        current = proposal_issue.read_proposal(style)
+        self.assertEqual((current.value("backlog_effort"), current.value("backlog_impact")), ("⭐⭐", "3"))
+        for name, value, message in (("backlog_impact", "⭐⭐", "approved field backlog_impact changed"),
+                                     ("style_count", "9", "content hash changed")):
+            with self.subTest(field=name):
+                approval = self.approvals([self.judgment(ordinary), self.judgment(style)], [
+                    {"issue_path": str(ordinary), "fields": {"area": "tooling"}}, change])
+                _ = edit(style, {name: value}, date.today())
+                before = list_records.load(MORTY.id, item.id)
+                with self.assertRaisesRegex(ValueError, message):
+                    _ = self.apply(approval)
+                self.assertEqual(list_records.load(MORTY.id, item.id), before)
+                self.assertEqual({path: path.read_bytes() for path in original}, original)
 
     def test_duplicate_issue_approval_refuses_before_writing_and_combining_fields_allows_retry(self) -> None:
         target = self.issue("Duplicate approval")
