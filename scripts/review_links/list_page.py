@@ -5512,6 +5512,7 @@ def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, m
             if not notice_alerts.former_owner_received(key, person):
                 failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
         else:
+            notice_alerts.start_group(key, person, members)
             failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,
                                                    confirm=confirm, pending_recipients=pending))
     return failures
@@ -5627,7 +5628,9 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
 
 def send_start_notice(owner: staff.StaffId, words: str, key: str
                       ) -> the_list.AssignmentDelivery | the_list.PendingAssignment | the_list.AssignmentFailure:
-    failures = change_page.send_once(the_list.list_sender_name(staff.snapshot()), (owner,), words, key=key, confirm=True)
+    members = staff.snapshot()
+    notice_alerts.start_group(key, owner, members)
+    failures = change_page.send_once(the_list.list_sender_name(members), (owner,), words, key=key, confirm=True)
     if not failures:
         return the_list.AssignmentDelivery.ACCEPTED
     if isinstance(failures[0], change_page.UnconfirmedDelivery):

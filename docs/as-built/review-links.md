@@ -3414,10 +3414,10 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 
 | Mark | Effect |
 | --- | --- |
-| Alert accepted | A stop alert permits one later failure alert. A receipt, Retry words or a new session ends the mark. |
+| Alert accepted | A stop alert or a sender alert permits one later failure alert. A receipt, Retry words or a new session ends the mark. |
 | Parent has the copy | The name stays. The log says `kept` until the recipient confirms delivery. |
 | Owner left the staff | A receipt clears the name. Without a receipt, the page shows the saved name and the timer alerts the showrunner once. |
-| New session | The sender checks receipts first. The next group starts with zero stops and can send a new alert. |
+| New session | The sender checks receipts first. The next group starts with zero stops and can send one new alert. |
 
 The user or a showrunner sets a pause. The sender saves a RESUME mark when it accepts the words for delivery after the pause.
 The pause file alone does not prove acceptance. An active queue row without a RESUME mark adds no name for a paused person.
@@ -3452,25 +3452,30 @@ The worker's name stays until a receipt arrives.
 At `delivery_copy_limit` consecutive stops, the List alerts the showrunner unless the sender already has an accepted alert for this notice.
 An accepted sender alert shows the name immediately. A deadline mark alone does not prove acceptance.
 An accepted stop alert of the List also covers the sender. The queue then sends no deadline alert for this notice.
-A new List group removes the mark, so the sender can alert again. The group file records the mark.
-If the message lock is busy, each later check tries the same change again.
-Two alerts for one notice are still possible in these orders:
+**Retry words** or a new session starts a new List group before the send. The new group removes the mark, also if the sender gave the first alert.
+Thus, each new group can give one new alert. The group file records a mark that is not removed yet.
+If the message lock is busy for two seconds, each later check tries the same change again.
+More than one alert for one notice in one group is still possible in these orders. This is an accepted open point:
 
 - a stop alert or a sender alert, and then a hard failure.
 - a hard failure, and then the deadline or the copy limit of the queue.
 - a List alert and a sender alert at the same moment.
+- an alert while the message lock is busy, and then the deadline or the copy limit of the queue.
+  A stop alert cannot save its mark while the lock is busy. A later hard failure ends the attempts to save it.
+  A new group cannot remove an old mark while the lock is busy. If it removes the mark after a new sender alert, a second alert can follow.
 
 The timer saves the group, session, stop count and accepted alert in `notice-alerts` beside the Go ledger.
 A digest of the notice key and staff ID names each file.
 The timer retries each unaccepted alert with the same key for that person and fact.
-A damaged file starts a new group with zero stops and no accepted alert.
+A damaged file starts a new group with zero stops. The alert mark of the sender stays.
+Thus, no second stop alert follows an accepted alert. **Retry words** removes the mark also after damage.
 The timer lists the files before it reads open notices. It removes obsolete files only after a complete read.
 The removal has these limits. A change outside them goes to bob first.
 
 - The code sets the folder. No path comes from input or configuration.
 - It removes files in that folder only. It removes no folder and reads no subfolder.
 
-Two checks at the same time use one group, so both use the same alert key.
+Two checks at the same time use one group, so both use the same alert key. Each file has its own lock. A notice never waits for another notice.
 Go records keep the old format. The List saves one additional recipient as a string and two or more as a list.
 An older console cannot read a List item with a saved No (`go-no`) or two or more additional recipients.
 Before you restore an older console, add support for both forms to its List reader.
@@ -3495,7 +3500,9 @@ They start another group only if the recipient has a session that received no pr
 **Retry words** and **Retry Go delivery** start another group for each missing recipient who reached the copy limit.
 Each group uses the same notice key and can send up to three copies.
 When a queue row for a worker ends before the copy limit, the next List check queues the notice again and continues the count.
-Thus, a worker gets at most three copies of a notice. **Retry words** or a new session starts the count again.
+Thus, a worker session gets at most three copies of a notice. **Retry words** or a new session starts the count again.
+A worker receipt does not hold the session, so the sender saves each session that gets a copy in `worker_sessions`.
+A copy from the queue also marks the session. An unknown session starts no new count.
 If a worker has no open pane or its pane is blocked, its queue keeps the words and its holder gets one alert with the full words.
 The name clears only when the worker gives a receipt.
 The other machine needs this version before it receives `--retry-words` because an older `send.py` refuses the option.
@@ -3845,7 +3852,7 @@ An accepted click does these steps in this order:
    A hard failure triggers one immediate alert attempt, even after a stop below the limit.
    If the recipient leaves the staff during a group of stops, the next retry reports a hard failure.
    The alert title is “List Go needs attention” or “List answer needs attention” for a choice.
-   Each recipient has one log entry. A hard failure can trigger one more alert after a stop alert.
+   Each recipient has one log entry. A hard failure can trigger one more alert after a stop alert or a sender alert.
 
 The green line stays while the Go ask is given, also after a reload.
 When the target runs the Go check, the ask becomes running and the line goes away.

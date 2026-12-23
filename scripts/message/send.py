@@ -718,6 +718,8 @@ class KeyState(CodexBatchReceiptTarget):
     missed_reviews: NotRequired[dict[str, MissedReview]]
     review_notices: NotRequired[dict[str, str]]
     review_receipts: NotRequired[dict[str, list[RelayTranscriptReceipt]]]
+    # Map each pane worker to its sessions that got a copy. A worker receipt does not hold the session.
+    worker_sessions: NotRequired[dict[str, list[str]]]
     # Map each recipient to its claim time. A failed send releases its claim.
     last: dict[str, str]
     pause_acceptance: NotRequired[dict[str, str]]
@@ -3430,6 +3432,14 @@ def drained_review(state: KeyState, key: str, slot: str, wait: HandoffWait | Non
     return False
 
 
+def record_worker_session(key: str, person: str, session: str) -> None:
+    """Save the session of a worker copy, so a new session of this worker starts a new group of copies."""
+    with key_states() as states:
+        sessions = states.setdefault(key, {"last": {}}).setdefault("worker_sessions", {}).setdefault(person, [])
+        if session not in sessions:
+            sessions.append(session)
+
+
 def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
                         retry_words: bool) -> str | RepeatPending | StoppedReview | UnreadableReviewQueue:
     """Check late receipts outside the lock. Only one send can release the failed group."""
@@ -3524,7 +3534,8 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
         elif missed:
             mailbox = missed["mailbox"]
             stamp = missed["queued_at"]
-            new_group = retry_words or bool(session and receipts and all(item["session"] != session for item in receipts))
+            known = {item["session"] for item in receipts}.union(state.get("worker_sessions", {}).get(address, ()))
+            new_group = retry_words or bool(session and known and session not in known)
             if arrived or new_group and not missed.get("copies_exhausted"):
                 _ = states.pop(attempt_key, None)
             if missed.get("copies_exhausted") and not arrived:
@@ -3541,6 +3552,7 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
             if notice_id:
                 _ = states.pop("group-delay:" + notice_id, None)
             _ = state.get("review_receipts", {}).pop(address, None)
+            _ = state.get("worker_sessions", {}).pop(address, None)
         elif receipts and not queued:
             state.setdefault("review_receipts", {})[address] = receipts
         for slot in {address, mailbox}:
@@ -3612,6 +3624,8 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
                     # Keep the wait until a retry or a late drain takes this copy.
                     continue
                 if states.pop("group-delay:" + entry["review_notice"], None) is not None:
+                    changed = True
+                if state.get("worker_sessions", {}).pop(person, None) is not None:
                     changed = True
                 if state.get("missed_reviews", {}).pop(person, None) is not None:
                     changed = True
@@ -4762,6 +4776,7 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         if message.review_delivery and result.outcome == "sent":
             _ = state.get("delivery_copies", {}).pop(recipient.value, None)
             _ = state.get("review_receipts", {}).pop(recipient.value, None)
+            _ = state.get("worker_sessions", {}).pop(recipient.value, None)
             if notice := state.get("review_notices", {}).pop(recipient.value, ""):
                 _ = states.pop("kept-attempt:" + notice, None)
         _ = state.get("pending", {}).pop(message.to, None)
@@ -5072,7 +5087,7 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
                 "codex_batch_queue", "codex_batch_pane", "delay_notice_attempted",
                 "legacy_worker_pane", "batch_submission", "producer_receipts", "clearing", "clearings",
-                "review_notices", "missed_reviews", "review_receipts")):
+                "review_notices", "missed_reviews", "review_receipts", "worker_sessions")):
             del states[key]
 
 
@@ -15385,7 +15400,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
               else emergency_lifetime() if emergency else None)
     if key and ordinary_review(options):
         session = (conversation_recipient(mailbox).conversation
-                   if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox) else "")
+                   if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox)
+                   else str(route.row.current_session) if isinstance(route, PaneWorkerRecipient) else "")
         missed = retry_missed_review(key, stable.value, attempt_recipient.value, session, retry_words=options.retry_words)
         if isinstance(missed, UnreadableReviewQueue):
             reason = "The retry deadline passed."
@@ -15924,6 +15940,13 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                          retry_worker=(keep_review or options.kept_entry is not None
                                                        and options.kept_entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)))
             submitted = isinstance(result, WorkerMessageUnconfirmed)
+            if submitted and route.row.current_session:
+                if options.kept_entry is not None:
+                    kept_key, kept_person = options.kept_entry["key"], options.kept_entry.get("review_recipient")
+                    if kept_key and kept_person and "review_notice" in options.kept_entry:
+                        record_worker_session(kept_key, kept_person, str(route.row.current_session))
+                elif keep_review and key:
+                    record_worker_session(key, stable.value, str(route.row.current_session))
             if (submitted and _can_keep_transport(options, message, pause_delivery)
                     or keep_review and result.outcome == "retry"):
                 if (no_notice := reply_without_notice(message, started, membership)) is not None:

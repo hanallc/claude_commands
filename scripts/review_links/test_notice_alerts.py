@@ -5,7 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from scripts.lib import conf, file_lock
@@ -81,7 +81,7 @@ class NoticeAlerts(ListPageFixture):
                     members = staff.StaffSnapshot((replace(OWNER, current_session=staff.StaffId("new")),))
                 if event == "retry":
                     with change_page.retry_saved_words():
-                        self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept)[0])
+                        notice_alerts.start_group("key", OWNER.id, members)
                 self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept)[0])
                 self.assertTrue(notice_alerts.apply("key", OWNER.id, members, failure, accept)[0])
         self.assertEqual(len(calls), 4)
@@ -143,6 +143,79 @@ class NoticeAlerts(ListPageFixture):
         # The alert of an older group does not mark the group that started during its send.
         self.assertTrue(notice_alerts.apply("key", OWNER.id, members, stopped, accept_late)[0])
         self.assertFalse(sender_alerted())
+
+    def test_a_hard_failure_after_an_alert_gives_one_more_alert(self) -> None:
+        """This is the open point. A person can get a stop alert and a failure alert in one group."""
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=1\n")
+        members = staff.snapshot()
+        stopped = change_page.UnconfirmedDelivery(OWNER.id, "", stopped=True)
+        failure = change_page.DeliveryFailure(OWNER.id, "offline")
+        for key, busy in (("free", False), ("busy", True)):
+            with self.subTest(key=key):
+                accept = Mock(return_value=True)
+                lock = file_lock.exclusive(send.STATE / ".lock") if busy else nullcontext()
+                with lock, patch.object(notice_alerts, "SENDER_LOCK_SECONDS", 0.05 if busy else 2), patch("builtins.print"):
+                    self.assertTrue(notice_alerts.apply(key, OWNER.id, members, stopped, accept)[0])
+                    self.assertTrue(notice_alerts.apply(key, OWNER.id, members, failure, accept)[0])
+                for later in (stopped, failure):
+                    _ = notice_alerts.apply(key, OWNER.id, members, later, accept)
+                self.assertEqual(accept.call_count, 2)
+                # The busy lock kept the mark away from the sender, so its deadline can give a third alert.
+                self.assertEqual(key in send.read_key_states(), not busy)
+
+    def test_each_new_group_permits_one_new_alert(self) -> None:
+        """The sender alerted first. Retry words also removes its mark after damage of the alert file."""
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\n")
+        path = notice_alerts.group_path("key", OWNER.id)
+        stopped = change_page.UnconfirmedDelivery(OWNER.id, "", stopped=True)
+        members = staff.snapshot()
+        new_session = staff.StaffSnapshot((replace(OWNER, current_session=staff.StaffId("new")),))
+        accept = Mock(return_value=True)
+
+        def sender_alerted() -> bool:
+            notice = send.read_key_states()["key"].get("review_notices", {})[OWNER.id]
+            return send.once_accepted("kept-handoff:" + notice)
+
+        for event, group in (("retry", members), ("damage", members), ("session", new_session)):
+            with self.subTest(event=event):
+                path.unlink(missing_ok=True)
+                self.assertFalse(notice_alerts.apply("key", OWNER.id, members, stopped, accept)[0])
+                self.assertTrue(notice_alerts.set_sender_alert("key", OWNER.id, accepted=True))
+                notice_alerts.start_group("key", OWNER.id, members)
+                self.assertTrue(sender_alerted())
+                if event == "damage":
+                    _ = path.write_text("{")
+                    # Damage alone keeps the mark, because the person has the first alert.
+                    notice_alerts.start_group("key", OWNER.id, members)
+                    self.assertTrue(sender_alerted())
+                with nullcontext() if event == "session" else change_page.retry_saved_words():
+                    notice_alerts.start_group("key", OWNER.id, group)
+                self.assertFalse(sender_alerted())
+                self.assertTrue(notice_alerts.set_sender_alert("key", OWNER.id, accepted=True))
+                # Later checks of the same group keep the mark of the new alert.
+                notice_alerts.start_group("key", OWNER.id, group)
+                self.assertFalse(notice_alerts.apply("key", OWNER.id, group, stopped, accept)[0])
+                self.assertTrue(sender_alerted())
+        accept.assert_not_called()
+
+    def test_a_busy_message_lock_delays_only_its_own_notice(self) -> None:
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\n")
+        path = notice_alerts.group_path("key", OWNER.id)
+        members = staff.snapshot()
+        self.assertEqual(notice_alerts.SENDER_LOCK_SECONDS, 2)
+        self.assertTrue(notice_alerts.set_sender_alert("key", OWNER.id, accepted=True))
+        with (file_lock.exclusive(send.STATE / ".lock"), patch.object(notice_alerts, "SENDER_LOCK_SECONDS", 0.05),
+              patch("builtins.print") as report, change_page.retry_saved_words()):
+            notice_alerts.start_group("key", OWNER.id, members)
+        report.assert_called_once()
+        self.assertTrue(notice_alerts.read(path).clear_mark)
+        with notice_alerts.group_lock(path):
+            self.assertTrue(notice_alerts.apply("other", OWNER.id, members, change_page.DeliveryFailure(OWNER.id, "offline"),
+                                                Mock(return_value=True))[0])
+        # The next check removes the mark.
+        stopped = change_page.UnconfirmedDelivery(OWNER.id, "", stopped=True)
+        self.assertFalse(notice_alerts.apply("key", OWNER.id, members, stopped, Mock())[0])
+        self.assertFalse(notice_alerts.read(path).clear_mark)
 
     def test_two_checks_at_the_same_time_use_one_alert_key(self) -> None:
         members = staff.snapshot()
