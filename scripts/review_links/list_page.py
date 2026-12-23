@@ -29,7 +29,7 @@ from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, new_item_answer, record_store
+from scripts.production import list_exchange, new_item_answer, plan_approval, record_store
 from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
@@ -842,7 +842,6 @@ def repeats_question(value: object, asked: frozenset[str]) -> bool:
     return bool(text) and any(words.startswith(text) for words in asked)
 
 
-NO_ASKED_WORDS: frozenset[str] = frozenset()
 # List 1678: words that only say that an answer came; they add no fact to a status.
 ANSWER_REPORT_WORDS = frozenset({"a", "an", "the", "and", "is", "was", "it", "this", "that", "to", "of", "for",
                                  "answer", "answers", "answered", "question", "says", "said", "specifies",
@@ -867,10 +866,16 @@ def asked_words(item: list_records.ListItem) -> frozenset[str]:
     return frozenset(text.strip() for text in texts if text.strip())
 
 
+class VisibleLogField(NamedTuple):
+    label: str
+    formatter: str
+    value: object
+
+
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
-                   asked: frozenset[str] = NO_ASKED_WORDS, *, unread: bool = False,
-                   definition: workflow.Definition) -> str:
+                   visible_fields: Sequence[VisibleLogField], *, unread: bool = False,
+                   definition: workflow.Definition, use_new_model: bool) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -879,8 +884,6 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     if isinstance(content, list_records.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
-        visible_fields = [(field, value) for field, value in fields.items()
-                          if field not in ("schedule", "closer_name") and not repeats_question(value, asked)]
         if isinstance(schedule := fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries)):
             run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
@@ -894,13 +897,12 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
             body += '<dl>'
-            for field, value in visible_fields:
+            for label_field, field, value in visible_fields:
                 heading_word = (definition.word(list_records.ItemMark.NEEDS_ME)
-                                if field == "needs_me_sentence" else FIELD_LABELS[field])
-                label = names.role_label(field, heading_word)
+                                if field == "needs_me_sentence" else FIELD_LABELS[label_field])
+                label = names.role_label(label_field, heading_word)
                 text = log_field_html(field, value, today, names, evidence_id, record, definition=definition)
-                if (field == "blocked_by" and list_records.item_type(record.item) is list_records.ItemType.TASK
-                        and new_model(keeper)):
+                if field == "blocked_by" and use_new_model and list_records.item_type(record.item) is list_records.ItemType.TASK:
                     dependencies = cast(tuple[list_records.ItemDependency, ...], value)
                     if dependencies and all(link.condition == the_list.AFTER_CONDITION for link in dependencies):
                         label = "After"
@@ -910,7 +912,8 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 body += f'<dt>{label}</dt><dd>{text}</dd>'
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if content.assignment_notice or not content.can_deliver():
+        if (content.assignment_notice or not content.can_deliver()
+                or (content.action == "follower-start" and content.state == "sent")):
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -1002,6 +1005,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
 class ItemLog(NamedTuple):
     markup: str
     url_candidates: list[list_records.ItemChange]
+    unit_label: str
 
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
@@ -1015,6 +1019,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     answer_entries: dict[str, list_records.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[list_records.ItemChange] = []
+    use_new_model = new_model(record.keeper)
     asked = asked_words(item)
     kept_unread = ({id(change) for change in list_records.unread_changes(item)}
                    if the_list.question_read_kept_updates(item) else set[int]())
@@ -1032,8 +1037,27 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                 for field in ("owner", "requested_by"):
                     if fields.get(field) == item.owner:
                         fields[field] = imported_owner_name(names.members, item.reviews)
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, asked,
-                                    unread=id(change) in kept_unread, definition=definition)
+            visible: list[VisibleLogField] = []
+            for key, value in fields.items():
+                if use_new_model and key == "unit":
+                    unit = cast(str, value)
+                    member = names.rows.get(unit)
+                    # An old log entry can hold the name of the owner in place of the staff ID.
+                    owner = fields.get("owner")
+                    owner_member = names.rows.get(owner) if isinstance(owner, str) else None
+                    if not unit or unit == owner or (member is not None and member == owner_member):
+                        continue
+                    # The Unit formatter keeps the saved text for an unknown staff ID.
+                    visible.append(VisibleLogField("owner", "owner", member.id) if member is not None
+                                   else VisibleLogField("owner", "unit", unit))
+                elif key not in ("schedule", "closer_name") and not repeats_question(value, asked):
+                    visible.append(VisibleLogField(key, key, value))
+            if (use_new_model and fields.get("unit") == "" and not visible
+                    and isinstance(content, list_records.FieldChange) and content.action == "Updated"
+                    and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):
+                continue
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
+                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -1064,7 +1088,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     if (extra_rows or answers.difference(unread_answers)
             or (item.questions and item.question_kind is not list_records.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
-    return ItemLog(''.join(markup for _, markup in rows), url_candidates)
+    return ItemLog(''.join(markup for _, markup in rows), url_candidates, FIELD_LABELS["owner" if use_new_model else "unit"])
 
 
 def item_link(keeper: staff.StaffId, number: int, *, only_item: bool = False) -> str:
@@ -2398,7 +2422,8 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice:
+    elif (isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice
+          and not (content.action == "follower-start" and content.state == "sent")):
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words
@@ -2566,6 +2591,8 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
     store = pictures.store if isinstance(pictures, PictureLinkAccess) else pictures
     for link in item_link_rows(item, log, displayed_next_step, store):
         match, field, record = link.match, link.field, link.picture
+        if field == FIELD_LABELS["unit"]:
+            field = log.unit_label
         if field == FIELD_LABELS["needs_me_sentence"]:
             field = html.escape(definition.word(list_records.ItemMark.NEEDS_ME))
         target = studio_link(match)
@@ -4292,7 +4319,12 @@ class RefusedPriorityWords(Enum):
     NOT_SAVED = "not_saved"
 
 
-ListActionSubmission = ListActionNotice | ListActionWithWords | PriorityWordsDelivery | RefusedPriorityWords
+@dataclass(frozen=True)
+class PlanApprovalDelivery:
+    notices: tuple[ListFeedbackDelivery, ...]
+
+
+ListActionSubmission = ListActionNotice | ListActionWithWords | PriorityWordsDelivery | RefusedPriorityWords | PlanApprovalDelivery
 
 
 class NotFixedReceiptState(StrEnum):
@@ -4349,7 +4381,17 @@ class TaskRowAssignment(TypedDict):
     producer_sort: str
 
 
+class SavedPlanLine(TypedDict):
+    number: int
+    title: str
+    made: bool
+    result: Literal["started", "queued", "unchanged", "failed"]
+    reason: str
+
+
 class SavedActionState(TypedDict):
+    plan_lines: NotRequired[list[SavedPlanLine]]
+    plan_approved: NotRequired[bool]
     task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
     unread: str
@@ -4892,6 +4934,8 @@ _SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_r
 def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
+    if fields.get("action") == ["approve-plan"]:
+        required.add("revision")
     if fields.get("action") == ["question"] and "question_id" in fields:
         required.add("question_id")
     if fields.get("action") == ["answer-question"]:
@@ -4908,6 +4952,10 @@ def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, l
             or fields.keys() - required - _SCHEDULE_FORM_FIELDS - {"change_read"} - joined_sources
             or ("change_read" in fields and fields.get("action") != ["read"])
             or any(len(values) != 1 for name, values in fields.items() if name not in joined_sources)):
+        raise question_record.AnswerRefused("use the form on this page")
+    if fields["action"] == ["approve-plan"] and (
+            not re.fullmatch(r"[0-9a-f]{64}", fields["revision"][0])
+            or fields["words"][0] not in ("Work on now", "Add to queue")):
         raise question_record.AnswerRefused("use the form on this page")
     return fields
 
@@ -4973,6 +5021,48 @@ def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]
     raise refusal
 
 
+def _saved_plan_line(line: plan_approval.LineResult) -> SavedPlanLine:
+    match line.result:
+        case plan_approval.Started():
+            result, reason = "started", ""
+        case plan_approval.Moved():
+            result, reason = "queued", ""
+        case plan_approval.Unchanged(reason):
+            result = "unchanged"
+        case plan_approval.Failed(reason):
+            result = "failed"
+    return SavedPlanLine(number=line.number, title=line.title, made=line.made, result=result, reason=reason)
+
+
+def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: plan_approval.ApprovalButton,
+                  request: str, status: change_page.DeliveryStatus
+                  ) -> tuple[plan_approval.PlanApprovalResult, PlanApprovalDelivery | change_page.NoMessageDelivery]:
+    text = plan_approval.approved_text(keeper, revision).read_bytes().decode("utf-8")
+    result = plan_approval.approve(keeper, identity, text, button, request)
+    producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
+    notices: list[ListFeedbackDelivery] = []
+
+    def pending(item_id: str, key: str) -> None:
+        try:
+            item = list_records.load(keeper, item_id)
+        except (OSError, ValueError) as error:
+            print(f"review-links Plan notice {item_id}: retry the read at delivery. {error!r}", file=sys.stderr)
+            notices.append(ListFeedbackDelivery(keeper, item_id, key))
+            return
+        notice = _notice_delivery(keeper, item, key, status)
+        if isinstance(notice, ListFeedbackDelivery):
+            notices.append(notice)
+
+    for line in result.lines:
+        if isinstance(line.result, plan_approval.Started):
+            pending(f"L{line.number}", line.result.notice)
+    if isinstance(producer, list_records.PageFeedback):
+        pending(identity, producer.request)
+    if not notices:
+        return result, change_page.NoMessageDelivery()
+    return result, PlanApprovalDelivery(tuple(notices))
+
+
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
                 review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                 include_detail: bool = False, accepted_hold: bool = False,
@@ -5004,10 +5094,17 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
+    approval = None
     # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
     shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
     delivery: ListActionSubmission
-    if action == "delete-picture":
+    if action == "approve-plan":
+        if shown is not None and not new_model(keeper):
+            shown = None
+        status = status or change_page.DeliveryStatus(root)
+        approval, delivery = _approve_plan(keeper, identity, fields["revision"][0],
+                                           cast(plan_approval.ApprovalButton, words), request, status)
+    elif action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
     elif edits_tags:
@@ -5123,17 +5220,20 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if action == "top" and shown is not None and the_list.has_priority_start(list_records.load(keeper, identity), request):
         shown = None
     changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
-    if not include_detail or action == "delete-picture":
+    if (not include_detail and approval is None) or action == "delete-picture":
         return delivery, None
     try:
         item = changed_item if changed_item is not None else list_records.load(keeper, identity)
         definition = workflow.read()
         state = action_state(keeper, item, status=status, review_records=review_records,
                              not_fixed_request=request if action == list_records.ReportVerdict.NOT_FIXED else "",
-                             include_detail=not (edits_tags or edits_links or edits_title or edits_description),
+                             include_detail=include_detail and not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
                              read_closed_detail=action == "read", definition=definition)
+        if approval is not None:
+            state["plan_lines"] = [_saved_plan_line(line) for line in approval.lines]
+            state["plan_approved"] = approval.approved
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -5332,6 +5432,17 @@ def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
 
 
 def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+    if isinstance(submission, PlanApprovalDelivery):
+        first: change_page.DeliveryOutcome = change_page.DeliveryConfirmed()
+        for notice in submission.notices:
+            try:
+                sent = deliver_with_outcome(notice)
+            except (OSError, ValueError) as error:
+                print(f"review-links Plan notice {notice.identity}: {error}", file=sys.stderr)
+                sent = change_page.DeliveryUnconfirmed()
+            if isinstance(first, change_page.DeliveryConfirmed):
+                first = sent
+        return first
     if isinstance(submission, RefusedPriorityWords):
         return change_page.DeliveryUnconfirmed()
     if isinstance(submission, PriorityWithStart):

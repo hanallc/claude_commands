@@ -31,7 +31,9 @@ If it prints `sequenced` or the document has `### Item` headings, follow “Sequ
 - Write one result for each outcome that nate can check. Include supporting work in the result that needs it.
 - Use the Work Order rules in <Restructure/>. Skip <PhaseNumbering/> and omit status from headings.
 - Edit the document in place during <Rewrite/> and all later edits.
-- Run `plan_tool.py save --plan <document>` after each edit. Link a new document to its item after the save.
+- Run `plan_tool.py save --plan <document>` after each edit.
+  Once the Plan item exists, include `--item L<number>` on every save.
+  Add `--run <design run>` only on the last save before approval.
 - Validate each open result with `--phase <item number>` after the save.
 
 ---
