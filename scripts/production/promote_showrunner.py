@@ -1,18 +1,12 @@
-#!/usr/bin/env python3
 """Promote a unit director and restore its retained workers under the same staff id.
 
-The parent showrunner runs this command after the unit commits the child production document.
+`agents promote` runs this module after the unit commits the child production document.
 The shared stop keeps conversations and worker rows for restore.
 The configured showrunner account resumes the director as the child's showrunner.
 The completion receipt follows worker restore.
-Use --check to inspect the promotion without stopping sessions.
+Use --dry-run to inspect the promotion without stopping sessions.
 """
 from __future__ import annotations
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
-
 
 import argparse
 import json
@@ -185,14 +179,10 @@ def check_director(name: str, marked: unit_lookup.LabeledSession, native: Direct
     _settled(name, native, worktree, skip_path=skip_path, retained_run=retained_run)
 
 
-def checked(name: str, child_name: str, doc: Path, *,
-            record: staff.StaffSnapshot | None = None,
-            parent_source: add_showrunner.Parent = add_showrunner.CALLER, preview: bool = False,
+def checked(name: str, child_name: str, doc: Path, *, parent_name: str,
+            record: staff.StaffSnapshot | None = None, preview: bool = False,
             log: production_doc.ProductionLog = production_doc.DefaultShowrunnerLog.NEW_PRODUCTION) -> Promotion:
     """Everything the promotion needs. Raises Refusal naming what is in the way."""
-    parent_name = parent_source.name if isinstance(parent_source, add_showrunner.StaffParent) else showrunners.own_name()
-    if not parent_name:
-        raise Refusal("this session runs no production, so it has no unit to promote")
     record = staff.snapshot() if record is None else record
     parent = read_production(parent_name, record=record)
     pending = promotion_record(parent, name)
@@ -295,7 +285,7 @@ def save_promotion(promotion: Promotion, target: Path) -> None:
     }) + "\n")
 
 
-def finish_child(promotion: Promotion, target: Path, pending: Path, pid: int, *, prefix: str = "promote_showrunner") -> int:
+def finish_child(promotion: Promotion, target: Path, pending: Path, pid: int) -> int:
     """Finish our saved conversation in its child tab, without launching it again."""
     place = pane_reader.process_placement(pid)
     if isinstance(place, pane_reader.UnprovedHerdrPlacement):
@@ -313,7 +303,7 @@ def finish_child(promotion: Promotion, target: Path, pending: Path, pid: int, *,
         outcome = herdr.Herdr(place.session).submit_opening_prompt(
             place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), at, 90_000)
     if outcome.state != "confirmed":
-        print(f"{prefix}: {outcome.reason}", file=sys.stderr)
+        print(f"agents promote: {outcome.reason}", file=sys.stderr)
         return add_showrunner.SESSION_NOT_READY
     if not add_showrunner.showrunner_appeared(promotion.child.name):
         return 1
@@ -507,58 +497,49 @@ def _promotion_profile(promotion: Promotion, record: staff.StaffSnapshot) -> mod
     return add_showrunner.showrunner_profile(name, child, desired, projected)
 
 
-def _main(args: argparse.Namespace, parent_source: add_showrunner.Parent, record: staff.StaffSnapshot) -> int:
-    agents = isinstance(parent_source, add_showrunner.StaffParent)
-    prefix = "agents promote" if agents else "promote_showrunner"
-    preview = cast(bool, args.check)
-    unit_name = cast(str, args.unit)
-    if agents:
-        unit_name = unit_name.rpartition("/")[2]
+def _main(args: argparse.Namespace, parent_source: add_showrunner.StaffParent, record: staff.StaffSnapshot) -> int:
+    preview = cast(bool, args.preview)
+    unit_name = cast(str, args.unit).rpartition("/")[2]
     child_name = cast(str, args.production) or unit_name
     staff.validate_unit_name_for_write(child_name)
     document = cast(Path | ProductionDocumentDefault, args.doc)
-    model = cast(str, args.model) if not agents else ""
-    effort = cast(str, args.effort) if not agents else ""
     try:
-        parent_name = parent_source.name if isinstance(parent_source, add_showrunner.StaffParent) else showrunners.own_name()
-        if parent_name:
-            parent = read_production(parent_name, record=record)
-            journal = promotion_record(parent, unit_name)
-            receipt = (completion_receipt.NoReceipt() if journal.exists() else
-                       completion_receipt.read_receipt(journal.with_suffix(".done.json"), record))
-            if isinstance(receipt, completion_receipt.OwnedReceipt):
-                if isinstance(receipt.owner.doc, staff.WrappedDoc):
-                    raise Refusal(f"{receipt.owner.name}: showrunner is wrapped; cannot complete this promotion")
-                old = staff_sources.member(staff_sources.UnitMember(parent.name, unit_name), record)
-                child_doc = receipt.fields.get("child_doc")
-                if (base_kind(receipt.owner.kind) == "showrunner" and isinstance(child_doc, str)
-                        and receipt.owner.name == child_name
-                        and (isinstance(old, staff_sources.NoSuchMember)
-                             or isinstance(old.row.worktree, staff.RemovedWorktree))):
-                    print(f"{unit_name} already promoted")
-                    return 0
+        parent = read_production(parent_source.name, record=record)
+        journal = promotion_record(parent, unit_name)
+        receipt = (completion_receipt.NoReceipt() if journal.exists() else
+                   completion_receipt.read_receipt(journal.with_suffix(".done.json"), record))
+        if isinstance(receipt, completion_receipt.OwnedReceipt):
+            if isinstance(receipt.owner.doc, staff.WrappedDoc):
+                raise Refusal(f"{receipt.owner.name}: showrunner is wrapped; cannot complete this promotion")
+            old = staff_sources.member(staff_sources.UnitMember(parent.name, unit_name), record)
+            child_doc = receipt.fields.get("child_doc")
+            if (base_kind(receipt.owner.kind) == "showrunner" and isinstance(child_doc, str)
+                    and receipt.owner.name == child_name
+                    and (isinstance(old, staff_sources.NoSuchMember)
+                         or isinstance(old.row.worktree, staff.RemovedWorktree))):
+                print(f"{unit_name} already promoted")
+                return 0
         if isinstance(document, ProductionDocumentDefault):
-            document = default_document(read_production(parent_name, record=record), unit_name, record)
+            document = default_document(parent, unit_name, record)
         path = cast(Path | None, args.log)
         binding = staff.ShowrunnerLog(path) if path is not None else production_doc.DefaultShowrunnerLog.NEW_PRODUCTION
         promotion = checked(unit_name, child_name, document, record=record, log=binding,
-                            parent_source=parent_source, preview=preview)
-        if agents:
-            profile = _promotion_profile(promotion, record)
-            model, effort = profile.settings.model, profile.settings.effort
-            family = "Codex" if isinstance(promotion.native, BoundCodexDirector) else "Claude"
-            if profile.settings.kind != family.lower():
-                other = "Claude" if family == "Codex" else "Codex"
-                refusal = f"A {family} unit cannot resume with a {other} showrunner profile."
-                if profile.key != "showrunner.model":
-                    raise Refusal(f"{refusal} Run agents promote {unit_name} NEW_NAME.")
-                member = f"{promotion.parent.name}/{promotion.unit}"
-                current = models_registry.resolve_owned_profile(
-                    models_registry.resolve_profile_owner("unit", member, record),
-                    models_registry.LaunchModelConfiguration(*models_registry.preview_snapshot()),
-                    requested_family="codex" if family == "Codex" else "claude").settings
-                raise Refusal(f"{refusal} Run agents set-model units {current.model} {current.effort} --member {member}. "
-                              + "Then repeat the promotion.")
+                            parent_name=parent.name, preview=preview)
+        profile = _promotion_profile(promotion, record)
+        model, effort = profile.settings.model, profile.settings.effort
+        family = "Codex" if isinstance(promotion.native, BoundCodexDirector) else "Claude"
+        if profile.settings.kind != family.lower():
+            other = "Claude" if family == "Codex" else "Codex"
+            refusal = f"A {family} unit cannot resume with a {other} showrunner profile."
+            member = f"{promotion.parent.name}/{promotion.unit}"
+            if profile.key != "showrunner.model":
+                raise Refusal(f"{refusal} Run agents promote {member} NEW_NAME.")
+            current = models_registry.resolve_owned_profile(
+                models_registry.resolve_profile_owner("unit", member, record),
+                models_registry.LaunchModelConfiguration(*models_registry.preview_snapshot()),
+                requested_family="codex" if family == "Codex" else "claude").settings
+            raise Refusal(f"{refusal} Run agents set-model units {current.model} {current.effort} --member {member}. "
+                          + "Then repeat the promotion.")
         pending = promotion_record(promotion.parent, promotion.unit)
         if promotion.test_config_dir is not None:
             target_directory = promotion.test_config_dir
@@ -570,27 +551,23 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.Parent, record
             target_directory = showrunner_account_directory(preview=preview)
         moved = account_line()
     except (Refusal, ValueError, OSError) as refusal:
-        print(f"{prefix}: {refusal}", file=sys.stderr)
+        print(f"agents promote: {refusal}", file=sys.stderr)
         return 2
     unit = promotion.unit
     if preview:
         directory = session_staff.production_session_directory(promotion.child.doc)
-        if agents:
-            from scripts.accounts import accounts
+        from scripts.accounts import accounts
 
-            account = (accounts.codex_home_label(target_directory) if isinstance(promotion.native, BoundCodexDirector)
-                       else accounts.claude_config_label(target_directory))
-            print(f"Unit {unit}, showrunner {child_name}, parent {promotion.parent.name}")
-            print(f"Document {promotion.child.doc}, folder {directory}")
-            print(f"Account {account}, model {model}, effort {effort}")
-            return 0
-        print(f"check: ok — would stop {unit} (herdr {promotion.marked.place.session}), resume it as the showrunner of "
-              + f"{promotion.child.name} in {directory} under {promotion.parent.name}, and preserve its native row; {moved}")
+        account = (accounts.codex_home_label(target_directory) if isinstance(promotion.native, BoundCodexDirector)
+                   else accounts.claude_config_label(target_directory))
+        print(f"Unit {unit}, showrunner {child_name}, parent {promotion.parent.name}")
+        print(f"Document {promotion.child.doc}, folder {directory}")
+        print(f"Account {account}, model {model}, effort {effort}")
         return 0
     parent_member = staff_sources.member(staff_sources.ShowrunnerMember(promotion.parent.name), record)
     parent_row = parent_member.row if isinstance(parent_member, staff_sources.MemberFound) else None
     if parent_row is None:
-        print(f"{prefix}: {promotion.parent.name}: native showrunner identity is missing", file=sys.stderr)
+        print(f"agents promote: {promotion.parent.name}: native showrunner identity is missing", file=sys.stderr)
         return 2
     retained = record.by_current_session(promotion.native.session_id)
     if retained is not None and not is_test_kind(retained.kind):
@@ -604,7 +581,7 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.Parent, record
         codex = isinstance(promotion.native, BoundCodexDirector)
         try:
             converted = record.by_current_session(promotion.native.session_id)
-            if was_pending and (agents or codex) and converted is not None and base_kind(converted.kind) == "showrunner":
+            if was_pending and converted is not None and base_kind(converted.kind) == "showrunner":
                 # The launch receipt recovers the converted director.
                 stopped = True
             else:
@@ -619,7 +596,7 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.Parent, record
                     promotion = promotion._replace(marked=current)
                 stopped = stop(promotion)
         except (OSError, Refusal) as refusal:
-            print(f"{prefix}: {refusal}", file=sys.stderr)
+            print(f"agents promote: {refusal}", file=sys.stderr)
             return 2
         if not stopped:
             print(f"{unit}: stop is not proved; promotion remains pending")
@@ -640,9 +617,7 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.Parent, record
             def start(account: list[str]) -> int:
                 arguments = ["--production", promotion.child.name, "--model", model, "--effort", effort,
                              "--resume", promotion.native.session_id, "--cwd", str(promotion.worktree), *account]
-                if agents:
-                    return add_showrunner.main(arguments, parent=parent_source)
-                return add_showrunner.main(arguments)
+                return add_showrunner.main(arguments, parent=parent_source)
 
             if isinstance(promotion.native, BoundCodexDirector):
                 started = start(promotion.native.account_arguments())
@@ -653,13 +628,13 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.Parent, record
                 if isinstance(observed, sessions.SessionLivenessUnknown):
                     raise Refusal(f"cannot tell whether session {promotion.native.session_id} runs: {observed.reason}")
                 if isinstance(observed, sessions.LiveSessionProcess):
-                    started = finish_child(promotion, target_directory, pending, observed.pid, prefix=prefix)
+                    started = finish_child(promotion, target_directory, pending, observed.pid)
                 else:
                     started = start(["--config-dir", str(target_directory)])
         except (staff.StaffRefused, staff.StaffUnreadable):
             raise
         except (Refusal, OSError, herdr_types.HerdrFailure) as error:
-            print(f"{prefix}: {error}", file=sys.stderr)
+            print(f"agents promote: {error}", file=sys.stderr)
             return 1
         if started == 2:
             print(f"{unit} is stopped and did not start as a showrunner. "
@@ -688,38 +663,26 @@ def finish(promotion: Promotion, started: int, moved: str) -> int:
     return started
 
 
-def main(argv: list[str], *, agents: bool = False) -> int:
-    parser = argparse.ArgumentParser(prog="agents promote" if agents else None,
-                                     description="Promote a unit to child showrunner.")
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agents promote", description="Promote a unit to child showrunner.")
     _ = parser.add_argument("unit", metavar="UNIT")
-    if agents:
-        _ = parser.add_argument("production", metavar="NEW_NAME", nargs="?", default="")
-    else:
-        _ = parser.add_argument("--production", default="", help="the child's staff name")
-        _ = parser.add_argument("--model", required=True, help="pass your own model id")
-        _ = parser.add_argument("--effort", required=True, help="pass your own effort level")
+    _ = parser.add_argument("production", metavar="NEW_NAME", nargs="?", default="")
     _ = parser.add_argument("--doc", type=Path, default=ProductionDocumentDefault(), metavar="PATH")
     _ = parser.add_argument("--log", type=Path, metavar="PATH", help="log path relative to the showrunner checkout")
-    _ = parser.add_argument("--dry-run" if agents else "--check", dest="check", action="store_true")
+    _ = parser.add_argument("--dry-run", dest="preview", action="store_true")
     args = parser.parse_args(argv)
-    preview = cast(bool, args.check)
+    preview = cast(bool, args.preview)
 
     def run() -> int:
-        with (herdr.reboot_lock() if agents and not preview else nullcontext(),
+        with (nullcontext() if preview else herdr.reboot_lock(),
               nullcontext() if preview else staff.operation()):
             record = staff.snapshot()
-            parent: add_showrunner.Parent = add_showrunner.CALLER
-            if agents:
-                selector = cast(str, args.unit)
-                try:
-                    name = _staff_parent(selector, cast(str, args.production) or selector.rpartition("/")[2], record)
-                    parent = add_showrunner.StaffParent(name, shlex.join(["agents", "promote", *argv]))
-                except (Refusal, OSError, ValueError) as error:
-                    print(f"agents promote: {error}", file=sys.stderr)
-                    return 2
+            selector = cast(str, args.unit)
+            try:
+                name = _staff_parent(selector, cast(str, args.production) or selector.rpartition("/")[2], record)
+                parent = add_showrunner.StaffParent(name, shlex.join(["agents", "promote", *argv]))
+            except (Refusal, OSError, ValueError) as error:
+                print(f"agents promote: {error}", file=sys.stderr)
+                return 2
             return _main(args, parent, record)
     return staff.cli_result(run)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))

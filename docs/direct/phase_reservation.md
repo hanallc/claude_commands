@@ -203,6 +203,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
    A stop only for an overlap with another holder is a notice, and the worker continues.
+   The notice has the report of cargo-berth first, then the result of a new check of each changed path.
+   A refusal in that check stops the turn. A stop with a cause that the hook does not know also stops it.
    When cargo-berth has nothing to report, the hook claims nothing for a read.
    A newer cargo-berth then sets `berth.stop` to false with no message. An older one exits 0 and prints nothing.
    It still applies the refusals of `check_edit` that need no claim to each new changed path.

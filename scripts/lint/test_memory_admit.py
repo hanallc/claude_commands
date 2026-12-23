@@ -6468,6 +6468,11 @@ class QueueExplanationTests(MemoryQueueFixture):
 
         direct = replace(inputs, reservations=(local, {**other, "step": "nextest"}))
         self.assertEqual(gate.admission_pass(direct, inputs.now, policy).rows[0].decision.state, "hold")
+        # A Verify run of the exempt unit holds no slot, so its reservation counts.
+        exempt_verify: admission_records.Reservation = {**other, "step": "nextest", "queue_waiter": {
+            **inputs.ordered[0][1], "verify": admission_records.VerifyCall("test", "verify test sample", 1, 1)}}
+        verified = replace(inputs, reservations=(local, exempt_verify))
+        self.assertEqual(gate.admission_pass(verified, inputs.now, policy).rows[0].decision.state, "hold")
         user = replace(inputs, user_command_owners=frozenset({rows[0].owner}))
         self.assertEqual(gate.admission_pass(user, inputs.now, policy).rows[0].decision.state, "admit")
 
@@ -6551,6 +6556,13 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(follower.reason, admission_records.BehindHead("worker-300", NOW_EPOCH - 1200, "session-300"))
         self.assertEqual(self.passed_by_started_owner(inputs, result),
                          {other.owner: gate.PassedRows(2, 0, 0, 0, 0, 0)})
+
+        # The other repository also starts while the Cargo folder of both Hana steps is in use.
+        busy = placement.CargoFolder(self.root / "busy")
+        in_use = replace(inputs, cargo_folders={head.owner: busy, follower.owner: busy},
+                         occupied_cargo_folders=frozenset({busy}))
+        self.assertEqual([row.decision.state for row in gate.admission_pass(in_use, inputs.now, policy).rows],
+                         ["hold", "hold", "admit"])
 
         # A step with a free run place that waits only for the GPU slot also holds back only its repository.
         room_for_run = replace(policy, repository_runs=admission_records.RepositoryRunLimits(
