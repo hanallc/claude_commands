@@ -227,6 +227,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn. An overlap is a notice here too.
    Codex ends each berth hook after 30 seconds. The edit hook ends its steps after 25 seconds and refuses the edit.
+   For a Claude edit, the edit hook has 90 seconds.
    Wait one minute, then make the same edit again. The same edit records a claim that the limit left unrecorded.
    The shell hook also ends its steps after 25 seconds and tells the worker.
    The next shell command does the check again. After a fault in its check, the hook does the same and names the fault.

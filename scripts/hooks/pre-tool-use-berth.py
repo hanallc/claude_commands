@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Check Claude and Codex edits before the tool writes them.
 
-Claude and Codex allow the edit when this hook does not end before their limit. So the hook has its own limit,
-a little shorter than the limit of Codex, for all its steps and its start. At this limit it refuses the edit and
-gives the reason, and the agent makes the same edit again. The limit is the same for Claude, so no edit waits longer.
+Claude and Codex allow the edit when this hook does not end before their limit. So the hook has its own limit for all
+its steps and its start: 25 seconds for Codex, which ends the hook after 30 seconds, and 90 seconds for Claude, which
+waits 600 seconds. At this limit it refuses the edit and gives the reason, and the agent makes the same edit again.
 
 A fault in the limit itself stops no edit: the check then runs with no limit, as before List 6170.
 """
@@ -89,7 +89,7 @@ def _check_in_time(raw: str, *, claude: bool, whole_process: bool) -> Answer:
     try:
         from scripts.lib import berth_bound, hook_limit
 
-        seconds = berth_bound.limit_seconds()
+        seconds = berth_bound.CLAUDE_EDIT_SECONDS if claude else berth_bound.limit_seconds()
         ends = now + seconds - (hook_limit.process_age() if whole_process else 0)
     except Exception:
         return _check(raw, claude=claude)

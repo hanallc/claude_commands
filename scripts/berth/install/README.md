@@ -22,9 +22,10 @@ The native hook uses the session ID from that request.
 `scripts/hooks/codex_hooks.py install` registers and trusts the Codex pre-edit hook.
 
 Claude and Codex allow an edit when the hook does not end before their limit (Codex: 30 seconds, Claude: 600 seconds).
-So the pre-edit hook ends its steps after 25 seconds, for Claude and for Codex. It refuses the edit and gives the reason.
+So the pre-edit hook ends its steps after 25 seconds for Codex and after 90 seconds for Claude.
+It then refuses the edit and gives the reason.
 The agent waits one minute and makes the same edit again. After three such refusals, it tells its unit director.
-On natedev, the 25 seconds include the start of the hook.
+On natedev, this time includes the start of the hook.
 A claim that cargo-berth made before the limit is valid, and the same edit records it.
 A fault in the time limit stops no edit: the check then runs with no limit.
 A fault in the check itself refuses each Codex edit and each edit of a bound Claude role.

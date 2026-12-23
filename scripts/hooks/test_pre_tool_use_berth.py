@@ -38,6 +38,12 @@ def wait_for_the_limit(*_arguments: object, **_options: object) -> berth_edit_ch
     raise AssertionError("no time limit ended this check")
 
 
+def slow_check(*_arguments: object, **_options: object) -> berth_edit_check.EditCheck:
+    """Allow the edit after a short wait."""
+    time.sleep(0.5)
+    return berth_edit_check.EditCheck()
+
+
 @final
 class ClaudeBerthTests(unittest.TestCase):
     folder: Path = Path()
@@ -214,21 +220,28 @@ class ClaudeBerthTests(unittest.TestCase):
     def test_a_check_that_does_not_finish_refuses_the_claude_edit(self) -> None:
         # List 6170: Claude allows an edit when its hook does not end in time.
         self.native_waits = True
-        with mock.patch.object(berth_bound, "BERTH_HOOK_SECONDS", berth_bound.ANSWER_SECONDS + 1):
+        with mock.patch.object(berth_bound, "CLAUDE_EDIT_SECONDS", 1):
             self.assertIn("did not finish in 1 seconds", self.refusal(self.payload("producer-session")))
             with mock.patch.object(berth_edit_check, "check_edit", wait_for_the_limit):
                 self.assertIn("did not finish in 1 seconds", self.refusal(self.payload()))
 
-    def test_the_time_limit_counts_a_slow_start(self) -> None:
+    def test_codex_and_claude_have_their_own_limit_that_counts_a_slow_start(self) -> None:
         self.assertGreater(hook_limit.process_age(), 0)
         hook = Path(__file__).with_name("pre-tool-use-berth.py")
         main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
-        with (mock.patch("sys.argv", [str(hook), "--claude"]), mock.patch("sys.stdin", io.StringIO(self.payload())),
-              mock.patch.object(hook_limit, "process_age", return_value=berth_bound.limit_seconds()),
-              mock.patch.object(berth_edit_check, "check_edit", wait_for_the_limit),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(main(), 0)
-        self.assertIn("did not finish", output.getvalue())
+
+        def answer(age: float, *arguments: str) -> str:
+            with (mock.patch("sys.argv", [str(hook), *arguments]), mock.patch("sys.stdin", io.StringIO(self.payload())),
+                  mock.patch.object(hook_limit, "process_age", return_value=age),
+                  mock.patch.object(berth_edit_check, "check_edit", slow_check),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(main(), 0)
+            return output.getvalue()
+
+        # Codex ends its hook after 30 seconds. Claude waits, so the same slow check can finish there.
+        self.assertIn("did not finish in 25 seconds", answer(26))
+        self.assertEqual(answer(26, "--claude"), "")
+        self.assertIn("did not finish in 90 seconds", answer(91, "--claude"))
 
     def test_a_cleanup_that_drops_the_alarm_does_not_stop_the_time_limit(self) -> None:
         with self.assertRaises(hook_limit.OutOfTime), hook_limit.time_limit(time.monotonic()):
