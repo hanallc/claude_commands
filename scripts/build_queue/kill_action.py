@@ -25,6 +25,7 @@ import time
 from typing import Generic, Literal, NotRequired, TypeVar, TypedDict, cast, final
 
 from scripts.build_targets.execution_transport import is_box_target
+from scripts.agents.detached_run_record import stop_committed
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
@@ -1261,7 +1262,7 @@ def detached_run_state(
             or not process_stop.is_slice_identity(run_slice) or run_slice != route.run_slice):
         return ChangedDetachedRun()
     owns_stop = bool(notice_id) and record.get("stop_notice_id") == notice_id
-    committed = owns_stop and record.get("stop_pass_requested") is True
+    committed = owns_stop and stop_committed(record)
     prior_refusal = record.get("scope_error") == detached_runs.BUILDS_SLICE_STOP_REFUSAL
     if owns_stop and (not committed or prior_refusal):
         return RefusedDetachedRun()

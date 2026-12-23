@@ -720,24 +720,78 @@ On timeout, the finisher and the orphan reaper request delivery after they relea
 The finisher removes the exit file, the signal marker and the Verify pin even on the first worker lock timeout.
 The launcher runs the next attempt from the original repository. It reads the finished record and uses the same queue entry.
 The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETRY` (75).
-The delivery worker retries a busy worker lock for up to two seconds.
+A busy worker lock leaves the result queued. The sender retries after unlock or at the retry deadline.
 The sender also retries for up to two seconds if a pane starts or changes.
 It releases the worker lock between attempts.
 If the worker cannot resume, the sender logs the last reason and sends the result to the director immediately.
 If the finisher stops before it requests delivery, the result stays in the queue.
 The next delivery attempt tries to resume the matching parked pass.
 The notice includes the run ID, exit status, log path and reason.
-A lock timeout, a change of owner, a missing dispatch, a different pass, or a missing run record also triggers this notice.
+A change of owner, a missing dispatch, a different pass, or a missing run record also triggers this notice.
 If the director refuses the notice, the next delivery attempt retries it.
 The worker queue keeps the result. Each delivery attempt checks the same pass and pane ownership before it tries to resume the worker.
 The sender uses one director receipt for the result across retries.
 Worker restore uses the queued result to open the pane.
 It restores the pane and clears the park marker before it requests delivery at unlock.
-A repeated finish can restore a still parked pass for the same queued result. If this fails, the finisher requests delivery again for the same queue entry.
-A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
-The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
-At the deadline, the sender contacts the director only if the director has not accepted the result.
-The timer stops. The worker queue keeps the result while its pass remains open.
+The finisher saves the result before it marks the run finished.
+If admission fails, the record stays open and the finisher returns 75.
+The next finish reuses the same result ID and retry budget.
+After completion, the finisher only requests delivery of an existing result.
+A pause lock defers the request until unlock.
+If the request write or worker launch fails, the sender tries the existing mailbox directly.
+If the retry has no worker or timer, the sender takes the inbox lock and runs the release loop.
+The launcher locks the inbox directory until it starts the worker.
+During launch, another sender checks that a worker reads the wake pipe.
+The owner checks the inbox again after it releases the lock.
+If the retry request fails, the sender restores it or uses the existing timer.
+A repeated finish checks the unread result under the worker lock before it restores a parked pass.
+The finisher combines duplicate wake requests only in the current process.
+A new process checks the queue again. A claimed result keeps its retry deadline.
+
+The sender records the worker, the result key and the director ID.
+If staff data lacks the parent, the sender checks the original run owner.
+The worker and the director have separate delivery states.
+The sender saves the need for a director copy before a read or a release can remove an expired result.
+An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
+The sender keeps the full result until the director accepts it.
+The director accepts a result on delivery or when the pause file or batch saves it.
+The pause file or batch then owns delivery.
+A queue entry, a worker read or a duty notice cannot confirm director delivery.
+After worker delivery, the worker queue keeps the consumed source until the director accepts it.
+A consumed result cannot open a pane or extend an interrupted reply.
+The sender retries uncertain delivery with a new attempt key. A crash can cause a duplicate.
+The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
+It reserves the rest for delivery.
+The sender checks the session and the result body before it accepts an initial receipt.
+The queue assigns a turn number at admission.
+The sender saves a new turn number with the claim before each delivery attempt.
+A parked result keeps its new turn number while director delivery or duty delivery remains pending.
+The release worker skips parked results and director copies until their individual retry times.
+The release worker tries each due result within the operation deadline. Transport time does not extend the retry interval.
+The lowest eligible number goes first. File order and line order decide ties.
+Old rows with no valid turn number start at zero.
+The sender saves the result role and the stop policy with each result.
+A peer checks both fields before it checks a receipt or changes the key.
+The peer accepts the source role for a worker and requires the handoff role for a director.
+The peer saves a digest of the recipient, receipt and body after delivery or a durable pause or batch save.
+The peer reports the digest and identifies the type of hold.
+The sender checks this digest before it confirms acceptance.
+If the reply is lost, the peer uses the digest to confirm acceptance without another copy.
+An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
+The startup scan checks the worker copy count before it converts a result from the old queue format.
+The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
+For an active pass, the duty reader receives the full message if the director cannot receive it.
+A failed duty request stays pending after director delivery. A duty error cannot stop a director retry.
+A result after a stop goes only to the director.
+
+You can install the new code while hooks, finishers, timers and release workers run.
+An old program preserves each `run_result_v1` row byte for byte.
+A new program converts and delivers results from the old queue format.
+If an old program still processes a claim during the upgrade, the recipient can receive the result twice.
+The result stays available until delivery.
+After an interruption, repeat the scan with the new code.
+The scan preserves converted rows, claims and unknown records.
+
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
@@ -830,8 +884,8 @@ The sender restores a parked worker through the usual result route.
 The waiter records the exit status of the leader.
 `finish` checks that the stopped group ended before it delivers the result.
 The folder reader finds pending stops by index and verifies their status in the run record.
-The field `stop_pass_requested` records a committed run stop for compatibility with older supervisors.
-The sender ignores the old `self_stop` and `worker_park_confirmed` fields.
+Readers accept `stop_pass_requested` and `run_stop_committed` as names for a committed run stop.
+Writers still use `stop_pass_requested` so older supervisors can read the stop.
 
 ### Separate pass cancellation
 
@@ -848,7 +902,10 @@ The queue keeps each `after_stop` result for the director. Neither the worker no
 The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
 The sender sends the result to the director immediately, even if another pass has started.
 If the director cannot accept the result, the sender retries on the usual schedule.
-The message-owner duty receives neither the result nor a late notice.
+If the director has not accepted the result by `kept_notice_at`, the message-owner duty receives one short notice.
+The notice identifies the run, worker, director, reason and log path. It omits the result body.
+The worker and director queues use the same notice key. A failed save leaves the notice due.
+The sender continues director retries after the notice.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
 After cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.

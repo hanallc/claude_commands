@@ -202,7 +202,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
-   When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read.
+   When cargo-berth has nothing to report, the hook claims nothing for a read.
+   A newer cargo-berth then sets `berth.stop` to false with no message. An older one exits 0 and prints nothing.
    It still applies the refusals of `check_edit` that need no claim to each new changed path.
    One example is a path that no files list covers.
    It reads the board. A path that another worktree blocks goes to `cargo-berth check`.

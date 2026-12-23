@@ -42,7 +42,7 @@ class CargoPlacementTests(unittest.TestCase):
         with TemporaryDirectory() as directory, mock.patch.dict(environ, CONF_DIR=directory, BUILD_TARGETS_STATE_DIR=directory):
             _ = write_config_fixture(Path(directory) / 'build_targets.conf', REGISTRY)
             self.assertEqual(cargo_placement.cargo_policy(eligibility.KnownRepository('cargo-liner'), 'test',
-                                                         command, merge_test=True), placement.AllowedHost())
+                                                         command), placement.AllowedHost())
 
     def test_candidates(self) -> None:
         with TemporaryDirectory() as directory, mock.patch.dict(environ, CONF_DIR=directory, BUILD_TARGETS_STATE_DIR=directory):
@@ -57,16 +57,17 @@ class CargoPlacementTests(unittest.TestCase):
                     repo = row if row in ('hana', 'claude_commands') else 'cargo-liner'
                     command = (('env', *COMMAND) if row == 'wrapper' else
                                (*COMMAND, '--fix') if row == 'arguments' else COMMAND)
-                    with mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository(repo)):
+                    with (mock.patch.dict(environ, {placement.MERGE_TEST_RUN_ENV: '1' if row == 'merge' else '0'}),
+                          mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository(repo))):
                         constraints = build_targets.fixed_placement_constraints(root, 'sample',
                             'check' if row == 'check' else 'test', command, NoOwningSession(), 'source',
                             target_config.LocalRequired('local') if row == 'local' else target_config.ANY_ELIGIBLE_TARGET,
                             Pinned('cargo-aws') if row == 'pin-worker' else Pinned('mac') if row == 'mac' else ROUTED,
-                            writes_tree=row == 'write', merge_test=row not in ('worker', 'pin-worker'))
+                            writes_tree=row == 'write')
                     cargo = [item.eligibility for item in constraints.candidates if item.destination.target == 'cargo-aws']
                     if row in ('off', 'mac'):
                         self.assertEqual(cargo, [])
-                    elif row == 'merge':
+                    elif row in ('merge', 'worker', 'pin-worker'):
                         self.assertEqual(cargo, [placement.AllowedHost()])
                     else:
                         self.assertIsInstance(cargo[0], placement.FixedExclusion)
@@ -74,15 +75,103 @@ class CargoPlacementTests(unittest.TestCase):
             state.mkdir(exist_ok=True)
             key_refusal.write(state, key_refusal.KeyRefused('refused', 1, False))
             self.assertEqual(cargo_placement.cargo_policy(eligibility.KnownRepository('cargo-liner'), 'test',
-                COMMAND, merge_test=True), placement.FixedExclusion(key_refusal.REFUSED_REASON))
+                COMMAND), placement.FixedExclusion(key_refusal.REFUSED_REASON))
             key_refusal.clear(state)
             _ = write_config_fixture(registry, 'enabled.cargo-aws=off\n')
             for repo in ('cargo-liner', 'hana', 'claude_commands'):
                 with self.subTest(repo=repo), mock.patch.object(eligibility, 'repository_identity',
                                                                return_value=eligibility.KnownRepository(repo)):
                     answer = build_targets.fixed_placement_constraints(root, 'sample', 'test', COMMAND,
-                        NoOwningSession(), 'source', merge_test=True)
+                        NoOwningSession(), 'source')
                     self.assertEqual([c.destination.target for c in answer.candidates], ['natedev'])
+
+    def test_macos_fact_selects_only_the_mac_with_the_cargo_lane_open(self) -> None:
+        from collections.abc import Callable
+        from scripts.build_queue import admission_protocol as wire, admission_service as service
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / 'build_targets.conf', REGISTRY.replace(',natedev', ',mac,natedev'))
+            _ = write_config_fixture(fixture.root / 'cloud_gate.conf', 'execution_transport=hana-gpu\n')
+            candidates = cast(service.StepCandidates, getattr(service, '_configured_candidates'))
+            fixture.step_candidates = candidates
+            make = cast(Callable[[wire.PlacementRequest, int], wire.PlacementRequest | wire.Refused],
+                        getattr(fixture.server, '_queue_made'))
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, repository=str(fixture.root),
+                                                          command=COMMAND, candidates=()))
+            with mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository('cargo-liner')):
+                for kind in (placement.STANDARD_RUN, placement.MERGE_TEST_RUN):
+                    with self.subTest(kind=kind):
+                        identity = replace(request.identity, run_kind=kind, facts=('macos',))
+                        made = make(replace(request, identity=identity), request.owner.pid)
+                        assert isinstance(made, wire.PlacementRequest), made
+                        self.assertEqual([c.destination.target for c in made.constraints.candidates], ['mac'])
+                        pinned = candidates(made, 'cargo-aws')
+                        assert isinstance(pinned, tuple), pinned
+                        self.assertEqual([(c.destination.target, c.eligibility) for c in pinned],
+                                         [('cargo-aws', placement.FixedExclusion('macOS tests run on the Mac'))])
+
+    def test_macos_fact_excludes_waiting_and_saved_cargo_candidates(self) -> None:
+        from collections.abc import Callable
+        from scripts.build_queue import admission_protocol as wire, admission_service as service
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / 'build_targets.conf', REGISTRY)
+            _ = write_config_fixture(fixture.root / 'cloud_gate.conf', 'execution_transport=hana-gpu\n')
+            current = cast(Callable[[wire.PlacementRequest], dict[str, placement.AllowedHost | placement.FixedExclusion]],
+                           getattr(fixture.server, '_current_fixed_eligibility'))
+            request = placement_request(fixture)
+            with mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository('cargo-liner')):
+                for saved in (False, True):
+                    with self.subTest(saved=saved), mock.patch.object(service, '_provider_configuration',
+                                                                     return_value=service.ProviderConfiguration()):
+                        constraints = build_targets.fixed_placement_constraints(fixture.root, 'sample', 'test',
+                            COMMAND, request.constraints.session, 'source', selection=Pinned('cargo-aws') if saved else ROUTED)
+                        first = replace(request, constraints=constraints)
+                        if not saved:
+                            self.assertEqual(current(first)['cargo-aws'], placement.AllowedHost())
+                        later = replace(first, identity=replace(first.identity, facts=('macos',)),
+                            constraints=service.episode_constraints(constraints, request.constraints))
+                        exclusion = placement.FixedExclusion('macOS tests run on the Mac')
+                        self.assertEqual(current(later)['cargo-aws'], exclusion)
+                        self.assertEqual(current(first)['cargo-aws'], placement.AllowedHost())
+                        destination = next(c.destination for c in constraints.candidates if c.destination.target == 'cargo-aws')
+                        key = placement.HostEvidenceKey(destination, constraints.session, COMMAND, 'generation')
+                        shared = placement.FreshHostEvidence(key, fixture.clock.now(), 'generation', placement.AllowedHost())
+                        evidence = cast(Callable[[wire.PlacementRequest, placement.PlacementDestination],
+                                                 placement.HostEvidence | placement.EvidenceNeeded],
+                                        getattr(fixture.server, '_request_host_evidence'))
+                        with (mock.patch.object(fixture.server, 'host_evidence_key', return_value=key),
+                              mock.patch.object(fixture.server, 'host_evidence', return_value=shared)):
+                            self.assertEqual(evidence(later, destination), replace(shared, eligibility=exclusion))
+                            self.assertEqual(evidence(first, destination), shared)
+
+    def test_macos_cargo_pin_ends_without_a_registered_mac(self) -> None:
+        import socket
+        from scripts.build_queue import admission_protocol as wire, admission_service as service, named_machines
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / 'build_targets.conf', REGISTRY)
+            _ = write_config_fixture(fixture.root / 'cloud_gate.conf', 'execution_transport=hana-gpu\n')
+            fixture.step_candidates = cast(service.StepCandidates, getattr(service, '_configured_candidates'))
+            fixture.caller_role = lambda _: named_machines.NotProducer('the unit verify', 'unit-id')
+            request = placement_request(fixture)
+            request = replace(request, identity=replace(request.identity, facts=('macos',)),
+                constraints=replace(request.constraints, repository=str(fixture.root), command=COMMAND, candidates=()))
+            fixture.server.machine_permissions['unit-id'] = wire.MachinePermission(
+                'unit-id', 'verify', 'bob', 'cargo-aws', 'proof', fixture.clock.now() + 60, request.run)
+            peer, other = socket.socketpair()
+            with (peer, other, mock.patch.object(fixture.server, '_unproved_macos', return_value=''),
+                  mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository('cargo-liner'))):
+                replies = fixture.server.handle_request(request, service.Connection(peer))
+            self.assertEqual(len(replies), 1)
+            reply = replies[0]
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual(reply.state, placement.ClosedAssignment('macOS tests run on the Mac'))
+            self.assertEqual(reply.retry, placement.DoNotRetry('macOS tests run on the Mac'))
 
     def test_lane_and_retry(self) -> None:
         with TemporaryDirectory() as directory:
@@ -159,18 +248,76 @@ class CargoPlacementTests(unittest.TestCase):
                                     wraps=gpu_size_trial.request_assigned_gpu_cleanup) as cleanup,
                   mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(['systemctl'], 0)) as stop):
                 with control_lock(folder):
-                    pending = hana_placement_adapter.read_gpu_evidence(transport, key, request, merge_test=True)
+                    pending = hana_placement_adapter.read_gpu_evidence(transport, key, request)
                     self.assertEqual(len(pending.cleanup_claims), 1)
                     self.assertEqual(stop.call_args.args[0], ['systemctl', '--user', '--no-block', 'stop',
                                      'cloud-gate-' + 'a' * 32 + '.service'])
                     stop.assert_called_once()
                     cleanup.assert_called_once_with("a" * 32)
-                released = hana_placement_adapter.read_gpu_evidence(transport, key, request, merge_test=True)
+                released = hana_placement_adapter.read_gpu_evidence(transport, key, request)
                 self.assertEqual(released.cleanup_claims, ())
                 self.assertFalse(path.exists())
 
 
 class CargoControllerTests(CostFixture):
+    def test_unit_box_request_packs_the_worktree(self) -> None:
+        from scripts.aws_target import gate_source, hana_placement_adapter
+        from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity
+        from scripts.buildlog import treekey
+
+        self.configure_targets(REGISTRY)
+        self.configure_gate('execution_transport=hana-gpu')
+        environ['BUILD_TARGETS_STATE_DIR'] = str(self.root)
+        _ = environ.pop(placement.MERGE_TEST_RUN_ENV, None)
+        directory = self.root / 'aws'
+        directory.mkdir(exist_ok=True)
+        cloud_gate.save(directory / 'gate-deployment.json', {'regions': [],
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture']})
+        tool = self.root / 'cargo-nextest'
+        _ = tool.write_text('#!/bin/sh\necho cargo-nextest 0.9.143\n')
+        tool.chmod(0o700)
+        environ['PATH'] = str(self.root) + ':' + environ['PATH']
+        repo = self.root / 'cargo-liner'
+        repo.mkdir()
+        git = gate_source.git
+        _ = git(repo, 'init', '-q')
+        _ = (repo / 'changed').write_text('old')
+        _ = (repo / 'removed').write_text('old')
+        _ = git(repo, 'add', '.')
+        _ = git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+        _ = (repo / 'changed').write_text('edited')
+        _ = (repo / 'new').write_text('untracked')
+        (repo / 'removed').unlink()
+        identity = eligibility.repository_identity(repo)
+        assert isinstance(identity, eligibility.KnownRepository)
+        source = treekey.tree_key(str(repo))
+        assert source
+        destination = placement.PlacementDestination('ssh', 'cargo-aws', 'cargo-aws',
+            claim_state.RepositoryScope(identity.name, identity.key), 1)
+        assignment = placement.PlacementAssignment('episode', 'attempt', destination,
+            execution_identity.SourceKeyKnown(source), placement.SubmittingOwner('local', getpid(), 'start'),
+            NoOwningSession(), 0)
+        claim = placement.assigned_claim_reference(assignment)
+        folder = config.gpu_trial_root() / claim.claim_id
+
+        class RequestReady(Exception):
+            pass
+
+        with (mock.patch.object(admission_client, 'consume_permission', return_value=wire.FirstAuthorization(assignment, claim)),
+              mock.patch.object(admission_client, 'report_execution'),
+              mock.patch.object(cloud_gate_run, 'run_gate_controller', side_effect=RequestReady),
+              self.assertRaises(RequestReady)):
+            _ = hana_placement_adapter.run_gpu_assignment(assignment, repo, 'sample', COMMAND, self.root / 'result')
+        commit = ledger.text(cloud_gate.read(folder / 'request.json'), 'cargo_commit')
+        box = self.root / 'box'
+        box.mkdir()
+        _ = git(box, 'init', '-q')
+        with (folder / 'cargo' / gate_source.SOURCE_ARCHIVE).open('rb') as pack:
+            _ = subprocess.run(['git', 'unpack-objects'], cwd=box, stdin=pack, check=True)
+        self.assertEqual(git(box, 'show', commit + ':changed'), 'edited')
+        self.assertEqual(git(box, 'show', commit + ':new'), 'untracked')
+        self.assertNotIn('removed', git(box, 'ls-tree', '--name-only', commit).splitlines())
+
     def test_saved_verdict_survives_missing_cleanup_receipt(self) -> None:
         environ['BUILD_TARGETS_STATE_DIR'] = str(self.root)
         directory = self.root / 'aws'

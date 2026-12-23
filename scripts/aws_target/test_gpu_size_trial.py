@@ -1884,7 +1884,8 @@ hashlib.file_digest = slow_archive_checksum
 
     def test_prepare_uses_admitted_worker(self) -> None:
         folder = aws_config.gpu_trial_root() / 'trial'
-        with (mock.patch.object(trial, 'checked', return_value='a' * 40),
+        with (mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', CLAUDE_SESSION_NAME='impl'),
+              mock.patch.object(trial, 'checked', return_value='a' * 40),
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={'vulkaninfo': '/nix/store/fixture/bin/vulkaninfo'}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
@@ -1900,6 +1901,7 @@ hashlib.file_digest = slow_archive_checksum
         argv = cast(list[str], popen.call_args.args[0])
         self.assertIn('--prepare-worker', argv)
         self.assertEqual(argv[-1], str(folder))
+        self.assertNotIn('unit', gpu_trial_records.read_json(folder / 'request.json'))
         self.assertEqual(gpu_trial_records.read_json(folder / 'request.json')['commit'], 'a' * 40)
         self.assertEqual(gpu_trial_records.read_json(folder / 'request.json')['tools'],
                          {'vulkaninfo': '/nix/store/fixture/bin/vulkaninfo'})
@@ -3574,7 +3576,8 @@ print('\n200', end='')
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
         self.fake.launch_timeout = True
-        code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT='tools'):
+            code, output, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
         self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
         self.assertEqual(output, '')
         *transfers, failure = errors.strip().splitlines()
@@ -3591,6 +3594,11 @@ print('\n200', end='')
         self.assertNotIn('subnet-fixture', (folder / 'online.json').read_text())
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.state, ledger.GateLaunchPending)
+        row, = self.book.launches()
+        self.assertEqual((row['attempt'], row['mode'], row['result']), (booking.attempt, 'gpu-size-trial', 'fallback'))
+        self.assertEqual(gpu_trial_records.mapping(row['gate_job'])['unit'], 'tools')
+        self.assertNotIn('error_code', row)
+        self.assertNotIn('reason', row)
 
     def test_nextest_allows_open_cpu_gate_and_refuses_open_gpu_trial(self) -> None:
         size = 'g6.2xlarge'
@@ -5579,6 +5587,49 @@ print('\n200', end='')
                 links = self.worker.signed_links(self.folder, saved, request)
                 script = trial.gpu_user_data(links, system, toolchain, start + 3600, start + 3300)
                 self.assertLessEqual(len(script.encode()), min(old_size, 16384))
+
+    def test_hana_daily_limit_before_upload_and_at_booking(self) -> None:
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+
+        def fill_limit(_key: str) -> None:
+            self.fake.on_put = None
+            self.costs({'daily_limit_usd': '0.01'})
+
+        for case in ('full before upload', 'full during upload', 'outside daily limit'):
+            with self.subTest(case=case):
+                during = case == 'full during upload'
+                outside = case == 'outside daily limit'
+                scope = OutsideDailyLimit('nate allows this Hana GPU run') if outside else COUNTED_IN_DAILY_LIMIT
+                self.costs({'daily_limit_usd': '20' if during else '0.01'})
+                start = len(self.fake.events)
+                self.fake.on_put = fill_limit if during else None
+                with mock.patch.object(self.worker, 'prepare_input_bucket', wraps=self.worker.prepare_input_bucket) as bucket:
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), daily_limit=scope)
+                events = [event.partition(':')[0] for event in self.fake.events[start:]]
+                folder = aws_config.gpu_trial_root() / str(self.fake.manifest['trial'])
+                bookings = self.book.read_snapshot().gate_reservations
+                if outside:
+                    self.assertEqual(code, 0, errors)
+                    self.assertIn('put-object', events)
+                    self.assertIn('run-instances', events)
+                    booking, = bookings
+                    self.assertEqual(booking.daily_limit, scope)
+                    continue
+                self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
+                self.assertIn('Hana GPU infrastructure failure: daily_limit', errors)
+                self.assertEqual(bookings, [])
+                self.assertNotIn('run-instances', events)
+                self.assertTrue((folder / 'inputs-removed.json').is_file())
+                self.assertFalse(any((folder / name).exists() for name in trial.RUN_INPUT_NAMES))
+                if during:
+                    self.assertIn('put-object', events)
+                else:
+                    bucket.assert_not_called()
+                    self.assertNotIn('bucket', gpu_trial_records.read_json(folder / 'online.json'))
+                    self.assertEqual(self.fake.put_keys, [])
+                    self.assertFalse(any('bucket' in event or 'upload' in event or 'copy' in event
+                                         or event in ('put-object', 'cp') for event in events), events)
 
     def test_hana_region_pin_and_daily_limit_words_reach_the_booking(self) -> None:
         size = 'g6.2xlarge'
@@ -7750,6 +7801,25 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
             duration = ended_at[instance] - (launch_at + self.fake.launch_seconds)
             self.assertGreater(duration, 0)
             self.assertEqual(hours[booking.instance_type, booking.region, day.date().isoformat()], Decimal(duration) / 3600)
+
+    def test_gpu_launch_records_the_team_that_starts_the_service(self) -> None:
+        self.fake.manifest['unit'] = 'builds'
+        trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
+        commands: list[list[str]] = []
+
+        def service(command: Sequence[str]) -> int:
+            commands.append(list(command))
+            return 0
+
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT='tools'):
+            self.assertEqual(trial.start_service(self.folder, self.state, self.settings, service), 0)
+        command, = commands
+        setting, = [arg for arg in command if arg.startswith('--setenv=BUILDLOG_UNIT=')]
+        self.assertEqual(setting, '--setenv=BUILDLOG_UNIT=tools')
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT=setting.split('=', 2)[2]):
+            self.execute()
+        units = [row.get('unit') for row in self.book.launches() if row['result'] == 'launched']
+        self.assertEqual(units, ['tools'] * len(self.fake.types))
 
     def test_results_and_resolution_precede_next_launch(self) -> None:
         override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_gp3_usd_per_gib_month_by_region='

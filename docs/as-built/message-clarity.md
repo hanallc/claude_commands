@@ -206,8 +206,8 @@ The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
-The worker allows up to `release_request_attempts` attempts, including the first attempt.
-It reserves one equal share of the remaining release interval for the lock waits.
+The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
+If the release finds the shared lock busy again, the worker pauses before the next lock check.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
@@ -216,7 +216,19 @@ If the wait expires before acceptance, Send checks the key again and saves the u
 Send reports `KEPT` after the save. The group timer controls delivery.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
-If a record changes, Send replaces the key file atomically and preserves all other records.
+Send includes all changes in each full write of `keys.json`.
+With `APPEND_KEY_CHANGES` off, Send always writes the full file.
+With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
+Send appends one line under the shared lock.
+Each line contains all edits from one write. A null value removes a key.
+Readers always apply the changes to the current base. The last edit for each key takes precedence.
+If the base changes during a read, the reader tries again up to three reads in total.
+Readers ignore an incomplete final line. The next writer removes that part.
+A strict reader reports damage to a complete line.
+When the changes reach the limit, Send combines both files.
+Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
+The same rules apply in `notice-recovery`.
+
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
 If the wait expires, the producer keeps the group for retry.
@@ -376,6 +388,8 @@ Send retries a valid native address after a temporary lookup or socket error.
 A known staff member keeps the timer while offline.
 Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
 Each check requires complete staff data, both machine rosters and no live session.
+The release worker reads both rosters once for all absence checks in a release cycle.
+Each mailbox keeps its own deadline. If one mailbox stops waiting, the read continues for the others.
 An incomplete read or an unreachable peer resets the observation window.
 Send checks the original peer address after SSH recovers. The peer reports socket errors separately from absence.
 An incomplete staff read cannot consume a notice attempt for a missing row.
