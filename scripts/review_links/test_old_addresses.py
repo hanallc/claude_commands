@@ -119,7 +119,7 @@ class OldAddressTests(ReviewLinksServerFixture):
                 target = old_addresses.resolve(case.root, link.path, link.query, self.server.review_cache.get())
                 self.assertEqual(target, NoChange())
                 response = self.request(link.geturl())
-                self.assertEqual((response.status, response.headers["Location"]), (303, "/console/" + action.FOR_YOU_QUERY))
+                self.assertEqual((response.status, response.headers["location"]), (303, "/console/" + action.FOR_YOU_QUERY))
 
     def test_source_places_after_a_partial_move(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)
