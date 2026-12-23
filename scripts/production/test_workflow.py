@@ -81,10 +81,11 @@ class WorkflowTests(unittest.TestCase):
         text = repository_text()
         with patch.dict(os.environ, CONF_DIR=str(conf.repository_root() / "config")):
             with redirect_stderr(io.StringIO()) as warnings:
-                _ = workflow.read()
+                definition = workflow.read()
         self.assertEqual(warnings.getvalue(), "")
+        self.assertEqual(definition, workflow.FIXED)
         for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
-                                 ("types", list_records.ItemType)):
+                                 ("types", list_records.ItemType), ("steps", list_records.WorkStep)):
             with self.subTest(section=section):
                 names = {member.name.lower() for member in members}
                 saved = set(re.findall(rf"(?m)^{section}\.(\w+)\.", text))
@@ -99,7 +100,8 @@ class WorkflowTests(unittest.TestCase):
                                                   "marks.needs_me": "Needs me", "types.bug": "Bug"})
             _ = path.write_text(text, encoding="utf-8")
             first = workflow.read()
-            changed = with_words(text, {"states.scheduled": "Later", "marks.needs_me": "My turn", "types.bug": "Defect"})
+            changed = with_words(text, {"states.scheduled": "Later", "marks.needs_me": "My turn", "types.bug": "Defect",
+                                        "steps.reviewing": "Checking"})
             _ = path.write_text(changed, encoding="utf-8")
             second = workflow.read()
             self.assertEqual(first.shown("states", "scheduled"), "Scheduled")
@@ -111,6 +113,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(second.shown("marks", "needs_me"), "My turn")
             self.assertEqual(first.shown("types", "bug"), "Bug")
             self.assertEqual(second.shown("types", "bug"), "Defect")
+            self.assertEqual(second.word(list_records.WorkStep.REVIEWING), "Checking")
 
     def test_recovery(self) -> None:
         saved = re.search(r"(?m)^types\.bug\.shown=(.+)$", repository_text())

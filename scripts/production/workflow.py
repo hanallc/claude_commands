@@ -7,14 +7,15 @@ from types import MappingProxyType
 from typing import Literal
 
 from scripts.lib import cancellation, conf
-from scripts.production.item_words import ItemMark, ItemState, ItemType
+from scripts.production.item_words import ItemMark, ItemState, ItemType, WorkStep
 
-type Section = Literal["states", "marks", "types"]
-type Member = ItemState | ItemMark | ItemType
+type Section = Literal["states", "marks", "types", "steps"]
+type Member = ItemState | ItemMark | ItemType | WorkStep
 _SECTIONS: Mapping[Section, tuple[Member, ...]] = {
     "states": tuple(ItemState),
     "marks": tuple(ItemMark),
     "types": tuple(ItemType),
+    "steps": tuple(WorkStep),
 }
 
 
@@ -30,12 +31,20 @@ class Definition:
             return self.shown("states", member.name.lower())
         if isinstance(member, ItemMark):
             return self.shown("marks", member.name.lower())
+        if isinstance(member, WorkStep):
+            return self.shown("steps", member.value)
         return self.shown("types", member.name.lower())
 
 
-# Standalone helpers and the base browser script use the saved words without a file read.
+def _fixed_word(member: Member) -> str:
+    if isinstance(member, WorkStep):
+        return "Working" if member is WorkStep.TASK_WORKING else member.value.capitalize()
+    return member.value
+
+
+# Standalone helpers and the base browser script use the repository words without a file read.
 FIXED = Definition(MappingProxyType({
-    (section, member.name.lower()): member.value
+    (section, member.name.lower()): _fixed_word(member)
     for section, members in _SECTIONS.items() for member in members
 }))
 

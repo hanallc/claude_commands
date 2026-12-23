@@ -396,8 +396,9 @@ def new_model(keeper: staff.StaffId) -> bool:
     return list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.NEW
 
 
-def has_work_question(entry: ListRecord) -> bool:
-    return bool(list_questions.open_questions(entry.item)) and new_model(entry.keeper)
+def has_work_question(entry: ListRecord, *, model: list_settings.Model | Literal["read"] = "read") -> bool:
+    return bool(list_questions.open_questions(entry.item)) and (
+        new_model(entry.keeper) if model == "read" else model is list_settings.Model.NEW)
 
 
 def has_question_to_me(entry: ListRecord, *, parked: bool, chip: ListChip, open_ask: bool) -> bool:
@@ -1156,8 +1157,16 @@ class ItemBadgeLocation(Enum):
     SEQUENCE = "Sequence"
 
 
+def step_word(step: list_records.WorkStep | list_records.NoStep, definition: workflow.Definition) -> str:
+    if isinstance(step, list_records.NoStep):
+        return ""
+    word = definition.word(step)
+    return "" if word == definition.word(list_records.ItemState.WORKING) else word
+
+
 def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pill: ListChip | None = None, *, show_saved_answer: bool = True,
                       location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False,
+                      step: str = "",
                       definition: workflow.Definition) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
@@ -1172,6 +1181,8 @@ def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pi
         pills.append(f'<span class="list-state {MARK_TONES[primary]}">{html.escape(definition.word(primary))}</span>')
     elif not hides_state:
         pills.append(state_badge(item.state, definition=definition))
+        if item.state is list_records.ItemState.WORKING and step:
+            pills.append(f'<span class="list-step" data-item-step>{html.escape(step)}</span>')
     for mark in row_marks(item, pill, new_answer=show_saved_answer and list_records.ItemMark.NEW_ANSWER in item.marks):
         if mark is primary:
             continue
@@ -4062,6 +4073,7 @@ OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-t
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, model: list_settings.Model, pictures: PictureLinkStore,
+              step: list_records.WorkStep | list_records.NoStep,
               owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_followup: bool, open_ask: bool, needs_me: bool, asked_after_park: bool = False,
               agent_question: bool = False,
@@ -4157,7 +4169,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
-    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late, definition=definition)
+    word = step_word(step, definition) if model is list_settings.Model.NEW else ""
+    if word:
+        attributes["step"] = word
+    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late,
+                              step=word, definition=definition)
     state += waits_html(item, links, model)
     if late_reason:
         attributes["late-reason"] = late_reason
@@ -4376,6 +4392,7 @@ class SavedActionState(TypedDict):
     plan_approved: NotRequired[bool]
     task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
+    step: NotRequired[str]
     unread: str
     unread_sort: float
     item_state: str
@@ -4457,9 +4474,12 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
                  include_top_band: bool = False,
+                 model: list_settings.Model | Literal["read"] = "read",
                  read_closed_detail: bool = False, definition: workflow.Definition | Literal["read"] = "read") -> SavedActionState:
     if definition == "read":
         definition = workflow.read()
+    if model == "read":
+        model = list_settings.read_model(list_records.folder(owner))
     zone = user_zone()
     today = the_list.now()
     local_today = today.astimezone(zone)
@@ -4507,10 +4527,12 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "asked_after_park": str(asked_after_park).lower(),
                                "open_ask": str(open_ask).lower(),
                                "agent_question": str(agent_question).lower(),
-                               "work_question": str(has_work_question(entry)).lower(),
+                               "work_question": str(has_work_question(entry, model=model)).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
+    if model is list_settings.Model.NEW:
+        saved["step"] = step_word(list_records.shown_step(item), definition)
     if item.conversation is not None:
         saved["conversation_chip"] = reply.chip.value if conversation_membership(item) is not None else ""
     if open_question and (item.question_kind is list_records.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
@@ -5070,7 +5092,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
     kind = None
-    model = list_settings.Model.OLD
+    model: list_settings.Model | Literal["read"] = "read"
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
@@ -5082,7 +5104,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
     delivery: ListActionSubmission
     if action == "approve-plan":
-        if shown is not None and not new_model(keeper):
+        model = list_settings.read_model(list_records.folder(keeper))
+        if shown is not None and model is list_settings.Model.OLD:
             shown = None
         status = status or change_page.DeliveryStatus(root)
         approval, delivery = _approve_plan(keeper, identity, fields["revision"][0],
@@ -5207,7 +5230,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     try:
         item = changed_item if changed_item is not None else list_records.load(keeper, identity)
         definition = workflow.read()
-        state = action_state(keeper, item, status=status, review_records=review_records,
+        if model == "read":
+            model = list_settings.read_model(list_records.folder(keeper))
+        state = action_state(keeper, item, status=status, review_records=review_records, model=model,
                              not_fixed_request=request if action == list_records.ReportVerdict.NOT_FIXED else "",
                              include_detail=include_detail and not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
@@ -6355,7 +6380,7 @@ def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Mod
         search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
         open_question=False, open_followup=False, open_ask=False, needs_me=False,
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
-        mark=TopPriorityMark.HIDDEN, hidden=True,
+        mark=TopPriorityMark.HIDDEN, hidden=True, step=list_records.NoStep.ABSENT,
         links=links, reply=reply, unparked_reply=reply, facts=facts, definition=definition)
 
 
@@ -6489,6 +6514,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_identity = cache(list_records.list_folder_identity)
     show_closed = settings_page.studio_shows_closed(root)
     imports: the_list.DeferredImports = {}
+    model = studio_model(members)
+    work = model is list_settings.Model.NEW
+    steps: dict[str, list_records.WorkStep | list_records.NoStep] = {}
     if rows_from is StudioRows.PUBLISHED:
         fields = parse_qs(query)
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
@@ -6496,6 +6524,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
+        if work:
+            steps = {row.summary.key: row.summary.step for row in scan.rows}
         requested = set(fields.get("item", []) + fields.get("key", []))
         for keeper, identities in imports.items():
             aliases_for_folder = folder_aliases.get(folder_identity(keeper), [keeper])
@@ -6506,6 +6536,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 item = list_records.load(keeper, identity)
                 entry = ListRecord(keeper, item)
                 snapshot.append(entry)
+                if work:
+                    steps[entry.key] = list_records.shown_step(item)
                 facts[entry.key] = project_studio_row(keeper, item, hashlib.sha256(repr(item).encode()).hexdigest())[0]
         folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
@@ -6516,6 +6548,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         facts = {entry.key: project_studio_row(entry.keeper, entry.item,
                                               hashlib.sha256(repr(entry.item).encode()).hexdigest())[0]
                  for entry in snapshot}
+        if work:
+            steps = {entry.key: list_records.shown_step(entry.item) for entry in snapshot}
         folder_links = ListLinks.of_records(snapshot, held_unlinks)
         request_text = row_search_words(snapshot)
         search_url = ""
@@ -6566,7 +6600,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
     untyped = any(isinstance(list_records.item_type(entry.item), list_records.NoItemType) for entry in (*items, *closed))
-    model = studio_model(members)
     selection = ListQuery.read(query, items, producers, aliases, untyped=untyped, model=model)
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
@@ -6645,6 +6678,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked),
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
+                        step=steps[entry.key] if work else list_records.NoStep.ABSENT,
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
                         reply=reply, unparked_reply=unparked_reply, facts=row_facts, late_reason=late_reason, definition=definition)
@@ -6725,7 +6759,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    work = model is list_settings.Model.NEW
     script, version = (WORK_SCRIPT, WORK_VERSION) if work else (SCRIPT, SCRIPT_VERSION)
     if definition != workflow.FIXED:
         script = list_script(definition, work=work)
@@ -7345,6 +7378,8 @@ content:attr(data-label) ': ';color:var(--ink-3)}
 </style>'''
 
 MOCKUP_STYLE = """<style>
+.list-state:has(+ .list-step){margin-inline-end:7px}
+.list-step{font-size:12px;color:var(--ink-3)}
 [data-feedback-form] .record-filter-row:has(.mockup-setting):not([hidden]){display:flex;align-items:center;gap:14px;margin:0 0 14px}
 [data-feedback-form] .record-filter-row:has(.mockup-setting)>span{text-transform:uppercase;font-size:11px}
 [data-feedback-form] .mockup-setting{gap:8px}
@@ -8902,12 +8937,15 @@ function syncSuggestedAction(item,form){
   button.toggleAttribute('data-suggested',button.value===action);
  }
 }
+function lastStateBadge(cell){
+ return [...cell.querySelectorAll(':scope > .list-state,:scope > [data-item-step]')].at(-1);
+}
 function syncNewAnswer(item){
  const state=item.querySelector('.list-row [data-label="State"]');
  const answerMark=state.querySelector('[data-new-answer]');
  if(showsNewAnswer(item.dataset)){
   if(!answerMark){
-   const after=state.querySelector('[data-list-waits]') ?? [...state.querySelectorAll('.list-state')].at(-1);
+   const after=state.querySelector('[data-list-waits]') ?? lastStateBadge(state);
    after.insertAdjacentHTML('afterend',newAnswerMarkup);
   }
  }else answerMark?.remove();
@@ -9146,7 +9184,12 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    incoming.querySelector('[data-sequence]')?.dataset.sequenceVersion;
   const asks=detail=>[...detail.querySelectorAll('[data-ask]')].map(box=>box.dataset.ask).join();
   const replaceDetails=answersChanged || sequenceChanged || proseChanged || asks(shown)!==asks(incoming);
-  if(!replaceDetails && !changesChanged && !linksChanged) return;
+''', WorkPreview(r'''  if(!replaceDetails && snapshot.dataset.step!==item.dataset.step){
+   if('step' in snapshot.dataset) item.dataset.step=snapshot.dataset.step;
+   else delete item.dataset.step;
+   showListState(item,snapshot.dataset.state,snapshot.dataset.marks);
+  }
+'''), r'''  if(!replaceDetails && !changesChanged && !linksChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
    overlayParkRefreshes.add(item);
@@ -9180,7 +9223,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
         'waitingForAnswer','openAsk','agentQuestion','workQuestion','openFollowup','replyChip','replyPill','conversationChip','hasConversation','questionUpdate',
-        'questionReadUpdates','unparkReplyChip','unparkReplyPill']){
+        'questionReadUpdates','unparkReplyChip','unparkReplyPill','step']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
     }
@@ -9261,7 +9304,8 @@ function applyListReply(item,result){
  if(typeof result.needs_me==='string') item.dataset.needsMe=result.needs_me;
  if(typeof result.unpark_needs_me==='string') item.dataset.unparkNeedsMe=result.unpark_needs_me;
  if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
- if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
+''', WorkPreview(r''' if(typeof result.step==='string') item.dataset.step=result.step;
+'''), r''' if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
  if(typeof result.conversation_chip==='string') item.dataset.conversationChip=result.conversation_chip;
  if(typeof result.reply_pill==='string') item.dataset.replyPill=result.reply_pill;
 }
@@ -9280,7 +9324,15 @@ function showListState(item,value,marks=item.dataset.marks){
   pill.textContent=''' + pill_text("visibleReply?.[0] ?? primary ?? value") + r''';
   pills.append(pill);
  }
- for(const mark of shownMarks){
+''', WorkPreview(r''' cell.querySelector('[data-item-step]')?.remove();
+ if(value==='Working' && !primary && !visibleReply && !hiddenStateMark && item.dataset.step){
+  const step=document.createElement('span');
+  step.className='list-step';
+  step.dataset.itemStep='';
+  step.textContent=item.dataset.step;
+  pills.append(step);
+ }
+'''), r''' for(const mark of shownMarks){
   if(mark===primary || mark===newAnswerMark) continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
@@ -10253,13 +10305,14 @@ function bindFeedbackForm(form,view=tableView){
    if(['true','false'].includes(result.work_question)) item.dataset.workQuestion=result.work_question;
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
    if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
-   syncConfirmed(metadataOnly);
+''', WorkPreview(r'''   if(typeof result.step==='string') item.dataset.step=result.step;
+'''), r'''   syncConfirmed(metadataOnly);
    const stateCell=showListState(item,confirmed.state,confirmed.marks);
    if(typeof result.sequence_state_html==='string'){
     const currentStep=recordDetails(item).querySelector('[data-sequence-number][aria-current="true"] .sequence-state');
     if(currentStep) currentStep.innerHTML=result.sequence_state_html;
    }
-   const lastPill=Array.from(stateCell.querySelectorAll(':scope > .list-state')).at(-1);
+   const lastPill=lastStateBadge(stateCell);
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
    const sortValues=JSON.parse(item.dataset.sortValues);

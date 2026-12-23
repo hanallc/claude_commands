@@ -553,7 +553,7 @@ The log also accepts Step started, Not before passed, Queue done and Plan approv
 Only a Working item has a current step. The first event with each event ID counts.
 The latest start time for the current Working count selects the step. The last entry wins a tie.
 The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
-The unit board supplies the display words. No List page uses this rule yet.
+The unit board supplies the display words.
 
 The new model adds one to `working_count` each time an item enters Working.
 A type change in Working also starts a new count.
@@ -569,6 +569,12 @@ For a retry, the tool uses the same event ID and start time.
 The List checks the ID and saves a new event under one write lock.
 The step leaves the unread mark unchanged and sends no message.
 The old model keeps the count and adds no step events.
+
+With the new model, the List row shows the current step beside the Working pill.
+The published page reads `ListSummary.step`. For a full record, the page calls `shown_step`.
+The page uses `steps.<step>.shown` from `config/workflow.conf` and omits a word that repeats Working.
+The row keeps the word in `data-step` even when a mark or question replaces the Working pill.
+Each action reply supplies the current word or an empty string when the row needs no step.
 
 A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
 The writer calculates section lengths, the scheduled check and question push fields again.

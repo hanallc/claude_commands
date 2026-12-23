@@ -2752,6 +2752,11 @@ The Owner menu includes record owners without a current staff row.
 The Producer menu beside it lists each producer that a record names.
 An address with a producer that no record names shows all producers.
 The State column shows the saved state of each item. A Paused mark replaces the Working pill.
+With the new model, only the List row shows the current step beside the Working pill.
+The State cell omits the step when its word matches Working.
+When another pill replaces Working, the browser removes the step label and keeps the word on the row.
+When Working returns, the browser draws the label from the current word.
+A refresh can update the step in a linked item without replacing its open details.
 State sorting and search use the displayed state for paused work.
 Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
