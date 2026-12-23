@@ -10,7 +10,7 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run or session.
+Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -5901,7 +5901,8 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
     from scripts.lint import session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
+    return {kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
+            kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
@@ -5943,7 +5944,7 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
             return kinds.RETIRED_UNIT_RUN
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
-        return kinds.SCRATCH
+        return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
