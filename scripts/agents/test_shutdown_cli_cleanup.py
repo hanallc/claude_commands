@@ -1177,7 +1177,19 @@ class RetireUnitTests(RetireUnitFixture):
         world.record(parent, "w1:p3")
         self.assertIn("w1:p3", pane_record.read(world.session))
         unit = shutdown.retirement_find_unit("alpha", "alpha")
-        with mock.patch.object(unit_move, "processes_inside", return_value=[shell]):
+        world.add(row, "w1:p5", live=False, label="logs", tab="w1:t5")
+        world.screens["w1:p5"] = "checkout%"
+        world.record(parent, "w1:p5")
+        logs = pane_record.pane_shell_pid(HerdrPlace("agents", "w1:p5"))
+        retire_launch = pane_launch.retire_launch
+
+        def remove_launch(path: Path, pane: str, original: pane_launch.PaneLaunch) -> None:
+            if pane == "w1:p5":
+                raise OSError("cannot save launch records")
+            retire_launch(path, pane, original)
+
+        with (mock.patch.object(unit_move, "processes_inside", return_value=[shell, logs]),
+              mock.patch.object(pane_launch, "retire_launch", side_effect=remove_launch)):
             result = shutdown.retire_local_unit(unit, settings=conf.read("production"), record=staff.snapshot(),
                                                 saved={}, run=shutdown.RetirementRun.CHECK)
             self.assertEqual(result, shutdown.RetirementResult.COMPLETE)
@@ -1189,6 +1201,9 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertIn('closed the empty tab "notes" (agents:w1:p3)', output)
         self.assertIn(("w1:p3", "terminal-w1:p3"), world.closed)
         self.assertNotIn("w1:p3", pane_record.read(world.session))
+        self.assertIn(("w1:p5", "terminal-w1:p5"), world.closed)
+        self.assertIn("anomaly: agents:w1:p5: cannot save launch records", output.splitlines())
+        self.assertNotIn("stays open", output)
         self.assertIn("w1:p4", world.locations)
         self.assertNotIn("outside", output)
 

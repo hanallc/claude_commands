@@ -2895,15 +2895,14 @@ class Herdr(pane_reader.HerdrReader):
         pane = row["pane_id"]
         if not terminal or row.get("terminal_id") != terminal:
             raise HerdrFailure("the terminal changed or has no ID")
-        shell, group = pane_reader.pane_process_ids(info, "pane process info")
-        if group != shell:
-            foreground = pane_reader.pane_foreground(HerdrPlace(self.session, pane), info)
-            if isinstance(foreground, pane_reader.PaneWithNonAgentForeground):
-                raise HerdrFailure("a program runs in the foreground")
-            if isinstance(foreground, pane_reader.UnknownPaneOwner):
-                raise HerdrFailure(f"the foreground process is unknown: {foreground.reason}")
+        foreground = pane_reader.pane_foreground(HerdrPlace(self.session, pane), info)
+        if isinstance(foreground, pane_reader.PaneWithNonAgentForeground):
+            raise HerdrFailure("a program runs in the foreground")
+        if isinstance(foreground, pane_reader.UnknownPaneOwner):
+            raise HerdrFailure(f"the foreground process is unknown: {foreground.reason}")
+        if not isinstance(foreground, pane_reader.ObservedEmpty):
             raise HerdrFailure("an agent runs in the tab")
-        children = _startup_processes(PaneShell(shell), "claude", set())
+        children = _startup_processes(PaneShell(foreground.shell_pid), "claude", set())
         if isinstance(children, PaneProcessesUnreadable):
             raise HerdrFailure("the shell's child processes are unknown")
         if isinstance(children, AgentProcessPresent):

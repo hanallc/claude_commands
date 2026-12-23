@@ -3589,11 +3589,15 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
                 path = pane_launch.record_directory() / f"{tab.client.session}.json"
                 original = pane_launch.read_strict(path).get(tab.pane)
                 tab.client.require_empty_shell_close(tab.pane, terminal=tab.terminal)
-                print(f"closed the empty {tab.description()}")
-                if original is not None:
-                    pane_launch.retire_launch(path, tab.pane, original)
             except RETIREMENT_IO_ERRORS as error:
                 return tab.retained(row, str(error))
+            print(f"closed the empty {tab.description()}")
+            if original is not None:
+                try:
+                    pane_launch.retire_launch(path, tab.pane, original)
+                except RETIREMENT_IO_ERRORS as error:
+                    reason = " ".join(str(error).splitlines())
+                    print(f"anomaly: {tab.client.session}:{tab.pane}: {reason}")
         return ""
 
     failed = retirement_remove(unit, checked, close_tabs=close_tabs, settings=settings)
