@@ -995,6 +995,38 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_a_director_keeps_the_program_of_its_conversation(self) -> None:
+        cases: tuple[tuple[member_launch.Family, str], ...] = (
+            ("claude", "codex:gpt-test:high"), ("codex", "claude:opus:xhigh"))
+        for role in ("unit", "showrunner"):
+            for family, other in cases:
+                row = replace(self.row, kind=role, current_session=staff.StaffId(self.conversation),
+                              worktree=self.row.worktree if role == "unit" else staff.WORKTREE_UNFILLED)
+                record = staff.StaffSnapshot((row,))
+                _ = self.registry.write_text(f"[roles]\n{role}={other}\n[claude.agents]\nopus=xhigh\n[codex.agents]\ngpt-test=high\n")
+                saved = models_registry.LaunchSettings(family, "saved-model", "low", "")
+                with (self.subTest(role=role, family=family), patch.object(staff, "local_snapshot", return_value=record),
+                      patch.object(role_map, "read_role_map", return_value=role_map.RoleMap(role_map.StoredGroupSelections(
+                          units="claude2", showrunners="claude2", producers="claude2"), "codex1"))):
+                    launch = member_launch.configured_launch(row.id, resume_family=family, saved_settings=saved)
+                    self.assertEqual((launch.account.tool, launch.model, launch.effort), (family, "saved-model", "low"))
+                    assigned = member_launch.configured_launch(row.id, saved_settings=saved)
+                    self.assertNotEqual(assigned.account.tool, family)
+                    with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, f"no configured {family} model"):
+                        _ = member_launch.configured_launch(row.id, resume_family=family,
+                                                            saved_settings=member_launch.NoSavedSettings())
+                    configuration = models_registry.launch_snapshot()
+                    entry = pane_record.launch("w1:p2", self.conversation, str(self.unit), {}, (
+                        ["claude", "--model", "opus"] if family == "claude" else
+                        ["codex", "--model", "gpt-test", "-c", 'model_reasoning_effort="high"']), kind=family)
+                    publication = pane_launch.LaunchPublication(self.root / "panes.json", entry)
+                    with (patch.object(pane_record, "publication_for_session", return_value=publication),
+                          patch.object(pane_record, "claude_turn_settings",
+                                       return_value=pane_record.ClaudeTurnSettings("other-model", "xhigh"))):
+                        read = member_launch.staff_launch_settings(row, record, configuration, resume_family=family)
+                    self.assertEqual(read, models_registry.LaunchSettings(family, *(
+                        ("opus", "xhigh") if family == "claude" else ("gpt-test", "high")), ""))
+
     def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
         row = replace(self.row, kind="test_unit")
         record = staff.StaffSnapshot((row,))

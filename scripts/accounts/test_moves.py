@@ -3280,11 +3280,13 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             return transcript
 
         def publish_destination(fenced: staff.StaffRow, destination: staff.StaffId, proof: staff.NativeOwnerStart, *,
-                                home: staff.SessionHome) -> staff.StaffRow:
+                                home: staff.SessionHome,
+                                code_mode: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode =
+                                staff.UnchangedCodeMode.CURRENT) -> staff.StaffRow:
             proved_publications.append(destination)
             if condition == "publish-unavailable" and len(proved_publications) == 1:
                 raise OSError("Fixture publication failed after destination proof.")
-            return publish_owner(fenced, destination, proof, home=home)
+            return publish_owner(fenced, destination, proof, home=home, code_mode=code_mode)
 
         def save_then_exit(journal: stop_resume.ProfileSwitchJournal, path: Path) -> None:
             save_journal(journal, path)

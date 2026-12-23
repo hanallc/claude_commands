@@ -4525,6 +4525,21 @@ class LaunchDestinationTests(StaffTestCase):
                 self.assertEqual(errors.getvalue().splitlines(), [
                     "agent_scope: target.scope: stderr: refused the update"] if refused else [])
 
+    def test_a_staff_resume_uses_the_program_of_the_conversation(self) -> None:
+        member = fixture_member("showrunner", name="resume-family")
+        cases: tuple[tuple[member_launch.Family, list[str], str], ...] = (
+            ("claude", ["--resume", member.current_session], "claude"), ("codex", ["resume", member.current_session], "codex"),
+            ("claude", ["--session-id", member.current_session], "assigned"))
+        for family, arguments, expected in cases:
+            with (self.subTest(family=family, arguments=arguments),
+                  patch.object(member_launch, "configured_launch",
+                               side_effect=member_launch.LaunchConfigurationRefused("fixture")) as configured):
+                result = herdr.launch_prepared_agent("agents", herdr.NewTab("showrunners", member.name),
+                    herdr.PreparedAgentEnvironment(self.root, {}), family, arguments, herdr.NoOpeningPrompt(), 5000,
+                    agent=member.id)
+            self.assertEqual(result.outcome, herdr.AgentNotStarted("fixture"))
+            configured.assert_called_once_with(member.id, worker_family=family, resume_family=expected)
+
     def test_worker_launch_refuses_before_creating_a_pane_during_reboot(self) -> None:
         from scripts.herdr import test_worker_panes, worker_panes
 

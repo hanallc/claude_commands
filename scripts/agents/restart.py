@@ -39,7 +39,7 @@ from scripts.production import staff, session_staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.accounts import accounts, moves
 from scripts.claude_to_codex.sync import command_for_family
-from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
+from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, registry_rows, session_folder, session_footer, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
@@ -294,24 +294,62 @@ def profile_session_id(operation: str, member: staff.StaffId, *, resume_source: 
     return UUID(bytes=source.bytes, version=4)
 
 
+def source_code_mode(row: staff.StaffRow) -> staff.CodeMode | staff.NoCodeMode:
+    """Read the mark, then the running process, then the saved launch of a stopped Claude session."""
+    if isinstance(row.code_mode, staff.CodeMode) or models_registry.member_family(row) == "codex":
+        return row.code_mode
+    session = str(row.current_session)
+    observed = herdr.read_conversation(session, "claude")
+    if isinstance(observed, herdr.LiveConversation) and observed.pids:
+        return code_mode.live_mode(row, pane_reader.native_process(observed.pids[0], "claude").environment)
+    publication = pane_record.publication_for_session(session, record=staff.StaffSnapshot((row,)))
+    return code_mode.resume_mode(row, session, publication.entry["environment"] if publication is not None else {})
+
+
+def _claude_switch_launch(row: staff.StaffRow, role: registry_rows.RoleKind, record: staff.StaffSnapshot,
+                          settings: models_registry.LaunchSettings,
+                          configuration: models_registry.LaunchModelConfiguration, home: Path,
+                          mode: staff.CodeMode | staff.NoCodeMode) -> tuple[dict[str, str], list[str]]:
+    """Build the Claude launch of a director in the selected mode."""
+    environment = code_mode.launch_environment(mode, named_account_environment(home))
+    if role == "producer":
+        return environment, producer_arguments(row.name, settings, configuration, mode=mode)
+    environment["ENABLE_TOOL_SEARCH"] = "true"
+    names = (code_mode.launch_form(mode, row.name, remote_control=False)
+             if isinstance(mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
+    return environment, [*names, "--model", settings.model,
+                         *(["--effort", settings.effort] if settings.effort else []),
+                         *models_registry.compact_window_arguments(role, member=row, record=record, configuration=configuration),
+                         "--settings", '{"disableAgentView": true}']
+
+
+def _other_machine_refusal(row: staff.StaffRow, settings: models_registry.LaunchSettings, label: str, machine: str) -> str:
+    """Name the machine of the session and the command to run there."""
+    role = row.role.value if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
+    command = shlex.join(["agents", "set-model", role, settings.model, *([settings.effort] if settings.effort else []),
+                          "--member", row.id, "--account", label])
+    return f"{row.name}: its session runs on {machine}. On {machine}, run `{command}`."
+
+
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
                            resume_source: bool = False,
-                           configuration: models_registry.LaunchModelConfiguration | None = None) -> ProfileSwitchLaunch:
+                           configuration: models_registry.LaunchModelConfiguration | None = None,
+                           code_mode: staff.CodeMode | staff.NoCodeMode | staff.UnchangedCodeMode =
+                           staff.UnchangedCodeMode.CURRENT) -> ProfileSwitchLaunch:
     """Check the enrolled role, launch host and account before changing its owner."""
     from scripts.agents import remote
     from scripts.herdr import worker_panes
 
     role = base_kind(row.kind)
-    if not is_test_kind(row.kind) or role == "session":
-        raise ValueError("profile switches require a continuing test role")
+    if role == "session" or row.kind == "worker":
+        raise ValueError("a profile switch needs a producer, a showrunner, a unit director or a test worker")
     if isinstance(row.job_binding, staff.DocumentJobBinding):
-        raise ValueError("document jobs keep their launch profile")
-    if isinstance(row.code_mode, staff.CodeMode) and settings.kind != "claude":
-        raise ValueError("the current Code Mode role requires Claude")
+        raise ValueError(f"{row.name}: a document job keeps its launch profile. To change future jobs, run "
+                         + f"`agents set-model {row.job_binding.role} <model> <effort>`.")
     machine, directory = shutdown_record.launch_folder(row, record)
     if machine != remote.local_machine():
-        raise ValueError(f"{row.name}: the profile switch must run on {machine}")
+        raise ValueError(_other_machine_refusal(row, settings, label, machine))
     account: accounts.AccountSelection
     if resume_source:
         if not isinstance(row.home, staff.SessionHome):
@@ -324,7 +362,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
     identity = str(row.current_session) if resume_source else ""
-    if base_kind(row.kind) == "worker":
+    if role == "worker":
         admission = worker_admission.admit_switch_worker(row, worker_panes.worker_run(row, record=record))
         checked = worker_panes.checked_role_policy(
             worker_panes.dispatch_role(row), settings.kind, configuration=configuration, member=row)
@@ -344,17 +382,8 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                                                   settings=settings, codex_home=home, trust_folder=directory)
             environment, arguments = command.environment, command.arguments
         else:
-            environment = code_mode.launch_environment(row.code_mode, named_account_environment(home))
-            if base_kind(row.kind) == "producer":
-                arguments = producer_arguments(row.name, settings, configuration, mode=row.code_mode)
-            else:
-                environment["ENABLE_TOOL_SEARCH"] = "true"
-                names = (code_mode.launch_form(row.code_mode, row.name, remote_control=False)
-                         if isinstance(row.code_mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
-                arguments = [*names, "--model", settings.model,
-                             *(["--effort", settings.effort] if settings.effort else []),
-                             *models_registry.compact_window_arguments(role, member=row, record=record, configuration=configuration),
-                             "--settings", '{"disableAgentView": true}']
+            mode = row.code_mode if isinstance(code_mode, staff.UnchangedCodeMode) else code_mode
+            environment, arguments = _claude_switch_launch(row, role, record, settings, configuration, home, mode)
             if resume_source:
                 arguments = ["--resume", identity, *arguments]
     operation_member = profile_session_id(operation, row.id, resume_source=resume_source)
@@ -482,6 +511,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
             current = staff.authority_snapshot()
             if staff.switch_native_conflicts(current.all_rows, launch.member.id, start.native):
                 raise ValueError(f"{start.native}: the native conversation belongs to another member")
+        code_mode.ensure_launch(launch.environment)
         started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal), environment,
             launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(),
             int(conf.read("shutdown").number("start_seconds") * 1000), agent=launch.member.id, client=client,
@@ -599,7 +629,9 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         output = str(folder / file) if folder is not None else f"{file} in your session folder"
         history = (f"Run `{read_history}` and save its output to {output}.\n"
                    "Read the file in parts with offset and limit. Read one tool result at a time.\n"
-                   "If the source transcript is missing, continue with the saved work.\n")
+                   "If the source transcript is missing, continue with the saved work.\n"
+                   "Timers and background shell tasks of the old session did not move. "
+                   "Find them in the old conversation, and start again each one that you still need.\n")
     work = export_profile_work(launch)
     command = ""
     if base_kind(published.kind) == "unit":
@@ -2087,9 +2119,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         elif isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
             configured = member_launch.configured_launch(row.id, worker_family=idle_restart.source.kind)
         elif test_role and configuration is not None:
-            configured = member_launch.configured_launch(row.id, configuration=configuration)
+            configured = member_launch.configured_launch(row.id, configuration=configuration, resume_family=kind)
         else:
-            configured = member_launch.configured_launch(row.id)
+            configured = member_launch.configured_launch(row.id, resume_family=kind)
         if isinstance(configured, member_launch.ConfiguredLaunch):
             selected = accounts.configured_launch_account(configured)
         else:

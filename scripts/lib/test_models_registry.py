@@ -634,7 +634,7 @@ mac.hosts=mac-fixture.local
                 _ = models_registry.apply_profile_edit(retire, enrolled_owner)
             self.assertEqual((path.read_bytes(), self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout), before)
 
-    def test_role_store_refuses_missing_owners_and_live_family_changes(self) -> None:
+    def test_role_store_changes_the_program_of_a_live_member_but_not_of_a_worker(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {
             "unit": "claude:opus:high", "producer": "claude:opus:high",
             "showrunner": "claude:opus:high", "worker": "codex:gpt-test:high, claude:opus:high"}})
@@ -667,6 +667,11 @@ mac.hosts=mac-fixture.local
                 result = invoke_cli(models_registry, models_registry.main,
                                     ["role-store", "--task", key, "--value", "codex:gpt-test:high"],
                                     environment, self.repo)
+                if role in ("producer", "showrunner"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"\n{key.removesuffix('.model')}=codex:gpt-test:high", path.read_text())
+                    _ = path.write_bytes(before)
+                    continue
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("no unique unit" if role == "unit" else "must stay in the claude family", result.stderr)
                 self.assertEqual(path.read_bytes(), before)

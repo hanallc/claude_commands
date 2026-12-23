@@ -63,7 +63,7 @@ from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
 )
-from scripts.agents import stop_resume
+from scripts.agents import member_launch, stop_resume
 from scripts.agents import detached_run_process, remote, stop_results, worker_lifecycle
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
@@ -3446,8 +3446,6 @@ class AccountsTests(unittest.TestCase):
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
 
     def test_only_claude_launches_disable_the_account_dialog(self) -> None:
-        from scripts.agents import member_launch
-
         key = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
         for tool in ("claude", "codex"):
             with self.subTest(tool=tool):
@@ -10157,6 +10155,23 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertEqual([(entry["to"], entry.get("scope")) for entry in requests], [("codex1", "group"), ("codex1", "group")])
         self.assertEqual(moves.pending_move_requests(), ())
 
+    def test_a_group_move_takes_the_directors_on_the_program_of_the_account(self) -> None:
+        eligible = cast(Callable[[staff.StaffSnapshot, tuple[staff.StaffRow, ...], str], tuple[staff.StaffRow, ...]],
+                        getattr(accounts, "_eligible_session_rows"))
+        showrunner = fixture_member("showrunner", name="east")
+        rows = (showrunner, fixture_member("unit", name="desk", parent=showrunner.id))
+        for home, family, other in ((".claude2", "claude", "codex:gpt-test:high"), (".codex1", "codex", "claude:opus:high")):
+            registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+                "roles": {"showrunner": other, "unit": other}})
+            for row in rows:
+                _ = staff.set_home(row.id, staff.SessionHome(self.root / home))
+            record = staff.local_snapshot()
+            current = tuple(row for row in record.rows if row.id in {entry.id for entry in rows})
+            with (self.subTest(family=family),
+                  patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH})):
+                self.assertEqual(eligible(record, current, family), current)
+                self.assertEqual(eligible(record, current, other.partition(":")[0]), ())
+
     def test_automatic_workers_swap_passes_its_cause_and_never_a_user_command(self) -> None:
         source, _ = self.workers_fixture()
         machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
@@ -11590,7 +11605,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertIn("plan", self.world.requests[-1][1])
 
     def test_codex_rollback_pins_the_former_account_before_the_launch(self) -> None:
-        from scripts.agents import member_launch
         from scripts.herdr import worker_panes
 
         row = self.worker(family="codex")
@@ -12825,6 +12839,61 @@ class PickerTests(unittest.TestCase):
                       patch.object(accounts, "quota_stop_account") as quota):
                     self.assertTrue(accounts.try_quota_member_move(owner, record, home, self.now))
                     quota.assert_not_called()
+
+    def test_quota_recovery_keeps_the_program_of_a_director(self) -> None:
+        self.codex("default", "source@example.invalid")
+        self.codex("codex2", "spare@example.invalid")
+        self.reading("Codex", "source@example.invalid", 0, 1)
+        self.reading("Codex", "spare@example.invalid", 50, 2)
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        cases: tuple[tuple[Literal["claude", "codex"], str, str, str], ...] = (
+            ("claude", "codex:gpt-test:high", "claude3", "claude1"), ("codex", "claude:opus:high", "codex1", "codex2"))
+        for kind in ("unit", "showrunner"):
+            for family, other, source, target in cases:
+                _ = write_registry(conf.path("models"), {"roles": {kind: other}})
+                row = staff.StaffRow(identity, kind, "director", staff.STAFF_ROOT, current_session=identity)
+                self.reading("Claude", "main@example.invalid", 0, 7)
+                with (self.subTest(kind=kind, family=family),
+                      patch.object(member_launch, "saved_launch_settings",
+                                   return_value=models_registry.LaunchSettings(family, "opus", "high", ""))):
+                    recovered = accounts.quota_recovery_target(row, staff.StaffSnapshot((row,)), family, source, self.now)
+                    assert isinstance(recovered, accounts.PickedAccount)
+                    self.assertEqual(recovered.label, target)
+
+    def test_a_resumed_session_keeps_its_program_at_the_launch(self) -> None:
+        identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
+        row = staff.StaffRow(identity, "unit", "director", staff.STAFF_ROOT, current_session=identity)
+        cases: tuple[tuple[Literal["claude", "codex"], list[str], dict[str, str]], ...] = (
+            ("claude", ["--resume", str(identity)], {"resume_family": "claude"}),
+            ("codex", ["resume", str(identity)], {"resume_family": "codex"}),
+            ("claude", [], {}), ("codex", [], {}))
+        for family, arguments, resumed in cases:
+            with (self.subTest(family=family, arguments=arguments),
+                  patch.object(accounts, "_launch_member", return_value=row),
+                  patch.object(member_launch, "configured_launch",
+                               side_effect=member_launch.LaunchConfigurationRefused("fixture")) as configured,
+                  redirect_stderr(io.StringIO())):
+                try:
+                    _ = accounts.exec_prepared_agent(family, family, arguments, dict(os.environ))
+                except (accounts.AccountsError, member_launch.LaunchConfigurationRefused):
+                    pass
+                configured.assert_called_once_with(identity, worker_family=family, **resumed)
+
+    def test_a_refused_destination_account_names_the_next_step(self) -> None:
+        from scripts.agents import shutdown
+
+        self.codex("codex2", "spare@example.invalid")
+        self.reading("Codex", "spare@example.invalid", 0, 2)
+        set_config_credits("codex2", "off")
+        step = "To see the accounts, run `agents status`. Then move again with a different account."
+        with (patch.object(accounts, "datetime", PickerTime),
+              self.assertRaises(accounts.ProfileQuotaUnavailable) as refused):
+            _ = accounts.check_profile_switch_account("codex", "codex2")
+        self.assertEqual(str(refused.exception), f"codex2: no quota is left and credits are off. {step}")
+        self.assertEqual(accounts.no_capacity_refusal("codex2", "sol"), f"codex2: no capacity for sol. {step}")
+        command = shlex.split(step.split("`")[1])
+        self.assertEqual(command[0], "agents")
+        self.assertEqual(shutdown._parse_command(command[1:]).command, "status")  # pyright: ignore[reportPrivateUsage]
 
     def test_pinned_fable_recovery_requires_fable_capacity(self) -> None:
         _ = write_registry(conf.path("models"), {'roles': {'unit': 'claude:fable:high'}})

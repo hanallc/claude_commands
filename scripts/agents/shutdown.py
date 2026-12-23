@@ -1109,7 +1109,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = model_command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
     _ = model_command.add_argument("--member", default="", help="Select a test role or a named test profile for design or review.")
     _ = model_command.add_argument("--remove-override", action="store_true", help="Remove the selected named override.")
-    _ = model_command.add_argument("--account", help="Check the selected numbered account with --dry-run.")
+    _ = model_command.add_argument("--account", help="Move --member to this numbered account, or check the account with --dry-run.")
     _ = model_command.add_argument("--request-id", default="", help="Identify the request.")
     _ = model_command.add_argument("--preview-id", default="", help="Submit or retry with the same preview ID and request ID.")
     _ = model_command.add_argument("--dry-run", action="store_true", help="Print the preview.")
@@ -1199,7 +1199,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
                 model_command.error(str(error))
         if not options.model and not options.remove_override and not extended_account:
             model_command.error("the following arguments are required: MODEL")
-        if options.account is not None and not (options.dry_run or extended_account):
+        member_move = bool(options.account and options.member and options.model and not options.preview_id)
+        if options.account is not None and not (options.dry_run or extended_account or member_move):
             model_command.error("--account requires --dry-run")
         if options.remove_override and (not options.member or options.model or options.effort or options.account):
             model_command.error("--remove-override needs --member and accepts no model, effort or account")

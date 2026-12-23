@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -31,6 +32,15 @@ class CodeModeTests(unittest.TestCase):
 
     def write_transcript(self, *entries: dict[str, object]) -> None:
         _ = self.transcript.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+
+    def test_only_a_marked_director_on_claude_needs_a_takeover(self) -> None:
+        self.write_transcript({"type": "repl-mode", "replMode": False})
+        row = staff.StaffRow(staff.StaffId("fixture"), "unit", "fixture", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(self.session), code_mode=staff.CodeMode())
+        claude = staff.SessionHome(self.home)
+        self.assertEqual(code_mode.switch_for(replace(row, home=claude), claude), code_mode.CodeModeSwitch(self.transcript))
+        codex = staff.SessionHome(self.home / ".codex2")
+        self.assertEqual(code_mode.switch_for(replace(row, home=codex), codex), code_mode.ResumeConversation.CURRENT)
 
     def test_last_mode_entry_wins_over_the_last_tool(self) -> None:
         for enabled in (True, False):
