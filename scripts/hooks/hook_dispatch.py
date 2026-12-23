@@ -645,10 +645,16 @@ def follow_new_codex_thread(payload: str, *, live_only: bool) -> None:
     """Bind a new thread to its director before the staff row decides which role hooks act."""
     if os.environ.get("HERDR_ENV") != "1":
         return
-    from scripts.hooks import staff_session_identity
+    from scripts.herdr import launch_records
     from scripts.production import staff
 
     try:
+        record = launch_records.record_directory() / f"{os.environ.get('HERDR_SESSION') or 'default'}.json"
+        if os.environ.get("HERDR_PANE_ID", "") not in launch_records.read_entries(record):
+            # No launch made this pane, so no member can own it. The next import costs about 60 ms.
+            return
+        from scripts.hooks import staff_session_identity
+
         staff_session_identity.follow_codex_thread(hook_input_fields(payload) or {}, os.environ, live_only=live_only)
     except (OSError, ValueError, IndexError, subprocess.SubprocessError, staff.StaffRefused, staff.StaffNotFound) as error:
         print(f"staff identity: {error}", file=sys.stderr)
