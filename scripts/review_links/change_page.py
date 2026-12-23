@@ -356,6 +356,8 @@ class StoredUserAnswer(TypedDict):
     studio_delivery: NotRequired[Literal[True]]
     studio_delivery_row: NotRequired[str]
     review_ask: NotRequired[str]
+    # The send that made this save. An older save has none, so no later send can claim it.
+    request: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -465,7 +467,7 @@ class QuestionAnswerRefused(question_record.AnswerRefused):
 
 
 class QuestionClosed(QuestionAnswerRefused):
-    """The question accepts no answer. A repeat of its saved answer gets the receipt."""
+    """The question accepts no answer. A repeat of the send that closed it gets the receipt."""
 
     def __init__(self) -> None:
         super().__init__("this question is no longer open; refresh the page")
