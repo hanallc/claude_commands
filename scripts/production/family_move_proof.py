@@ -897,7 +897,7 @@ def old_change_forms(plan: family_move.Plan) -> OldForms:
             identity, _card_revision(change, members), review_page.linked_change_revision(change, target) if target else "",
             _receiver_field(review_page.review_receivers(change, members), "works"),
             _receiver_field(review_page.linked_change_receivers(change, members, target), "not works") if target else "",
-            review_page.review_action_recipients(change, members)["works"], target.fault_recipients if target else ())
+            review_page.review_action_recipients(change, members).get("works", ()), target.fault_recipients if target else ())
     return forms
 
 
