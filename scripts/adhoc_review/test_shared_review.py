@@ -167,6 +167,7 @@ class SharedReviewTests(unittest.TestCase):
               patch.object(herdr, "codex_conversations",
                            return_value=herdr.CodexConversations({}, ("fixture process is unknown",)))):
             self.assertIn("Cannot confirm your process.", self.cli("", "join", "bob", expected=2))
+            self.assertIsInstance(shared_review.codex_liveness(CLONE), sessions.SessionLivenessUnknown)
 
     def test_owner_resumes_and_closes_the_review_after_a_copy(self) -> None:
         review = self.start("first")

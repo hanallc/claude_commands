@@ -691,6 +691,28 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
               self.assertRaisesRegex(OSError, "fixture read failed")):
             _ = showrunners.current_name("show")
 
+    def test_an_unknown_codex_showrunner_does_not_stop_a_message_to_another(self) -> None:
+        self.showrunner("show", running=False)
+        self.showrunner("other")
+        _ = staff.set_home(showrunners.owner_for("show").id, staff.SessionHome(self.root / ".codex2"))
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.UnknownConversation("fixture read failed")),
+              mock.patch.dict(os.environ, self.environment()), redirect_stderr(io.StringIO()),
+              mock.patch.multiple(showrunners, NOTIFIER_STATE_DIR=self.notifier, SESSIONS=self.sessions_script),
+              mock.patch.object(showrunners, "_deliver_to_address",
+                                return_value=showrunners.NoticeDelivery(("sent",))) as deliver):
+            self.assertEqual(showrunners.current_name("other"), "other")
+            address = showrunners.current_address("other")
+            self.assertTrue(address)
+            self.assertEqual(showrunners.named("other")["name"], "other")
+            batch = showrunners.NoticeBatch()
+            self.assertEqual(batch.tell("other", "key", "text"), "sent")
+            self.assertEqual(deliver.call_args.args[0], address)
+            with self.assertRaisesRegex(OSError, "fixture read failed"):
+                _ = batch.tell("show", "key", "text")
+            for absent in (showrunners.current_name, showrunners.current_address, showrunners.named):
+                with self.assertRaisesRegex(OSError, "fixture read failed"):
+                    _ = absent("show")
+
     def test_a_stopped_timer_still_names_its_showrunner(self) -> None:
         self.instance("showrunner-show", doc=self.doc)
         owner = showrunners.owner_for("show")
