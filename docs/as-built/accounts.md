@@ -355,6 +355,14 @@ A new worker, unit, or child showrunner uses its parent's kind to select the liv
 `accounts.py test-accounts submit` saves the test route. It refuses a Claude account that a live group uses, and an account of a live member pin.
 The Codex test account can be the account of the live workers.
 A saved unit launch checks the unit's kind, or its parent's kind before admission.
+A repeat of an interrupted start of a live unit or showrunner never refuses because a role or an account setting changed.
+If the start has a conversation or a process, the repeat continues it with the saved program, model and account.
+This repeat needs no `--resume`. It also accepts `--resume` with the conversation of that start.
+A Claude pane receives the saved model and account in a temporary file. The file ends with that start.
+If the start has no conversation and no process, the repeat drops it, prints one line, and uses the current role and account.
+A new start also takes the staff row of a stopped Claude start that made no conversation.
+An unknown process read refuses, because a second copy of a conversation can start.
+A test member keeps the strict check of its saved profile and account.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
 The recovery records that fallback reason.

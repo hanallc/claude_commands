@@ -545,6 +545,55 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.setUp()
             self.assert_dead_launch_recovers(transcript_exists=False, home_write_fails=True, recorded_owner=True)
 
+    def test_an_interrupted_claude_start_ignores_a_changed_role_only_with_a_conversation(self) -> None:
+        home = Path(self.env["HOME"])
+        codex = home / ".codex2"
+        codex.mkdir()
+        write_codex_auth(codex, "showrunner@example.invalid")
+        _ = (Path(self.env["AGENT_NOTES_DIR"]) / "codex2.md").write_text(
+            "---\nlogin: showrunner@example.invalid\nsessions: 1\n---\n")
+        workers = worker_names.migrated_accounts_state(home).file
+        workers.parent.mkdir(parents=True, exist_ok=True)
+        _ = workers.write_text('{"workers":"codex2"}')
+        native = fixture_runtime_id("interrupted-claude-start")
+        self.starts(native, registers="kid")
+        with patch.object(herdr.Herdr, "submit_opening_prompt", return_value=herdr.PromptNotSubmitted("pane busy")):
+            first = self.run_command("kid")
+        self.assertEqual(first.returncode, add_showrunner.SESSION_NOT_READY, first.stderr)
+        process = next(process for process in self.processes if process.pid == int(self.env["FAKE_CLAUDE_PID"]))
+        process.terminate()
+        _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+        owner = staff.by_path("kid")
+        assert owner is not None
+        saved = completion_receipt.read_launch_receipt(
+            self.root / "showrunner" / owner.id / "add_showrunner.json", staff.snapshot())
+        assert isinstance(saved, completion_receipt.OwnedReceipt)
+        registry = write_registry(self.root / "changed-role.conf", {"roles": {"showrunner": "codex:gpt-test:high"}})
+        self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
+        _ = self.named_account()
+        transcript = home / ".claude2" / "projects/fixture" / f"{native}.jsonl"
+        for conversation, resume in ((True, ()), (True, ("--resume", native, "--cwd", str(self.root))), (False, ())):
+            with self.subTest(conversation=conversation, resume=resume):
+                if conversation:
+                    transcript.parent.mkdir(parents=True, exist_ok=True)
+                    write_text_atomic(transcript, '{}\n')
+                else:
+                    transcript.unlink()
+                with patch.object(add_showrunner, "launch", side_effect=OSError("fixture launch")) as launch:
+                    repeat = self.run_command("kid", *resume)
+                self.assertIn("fixture launch", repeat.stderr)
+                self.assertEqual(launch.call_args.kwargs["kept"], conversation)
+                selected = cast(accounts.NamedAccount | accounts.CodexWorkersAccount, launch.call_args.args[5])
+                profile = cast(models_registry.ResolvedProfile, launch.call_args.kwargs["profile"])
+                if conversation:
+                    self.assertEqual(selected, accounts.NamedAccount("claude2", home / ".claude2"))
+                    self.assertEqual((profile.settings.kind, profile.settings.model), ("claude", saved.fields["model"]))
+                    self.assertNotIn("dropped", repeat.stdout)
+                else:
+                    self.assertEqual(selected, accounts.CodexWorkersAccount("codex2", codex))
+                    self.assertEqual(profile.triple.value(), "codex:gpt-test:high")
+                    self.assertIn("kid: dropped the saved start.", repeat.stdout)
+
     def test_dead_owned_launch_recovers_staff_session_home_and_document_after_rename(self) -> None:
         native = fixture_runtime_id("owned-launch-before-rename")
         self.starts(native, registers="kid")
