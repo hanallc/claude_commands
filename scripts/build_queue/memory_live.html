@@ -467,7 +467,7 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .swaprows .row .v { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
 .error { color: var(--cap); font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
-.bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
+.bump-notices, .move-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
 .walk-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
 .walk-title-row { display: flex; align-items: center; gap: inherit; min-width: 0; min-height: 30px; }
 .walk-head.tokens-below { display: grid; gap: 4px 12px; }
@@ -1077,6 +1077,7 @@ small .aws-point { cursor: help; }
       <div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div>
     </div>
     <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
+    <div class="move-notices wait-note" id="move-notices" role="status" hidden></div>
     <div class="walk-scroll" data-page-top-offset><div class="walk" id="walk"></div></div>
     <div class="queue-feedback" id="queue-feedback" hidden>
       <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
@@ -1173,6 +1174,14 @@ function staffField(label, names, labelRole) {
 // Each bump line names the unit or the one run, the actor that asked, and the user's words.
 function priorityFields(entries, lines) {
   return [staffField('Priority', entries.map(entry => entry.unit)), ...(lines || []).map(line => field('Bump', line))];
+}
+// An approved move names who moved the run, from which place, and nate's words (List 408).
+function approvedMoveFields(move) {
+  return [field('Moved', `from place ${move.from_place} to ${move.to_place} at ${move.at}`),
+    staffField(move.grant ? 'Moved by' : 'Asked by', [move.by]), field(move.grant ? 'Grant' : 'Approval', move.words)];
+}
+function approvedMoveNote(move) {
+  return move ? `moved to place ${move.to_place} from place ${move.from_place}` : "";
 }
 function staffTitle(name, value, suffix = '') {
   return {...field(name + suffix, value, 'title'), labelStaffName: name, labelSuffix: suffix};
@@ -2631,6 +2640,7 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   rows.push(...ownerFields(row), ...detailFields, ...stepFields);
   if (row.outside_daily_limit) rows.push(field('Outside the daily limit', row.outside_daily_limit));
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
+  if (row.approved_move) rows.push(...approvedMoveFields(row.approved_move));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
     // List 1076: the Waiting table has no Pid column, so the row tooltip names the PID.
@@ -2722,7 +2732,7 @@ function tooltipRows(key, rawData) {
       aboutUnit('caption', 'Kept for the next run of unit '),
       {...staffField('Unit', [unit], 'unit'), group:true}, field('Failed run', row.failed_run),
       field('Failed step', row.failed_step || '—'), field(row.ended === 'no_result' ? 'Ended at' : 'Failed at', row.failed_at),
-      field('Kept until', row.kept_until),
+      field('Kept until', row.kept_until), ...(row.approved_move ? approvedMoveFields(row.approved_move) : []),
       aboutUnit('long', 'If the next run of unit ', `${match} arrives before ${row.kept_until}, ` +
         `it starts from place ${row.position}. Runs behind place ${row.position} do not wait for it.`)];
   }
@@ -5348,6 +5358,11 @@ function renderWalk(d) {
   notices.innerHTML = bumpLines.map(({unit, detail}) =>
     `<div>${unit ? `Bump for ${unitName(unit)}` : "Bumps"} ${esc(detail)}</div>`).join("");
   notices.hidden = !bumpLines.length;
+  const moveNotices = $("move-notices");
+  const moveLines = d.move_notices || [];
+  moveNotices.innerHTML = moveLines.map(({unit, detail}) =>
+    `<div>${unit ? `${unitName(unit)}: ` : ""}${esc(detail)}</div>`).join("");
+  moveNotices.hidden = !moveLines.length;
   const queue = visibleQueueRows(d);
   if (queue.length) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
   const units = queue.length ? d.queued_priority_units || [] : [];
@@ -5371,7 +5386,7 @@ function renderWalk(d) {
       cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w));
       // nate named this row (List 2696): the Step cell names the failed job once; the label says what happened.
       const labels = {unit, name: "", nameSuffix: ": place kept", failureNote: !w.failed_step ? "" : w.failed_step === w.step ? "its last run failed" : `its last run failed in ${w.failed_step}`};
-      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:heldRowName(w)})}${rowLabel(labels)}</div>`);
+      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:heldRowName(w)})}${rowLabel(labels, approvedMoveNote(w.approved_move))}</div>`);
       return;
     }
     const tip = `wait:${w.key}`;
@@ -5387,12 +5402,13 @@ function renderWalk(d) {
     const waited = ago(w.failed_run_since ?? w.since, d.read_at);
     cells(place, labels, mergeRow ? `${waited} since start` : waited, w.pid, target, null, tip, rowClass,
       "—", w.name, "", "—", {}, w.merge_group);
-    const note = w.order_note
+    const moved = approvedMoveNote(w.approved_move);
+    const note = moved || w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
     const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
     const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${grip(w)}${mergeRow ? rowLabel(labels) : rowLabel(labels, note, reason, candidateReasons)}` +
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${grip(w)}${mergeRow ? rowLabel(labels, moved) : rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
