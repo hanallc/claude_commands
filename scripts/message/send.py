@@ -10637,20 +10637,27 @@ def reader_address(sender: str, membership: staff.StaffSnapshot, native: str = "
 
 
 def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
+    """Return an address only if its sender can still read a mailbox. The holder of the message notices reads the rest."""
     native = entry.get("sender_native_id", "unavailable")
-    if entry.get("implicit_sender"):
-        if "sender_staff_id" in entry:
-            return staff_queue_key(entry["sender_staff_id"])
+    if not entry.get("implicit_sender"):
+        address = reader_address(entry["from"], membership, native)
+    elif "sender_staff_id" in entry:
+        address = staff_queue_key(entry["sender_staff_id"])
+    else:
         row = _relay_sender_row(read_sender_stamp(native), membership)
-        if isinstance(row, staff.StaffRow):
-            return staff_queue_key(row.id)
-        return reader_address(native, membership, native)
-    if address := reader_address(entry["from"], membership, native):
+        address = (staff_queue_key(row.id) if isinstance(row, staff.StaffRow)
+                   else reader_address(native, membership, native))
+    if address and (not address.startswith(STAFF_PREFIX)
+                    or membership.completeness is not staff.StaffCompleteness.COMPLETE
+                    or membership.by_member_reference(address.removeprefix(STAFF_PREFIX)) is not None):
         return address
-    # A free name such as "send.py in unit" is no address. The saved IDs still identify its sender.
-    # A retired sender reads no mailbox, so it gives no reader.
-    row = membership.by_member_reference(entry.get("sender_staff_id") or native.partition(":")[2])
-    return staff_queue_key(row.id) if row is not None and row.kind != "session" else ""
+    # A free name such as "send.py in unit" is no address. A removed or retired sender reads no mailbox.
+    # The saved IDs can still identify a live sender.
+    for reference in (entry.get("sender_staff_id", ""), native.partition(":")[2]):
+        row = membership.by_member_reference(reference) if reference else None
+        if row is not None and row.kind != "session":
+            return staff_queue_key(row.id)
+    return ""
 
 
 def origin_stamp(origin: RuntimeSender | ForwardedSender | BatchSender) -> SenderStamp:
@@ -11579,6 +11586,11 @@ def director_notice_recipients(messages: tuple[review_hold.ReviewMessage, ...], 
         else:
             complete = False
     return sorted(notices), complete
+
+
+# These notices already have a handoff to another reader, or have no other reader.
+READER_NOTICES = ("group-delay:", *(f"missing-recipient:{role}:" for role in
+                                    ("alternate", "director", "owner", "pending", "recover")))
 
 
 def is_delivery_notice(key: str) -> bool:
@@ -14096,6 +14108,11 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 alternate_key = "missing-recipient:alternate:" + notice_key.removeprefix("missing-recipient:owner:")
                 _ = queue_reader_notice(alternate, membership, alternate_key, owner, entry["from"], result.detail, entry["text"])
         park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
+        if park and not notice_key.startswith(READER_NOTICES):
+            # This notice was for a sender. The sender can end after the notice gets its address.
+            _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
+                                notice_key.removeprefix("missing-recipient:"), staff.authority_snapshot(),
+                                context=entry.get("result_context", OrdinaryMessage.ORDINARY))
         accepted = park
     elif not accepted and isinstance(result, (KeptLookupMiss, RecipientNotReached)) and bounded_socket_fault(result.detail):
         for item in entries:

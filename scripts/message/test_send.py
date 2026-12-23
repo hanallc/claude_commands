@@ -5539,6 +5539,47 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(forwarded.text.splitlines()[-1], kind)
             self.staff_member("recipient", "Recipient")
 
+    def test_a_notice_without_a_live_sender_goes_to_the_holder(self) -> None:
+        self.staff_member("origin", "Origin")
+        origin, holder = self.staff_rows["origin"], self.staff_rows["id-1"]
+        mailbox = send.queue_path(send.staff_queue_key(holder.id))
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_copy_limit=3")
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=holder))
+        with self.subTest(case="removed before the notice"):
+            identity = staff.StaffId("session:retired")
+            message = send.Message(identity, "Origin", "", "First report.", None,
+                                   stamp=send.ClaudeSender(str(origin.current_session)), implicit_sender=True)
+            send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(identity), kept_after_busy=True)
+            entry, = send.read_queue(send.queue_for(identity))
+            self.assertEqual(entry.get("sender_staff_id"), origin.id)
+            del self.staff_rows["origin"]
+            entry["kept_notice_at"] = send.now().timestamp()
+            _ = send.report_late_kept(send.ConversationRecipient("natedev", "retired"), [entry])
+            late, = send.read_queue(mailbox)
+            self.assertIn("The retry deadline passed", late["text"])
+            mailbox.unlink()
+            entry["kept_id"] = "f" * 32
+            send.queue_delivery_notice(entry, staff.snapshot(), "no longer exists")
+            absent, = send.read_queue(mailbox)
+            self.assertIn("First report.", absent["text"])
+            self.assertFalse(send.queue_path("staff:origin").exists())
+            mailbox.unlink()
+        with self.subTest(case="ended after the notice"):
+            second: send.QueuedMessage = {
+                "time": "", "turn_order": 0, "to": "session:retired", "from": "session:ended", "key": None,
+                "summary": "", "text": "Second report.", "reason": "", "kept_id": "e" * 32}
+            send.queue_delivery_notice(second, staff.snapshot(), "no longer exists")
+            self.assertFalse(mailbox.exists())
+            start = send.now()
+            with mock.patch.object(send, "now", return_value=start) as clock:
+                for minutes in range(0, 60, 15):
+                    clock.return_value = start + timedelta(minutes=minutes)
+                    send.release_kept(staff.StaffId("session:ended"), {}, ready=True)
+            final, = send.read_queue(mailbox)
+            self.assertIn("Second report.", final["text"])
+            self.assertEqual(final["key"], "missing-recipient:owner:kept-attempt:" + "e" * 32)
+
     def test_removed_staff_and_retired_session_notify_the_sender_once(self) -> None:
         self.session("origin", "Origin")
         for owner in ("staff:recipient", "session:retired"):

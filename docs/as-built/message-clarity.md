@@ -150,7 +150,8 @@ The worker records this notice after acceptance. A stop before acceptance permit
 The same receipt prevents a second notice when the recipient leaves or returns.
 A reservation without a delivery receipt also gives this notice for a saved delivery notice or a message without a known sender.
 Its other messages use the usual late notice.
-A pause transfer gives this notice for each late message when a worker checks the group.
+A pause transfer gives this notice for each late message except a result message, when a worker checks the group.
+A late result message in a pause transfer gives no notice.
 The startup scan skips a group that has only a pause transfer and a saved pause file. That group gives no notice.
 For a reservation or a pause transfer, the notice says that the message has no delivery receipt.
 Director groups, result messages and incomplete staff lists use the usual late notice.
@@ -520,6 +521,7 @@ It sends one late notice to each author if delivery takes too long.
 If a busy lock stops the first late notice, the author's mailbox keeps the notice for a retry.
 After the worker confirms absence, it saves the reason and stops retries.
 If the shown sender name is no address, the saved sender IDs select the reader of these notices.
+If the sender has no staff row, or ends before its notice arrives, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 The session can collect the saved messages when it returns.
 The worker delivers other older rows without `kept_notice_at` without a late notice.
 The worker checks the notice deadline even if the conversation lock stays busy.

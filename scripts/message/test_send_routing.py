@@ -3844,7 +3844,11 @@ class PaneWorkerMessageTests(unittest.TestCase):
         send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
         entry, = send.read_queue(send.queue_for(address))
         self.assertEqual(entry.get("sender_staff_id"), self.fixture.parent.id)
-        self.assertEqual(send.queued_reader(entry, staff.StaffSnapshot(())), send.staff_queue_key(self.fixture.parent.id))
+        reader = send.staff_queue_key(self.fixture.parent.id)
+        self.assertEqual(send.queued_reader(entry, staff.StaffSnapshot((self.fixture.parent,))), reader)
+        incomplete = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
+        self.assertEqual(send.queued_reader(entry, incomplete), reader)
+        self.assertEqual(send.queued_reader(entry, staff.StaffSnapshot(())), "")
 
     def test_pending_notice_for_both_readers_allows_a_later_broadcast_report(self) -> None:
         reader = self.row
