@@ -2016,6 +2016,9 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
         "unit": "", "requested_by": item.requested_by, "opened": time_text(item.opened), "updated": time_text(item.updated),
         "closed": time_text(item.closed), "closing_words": "", "needs_me_sentence": item.needs_me_sentence,
     }
+    # Studio needs only the old keys for search. The detail reads the history from the item.
+    if item.record_details and (keys := tuple(investigation.moved_keys(item))):
+        fields["record_details"] = json.dumps({key: {} for key in keys})
     if isinstance(item.design, list_records.Design):
         fields["design"] = json.dumps(list_records.design_fields(item.design), ensure_ascii=False)
     if item.schedule is not NoSchedule.UNSET:
@@ -2741,6 +2744,15 @@ class ReviewHandoffIndex:
     def __init__(self, zone: ZoneInfo | None = None) -> None:
         self.zone: ZoneInfo | None = zone
         self._current: tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]] | None = None
+
+    @classmethod
+    def from_records(cls, records: Iterable[ScannedListRow], zone: ZoneInfo) -> ReviewHandoffIndex:
+        """Use the move snapshot without a write to the shared index or its stamps."""
+        rows = {_handoff_key(entry.keeper, entry.item.id): row for entry in records
+                if (row := _handoff_row(entry.keeper, entry.item)) is not None}
+        index = cls(zone)
+        index._current = ({"version": HANDOFF_INDEX_VERSION, "rows": rows}, [], [])
+        return index
 
     def _scan(self, recover: bool) -> tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]]:
         failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
@@ -3577,6 +3589,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
 class QuestionFiling(Enum):
     LIVE = "file a current question"
     HISTORY = "migrate a question"
+    INVESTIGATION_MOVE = "keep an unread Review answer"
 
 
 class QuestionMove(Enum):
@@ -3996,7 +4009,12 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
         returns.sort(key=lambda entry: entry.time)
         latest = returns[-1].time
         unread_since = max(item.unread_since, latest) if isinstance(item.unread_since, datetime) else latest
+        if filing is QuestionFiling.INVESTIGATION_MOVE and item.state is ItemState.CLOSED:
+            # A Closed item uses the time of the last log reply. Earlier unread replies stay in the log.
+            unread_since = latest
         changed = replace(changed, log=(*item.log, *returns), updated=max(item.updated, latest), unread_since=unread_since)
+    if filing is QuestionFiling.INVESTIGATION_MOVE:
+        return changed
     studio_refusal_close = closing_source == PAGE_SOURCE and any(
             _is_closed_staff_prompt(exchange)
             and update_registration.is_refusal_question_file(exchange.source_key.rsplit("/", 1)[-1])
@@ -4745,6 +4763,51 @@ def save_moved_item(keeper: staff.StaffId, identity: str, transform: Callable[[L
         store.write(identity, stored.fields, body)
 
 
+@dataclass(frozen=True)
+class MovedInvestigations:
+    reports: tuple[ListReport, ...]
+    details: dict[str, investigation.MovedInvestigationDetails]
+    exchanges: tuple[list_exchange.FiledExchange, ...]
+
+    unread: tuple[list_exchange.FiledExchange, ...] = ()
+
+    def merged(self, item: ListItem) -> ListItem:
+        for report in self.reports:
+            item = list_records.with_report(item, report)
+        saved = item.filed_exchanges
+        if self.unread:
+            # This filing changes only the log. The model selects states of question items.
+            item = _with_filed_exchanges(item, self.unread, QuestionFiling.INVESTIGATION_MOVE, model=list_settings.Model.OLD)
+        return replace(item, record_details={**item.record_details, **self.details},
+                       filed_exchanges=(*saved, *self.exchanges))
+
+
+INVESTIGATION_FIELDS = frozenset(("report", "later_reports", "record_details", "filed_exchanges"))
+
+
+def append_answer_log(body: str, entries: Sequence[ItemChange]) -> str:
+    """Keep the original log spelling and append the new replies."""
+    if not entries:
+        return body
+    separator = "" if body.endswith("\n") else "\n"
+    return body + separator + moved_log_lines(entries)
+
+
+def save_moved_investigations(keeper: staff.StaffId, identity: str, moved: MovedInvestigations) -> None:
+    """Publish only the new history fields. Keep the spelling of every unrelated field."""
+    store = item_store(keeper)
+    with store.locked():
+        stored = store.read(identity)
+        item = list_records.read_item(store, identity, stored.fields, stored.body)
+        changed = moved.merged(item)
+        encoded = _item_record(changed).fields
+        for name in (*INVESTIGATION_FIELDS, "updated", "unread_since"):
+            if getattr(item, name) != getattr(changed, name):
+                stored.fields[name] = encoded[name]
+        # The new file stamp invalidates the projection and the handoff index.
+        store.write(identity, stored.fields, append_answer_log(stored.body, changed.log[len(item.log):]))
+
+
 def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestion) -> None:
     """Add the history of an old record to its item. Each other field of the item stays as it is."""
     store = item_store(keeper)
@@ -5167,7 +5230,10 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
     _ = report_route(owner, members)
     with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
         finish_cli_investigation(path, members)
-        yield report.id
+        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS) and isinstance(report.list_destination, list_destination.ListDestination):
+            yield f"L{report.list_destination.number}"
+        else:
+            yield report.id
 
 
 def finish_cli_investigation(path: Path, members: staff.StaffSnapshot) -> None:
@@ -8963,6 +9029,22 @@ def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.Sta
     return _change(keeper, identity, edit, FieldChange("Updated", {"producer": producer}), source).item
 
 
+@admitted
+def complete_filing_producer(keeper: staff.StaffId, identity: str, producer: staff.StaffId, *, source: str) -> ListItem:
+    """Give an item the producer that was not known at its save, also when the item is Closed.
+
+    A producer from a later change stays. The item keeps its state and its unread mark.
+    """
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        assigned = any(isinstance(entry.what, FieldChange) and entry.what.action == "Updated"
+                       and "producer" in entry.what.fields for entry in item.log)
+        if assigned or item.producer != keeper:
+            return item
+        return replace(item, producer=producer)
+
+    return _change(keeper, identity, edit, FieldChange("Updated", {"producer": producer}), source, keep_unread=True).item
+
+
 def _reset_owner_design(store: record_store.NumberedRecords, identity: str, fields: dict[str, str],
                         body: str, changes: LogFields) -> None:
     if "design" not in fields:
@@ -11439,6 +11521,21 @@ class PreparedReplyRead:
     shown: bool
     later: bool
     save_changes: Callable[[], None]
+
+
+def read_investigation_answer(answer: investigation.MovedAnswer) -> None:
+    """Use the List read cutoff so a newer answer stays unread."""
+    def prepare(item: ListItem) -> PreparedReplyRead:
+        times = unread_reply_times(item)
+        shown = [times[key] for key in answer.replies if key in times]
+        if not shown:
+            return PreparedReplyRead(NoTimestamp.UNSET, False, True, lambda: None)
+        cutoff = max(shown)
+        return PreparedReplyRead(cutoff, True, any(time > cutoff for time in times.values()), lambda: None)
+
+    target = answer.destination
+    _ = mark_read_edit(target.keeper, f"L{target.number}", source="nate", update=ReadCurrentUpdate.CURRENT,
+                       page_request=NoPageRequest.ABSENT, prepare_reply_read=prepare)
 
 
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,

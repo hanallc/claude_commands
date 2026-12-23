@@ -596,12 +596,20 @@ class OldNumbersEndTests(unittest.TestCase):
         with patch.object(the_list, "save_item", new=stop_write), self.assertRaisesRegex(
                 change_review.ReviewListWriteFailed, "The item write stopped"):
             _ = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
-        entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
+        # An entry of a push before List 6034 has only the words of its record.
+        with patch.object(change_review, "_valid_unit_commits", return_value=[]):
+            entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
         self.assertIn((work.id, merge[:8]), change_review.unfilled_entries())
         self.assertEqual(change_review.add_changes(fixture.repo, fixture.doc, "integration", merge), [])
         fill = replace(change, item=replace(line, change="Ready change"), checkpoint=merge, entry_fill=True)
         filled, = publish(fill)
         self.assertEqual(change_review.row_id(filled), change_review.row_id(entry))
+        self.assertEqual(list_records.load(keeper, work.id).later_reports[-1].words, fill.item.change)
+        self.assertNotIn((work.id, merge[:8]), change_review.unfilled_entries())
+        result, = change_review.take_back_changes([merge], fixture.doc)
+        self.assertIn(change_review.row_id(entry), result)
+        self.assertEqual(list_records.load(keeper, work.id), saved)
+        entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
         self.assertEqual(list_records.load(keeper, work.id).later_reports[-1].words, fill.item.change)
         self.assertNotIn((work.id, merge[:8]), change_review.unfilled_entries())
         result, = change_review.take_back_changes([merge], fixture.doc)

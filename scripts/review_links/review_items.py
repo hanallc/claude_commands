@@ -20,7 +20,7 @@ import sys
 from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, override
 
-from scripts.production import list_destination
+from scripts.production import list_destination, list_settings
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
 if TYPE_CHECKING:
@@ -2976,7 +2976,14 @@ def next_item_text(item: ReviewItem) -> str:
 
 def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: staff.StaffSnapshot) -> tuple[str,list[urgency.Entry[str]]]:
     zone = user_zone()
-    items = read_kind(ReviewType(kind),scope,members,below=below,show='open',zone=zone)
+    if kind == ReviewType.INVESTIGATION and list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        owners = ({scope.id} if isinstance(scope, staff.StaffRow) else
+                  {row.id for doc in proposals_folder.scope_docs(scope, below, record=members)
+                   for row in (unit_lookup.doc_owner(doc, members), *unit_lookup.doc_units(doc, members))})
+        items = with_later([investigation_item(answer.record, members, answer.path, zone=zone)
+                            for answer in investigation.moved_answers(owners) if answer.replies], zone=zone)
+    else:
+        items = read_kind(ReviewType(kind), scope, members, below=below, show='open', zone=zone)
     now = datetime.now(zone)
     selected = [item for item in items if item.for_you(now) and not
                 (isinstance(item.source,ChangeSource) and isinstance(item.source.assignment.owner,change_routing.UnroutedChange))]

@@ -560,6 +560,7 @@ class OldRecords:
     sources: dict[str, OldSource]
     rows: dict[str, list_records.ScannedListRow]
     targets: dict[str, list_records.ScannedListRow]
+    investigations: tuple[tuple[str, Path, bool], ...] = ()
 
 
 def old_records() -> OldRecords:
@@ -578,10 +579,16 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
         if row.item.id in rows:
             raise ValueError(f"Ambiguous item {row.item.id}")
         rows[row.item.id] = row
-    for path in sorted(root.glob("*/investigations/I*.md")):
+    investigations: list[tuple[str, Path, bool]] = []
+    owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
+    paths = (path for owner in owners for path in investigation.review_record_paths(owner, strict=True))
+    for path in sorted(paths, key=lambda path: ("archive" in path.relative_to(root).parts, path)):
         fields = {name: value.text for name, value in issues.located_numbered_note(path.read_text()).fields.items()}
         key = f"investigation/{fields['owner']}/{fields['id']}"
-        sources[key] = OldSource("investigation", path)
+        stored = (fields.get("kind") != investigation.InvestigationKind.BUG
+                  and fields["state"] == investigation.InvestigationState.READ and not fields.get("list_destination"))
+        investigations.append((key, path, fields["state"] != investigation.InvestigationState.READ))
+        sources[key] = OldSource("investigation", path, stored)
         if fields.get("list_destination"):
             destinations.append((key, ListDestination.decode(fields["list_destination"])))
         submission = new_item_dialog.decode_submission(fields.get("review_submission", ""))
@@ -639,7 +646,7 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
                 targets[key] = rows[destination]
             else:
                 _ = targets.pop(key, None)
-    return OldRecords(sources, rows, targets)
+    return OldRecords(sources, rows, targets, tuple(investigations))
 
 
 def destination_map(records: OldRecords) -> str:
@@ -654,7 +661,7 @@ def destination_map(records: OldRecords) -> str:
             rule += ", reviews" if key in row.item.reviews else ", stored link"
             rule += ", latest opening, highest number"
         elif source and source.stored:
-            item, rule = "stored, read only", "closed question"
+            item, rule = "stored, read only", "closed " + source.kind
         else:
             item, rule = "none", "no stored link"
         lines.append("\t".join((kind, key, item, rule)))

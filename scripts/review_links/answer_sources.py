@@ -416,7 +416,9 @@ class ExchangeVerifier:
         self.report = (source.source.record if not native and isinstance(source.source, review_items.InvestigationSource)
                        else None)
         self.legacy_bug = (self.report is not None and self.report.kind is investigation.InvestigationKind.BUG
-                           and not self.report.belongs_on_list)
+                           and (not self.report.belongs_on_list or (
+                               self.report.id.startswith("I") and self.report.purpose is investigation.InvestigationPurpose.INVESTIGATE
+                               and list_settings.is_moved(list_settings.Family.INVESTIGATIONS))))
         native_pairs = source.item.get("followups", []) if native else []
         self.prompts = _question_prompts(log)
         self.windows = _reply_windows(log, self.prompts)
@@ -1036,8 +1038,9 @@ class ExchangeVerifier:
         slot = self.slot
         history = self.history
         read_times = tuple(_read_times(log))
-        acknowledged = item.state is review_items.ReviewState.DONE
         record = self.report
+        acknowledged = item.state is review_items.ReviewState.DONE and not (
+            record is not None and record.answered_on_item and not record.read)
         if record is not None and record.read:
             read_times += (review_items.moment(record.read, zone),)
         legacy_bug = self.legacy_bug

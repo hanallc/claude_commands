@@ -18,23 +18,26 @@ import json
 import os
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from enum import Enum, auto
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast, final, override
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.list_stop import admission, list_stop
-from scripts.production import change_move, list_exchange, list_records, list_settings, obsolete_records, staff, the_list, update_registration
+from scripts.production import change_move, investigation, issues
+from scripts.production import list_exchange, list_records, list_settings, obsolete_records, staff, the_list, update_registration
 from scripts.production import efficiency_move, proposal_issue, proposal_move
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_page, review_events
+from scripts.review_links import answer_sources, change_page, new_item_dialog, review_events, review_items
 
 STORED = ""
 """The destination of a closed old record that has no item. It stays stored and read only."""
@@ -52,6 +55,7 @@ class PlannedRecord(TypedDict):
     item: str
     open: bool
     group: str
+    unread: NotRequired[bool]
     item_digest: NotRequired[str]
     report_digest: NotRequired[str]
     state: NotRequired[str]
@@ -177,7 +181,7 @@ class FamilyMove:
     """Bind one history type to the reader, comparison, merge and writer of a family."""
 
     def __init__[History](
-        self, *, records: Callable[[], Iterable[tuple[str, Path, bool]]], digest: Callable[[str, Path], str],
+        self, *, records: Callable[[obsolete_records.OldRecords], Iterable[tuple[str, Path, bool]]], digest: Callable[[str, Path], str],
         read: Callable[[MoveContext], History],
         compare: Callable[[MoveContext, History], Comparison[History]],
         join: Callable[[History, History], History], save: Callable[[staff.StaffId, str, History], None],
@@ -343,13 +347,14 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     keeper = list_settings.active_keeper()
     if keeper is None:
         raise MoveFault("The List has no active keeper.")
+    members = staff.snapshot()
     records: list[PlannedRecord] = []
     lost: list[str] = []
     holders = change_move.link_holders(known.rows.values()) if family is Family.CHANGES else {}
     items: dict[str, list_records.ListItem] = {}
     steps = FAMILY_MOVES[family]
     checksums = steps.checksums()
-    for key, path, is_open in steps.records():
+    for key, path, is_open in steps.records(known):
         item = STORED
         if row := known.targets.get(key):
             item = row.item.id
@@ -393,6 +398,15 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
         records.append(planned)
     if lost:
         raise MoveFault("\n".join(lost))
+    if family is Family.INVESTIGATIONS:
+        cards = review_items.investigation_items(members, states=(review_items.ReviewState.OPEN,))
+        zone = ZoneInfo("UTC")
+        index = the_list.ReviewHandoffIndex.from_records(known.rows.values(), zone)
+        visible = {card.key for card in answer_sources.apply_review_handoffs(cards, zone, members=members, index=index)
+                   if card.unread_answer and not review_items.on_list(card)}
+        for planned in records:
+            if planned["key"] in visible:
+                planned["unread"] = True
     if sum(row["item"] == efficiency_move.NEW for row in records) > 1:
         raise MoveFault("More than one open efficiency has no item.")
     plan = Plan(family, keeper.id, tuple(records), checksums=checksums)
@@ -400,7 +414,6 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     if steps.grouped:
         plan = PreparedItems(family, keeper.id, plan.records, checksums=checksums, items=items)
     if family is not Family.CHANGES:
-        members = staff.snapshot()
         for planned in plan.moved():
             identity = planned["item"]
             if identity == efficiency_move.NEW:
@@ -426,7 +439,7 @@ def make_plan(family: Family) -> Plan:
     return _prepare(family)[0]
 
 
-def _old_questions() -> Iterable[tuple[str, Path, bool]]:
+def _old_questions(_: obsolete_records.OldRecords) -> Iterable[tuple[str, Path, bool]]:
     docs = Path.home() / "rust/hanadocs"
     for path in sorted([*state_root().glob("*/questions/*.md"), *docs.glob("issues/question-*.md")]):
         record = update_registration.read_question_record(path)
@@ -601,7 +614,7 @@ def _describe_question(record: the_list.MovedQuestion) -> str:
     return f"{len(record.exchanges)} exchanges{', registration' if record.registration else ''}"
 
 
-def _change_question_source(planned: PlannedRecord) -> None:
+def _change_note_source(planned: PlannedRecord) -> None:
     path = Path(planned["path"])
     _ = path.write_bytes(path.read_bytes() + b"\n")
 
@@ -644,6 +657,160 @@ def _question_locks(item: list_records.ListItem) -> tuple[Path, ...]:
     return (update_registration.outstanding_path_for_owner(owner).with_suffix(".lock"),)
 
 
+def investigation_answers(owners: set[staff.StaffId]) -> Iterator[investigation.MovedAnswer]:
+    """The map records visibility at the move. The item records which replies remain unread."""
+    plan = read_plan(Family.INVESTIGATIONS)
+    items: dict[str, list_records.ListItem] = {}
+    for row in plan.moved():
+        key = row["key"]
+        if not row.get("unread") or staff.StaffId(key.split("/")[1]) not in owners:
+            continue
+        identity = row["item"]
+        if identity not in items:
+            items[identity] = list_records.load(plan.keeper, identity)
+        item = items[identity]
+        destination = ListDestination(plan.keeper, item.number)
+        record = investigation.item_record(item, destination, key, read_proof=False)
+        origin = record.submission
+        source = (f"submission/{record.kind}/{origin.request_id}"
+                  if isinstance(origin, new_item_dialog.ReviewSubmission) else key)
+        replies = frozenset(reply for reply in list_records.unread_answer_ids(item)
+                            if isinstance(reply, list_records.ReturnedAnswerId) and reply.source_key == source)
+        # Keep the title and command of the source card even on a Closed item.
+        card = replace(record, state=investigation.InvestigationState.ANSWER_READY,
+                       list_destination=investigation.NoListDestination.ABSENT)
+        yield investigation.MovedAnswer(card, Path(row["path"]), destination, replies)
+
+
+def investigation_destination(key: str) -> ListDestination | investigation.NoListDestination:
+    plan = read_plan(Family.INVESTIGATIONS)
+    for row in plan.records:
+        if row["key"] == key and row["item"]:
+            return ListDestination(plan.keeper, int(row["item"][1:]))
+    return investigation.NoListDestination.ABSENT
+
+
+def _investigation_digest(key: str, path: Path) -> str:
+    return obsolete_records.OldSource("investigation", path).digest(key)
+
+
+def _check_source_words(path: Path, report: list_records.ListReport, details: investigation.MovedInvestigationDetails) -> None:
+    """Read the old body and all events independently of the investigation reader."""
+    note = issues.located_numbered_note(path.read_bytes().decode())
+    fields = note.decoded_fields()
+    mapped = {"owner", "id", "kind", "purpose", "state", "title", "filed", "answered", "read", "waiting_why",
+              "question_length", "review_log", "review_submission", "list_destination", "review_presence",
+              "list_move", "list_move_destination", "cli_output"}
+    if unknown := fields.keys() - mapped:
+        raise MoveFault(f"{path}: fields without a destination: {sorted(unknown)}")
+    length = int(fields["question_length"])
+    answer = note.body[length:].removeprefix(investigation.ANSWER_SECTION)
+    if details.get("original_question", report.words) != note.body[:length] or details.get("answer") != answer:
+        raise MoveFault(f"{path}: missing question or answer.")
+    for name in ("waiting_why", "title", "filed", "answered", "read", "cli_output"):
+        if details.get(name) != fields.get(name, ""):
+            raise MoveFault(f"{path}: missing {name}.")
+    events = cast(list[review_events.StoredReviewLog], json.loads(fields.get("review_log") or "[]"))
+    if (any(set(event) - {"time", "who", "words", "feedback_request_id"} for event in events)
+            or review_events.rows(review_events.from_rows(events)) != details.get("review_log")):
+        raise MoveFault(f"{path}: incomplete prompts, replies or verdicts.")
+    if raw := fields.get("review_submission"):
+        submission = new_item_dialog.read_submission(cast(object, json.loads(raw)))
+        if json.dumps(new_item_dialog.stored_submission(submission), sort_keys=True) != json.dumps(
+                details.get("review_submission"), sort_keys=True):
+            raise MoveFault(f"{path}: incomplete submission.")
+
+
+def _read_investigation(context: MoveContext) -> the_list.MovedInvestigations:
+    path = Path(context.planned["path"])
+    record = investigation.move_source(path)
+    key = investigation.investigation_record_key(record)
+    if key != context.planned["key"] or isinstance(record.list_move, investigation.PendingListMove):
+        raise MoveFault(f"{path}: the identity changed or a filing is incomplete.")
+    kind = the_list.investigation_report_kind(record)
+    if not isinstance(kind, list_records.ReportKind):
+        kind = (list_records.ReportKind.BUG if record.kind is investigation.InvestigationKind.BUG
+                else list_records.ReportKind.INVESTIGATION)
+    original = context.item
+    report = next((r for r in list_records.item_reports(original) if key in (r.evidence_key, r.original_evidence_key)), None)
+    added: tuple[list_records.ListReport, ...] = ()
+    if report is None:
+        report = the_list.report_from_investigation(record, kind, key)
+        added = (report,)
+    details = investigation.history_fields(record, report)
+    _check_source_words(path, report, details)
+    origin = record.submission
+    source = (f"submission/{record.kind}/{origin.request_id}"
+              if isinstance(origin, new_item_dialog.ReviewSubmission) else key)
+    saved = tuple(entry for entry in original.filed_exchanges if entry.source_key == source)
+    zone = ZoneInfo("UTC")
+    card = review_items.investigation_item(record, context.members, path, zone=zone)
+    accepted = answer_sources.ExchangeVerifier(card, zone, context.members, saved).resolve(source, (context.destination,))
+    if accepted.conflicting_ids:
+        raise MoveFault(f"{key}: conflicting replies on {original.id}.")
+    existing = {entry.exchange_id: entry for entry in saved}
+    exchanges: list[list_exchange.FiledExchange] = []
+    for exchange in accepted:
+        if previous := existing.get(exchange.exchange_id):
+            if previous.question != exchange.question or (
+                    isinstance(previous.answer, list_exchange.ExchangeAnswer)
+                    and isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+                    and previous.answer.text != exchange.answer.text):
+                raise MoveFault(f"{key}: conflicting exchange on {original.id}.")
+        else:
+            exchanges.append(list_exchange.FiledExchange.from_exchange(exchange))
+    unread = tuple(entry for entry in exchanges if context.planned.get("unread")
+                   and isinstance(entry.answer, list_exchange.ExchangeAnswer)
+                   and entry.answer.read is list_exchange.AnswerRead.UNREAD)
+    return the_list.MovedInvestigations(added, {key: details}, tuple(exchanges), unread)
+
+
+def _compare_investigation(context: MoveContext, history: the_list.MovedInvestigations
+                           ) -> Comparison[the_list.MovedInvestigations]:
+    key = context.planned["key"]
+    if key in context.item.record_details:
+        if context.item.record_details[key] != history.details[key] or history.reports or history.exchanges:
+            raise MoveFault(f"{key}: the item already has different investigation history.")
+        return Comparison(HistoryComplete.MATCH)
+    return Comparison(history)
+
+
+def _join_investigations(before: the_list.MovedInvestigations, added: the_list.MovedInvestigations
+                         ) -> the_list.MovedInvestigations:
+    return the_list.MovedInvestigations(before.reports + added.reports, before.details | added.details,
+                                        before.exchanges + added.exchanges, before.unread + added.unread)
+
+
+def _verify_investigation(context: MoveContext, original: list_records.ListItem) -> HistoryCheck:
+    history = _read_investigation(replace(context, item=original))
+    item = context.item
+    key = context.planned["key"]
+    try:
+        _ = investigation.item_record(item, context.destination, key, read_proof=False)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return HistoryCheck(False, NoRegistration.UNREGISTERED)
+    details = cast(investigation.MovedInvestigationDetails, item.record_details[key])
+    complete = (details.get("at_move", details) == history.details[key]
+                and all(report in list_records.item_reports(item) for report in list_records.item_reports(history.merged(original)))
+                and all(entry in item.filed_exchanges for entry in (*original.filed_exchanges, *history.exchanges))
+                and all(item.record_details.get(k) == v for k, v in original.record_details.items()))
+    if context.planned.get("unread") and admission.is_stopped():
+        unread = list_records.unread_answer_ids(item)
+        complete = complete and bool(history.unread) and all(
+            list_records.ReturnedAnswerId(entry.source_key, entry.exchange_id) in unread for entry in history.unread)
+    return HistoryCheck(complete, NoRegistration.UNREGISTERED)
+
+
+def _describe_investigations(history: the_list.MovedInvestigations) -> str:
+    return f"{len(history.details)} investigations, {len(history.reports)} reports, {len(history.exchanges)} exchanges"
+
+
+def _change_investigation_history(keeper: staff.StaffId, identity: str) -> None:
+    store = list_records.item_store(keeper)
+    fields, body = store.read(identity)
+    store.write(identity, {**fields, "record_details": "{}"}, body)
+
+
 def _question_paths(history: the_list.MovedQuestion) -> tuple[Path, ...]:
     receipts = {state_root() / ".list-exchanges" / (sha256(row.source_key.encode()).hexdigest() + ".saved")
                 for row in history.exchanges}
@@ -657,13 +824,13 @@ def _question_paths(history: the_list.MovedQuestion) -> tuple[Path, ...]:
 
 FAMILY_MOVES = {
     Family.CHANGES: FamilyMove(
-        moved_fields=change_move.MOVED_FIELDS, records=change_move.records, digest=change_move.digest,
+        moved_fields=change_move.MOVED_FIELDS, records=lambda _: change_move.records(), digest=change_move.digest,
         read=_read_change, compare=_compare_change, verify=_verify_change, join=change_move.join, save=_save_change,
         describe=lambda history: f"{len(history.changes)} changes",
         change_source=_change_row, change_history=change_move.change_history),
     Family.EFFICIENCY: FamilyMove(
         moved_fields=efficiency_move.MOVED_FIELDS, ledger_groups=efficiency_move.group, sends=efficiency_move.saved_sends,
-        records=efficiency_move.records, digest=efficiency_move.digest, checksums=efficiency_move.checksums,
+        records=lambda _: efficiency_move.records(), digest=efficiency_move.digest, checksums=efficiency_move.checksums,
         read=lambda context: efficiency_move.read(context.planned),
         compare=lambda context, rows: Comparison(HistoryComplete.MATCH if efficiency_move.compare(context.item, rows) else rows),
         join=efficiency_move.join, save=efficiency_move.save, describe=efficiency_move.describe,
@@ -672,17 +839,22 @@ FAMILY_MOVES = {
     Family.PROPOSALS: FamilyMove(
         group=proposal_move.group, sends=proposal_move.saved_sends, old_links=proposal_move.old_links,
         moved_fields=proposal_move.MOVED_FIELDS,
-        records=proposal_move.records, digest=proposal_move.digest,
+        records=lambda _: proposal_move.records(), digest=proposal_move.digest,
         read=lambda context: proposal_move.read(context.planned, context.item),
         compare=lambda context, rows: Comparison(HistoryComplete.MATCH if proposal_move.compare(context.item, rows) else rows),
         join=proposal_move.join, save=proposal_move.save, describe=proposal_move.describe,
         verify=lambda context, old: HistoryCheck(proposal_move.verify(context.planned, old, context.item), NoRegistration.UNREGISTERED),
         change_source=proposal_move.change_source, change_history=proposal_move.change_history),
+    Family.INVESTIGATIONS: FamilyMove(
+        moved_fields=the_list.INVESTIGATION_FIELDS, records=lambda known: known.investigations, digest=_investigation_digest,
+        read=_read_investigation, compare=_compare_investigation, verify=_verify_investigation,
+        join=_join_investigations, save=the_list.save_moved_investigations, describe=_describe_investigations,
+        change_source=_change_note_source, change_history=_change_investigation_history),
     Family.QUESTIONS: FamilyMove(
         moved_fields=frozenset(("filed_exchanges", "question_registration", "conversation")),
         records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question, verify=_verify_question,
         join=_join_questions, save=the_list.save_moved_history, describe=_describe_question, paths=_question_paths,
-        change_source=_change_question_source, change_history=_change_question_history),
+        change_source=_change_note_source, change_history=_change_question_history),
 }
 
 
@@ -737,13 +909,55 @@ def inventory(plan: Plan) -> Inventory:
     return found
 
 
+def _expected_answer_logs(plan: Plan, before: Inventory) -> Inventory:
+    """Compute the allowed log suffix from the original records and their verified exchanges."""
+    store = list_records.item_store(plan.keeper)
+    members = staff.snapshot()
+    returns: dict[str, list[list_records.ItemChange]] = {}
+    originals: dict[str, list_records.ListItem] = {}
+    for row in plan.moved():
+        if not row.get("unread") or row["item"] not in plan.writes:
+            continue
+        identity = row["item"]
+        old = before[identity]
+        fields = {name: value for name, value in old.items() if not name.startswith("$")}
+        item = list_records.read_item(store, identity, fields, old["$body"])
+        originals[identity] = item
+        context = MoveContext(row, item, ListDestination(plan.keeper, item.number), members)
+        for entry in _read_investigation(context).unread:
+            answer = entry.answer
+            if isinstance(answer, list_exchange.ExchangeAnswer) and isinstance(answer.time, datetime):
+                author = entry.answerer
+                source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
+                key = list_records.ReturnedAnswerId(entry.source_key, entry.exchange_id)
+                returns.setdefault(identity, []).append(list_records.ItemChange(
+                    answer.time, list_records.ReturnedAnswer(key, answer.text), source))
+    expected: Inventory = {}
+    for identity, entries in returns.items():
+        item = originals[identity]
+        entries.sort(key=lambda entry: entry.time)
+        latest = entries[-1].time
+        since = latest
+        if item.state is not list_records.ItemState.CLOSED and isinstance(item.unread_since, datetime):
+            since = max(item.unread_since, latest)
+        fields = before[identity].copy()
+        fields["$body"] = the_list.append_answer_log(fields["$body"], entries)
+        if since != item.unread_since:
+            fields["unread_since"] = list_records.time_text(since)
+        if max(item.updated, latest) != item.updated:
+            fields["updated"] = list_records.time_text(latest)
+        expected[identity] = fields
+    return expected
+
+
 def _inventory_check(plan: Plan, before: Inventory, after: Inventory) -> CheckLine:
     faults: list[str] = []
+    expected = _expected_answer_logs(plan, before) if plan.family is Family.INVESTIGATIONS else {}
     for identity in sorted(before.keys() ^ after.keys()):
         faults.append(f"{identity}: {'added' if identity in after else 'missing'}")
     writes = set(plan.writes)
     for identity in sorted(before.keys() & after.keys()):
-        old, new = before[identity], after[identity]
+        old, new = expected.get(identity, before[identity]), after[identity]
         fields = old.keys() | new.keys()
         if identity in writes:
             if plan.family is Family.QUESTIONS and not any(
@@ -823,7 +1037,7 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
         for number in (state_root() / "list-question-links").glob("*/Q*"):
             if number.is_file() and number.read_text().strip() in mapped - destinations:
                 link_faults.append(f"{number} names an item without a registration.")
-    sources = tuple(FAMILY_MOVES[family].records())
+    sources = tuple(FAMILY_MOVES[family].records(known))
     current = Counter(key for key, _, _ in sources)
     locations = {key: (path, is_open) for key, path, is_open in sources}
     expected_keys = Counter(row["key"] for row in plan.records)
@@ -1003,7 +1217,7 @@ def move(family: Family, approved_map: Path) -> bool:
             if steps.checksums() != plan.checksums:
                 raise MoveFault("The ledger or the review file changed during the stop.")
             store = list_records.item_store(plan.keeper)
-            current = {key: steps.digest(key, path) for key, path, _ in steps.records()}
+            current = {key: steps.digest(key, path) for key, path, _ in steps.records(obsolete_records.old_records())}
             if added := current.keys() - {row["key"] for row in approved.records}:
                 raise MoveFault(f"New {family} sources: {sorted(added)}")
             for row in plan.records:

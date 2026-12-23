@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
+from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast
@@ -22,7 +23,7 @@ from scripts.review_links import console_paths
 from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
-from scripts.production import change_review, change_routing, investigation, item_changes, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, investigation, item_changes, list_exchange, new_records, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import list_question_delivery
 from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
@@ -1168,11 +1169,25 @@ def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
             record, reservation, file_row, members, skip_unavailable_producer=skip_unavailable_producer)
 
 
+def _complete_item_route(saved: review_submissions.SavedSubmission, destination: list_destination.ListDestination,
+                         unavailable: review_submissions.ListFilingUnavailable) -> None:
+    """Give the saved item its producer after the producer map returns. Keep a producer from a later change."""
+    members = staff.snapshot()
+    route = review_submissions.resolve_filing_route(
+        unavailable, saved.owner, saved.id, saved.details.notice, members)
+    if route["producer"] != destination.keeper:
+        _ = the_list.complete_filing_producer(destination.keeper, f"L{destination.number}", route["producer"],
+                                              source=route["source"])
+    review_submissions.save_filing_route(saved, route)
+
+
 def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
     """Finish a staged List row before claiming its notice."""
     record = saved.record
     if isinstance(record, update_registration.QuestionRecord):
         _ensure_studio_question_filing(saved, record)
+        return
+    if review_submissions.stored_investigation(record):
         return
     reservation = review_submissions.list_filing_reservation(saved)
     route_saved = record_store.saved_path_exists(reservation.with_name("list-filing.json"))
@@ -1185,6 +1200,8 @@ def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
             if isinstance(record.list_destination, list_destination.ListDestination):
                 report = the_list.report_from_investigation(record, kind, review_items.investigation_record_key(record))
                 the_list.verify_report_destination(record.list_destination, report)
+                if new_records.list_path(saved.path) and isinstance(route, review_submissions.ListFilingUnavailable):
+                    _complete_item_route(saved, record.list_destination, route)
             else:
                 members = staff.snapshot()
                 if isinstance(route, review_submissions.ListFilingUnavailable):
@@ -1259,11 +1276,61 @@ def submission_delivery_path(saved: review_submissions.SavedSubmission, status: 
     return path
 
 
+class MovedNotice(Enum):
+    ABSENT = "The item has no notice."
+    PENDING = "The notice needs delivery."
+    SENT = "The recipient has the notice."
+
+
+def moved_first_notice(saved: review_submissions.SavedSubmission) -> MovedNotice:
+    record = saved.record
+    if isinstance(record, investigation.Investigation) and review_submissions.stored_investigation(record):
+        target = record.list_destination
+        if isinstance(target, list_destination.ListDestination):
+            item = list_records.load(target.keeper, f"L{target.number}")
+            notice = the_list.feedback_requests(item).get(saved.request_id)
+            if notice is not None and notice.action == "moved-form":
+                return MovedNotice.SENT if notice.state == "sent" else MovedNotice.PENDING
+    return MovedNotice.ABSENT
+
+
+def recover_moved_submission(root: Path, saved: review_submissions.SavedSubmission) -> None:
+    """Keep both claims across a stop between the two deliveries."""
+    record = saved.record
+    assert isinstance(record, investigation.Investigation)
+    status = change_page.DeliveryStatus(root)
+    with status.locked():
+        if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
+            return
+        notice = moved_first_notice(saved)
+        if notice is MovedNotice.ABSENT and not review_submissions.first_message_pending(saved):
+            return
+        copy = save_submission_assignee_copy(saved, status)
+    if notice is not MovedNotice.SENT:
+        if not review_submissions.send_moved_notice(root, investigation.investigation_record_key(record), saved):
+            return
+    with ExitStack() as claims:
+        delivery = claim_saved_assignee_copy(copy, status, claims=claims)
+        if isinstance(delivery, change_page.MessageDelivery):
+            outcome = change_page.deliver_with_outcome(delivery, status)
+            if not isinstance(outcome, change_page.DeliveryConfirmed):
+                return
+    review_submissions.clear_initial_delivery(saved.address)
+
+
 def _claim_submission_delivery(address: review_submissions.SubmissionAddress, status: change_page.DeliveryStatus,
                                claims: ExitStack, *, words: str = "", evidence_page: str = ""
                                ) -> SubmissionDeliveries:
     if address.kind is not new_item_dialog.SubmissionKind.QUESTION:
-        ensure_submission_list_item(address)
+        with review_submissions.submission_for_delivery(address) as filing:
+            if isinstance(filing, review_submissions.NoNativeSubmission):
+                return SubmissionDeliveries()
+            saved = filing.saved()
+            _ensure_list_filing(saved)
+        if (review_submissions.stored_investigation(saved.record)
+                and not change_routing.delivery_path(status.root, saved.original_path, saved.request_id).is_file()):
+            recover_moved_submission(status.root, saved)
+            return SubmissionDeliveries()
 
     with status.locked(), review_submissions.submission_for_delivery(address) as located:
         if isinstance(located, review_submissions.NoNativeSubmission):

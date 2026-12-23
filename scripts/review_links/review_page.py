@@ -1439,10 +1439,14 @@ def linked_review_keys(item: list_records.ListItem) -> tuple[str, ...]:
     """Name the linked Review records that the List item displays."""
     if item.question_kind is not list_records.NoQuestionItem.ORDINARY:
         return ()
+    keys = item.reviews
+    if item.record_details:
+        moved = set(investigation.moved_keys(item))
+        keys = tuple(key for key in keys if key not in moved)
     origin = item.native_question
     if isinstance(origin, list_records.NativeQuestionItem) and origin.kind is list_records.QuestionItemKind.TO_NATE:
-        return tuple(key for key in item.reviews if key != origin.source_key)
-    return item.reviews
+        return tuple(key for key in keys if key != origin.source_key)
+    return keys
 
 
 def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[str] = NO_LINKED_CHANGE_KEYS,
@@ -1455,6 +1459,9 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
         if question_key and question_key not in change_keys and question_key not in keys:
             keys = (*keys, question_key)
     for report in list_records.item_reports(item):
+        if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
+                                       for key in investigation.moved_keys(item)):
+            continue
         if report.evidence_key not in change_keys and report.evidence_key not in keys:
             keys = (*keys, report.evidence_key)
     return keys

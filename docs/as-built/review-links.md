@@ -1185,8 +1185,10 @@ For a Question, this check includes all Git history even when the checkout has a
 The List dialog opens the source shown in the detail.
 The dialog preserves a source selector from a generated or pasted link.
 For a pasted Review key, the dialog uses the same publication as List detail.
-Report answers use the Investigation selected for the List item.
-Report attachments carry the selector for that Investigation.
+Before the move, report answers and attachments use the Investigation that the resolver selects.
+After the move, Studio reads the reports, original questions, answers and attachment references from the item.
+The item log includes the original owner, replies and verdicts for each investigation or bug.
+The item supplies the study or code actions, status and attention mark.
 Linked Change cards pass all matching rows to the resolver.
 The dialog and attachments use the resolver to read that source, including edits before publication.
 An edit to that source keeps actions and refresh on the current card.
@@ -2768,6 +2770,12 @@ Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
+After the move, `/next investigation` keeps the unread answers from visible Review cards until nate reads them on the List.
+It uses the original owner and number, even for a Closed item.
+The Review page does not show these cards again.
+For a moved investigation or bug, search also matches the source owner and the old number.
+Use `morty/I82` or `morty I82` to select one owner when several owners have an I82.
+The type and owner filters and their counts use only the current item type and owner.
 The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts. A bare path with plain spaces, such as a macOS `Application Support` screenshot path, ends at its file name (List 908).
 A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
@@ -5748,6 +5756,15 @@ The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
 The console returns HTTP 409 with the current order when it detects a conflict.
+
+## Old investigation forms after release
+
+The record key and the submission key select the same item in the approved map.
+An old form in Undo keeps its request ID. The server checks the original attempt before it sends item feedback.
+The item stores the words as `moved-form` feedback.
+A pending notice gives `Partly`. A sent notice gives `Done`.
+The first message uses the submission request ID. A late picture uses `screenshot/<request>`.
+If a stored investigation has no item, the server files a task with the words.
 
 ## Receipts for held saves
 

@@ -39,8 +39,15 @@ def deliver_direct(delivery: review_actions.ListFeedbackDelivery) -> None:
     list_page.deliver(delivery)
 
 
+def _family_key(key: str) -> str:
+    name = key.removeprefix(new_item_dialog.KEY_PREFIX)
+    if name.startswith("bug/"):
+        return "investigation/" + name.removeprefix("bug/")
+    return name
+
+
 def is_moved(key: str) -> bool:
-    return family_routes.is_moved(key.removeprefix(new_item_dialog.KEY_PREFIX))
+    return family_routes.is_moved(_family_key(key))
 
 
 @dataclass(frozen=True)
@@ -89,7 +96,7 @@ def destination(key: str) -> list_records.ScannedListRow | StoredRecord:
     """Use the map from the stop even when the Review snapshot still shows the old card."""
     from scripts.production import family_move, list_settings, obsolete_records
 
-    family = family_routes.family_of(key.removeprefix(new_item_dialog.KEY_PREFIX))
+    family = family_routes.family_of(_family_key(key))
     if family is list_settings.Family.CHANGES:
         return _change_target(key)
     if family is not None and family_move.plan_path(family).is_file():
