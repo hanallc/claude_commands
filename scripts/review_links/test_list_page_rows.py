@@ -16,7 +16,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from scripts.production import (
-    list_exchange, list_records, change_review, delivery_state, session_pane, staff, the_list, unrouted_alert,
+    list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff, the_list, unrouted_alert,
 )
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf
@@ -262,6 +262,33 @@ class ListPageTests(ListPageFixture):
   check(!row.textContent.includes('Not saved') && !row.textContent.includes('not confirmed'),action+' shows no save failure.');
  }
 """, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_action_without_words_keeps_the_typed_words_when_it_was_not_applied(self) -> None:
+        item = self.add("Study the page", list_records.ItemState.DELIVERED, item_type=list_records.ItemType.INVESTIGATION)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = the_list.make_top_priority(MORTY.id, item.id)
+        self.browser_action_sequence(r"""
+ let read=false;
+ readback=key=>{read=true;return {...itemSnapshots.get(key),park_request_saved:false};};
+ for(const action of ['turn-into','clear-top']){
+  form=recordDetails(row).querySelector('[data-feedback-form]');
+  const words=form.elements.words;
+  words.value='Keep this draft.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  if(action==='clear-top') submit(action);
+  else{
+   form.querySelector('[data-work-item-toggle]').click();
+   form.querySelector('[data-work-item-menu] [data-target="Bug"]').click();
+  }
+  check(requests.at(-1).get('action')===action && !requests.at(-1).get('words'),action+' sends no words.');
+  read=false;
+  finishPost({state:'saved',kept:true,applied:false});
+  // Clear top priority keeps the form locked until the next list read.
+  await waitForAction(()=>read && (action==='clear-top' || !form.dataset.sending));
+  check(recordDetails(row).querySelector('[data-feedback-form]').elements.words.value==='Keep this draft.',action+' keeps the draft.');
+ }
+""", reduced_motion=True, add_item=False, open_number=item.number)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_refused_schedule_actions_keep_the_instruction(self) -> None:
@@ -2018,6 +2045,9 @@ class ListPageTests(ListPageFixture):
         settle = staff.settle_priority_request
         with (patch.object(staff, "settle_priority_request", wraps=settle) as native,
               patch.object(change_page, "send_to_staff", return_value=None) as send):
+            # The server still repeats this save. The recovery leaves it alone.
+            list_page.recover_pending(root, held=lambda request: request == fields["request"])
+            native.assert_not_called()
             list_page.recover_pending(root)
             list_page.recover_pending(root)
         native.assert_called_once()

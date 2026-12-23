@@ -149,12 +149,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
     remove(entry);
     throw new DOMException('Canceled','AbortError');
    }
-   let code;
+   let code,signal,closed=false;
    const frame=frameSignals.get(entry);
    try{
     const timeout=AbortSignal.timeout(entry.timeout);
     const ends=[!attempt && initialSignal,!frame?.aborted && frame].filter(Boolean);
-    const signal=ends.length ? AbortSignal.any([...ends,timeout]) : timeout;
+    signal=ends.length ? AbortSignal.any([...ends,timeout]) : timeout;
     const response=await sender(entry).fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
     const state=response.headers.get('X-Send-Hold');
     const outcome=response.headers.get('X-Send-Hold-Outcome');
@@ -207,8 +207,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
       }
      }
     }
-   }catch{}
-   if(stage!=='picture') failed(entry,code);
+   }catch{
+    // A page that closes stops its request. This is not a failed send, so it gives no outage time.
+    closed=signal?.aborted && signal.reason?.name==='AbortError';
+   }
+   if(stage!=='picture' && !closed) failed(entry,code);
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
   }
  }

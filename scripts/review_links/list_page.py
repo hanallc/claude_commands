@@ -5871,8 +5871,12 @@ def _records_for_feedback_recovery() -> list[ListRecord]:
 
 
 def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
-                    stopping: Callable[[], bool] = lambda: False) -> None:
-    """Retry pending notices and unconfirmed words at server start."""
+                    stopping: Callable[[], bool] = lambda: False,
+                    held: Callable[[str], bool] = lambda _: False) -> None:
+    """Retry pending notices and unconfirmed words at server start.
+
+    `held` tells if the server still repeats the save of a request. That repeat applies its priority.
+    """
     status = change_page.DeliveryStatus(ledger)
     the_list.recover_found_answers()
     for entry in _records_for_feedback_recovery():
@@ -5913,8 +5917,10 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                     the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
                     continue
                 if _feedback_needs_preparation(feedback):
-                    notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
-                                                             feedback.request.removesuffix("-words"), wait=True)
+                    request = feedback.request.removesuffix("-words")
+                    if held(request):
+                        continue
+                    notice = the_list.recover_priority_words(entry.keeper, entry.item.id, request, wait=True)
                     if not isinstance(notice, list_records.PageFeedback):
                         continue
                     feedback = notice
@@ -11167,7 +11173,8 @@ function bindFeedbackForm(form,view=tableView){
       forgetPriorityWords(key,data.get('request'));
       bindActionWordsRetries(item,view);
      }
-     if(action!=='schedule') clearSavedDraft(stampAtSubmit,attempt.words);
+     // Some actions send no typed words. Those words stay in the form.
+     if(action!=='schedule' && !workAction && data.get('words').trim()) clearSavedDraft(stampAtSubmit,attempt.words);
      else if(drafts.get(key)?.stamp===stampAtSubmit) scheduleEditor.clearWords();
      return result;
     }
@@ -11235,6 +11242,8 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      stale=!currentRequest();
      clearConfirmedDraft();
+     // Without a new card, this form stays and keeps the next words.
+     if(!current || stale) retiredDraft=false;
      hold.restore();
      view.preserveRecordRowTop(()=>{
       if(questionIcon) item.querySelector('[data-label="Item"] [data-item-type]').outerHTML=questionIcon;

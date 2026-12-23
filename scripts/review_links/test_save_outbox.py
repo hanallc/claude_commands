@@ -320,7 +320,9 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
                 self.posts.clear()
                 self.confirmations.clear()
                 self.applications.clear()
-                setup = "<script>Storage.prototype.setItem=()=>{throw new Error('Full');};</script>" if denied else ""
+                setup = "<script>window.failures=0;addEventListener('console-save-failed',()=>window.failures++);</script>"
+                if denied:
+                    setup += "<script>Storage.prototype.setItem=()=>{throw new Error('Full');};</script>"
                 self.pages["/console"] = setup + "<script>" + save_outbox.SCRIPT + "</script>"
                 if denied:
                     self.pages["/frame"] = self.pages["/console"] + '<iframe src="/send"></iframe>'
@@ -331,6 +333,7 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
                 self.assertEqual(self.browser.script("return localStorage.length;", []), 0 if denied else 1)
                 _ = self.browser.script("document.querySelector('iframe').remove();", [])
                 self.check_result()
+                self.assertEqual(self.browser.script("return window.failures;", []), 0)
 
     def test_closing_the_frame_continues_the_result_read(self) -> None:
         self.block_result = True
