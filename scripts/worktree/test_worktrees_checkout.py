@@ -993,13 +993,16 @@ raise SystemExit(2)
                 leftover.touch()
             self.assertTrue(leftover.is_file())
 
+    @contextmanager
+    def rename_environment(self) -> Generator[None]:
+        with patch.dict(os.environ, self.environment, clear=True):
+            yield
+
     def rename_fixture(self) -> worktrees.UnitFolderRename:
         self.layout_fixture()
         _ = self.make_layout("demo", "probe")
         # The build paths of the rename read the build root from the environment at each use.
-        environment = patch.dict(os.environ, self.environment, clear=True)
-        _ = environment.start()
-        self.addCleanup(environment.stop)
+        self.enterContext(self.rename_environment())
         source = self.trees / "origin/demo"
         return worktrees.UnitFolderRename("origin", "demo", "renamed", source, source.with_name("renamed"))
 
