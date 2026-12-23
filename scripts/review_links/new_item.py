@@ -21,10 +21,11 @@ from datetime import UTC, datetime, time
 from enum import Enum, IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from scripts.list_stop.admission import admitted
+from scripts.list_stop.admission import admitted, is_stopped
 from scripts.production import list_records, list_settings
 from scripts.agents import catch_up, staff_record
 from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
@@ -47,7 +48,8 @@ SOURCE = "nate via /new_item"
 OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 RESEND_FORM = "new_item.py resend-reply <item-id>"
-MAY_BE_FILED = "The item may be filed. Check the List before a retry."
+MAY_BE_FILED = "The result is not known. You can safely run the same command again: it files the item only one time."
+SAVE_REPEATS = "The console server has the item and repeats the save until the List has it. Do not send the item again."
 
 
 class ItemType(StrEnum):
@@ -423,9 +425,14 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
 
 
 def _held_result(address: for_you.ConsoleAddress, hold: str) -> ServerReply:
-    """Read the result of a send that the server holds, for example in a List stop. Each read waits on the server."""
+    """Read the result of a send that the server holds. Each read waits on the server.
+
+    A List stop has no time limit here. A save that failed repeats on the server, so the command ends after the page limit.
+    """
     print("The console server holds the send until it can apply it. This command waits for the result.",
           file=sys.stderr)
+    limit = conf.read_or_repository("review_links").whole("page_request_timeout_seconds")
+    end = monotonic() + limit
     while True:
         try:
             reply = exchange(address, "GET", f"{send_hold.HOLD_PATH}/{hold}")
@@ -433,6 +440,10 @@ def _held_result(address: for_you.ConsoleAddress, hold: str) -> ServerReply:
             raise _unavailable(str(error), sent=True) from error
         if reply.status != 202:
             return reply
+        if is_stopped():
+            end = monotonic() + limit
+        elif monotonic() >= end:
+            return ServerReply(202, {"error": SAVE_REPEATS})
 
 
 def _server_error(reply: ServerReply) -> str:
@@ -749,7 +760,7 @@ def post_item(address: for_you.ConsoleAddress, options: Options, item_type: Item
             if filed := _filed_reply(draft):
                 return filed
             raise
-        return (_filed_reply(draft) or reply) if reply.status == 503 else reply
+        return (_filed_reply(draft) or reply) if reply.status in (202, 503) else reply
 
     try:
         reply = send(options)
@@ -1006,11 +1017,10 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
-def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
-                            live_words_limit: int) -> Scheduled | record_store.SubmissionError:
+def check_scheduled_request(request: new_item_dialog.ScheduledSubmission) -> Scheduled | record_store.SubmissionError:
     """Refuse invalid schedules unless a filing record can recover the original send."""
     try:
-        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        words = new_item_dialog.read_words(request.words, "Your words")
         selection = request.schedule
         if isinstance(selection, new_item_dialog.SelectedSchedule):
             try:
@@ -1037,8 +1047,7 @@ def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
         return error
 
 
-def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
-                     live_words_limit: int) -> review_submissions.ListItemDestination:
+def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
     fields: list[object] = [request.page, request.recipient_id, request.words]
     if isinstance(request.schedule, new_item_dialog.SelectedSchedule):
@@ -1046,7 +1055,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-    schedule = check_scheduled_request(request, live_words_limit=live_words_limit)
+    schedule = check_scheduled_request(request)
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:

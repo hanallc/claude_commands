@@ -105,7 +105,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(opened.eta, r.EtaStatus.NO_ETA_YET)
 
     def test_dependencies(self) -> None:
-        for route in ("state", "deliver", "add", "remove", "convert", "sequence", "schedule", "mixed",
+        for route in ("state", "deliver", "add", "remove", "convert", "convert-words", "sequence", "schedule", "mixed",
                       "unlink", "order", "condition-done", "condition-removed", "paused", "keep-delay"):
             with self.subTest(route=route):
                 first = self.fixture.add(changes={"item_type": ItemType.BUG})
@@ -119,9 +119,11 @@ class WorkflowTests(unittest.TestCase):
                     done = self.fixture.add(changes={"item_type": ItemType.BUG})
                     _ = the_list.close(KEEPER, done.id, "Done.", source="nate")
                     links += (r.ItemDependency(done.number, r.AFTER_CONDITION),)
-                kind = ItemType.BUG if route == "convert" else ItemType.TASK
+                kind = ItemType.BUG if route in ("convert", "convert-words") else ItemType.TASK
                 initial = () if route in ("add", "sequence") else links
                 fields: the_list.ItemChanges = {"item_type": kind, "blocked_by": initial}
+                if route in ("convert", "convert-words"):
+                    fields["marks"] = frozenset({r.ItemMark.BLOCKED})
                 if route in ("paused", "keep-delay"):
                     fields["marks"] = frozenset({r.ItemMark.PAUSED})
                 if route in ("remove", "unlink", "order", "keep-delay"):
@@ -137,11 +139,18 @@ class WorkflowTests(unittest.TestCase):
                         _ = the_list.deliver(*key, PROOF, source="morty")
                 elif route == "add":
                     _ = the_list.update(*key, {"blocked_by": links}, source="morty")
+                elif route == "convert-words":
+                    words = "Wait for approval."
+                    _ = the_list.update(*key, {"item_type": ItemType.TASK, "next_step": words}, source="morty")
+                    saved = r.load(*key)
+                    self.assertEqual((saved.item_type, saved.state, saved.marks, saved.next_step),
+                                     (ItemType.TASK, ItemState.QUEUED, {r.ItemMark.BLOCKED}, words))
+                    continue
                 elif route == "convert":
                     converted = the_list.update(*key, {"item_type": ItemType.TASK}, source="morty")
                     self.assertEqual((converted.state, converted.marks), (ItemState.QUEUED, r.NO_ITEM_MARKS))
                     bug = the_list.update(*key, {"item_type": ItemType.BUG}, source="morty")
-                    self.assertIn(r.ItemMark.BLOCKED, bug.marks)
+                    self.assertNotIn(r.ItemMark.BLOCKED, bug.marks)
                     self.fixture.notices.clear()
                     _ = the_list.close(KEEPER, first.id, "Finished.", source="nate")
                     saved = r.load(*key)

@@ -74,7 +74,7 @@ def ask_question(
     seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate | the_list.ReadCurrentUpdate = the_list.ReadCurrentUpdate.CURRENT,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Check the shown recipient and save the question before delivery."""
-    if request.action != "question" or not request.words.strip() or len(request.words) > 10000:
+    if request.action != "question" or not request.words.strip():
         raise question_record.AnswerRefused("Enter a question first.")
     request = replace(request, words=request.words.strip())
     from scripts.review_links.answer_sources import conversation_source, linked_conversation_question

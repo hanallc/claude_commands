@@ -28,7 +28,7 @@ from scripts.production.issues import source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
-from scripts.review_links import review_items, review_save_bug, review_submissions, staff_names
+from scripts.review_links import pasted_image, review_items, review_save_bug, review_submissions, staff_names
 from scripts.review_links.change_page import ReviewBrowser as ReviewBrowser
 from scripts.statusline import rebuild_row
 
@@ -350,6 +350,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
+        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -765,7 +766,10 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<p hidden data-empty></p><div class="navigation"><button type="button" data-next hidden>Skip for now</button></div>'
                + '<noscript>Enable JavaScript to review items and use Skip for now.</noscript></div>'
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
-    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at))
+    page = change_page.document(content, change_page.TITLES[kind])
+    if kind == "changes":
+        page = pasted_image.with_assets(page, settings)
+    return page_frame.complete_detail(page_frame.rendered(page, started, read_at))
 
 
 PAGE_STYLE = """<style>[hidden]{display:none!important}
@@ -1277,7 +1281,8 @@ function bindPage(){
   form?.querySelectorAll('input[name=choice]').forEach(choice=>choice.addEventListener('change',()=>{
    box.value=choice.value;box.dispatchEvent(new Event('input',{bubbles:true}));box.focus();
   }));
-  // Answer and Followup send the box text, so they wait for text.
+  for(const button of form?.querySelectorAll('button[value="question"],button[value="feedback"]') ?? [])
+   button.dataset.needsText='';
   const needsText=()=>updateActions(form);
   if(box && form.querySelector('[data-needs-text]')){box.addEventListener('input',needsText);needsText();}
   const works=form?.querySelector('button:has([data-send-with-words])');
@@ -1345,8 +1350,8 @@ async function save(row,form,outcome){
  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
  else show();
  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
- function restore(undone,reason,unknown=''){
-  showActionFailure(state,undone ? reason : unknown || 'Not saved: '+reason);
+ function restore(undone,reason){
+  showActionFailure(state,reason);
   row.dataset.pending='true';form.hidden=false;
   if(skip && undone){
    form.querySelectorAll('button[name=outcome]').forEach(button=>button.removeAttribute('aria-pressed'));
@@ -1357,11 +1362,11 @@ async function save(row,form,outcome){
    }
   }
   show();
-  if(current!==row){
+  if(current!==row && reason){
    const open=document.createElement('button');open.type='button';open.textContent='Open it';
    open.addEventListener('click',()=>go(row.dataset.key));
    const label=row.dataset.shown || row.querySelector('h1')?.textContent || row.dataset.key;
-   const message=undone ? 'Undone: '+label+'. It is back in the list.' : unknown ? label+': '+unknown+' It is back in the list.' : 'Not saved: '+label+'. '+reason;
+   const message=undone ? 'Undone: '+label+'. It is back in the list.' : label+'. '+reason;
    showActionFailure(saveNotice,message);
    saveNotice.dataset.key=row.dataset.key;
    saveNotice.append(' ',open);
@@ -1384,13 +1389,15 @@ async function save(row,form,outcome){
   };
  }
  try{
-  const options={onUndo,method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
+  const options={onUndo,itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+   method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();
   if(!response.ok){
    changedReceiver=reply.reason==='This item changed. Check it again before saving.';
    throw new Error(reply.reason || 'The answer could not be saved. Try again.');
   }
+  if(reply.applied===false){restore(false,'');return;}
   saved=true;
   showMovedItem(reply);
   if(skip){
@@ -1404,8 +1411,7 @@ async function save(row,form,outcome){
  }catch(error){
   const undone=error instanceof SendUndone;
   const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
-  const unknown=saveTimeoutWords(error);
-  if(!undone || !restored) restore(undone,reason,unknown);
+  if(!undone || !restored) restore(undone,reason);
  }finally{
   if(changedReceiver) await refreshReceivers(row,form).catch(()=>{});
   form.dataset.saving='false';updateActions(form);activeSaves--;pageRefresh.changed();

@@ -4751,8 +4751,11 @@ async function sendQueueMove(move, row, revision, request, drop) {
     queueMessage(reason, {label:"Retry", run:() => addQueueMove(row, queueReading(latest), request, drop, move.id)});
   };
   try {
-    const response = await fetch(queueMovePath, {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})});
+    const options = {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})};
+    const response = await (window.heldFetch
+      ? window.heldFetch(queueMovePath, {...options, allowUndo:false})
+      : fetch(queueMovePath, options));
     const result = await response.json();
     if (response.ok) {
       move.answeredAt = result.answered_at;
@@ -5145,6 +5148,7 @@ $("kill-form").addEventListener("submit", async event => {
   const item = {number: offer.kill_number, error: "", held: false};
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
+  const pictures = window.selectPastedPictures?.($("kill-words"));
   killItems.set(reference, item);
   closeKillDialog();
   showKillResults();
@@ -5156,7 +5160,7 @@ $("kill-form").addEventListener("submit", async event => {
   };
   try {
     const reply = window.heldFetch
-      ? window.heldFetch(KILL_PATH, {method: "POST", body, undoText: `Kill ${offer.step}.`},
+      ? window.heldFetch(KILL_PATH, {method: "POST", body, onRequestId: id => window.stagePastedPictures?.(id, pictures), undoText: `Kill ${offer.step}.`},
         undefined, held(true), undefined, held(false))
       : fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
