@@ -14,9 +14,9 @@ from glob import escape
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_destination, list_records, staff, the_list
+from scripts.production import list_destination, list_records, record_store, staff, the_list
 from scripts.review_links import change_page, go_ledger, review_actions, review_items, review_link
 
 FOLDER = ".review-link-unapplied"
@@ -212,11 +212,23 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
     request = fields.get("request", [hold])[0]
     row = fields.get("row", [""])[0]
     words = fields.get("feedback", [""])[0] or fields.get("schedule_words", [""])[0] or fields.get("words", [""])[0]
-    if fields.get("action", [""])[0] in ("edit-title", "edit-description"):
-        words = cast(list[str], json.loads(words))[1]
+    match fields.get("action", [""])[0]:
+        case "edit-title" | "edit-description":
+            words = cast(list[str], json.loads(words))[1]
+        case "delete-picture" | "choose-mockup":
+            words = ""  # The form sends the picture ID or the choice here. nate wrote no words.
+        case _:
+            pass
     ask = fields.get("ask", fields.get("question_id", [""]))[0]
-    target = _destination(root, fields)
-    if isinstance(target, review_items.ReviewItem):
+    try:
+        target = _destination(root, fields)
+    except review_items.ReviewRecordMissing:
+        # The record names no owner after its removal. The List producer gets the words.
+        target = record_store.list_keeper_row(conf.read("console"), staff.snapshot())
+    if isinstance(target, staff.StaffRow):
+        keeper, identity = staff.StaffId(""), row
+        producer, changed, replacement = target.id, time, ""
+    elif isinstance(target, review_items.ReviewItem):
         keeper, identity = staff.StaffId(""), row
         producer, changed, replacement = target.owner, target.times.updated, ""
     else:
@@ -236,8 +248,15 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
 def _review_comment(note: Note) -> bool:
     root = review_link.review_root()
     status = change_page.DeliveryStatus(root)
-    item = review_items.read_reply_target(root, note.row, staff.snapshot())
     words = note.feedback().words
+    try:
+        item = review_items.read_reply_target(root, note.row, staff.snapshot())
+    except review_items.ReviewRecordMissing:
+        outcome = change_page.send_to_staff(note.producer, change_page.SENDER, f"{words}\n{note.reason}", key=note.hold)
+        if isinstance(outcome, change_page.DeliveryConfirmed) or isinstance(outcome, change_page.DeliveryUnconfirmed) and outcome.held:
+            return True
+        # No record can keep this message. The error makes the saved request repeat, also after a restart.
+        raise OSError("The producer message is not sent.") from None
 
     def comment(delivery: review_actions.ReviewActionWordsDelivery | review_actions.NoReviewActionWordsDelivery) -> str:
         del delivery

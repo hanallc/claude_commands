@@ -194,7 +194,8 @@ class UnappliedTests(ReviewLinksServerFixture):
             status, result = self.submit(studio_page.PAGE_PATH, new, send_hold.new_hold_id())
             self.assertEqual((status, result.get("title")), (200, "Second title"), result)
         with capture_sender("send_message") as send:
-            self.server.retry_studio_notices()
+            # The start of the server reads the message from the item. The later retry sends no copy.
+            list_page.recover_pending(self.root, send_notice=self.server.deliver_list_notice)
             self.server.retry_studio_notices()
             send.assert_called_once()
             self.assertIn("Kept title", str(send.call_args))
@@ -230,6 +231,19 @@ class UnappliedTests(ReviewLinksServerFixture):
                                      [note.feedback().words])
                     send.assert_called_once()
                     self.assertIn(before.owner, str(send.call_args))
+
+    def test_review_words_go_to_the_producer_after_a_restart(self) -> None:
+        case = self.review_fixture(changes=1)
+        with patch.object(review_link, "review_root", return_value=case.root):
+            fields = parse_qs(case.body("page-owner/C1", "feedback", "Keep the old note."))
+            note = unapplied_saves.keep(case.root, fields, send_hold.new_hold_id(), "Send feedback",
+                                        "The item changed.", datetime.now(UTC))
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()):
+                self.assertFalse(unapplied_saves.finish(note, list_page.deliver))
+            with capture_sender("send_message") as send:
+                change_page.recover_pending(change_page.DeliveryStatus(case.root))
+                send.assert_called_once()
+                self.assertIn("Keep the old note.", str(send.call_args))
 
     def test_changed_review_question_preserves_the_conversation(self) -> None:
         self.prepare_server()

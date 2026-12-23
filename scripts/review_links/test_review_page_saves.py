@@ -1046,8 +1046,9 @@ window.fetch=async(url,options)=>{
  const {realFetch,posts,until}=fixtureUndo(),failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const heldFetch=window.fetch,host=window.top.document;
+ let status;
  window.fetch=(url,options)=>String(url).startsWith('/send-hold/') && options?.method!=='POST'
-  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status:503})) : heldFetch(url,options);
+  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status})) : heldFetch(url,options);
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
@@ -1056,7 +1057,12 @@ window.fetch=async(url,options)=>{
   const before=rows().map(item=>item.dataset.key).join();
   row().querySelector('.list-toggle').click();
   const words='Keep the Review draft.';
-  for(const outcome of ['question','feedback']){
+  for(const [outcome,resultStatus,message] of [
+   ['question',400,'Undone. Edit and send again.'],
+   ['feedback',400,'Not saved: The Review send failed.'],
+   ['feedback',503,reviewSaveUnknown],
+  ]){
+   status=resultStatus;
    const form=await readyReviewCard(row());
    form.elements.feedback.value=words;
    form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
@@ -1067,7 +1073,6 @@ window.fetch=async(url,options)=>{
    check(!row() && !motion?.getClientRects().length,'The row and its animation leave when the toast appears.');
    if(outcome==='question') toast().querySelector('button').click();
    else toast().getAnimations()[0].finish();
-   const message=outcome==='question' ? 'Undone. Edit and send again.' : 'Not saved: The Review send failed.';
    const restored=()=>row() && recordDetails(row()).querySelector('[data-review-form]');
    await until(()=>restored()?.querySelector('[data-send-status]').textContent===message,'The card did not report the result.');
    if(outcome==='question')
@@ -1075,7 +1080,7 @@ window.fetch=async(url,options)=>{
    check(recordIsOpen(row()) && restored().elements.feedback.value===words &&
     rows().map(item=>item.dataset.key).join()===before,'Undo and failure restore the open row, its order and its draft.');
   }
-  check(posts.map(post=>post.get('outcome')).join()==='question,feedback','Each Review send creates one hold.');
+  check(posts.map(post=>post.get('outcome')).join()==='question,feedback,feedback','Each Review send creates one hold.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
