@@ -995,9 +995,16 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.start.assert_called_once()
 
     def test_restore_uses_the_configured_role_account_and_original_conversation(self) -> None:
+        models = self.root / "restore-models.conf"
+        _ = self.enterContext(cast(AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
+        key = f"showrunner.{self.child_name}"
+        value = "claude:sonnet:medium"
+        write_text_atomic(models, conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"] + f"\n[roles]\n{key}={value}\n")
         self.start.side_effect = None
         self.start.return_value = 2
         self.assertEqual(self.run_command()[0], 1)
+        self.assertNotIn(("roles", key), registry_rows.values(models.read_text()))
         for outcome in (herdr.AgentNotStarted("fixture start failed"), herdr.PromptSubmissionNotRequired()):
             with (self.subTest(outcome=outcome),
                   mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(self.child.current_session)) as stop,
@@ -1007,6 +1014,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assertEqual(demote.restore(self.journal()), 1 if isinstance(outcome, herdr.AgentNotStarted) else 0)
                 stop.assert_called_once_with(self.child.current_session)
                 self.assertEqual(staff.by_id(self.child.id), self.child)
+                self.assertEqual(registry_rows.values(models.read_text())["roles", key], value)
                 args = start.call_args.args
                 self.assertEqual(args[:4], ("fixture", self.child_name, self.child_name, str(self.child_tree)))
                 self.assertEqual(cast(dict[str, str], args[4])["CLAUDE_CONFIG_DIR"], str(Path.home() / ".claude2"))
@@ -1248,7 +1256,9 @@ class ProfileDemotionTests(unittest.TestCase):
             write_text_atomic(models, text)
             self.assertEqual(case.run_command()[0], 0)
             self.assertEqual(staff.by_id(child.id), replace(child, parent=staff.ReportsTo(case.parent.id)))
-            self.assertEqual(models.read_text(), text)
+            rows = registry_rows.values(models.read_text())
+            self.assertNotIn(("roles", f"unit.{case.child_name}/{child.name}"), rows)
+            self.assertEqual(rows["roles", f"unit.{case.parent_name}/{child.name}"], "claude:sonnet:medium")
 
     def test_promote_unit_keeps_the_named_profile_for_a_test_unit(self) -> None:
         for named in (True, False):
@@ -1267,15 +1277,12 @@ class ProfileDemotionTests(unittest.TestCase):
                 self.assertEqual(promoted, replace(candidate, kind="test_showrunner" if named else "showrunner", doc=doc, unit_type=staff.NotUnit()))
                 self.assertEqual(staff.by_id(candidate.id), promoted)
                 self.assertEqual(staff.by_id(worker.id), worker)
-                if named:
-                    rows = registry_rows.values(path.read_text())
-                    self.assertEqual(rows["roles", new], value)
-                    self.assertNotIn(("roles", old), rows)
-                    owner = models_registry.resolve_profile_owner("showrunner", candidate.id, staff.snapshot())
-                    profile = models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
-                    self.assertEqual((profile.key.removesuffix(".model"), profile.triple.value()), (new, value))
-                else:
-                    self.assertEqual(path.read_text(), text)
+                rows = registry_rows.values(path.read_text())
+                self.assertEqual(rows["roles", new], value)
+                self.assertNotIn(("roles", old), rows)
+                owner = models_registry.resolve_profile_owner("showrunner", candidate.id, staff.snapshot())
+                profile = models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
+                self.assertEqual((profile.key.removesuffix(".model"), profile.triple.value()), (new, value))
 
     def assert_group_profile_conflict_retry(self, case: DemoteShowrunnerTests, direction: str,
                                             children: tuple[staff.StaffRow, ...], key: str) -> None:

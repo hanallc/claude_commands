@@ -98,7 +98,17 @@ Stored references keep the staff id and resolve current staff facts when used.
 ## Test-role routes
 
 `is_test_kind` in `scripts/production/development_roles.py` checks the stored staff kind.
-Live rows use the legacy route.
+Live and test members use the same claim and recovery path for account moves.
+`moves.is_profile_member` selects continuing members of either kind and excludes document workers.
+`moves.is_test_profile_member` limits pilot role moves and scheduled moves to test members.
+The registry uses the production name to distinguish live units with the same name.
+A transfer or role change moves named settings with the director and affected units.
+A retry uses the saved operation and notice ID. A demotion restore also restores the saved settings.
+A director with no named settings keeps the role default.
+Resume finishes a pending profile publication on the receipt host before it forwards the launch.
+Final retirement removes the member’s own model row and account pins.
+A stop, pause, pane close or account move keeps the named profile.
+A cleanup scan without selected members removes only test state.
 
 A new child takes its test status from its parent's stored kind.
 A test producer can start a root showrunner with `add_showrunner.py --production NAME --doc PATH`.
@@ -128,7 +138,9 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/message/send.py` | `_submit_codex_pane`, `_submit_codex_batch_pane`, `_save_transport_proof`, `_release_codex_pane_claim` | Save transport proof and classify a released claim by its staff reservation. |
 | `scripts/message/notifier.sh` | `cmd_new`, `instance_tick`, `cmd_tick` | Store the test role and read its recorded owner at fire time. Start notice recovery for a pending live or test document job. |
 | `scripts/production/broadcast.py` | `_recorded_test_recipient`, `_broadcast`, `_orchestrate`, `_remote_broadcast`, `_retry_delivery_id`, `main` | Use a delivery ID for recorded test recipients. Share it with the peer for a selected test recipient or a retry. |
-| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Use the recorded owner to recover a test unit. |
+| `scripts/accounts/accounts.py` | `_member_pin_command`, `move`, `quota_recovery_target` | Use the staff kind to select permitted accounts. Limit test pin expiry to test members. |
+| `scripts/accounts/moves.py` | `move_member`, `development_move_member` | Read local staff on the authority. Use the stored kind for account routes, paused profile pins and test pin expiry. |
+| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Check the recorded owner. Match the native claim to the pending request for a live or test unit. |
 | `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
 | `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a live or test document job. |
 

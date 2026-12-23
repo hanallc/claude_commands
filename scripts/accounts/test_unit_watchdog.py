@@ -79,6 +79,10 @@ class RecoveryChildImportTests(unittest.TestCase):
         self.assertEqual(child.stderr, "usage: unit_watchdog --recover <account> <session> <result> <source>\n")
 
 
+sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
+restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
+
+
 class QualifiedRecoveryTests(StaffTestCase):
     private_model_config: bool = True
 
@@ -106,7 +110,6 @@ class QualifiedRecoveryTests(StaffTestCase):
         groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"units":"claude2","test":{"claude":"claude3"}}')
-        sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
         with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
@@ -185,6 +188,40 @@ class QualifiedRecoveryTests(StaffTestCase):
                     else:
                         resume.assert_not_called()
 
+    def test_watchdog_restarts_after_an_unusable_claim_expires(self) -> None:
+        groups = checked_groups_file(role_map.groups_file())
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        _ = groups.write_text('{"units":"claude2","test":{"claude":"claude3"}}')
+        cases: tuple[tuple[Literal["unit", "test_unit"], str], ...] = (("unit", "claude2"), ("test_unit", "claude3"))
+        for kind, account in cases:
+            parent = fixture_member("showrunner" if kind == "unit" else "test_showrunner", name=f"{kind}-parent")
+            for other_session in (True, False):
+                name = f"director-{uuid4().hex[:8]}"
+                row = fixture_member(kind, name=name, parent=parent.id,
+                                     worktree=staff.PresentWorktree("natedev", self.root / name))
+                driver = moves.NativeGroupMove(row.id, str(uuid4()) if other_session else row.current_session)
+                request = moves.MemberMoveRequest(uuid4().hex, "fixture-revision", "claude1", driver)
+                _ = moves.queue_member_move(row.id, request)
+                _ = moves.admit_member_move(row.id, request, request.revision)
+                with (self.subTest(kind=kind, other_session=other_session),
+                      patch.object(unit_watchdog, "local_machine", return_value="natedev"),
+                      patch.object(role_map, "is_role_map_host", return_value=True),
+                      patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
+                      patch.object(pane_record, "launch_for_session", return_value={"ended": True}),
+                      patch.object(unit_watchdog, "_checked_test_unit", return_value=unit_lookup.ProvedAbsentUnit()),
+                      patch.object(unit_watchdog, "_fresh_units", return_value=session_staff.LabeledProductions(
+                          {}, members={parent.name: (name,)})),
+                      patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+                      patch.object(stop_resume, "resume", return_value=stop_results.ClaudeUp(
+                          row.current_session, "w1:p1", account)) as resume):
+                    source = sources(kind=kind)[parent.name, name]
+                    assert isinstance(source, unit_watchdog.RecoverySource)
+                    self.assertEqual(restart(source.label, row.current_session, row.id), unit_watchdog.RecoveryPending())
+                    resume.assert_not_called()
+                    os.utime(moves.member_move_claim_folder() / moves.native_row_key(row.id), (1, 1))
+                    self.assertEqual(restart(source.label, row.current_session, row.id), "")
+                    resume.assert_called_once_with(row.current_session, why=unit_watchdog.RECOVERY_REASON, to=account)
+
     def test_watchdog_resumes_only_the_admitted_account_move(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
@@ -196,7 +233,8 @@ class QualifiedRecoveryTests(StaffTestCase):
                                                         staff_owners={parent.name: {director.name: owner}})
         request = moves.MemberMoveRequest("fixture-move", "fixture-revision", "claude2",
                                           moves.NativeGroupMove(director.id, director.current_session))
-        claims = moves.MemberMoveClaims(admitted=moves.MemberMoveClaim(request, 1, "claude1"))
+        _ = moves.queue_member_move(director.id, request)
+        _ = moves.admit_member_move(director.id, request, request.revision, source_account="claude1")
         latest = moves.PendingMoveRequest(moves.MoveMember(director.current_session, director.name),
                                           moves.LatestMoveRequest("fixture-move", "claude2"))
         with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
@@ -204,12 +242,10 @@ class QualifiedRecoveryTests(StaffTestCase):
               patch.object(unit_watchdog, "_checked_test_unit",
                            return_value=observations.checked_unit(parent.name, director.name)),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
-              patch.object(moves, "read_member_move_claims", return_value=claims),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(stop_resume, "resume") as resume,
               patch.object(stop_resume, "move_sessions", return_value=[
                   stop_results.ClaudeUp(director.current_session, "w1:p1", "claude2")]) as move):
-            restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
             newer = replace(latest, request=moves.LatestMoveRequest("newer-move", "claude3"))
             with patch.object(moves, "read_pending_move_request", return_value=newer):
                 self.assertEqual(restart("claude3", director.current_session, director.id, owner.generation),
@@ -250,7 +286,6 @@ class QualifiedRecoveryTests(StaffTestCase):
                 self.assertEqual(accounts.main(list(arguments)), 0)
             return reply.getvalue()
 
-        restart = unit_watchdog._restart  # pyright: ignore[reportPrivateUsage]
         with (patch.object(unit_watchdog, "local_machine", return_value="mac"),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()) as live,
               patch.object(stop_resume, "resume") as resume):
@@ -301,9 +336,17 @@ class QualifiedRecoveryTests(StaffTestCase):
                                                      request=pending, intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT,
                                                      operation=operation)
                 newer = moves.LatestMoveRequest("newer-move", "claude3")
-                moves.write_latest_request(adopted.current_session, newer, name=adopted.name, test_role=True)
+                moves.write_latest_request(adopted.current_session, newer, name=adopted.name)
+                _ = moves.queue_member_move(adopted.id, replace(request, operation=newer.request_id, account=newer.target))
                 self.assertEqual(restart(source.label, adopted.current_session, adopted.id, owner.generation),
                                  unit_watchdog.RecoveryPending())
+                self.assertEqual(moves.read_latest_request(adopted.current_session), newer)
+                resume.assert_not_called()
+                os.utime(moves.member_move_claim_folder() / moves.native_row_key(adopted.id), (1, 1))
+                with patch.object(stop_resume, "resume", return_value=stop_results.ClaudeUp(
+                        adopted.current_session, "w1:p2", "claude3")) as recover:
+                    self.assertEqual(restart(source.label, adopted.current_session, adopted.id, owner.generation), "")
+                    recover.assert_called_once_with(adopted.current_session, why=unit_watchdog.RECOVERY_REASON, to=None)
                 self.assertEqual(moves.read_latest_request(adopted.current_session), newer)
             resume.assert_not_called()
 
@@ -804,7 +847,8 @@ class UnitWatchdogTests(unittest.TestCase):
         self.notices.append(text)
         return "told fixture"
 
-    def resume(self, identity: str, *, why: str, to: str) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+    def resume(self, identity: str, *, why: str, to: str, client: object = None) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+        del client
         self.assertEqual(why, "unit watchdog recovery")
         self.commands.append(["resume", identity, "--to", to, "--only", identity])
         if not Path(cast(str, self.units[identity]["cwd"])).is_dir():
@@ -875,7 +919,6 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = self.add_unit("alpha")
         self.die("alpha")
         _ = self.pass_at(0)
-        sources = unit_watchdog._sources  # pyright: ignore[reportPrivateUsage]
 
         def discover(report: Callable[[str], None], *, kind: Literal["unit", "test_unit"] = "unit"
                      ) -> dict[tuple[str, str], unit_watchdog.RecoverySource | unit_watchdog.NoRecovery]:
@@ -1087,21 +1130,32 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertFalse(pane_record.read("shared")["beta"].get("ended", False))
 
     def test_failed_move_starts_watchdog_recovery_at_once_on_the_group_account(self) -> None:
+        self.check_failed_move_recovery(clear=False)
+
+    def test_clear_keeps_the_failed_group_move_for_watchdog_recovery(self) -> None:
+        self.check_failed_move_recovery(clear=True)
+
+    def check_failed_move_recovery(self, clear: bool) -> None:
         _ = self.add_unit("alpha")
         # The launch is on claude4 and the units group selects claude2, so the result shows which one recovery uses.
         _ = self.fixture.groups(units="claude2")
         with (self.stop_process_leaves(), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(staff, "snapshot", side_effect=self.current_staff),
               patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed("alpha", "never started"))):
-            self.assertEqual(self.shared_move(["alpha"], "claude2", why="account move"),
+            intent = moves.ExplicitMoveTarget.GROUP_ACCOUNT if clear else moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
+            self.assertEqual(self.shared_move(["alpha"], "claude2", why="account move", intent=intent),
                              [stop_resume.ResumePending("alpha", "claude2", "never started")])
         self.assertFalse(pane_record.read("shared")["alpha"].get("ended", False))
         # After its row lock closes, the move hands the unit to the watchdog, which starts it on the group account.
         self.assertEqual(len(self.pending), 1)
         self.assertEqual(self.pending[0][self.pending[0].index("--recover") + 1], "claude2")
         self.assertEqual(len(self.notices), 1)
-        for minute in (0, 2, 4):
-            _ = self.pass_at(minute)
+        if clear:
+            batch, = moves.read_move_progress()
+            self.assertEqual(moves.clear_moves(batch.batch_id), 1)
+        with patch.object(stop_resume, "move_sessions", self.shared_move):
+            for minute in (0, 2, 4):
+                _ = self.pass_at(minute)
         self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude2", "--only", "alpha"]])
         self.assertEqual({entry["sessionId"] for entry in self.fixture.live}, {"alpha"})
 

@@ -145,29 +145,30 @@ class UnitTransferTests(UnitTransferFixture):
                                   mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)})))
         source = Path(__file__).resolve().parents[2]
         defaults = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
-        for stop_at in ("registry", "staff", "staff id", "notice", "failed notice", "collision",
+        for stop_at in ("cross", "live staff", "registry", "staff", "staff id", "notice", "failed notice", "collision",
                         "operator edit", "inherited", "peer", "mixed"):
             with self.subTest(stop_at=stop_at):
                 label = stop_at.replace(" ", "-")
-                case_prefix = f"fixture-{label}" if stop_at in ("staff", "mixed") else f"{prefix}-{label}"
+                case_prefix = f"fixture-{label}" if stop_at in ("staff", "mixed", "live staff", "cross") else f"{prefix}-{label}"
                 giving, receiving, foreign = (f"{case_prefix}-{side}" for side in ("east", "west", "north"))
                 name = f"{case_prefix}-comet"
                 east_doc = self.giving / f"{giving}.md"
                 west_doc = self.receiving / f"{receiving}.md"
                 self.write(east_doc, self.production_doc("demo", self.giving))
                 self.write(west_doc, self.production_doc("other", self.receiving))
-                parent_kind = "showrunner" if stop_at == "mixed" else "test_showrunner"
+                parent_kind = "showrunner" if stop_at in ("mixed", "live staff") else "test_showrunner"
                 east = fixture_member(parent_kind, name=giving, doc=staff.LiveDoc("natedev", east_doc))
-                west = fixture_member(parent_kind, name=receiving, doc=staff.LiveDoc("natedev", west_doc))
+                west = fixture_member("showrunner" if stop_at == "cross" else parent_kind, name=receiving,
+                                      doc=staff.LiveDoc("natedev", west_doc))
                 north = fixture_member(parent_kind, name=foreign)
-                kind = "unit" if stop_at == "mixed" else "test_unit"
+                kind = "unit" if stop_at in ("mixed", "live staff") else "test_unit"
                 row = fixture_member(kind, name=name, parent=east.id,
                                      worktree=staff.PresentWorktree("natedev", self.root / name))
                 neighbor = fixture_member(kind, name=name, parent=north.id)
                 old, new, other = (f"unit.{parent}/{name}" for parent in (giving, receiving, foreign))
                 fallback, value, neighbor_value = "claude:opus:high", "claude:sonnet:medium", "claude:opus:low"
                 saved = f"{defaults}\n[roles]\nunit={fallback}\n{other}={neighbor_value}\n"
-                if stop_at != "inherited":
+                if stop_at not in ("inherited", "mixed"):
                     saved += f"{old}={value}\n"
                 if stop_at == "collision":
                     saved += f"{new}={value}\n"
@@ -175,10 +176,10 @@ class UnitTransferTests(UnitTransferFixture):
                 notice_count = len(self.messages())
                 args = [giving, row.id if stop_at == "staff id" else name, receiving]
                 moved = replace(row, parent=staff.ReportsTo(west.id))
-                if stop_at == "collision":
+                if stop_at in ("collision", "cross"):
                     result = self.invoke(["apply", *args])
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(row.id, result.stderr)
+                    self.assertIn("between live and test" if stop_at == "cross" else row.id, result.stderr)
                     self.assertEqual(staff.by_id(row.id), row)
                     self.assertEqual(models.read_text(), saved)
                     self.assertEqual(len(self.messages()), notice_count)
@@ -217,7 +218,7 @@ class UnitTransferTests(UnitTransferFixture):
                                      "claude:opus:medium")
                     _ = models_registry.save_registry(models, edited, saved, "correct the transferred profile")
                     self.assertEqual(models.read_text(), registry_rows.space_groups(saved))
-                if stop_at in ("registry", "staff", "staff id"):
+                if stop_at in ("live staff", "registry", "staff", "staff id"):
                     target = staff.ProfilePublished if stop_at == "registry" else staff.ProfileComplete
                     publish_stage = staff.record_profile_stage
 
@@ -230,8 +231,9 @@ class UnitTransferTests(UnitTransferFixture):
                         failed = self.invoke(["apply", *args])
                     self.assertNotEqual(failed.returncode, 0)
                     self.assertIn(f"interrupt after {stop_at}", failed.stderr)
-                    with self.assertRaisesRegex(models_registry.ProfileChangePending, str(row.id)):
-                        _ = models_registry.resolve_profile_owner("unit", row.id, staff.snapshot())
+                    if stop_at != "live staff":
+                        with self.assertRaisesRegex(models_registry.ProfileChangePending, str(row.id)):
+                            _ = models_registry.resolve_profile_owner("unit", row.id, staff.snapshot())
                     self.assertNotIn(("roles", old), registry_rows.values(models.read_text()))
                     self.assertEqual(len(self.messages()), notice_count)
                 if stop_at == "staff id":
@@ -313,6 +315,8 @@ class UnitTransferTests(UnitTransferFixture):
                 notices = self.messages()[notice_count:]
                 self.assertEqual(len(notices), 1)
                 self.assertEqual(notices[0][notices[0].index("--key") + 1], f"transfer:{row.id}:{west.id}")
+                if stop_at == "live staff":
+                    self.assertIn("--delivery-id", notices[0])
                 if stop_at == "failed notice":
                     first = self.messages()[notice_count - 2]
                     self.assertNotEqual(notices[0][notices[0].index("--delivery-id") + 1],

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import ExitStack
+from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Barrier
@@ -17,11 +19,77 @@ from scripts.direct import progress_history
 from scripts.herdr import herdr, worker_panes
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_worker
 
 
 class PaneMoveRecoveryTests(unittest.TestCase):
+    def test_wrong_codex_account_refuses_the_move_before_admission(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        row = fixture.worker(family="codex")
+        fixture.dispatch(row)
+        row = staff.by_id(row.id)
+        assert row is not None
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture selection.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        pin = moves.member_pin(row.id, "workers", test_member=False)
+        result = pane_moves.move_worker(row, staff.snapshot(), "codex2", "Hand move.", fixture.run_dir)
+        self.assertEqual(result, accounts.SessionMoveRefused(row.id,
+            "codex2 is not the configured worker account codex1. To move all live workers, run accounts.py move workers codex2."))
+        self.assertEqual(moves.read_member_move_claims(row.id), moves.MemberMoveClaims())
+        self.assertEqual(moves.member_pin(row.id, "workers", test_member=False), pin)
+
+    def test_retry_starts_a_stopped_worker_after_the_selection_changes(self) -> None:
+        for stage in ("queued", "admitted", "launched"):
+            with self.subTest(stage=stage), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests())
+                row = fixture.worker(live=False)
+                fixture.dispatch(row)
+                row = staff.by_id(row.id)
+                assert row is not None
+                target = "claude1" if stage == "launched" else "claude2"
+                _ = accounts.set_group_account("showrunners", "claude1", why="Initial selection.")
+                revision = moves.member_move_revision("showrunners", member=row.id, target=target, test_member=False)
+                request = moves.MemberMoveRequest(uuid4().hex, revision, target)
+                _ = moves.queue_member_move(row.id, request)
+                if stage != "queued":
+                    _ = moves.admit_member_move(row.id, request, revision, source_account="claude3")
+                _ = accounts.set_group_account("showrunners", "claude3", why="New selection.")
+                result = pane_moves.move_worker(row, staff.snapshot(), target, "Retry.", fixture.run_dir)
+                self.assertIsInstance(result, stop_results.ClaudeUp, result)
+                self.assertEqual(len(fixture.world.launches), 1)
+                self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+
+    def test_pane_move_leaves_native_continuation_to_its_owner(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        row = fixture.worker()
+        fixture.dispatch(row)
+        row = staff.by_id(row.id)
+        assert row is not None
+        _ = accounts.set_group_account("showrunners", "claude1", why="Initial selection.")
+        revision = moves.member_move_revision("showrunners", member=row.id, target="claude1", test_member=False)
+        request = moves.MemberMoveRequest(uuid4().hex, revision, "claude1", moves.NativeGroupMove(row.id, row.current_session))
+        _ = moves.queue_member_move(row.id, request)
+        _ = moves.admit_member_move(row.id, request, revision, source_account="claude3")
+        for target, prompts in (("claude1", 0), ("claude2", 1)):
+            with self.subTest(target=target):
+                result = pane_moves.move_worker(row, staff.snapshot(), target, "Hand move.", fixture.run_dir)
+                self.assertIsInstance(result, stop_results.ClaudeUp, result)
+                self.assertEqual(sum(command[:2] == ("agent", "prompt") for command in fixture.world.commands), prompts)
+
+    def test_selection_keeps_a_closed_worker_with_an_admitted_move(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        admitted, empty = rows = tuple(
+            fixture_worker(name, fixture.owner.id, backend=staff.CodexBackend(fixture.root / ".codex1"))
+            for name in ("admitted", "empty"))
+        revision = moves.member_move_revision("workers", member=admitted.id, target="codex2", test_member=False)
+        request = moves.MemberMoveRequest(uuid4().hex, revision, "codex2")
+        _ = moves.queue_member_move(admitted.id, request)
+        _ = moves.admit_member_move(admitted.id, request, revision, source_account="codex1")
+        self.assertEqual(pane_moves.select_workers(rows, staff.snapshot()),
+                         accounts.WorkerMoveSelection((admitted,), (empty,)))
+
     def test_selection_orders_busy_tasks_before_other_tasks_and_uncertain_workers(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         unknown, idle, busy = rows = tuple(fixture.worker(name, family="codex") for name in ("unknown", "idle", "busy"))
@@ -95,6 +163,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
 
     def test_next_pane_move_completes_the_claim_after_host_loss(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
+        _ = write_config_fixture(fixture.root / "conf/accounts.conf", "move.admitted_claim_lease_seconds=30\n")
         worker = fixture.worker("i1716-gomez-2-pane-host-loss")
         fixture.dispatch(worker)
         worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
