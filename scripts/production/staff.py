@@ -1423,11 +1423,17 @@ class StaffSnapshot:
         return self.rows
 
     def published_folders(self, machine: str) -> Iterator[Path]:
+        yield from self.staff_homes(machine)
+        yield from self.open_retirement_folders(machine)
+
+    def staff_homes(self, machine: str) -> Iterator[Path]:
         for row in self.rows:
             for location in (row.worktree, row.launch_folder):
                 if (isinstance(location, (PresentWorktree, SessionLaunchFolder))
                         and same_worktree_host(location.machine, machine)):
                     yield location.path
+
+    def open_retirement_folders(self, machine: str) -> Iterator[Path]:
         for claim in self.retirement_cleanup.values():
             if isinstance(claim, RetirementCheckoutClaim) and same_worktree_host(claim.machine, machine):
                 yield claim.path
