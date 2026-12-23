@@ -5,14 +5,13 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import cast
 
 from scripts.style import candidate_generators as generators
-from scripts.style.git_process import TreeEntry
-from scripts.style.refill_inputs import RefillInputs, UnstoredFact, UnstoredTree, input_identity
+from scripts.style.refill_inputs import RefillInputs, UnstoredFact, input_identity
 
 # Increase this version when a scanner or a partition policy changes.
 CANDIDATE_READER_VERSION = 2
@@ -65,11 +64,9 @@ class RefillFacts:
     """Own source facts, candidate partitions, and candidate dependency edges."""
 
     def __init__(self, connection: sqlite3.Connection, object_store: str, catalog: str, *,
-                 rust: bool = False,
                  on_derived_write: Callable[[int], None] = ignore_derived_writes,
                  writes: RefillWriteBatch | ImmediateRefillWrites = _IMMEDIATE_REFILL_WRITES) -> None:
         self.connection: sqlite3.Connection = connection
-        self.rust: Callable[..., object] | None = self._request if rust else None
         self.object_store: str = object_store
         self.catalog: str = catalog
         self.used: dict[str, set[str]] = {}
@@ -79,7 +76,7 @@ class RefillFacts:
         self.writes: RefillWriteBatch | ImmediateRefillWrites = writes
         self._source_versions: tuple[tuple[str, int], ...] = ()
 
-    def _request(self, action: str, *values: object) -> object:
+    def rust(self, action: str, *values: object) -> object:
         if action.startswith("save-") and not self.connection.in_transaction:
             _ = self.connection.execute("BEGIN IMMEDIATE")
         row = cast(tuple[str], self.connection.execute(
@@ -87,10 +84,8 @@ class RefillFacts:
         return cast(dict[str, object], json.loads(row[0]))["result"]
 
     def _missing_sources(self, blobs: tuple[str, ...]) -> tuple[str, ...]:
-        if self.rust:
-            return tuple(cast(list[str], self._request("lookup-sources", self.object_store,
-                                                       CANDIDATE_READER_VERSION, blobs)))
-        return tuple(blob for blob in blobs if isinstance(self.fact(blob, "source_text"), UnstoredFact))
+        return tuple(cast(list[str], self.rust("lookup-sources", self.object_store,
+                                                   CANDIDATE_READER_VERSION, blobs)))
 
     @contextmanager
     def publication(self) -> Generator[None]:
@@ -134,12 +129,8 @@ class RefillFacts:
         self.publish(lambda: self.store_input(kind, identities, version, result))
 
     def source_versions(self) -> tuple[tuple[str, int], ...]:
-        if self.rust:
-            versions = tuple((table, version) for table, version in cast(
-                list[tuple[str, int]], self._request("lookup-versions")))
-        else:
-            versions = tuple(cast(list[tuple[str, int]], self.connection.execute(
-                "SELECT source_table,version FROM refill_tables ORDER BY source_table").fetchall()))
+        versions = tuple((table, version) for table, version in cast(
+            list[tuple[str, int]], self.rust("lookup-versions")))
         # Queued writes share one copy of unchanged versions instead of one copy each.
         if versions == self._source_versions:
             return self._source_versions
@@ -149,111 +140,25 @@ class RefillFacts:
     def observe_sources(self) -> None:
         """Acknowledge versions whose triggers already marked dependent rows."""
         def publish() -> None:
-            if self.rust:
-                _ = self._request("save-versions")
-                return
-            _ = self.connection.execute(
-                "UPDATE refill_tables SET applied_version=version WHERE applied_version<>version")
+            _ = self.rust("save-versions")
         self.publish(publish)
-
-    def dependencies(self, table: str, key: str, edges: tuple[tuple[str, str, str], ...]) -> None:
-        """Replace the stored edges of one consumer row. A Git object never changes, so no trigger reads its edge: the
-        consumer row keeps its objects in its own `objects` column, and this stores no `git_object` edge.
-        Unchanged edges stay as they are, so a recalculation with the same sources writes no page (List 203)."""
-        wanted = {(kind, source): identity for kind, source, identity in edges if kind != "git_object"}
-        stored = cast(list[tuple[str, str, str]], self.connection.execute(
-            "SELECT source_kind,source_key,source_identity FROM refill_dependencies WHERE consumer_table=? AND consumer_key=?",
-            (table, key)).fetchall())
-        if {(kind, source): identity for kind, source, identity in stored} == wanted:
-            return
-        _ = self.connection.execute(
-            "DELETE FROM refill_dependencies WHERE consumer_table=? AND consumer_key=?", (table, key))
-        _ = self.connection.executemany("INSERT OR REPLACE INTO refill_dependencies VALUES (?,?,?,?,?)",
-                                      ((table, key, kind, source, identity) for kind, source, identity in edges
-                                       if kind != "git_object"))
-
-    def replace_row(self, table: str, values: Mapping[str, object]) -> None:
-        """Write one memo row by its consumer key. A stored row gets only its changed columns, so SQLite rewrites no
-        index whose columns kept their values (List 203). The update fires the table's UPDATE triggers."""
-        columns = tuple(values)
-        stored = cast(tuple[object, ...] | None, self.connection.execute(
-            f"SELECT {','.join(columns)} FROM {table} WHERE consumer_key=?", (values["consumer_key"],)).fetchone())
-        if stored is None:
-            _ = self.connection.execute(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' * len(columns))})",
-                                        tuple(values.values()))
-            return
-        changed = {column: value for (column, value), old in zip(values.items(), stored, strict=True) if value != old}
-        if changed:
-            _ = self.connection.execute(f"UPDATE {table} SET {','.join(f'{column}=?' for column in changed)} WHERE consumer_key=?",
-                                        (*changed.values(), values["consumer_key"]))
 
     def input_fact(self, kind: str, identities: object, version: int) -> str | UnstoredFact:
         key = (self.object_store, kind, input_identity(identities), version)
         if isinstance(self.writes, RefillWriteBatch) and key in self.writes.inputs:
             return self.writes.inputs[key]
-        if self.rust:
-            result = self._request("lookup-input", *key)
-            return UnstoredFact() if result is None else cast(str, result)
-        row = cast(tuple[str] | None, self.connection.execute(
-            "SELECT result FROM refill_inputs WHERE object_store=? AND input_kind=? "
-            + "AND input_identity=? AND comparator_version=?",
-            (self.object_store, kind, input_identity(identities), version)).fetchone())
-        return UnstoredFact() if row is None else row[0]
+        result = self.rust("lookup-input", *key)
+        return UnstoredFact() if result is None else cast(str, result)
 
     def store_input(self, kind: str, identities: object, version: int, result: str) -> None:
-        if self.rust:
-            _ = self._request("save-input", self.object_store, kind, input_identity(identities), version, result)
-            return
-        _ = self.connection.execute(
-            "INSERT OR IGNORE INTO refill_inputs VALUES (?,?,?,?,?)",
-            (self.object_store, kind, input_identity(identities), version, result))
+        _ = self.rust("save-input", self.object_store, kind, input_identity(identities), version, result)
 
     def fact(self, object_id: str, kind: str, key: str = "") -> str | UnstoredFact:
-        if self.rust:
-            result = self._request("lookup-fact", self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key)
-            return UnstoredFact() if result is None else cast(str, result)
-        row = cast(tuple[str] | None, self.connection.execute(
-            "SELECT fact_text FROM refill_objects WHERE object_store=? AND object_id=? "
-            + "AND reader_version=? AND fact_kind=? AND fact_key=?",
-            (self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key)).fetchone())
-        return UnstoredFact() if row is None else row[0]
+        result = self.rust("lookup-fact", self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key)
+        return UnstoredFact() if result is None else cast(str, result)
 
     def store_fact(self, object_id: str, kind: str, key: str, value: str) -> None:
-        if self.rust:
-            _ = self._request("save-fact", self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key, value)
-            return
-        _ = self.connection.execute(
-            "INSERT OR IGNORE INTO refill_objects "
-            + "(object_store,object_id,reader_version,fact_kind,fact_key,line_count,fact_text) VALUES (?,?,?,?,?,0,?)",
-            (self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key, value))
-
-    def tree(self, object_id: str) -> dict[str, TreeEntry] | UnstoredTree:
-        if self.rust:
-            entries = cast(list[tuple[str, str, str, str]] | None, self._request(
-                "lookup-tree", self.object_store, object_id, CANDIDATE_READER_VERSION))
-            if entries is None:
-                return UnstoredTree()
-            return {name: TreeEntry(mode, kind, target) for name, mode, kind, target in entries}
-        if isinstance(self.fact(object_id, "tree"), UnstoredFact):
-            return UnstoredTree()
-        rows = cast(list[tuple[str, str, str, str]], self.connection.execute(
-            "SELECT fact_key,entry_mode,entry_kind,entry_object FROM refill_objects "
-            + "WHERE object_store=? AND object_id=? AND reader_version=? AND fact_kind='tree_entry' ORDER BY fact_key",
-            (self.object_store, object_id, CANDIDATE_READER_VERSION)).fetchall())
-        return {name: TreeEntry(mode, kind, value) for name, mode, kind, value in rows}
-
-    def store_tree(self, object_id: str, entries: Mapping[str, TreeEntry]) -> None:
-        if self.rust:
-            _ = self._request("save-tree", self.object_store, object_id, CANDIDATE_READER_VERSION,
-                              [(name, item.mode, item.kind, item.object) for name, item in entries.items()])
-            return
-        _ = self.connection.executemany(
-            "INSERT OR IGNORE INTO refill_objects "
-            + "(object_store,object_id,reader_version,fact_kind,fact_key,line_count,entry_mode,entry_kind,entry_object) "
-            + "VALUES (?,?,?,'tree_entry',?,0,?,?,?)",
-            ((self.object_store, object_id, CANDIDATE_READER_VERSION, name, entry.mode, entry.kind, entry.object)
-             for name, entry in entries.items()))
-        self.store_fact(object_id, "tree", "", "")
+        _ = self.rust("save-fact", self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key, value)
 
     def masked(self, blob: str, text: Callable[[], str]) -> generators.MaskedSource:
         stored = self.fact(blob, "masked_source")
@@ -266,56 +171,24 @@ class RefillFacts:
             cast(int, item["line"]), cast(int, item["col"]), cast(str, item["text"]), cast(str, item["kind"]))
             for item in strings])
 
-    def consumer_key(self, rule: str, partition: str) -> str:
-        return json.dumps((self.catalog, rule, partition), separators=(",", ":"))
-
     def partition(self, rule: str, spec: object, partition: CandidatePartition,
                   calculate: Callable[[], generators.Enumeration]) -> generators.Enumeration:
         self.used.setdefault(rule, set()).add(partition.key)
         identity = input_identity((spec, partition.dependencies, CANDIDATE_READER_VERSION))
         failed = any(kind == "blob" and value in self.failed_blobs for kind, _, value in partition.dependencies)
-        if self.rust:
-            saved = self._request("lookup-partition", self.catalog, rule, partition.key, identity, CANDIDATE_READER_VERSION)
-            if not failed and isinstance(saved, str):
-                return decode_enumeration(saved)
-        else:
-            row = cast(tuple[str, int, str] | None, self.connection.execute(
-                "SELECT input_identity,generator_version,sites FROM refill_candidates WHERE catalog=? AND rule=? AND partition=?",
-                (self.catalog, rule, partition.key)).fetchone())
-            if not failed and row is not None and row[:2] == (identity, CANDIDATE_READER_VERSION):
-                return decode_enumeration(row[2])
+        saved = self.rust("lookup-partition", self.catalog, rule, partition.key, identity, CANDIDATE_READER_VERSION)
+        if not failed and isinstance(saved, str):
+            return decode_enumeration(saved)
         before = self.failed_reads
         result = calculate()
         if failed or self.failed_reads != before:
             return result
-        if self.rust:
-            _ = self._request("save-partition", self.catalog, rule, partition.key, identity,
-                              CANDIDATE_READER_VERSION, encode_enumeration(result), partition.dependencies)
-            return result
-        _ = self.connection.execute("INSERT OR REPLACE INTO refill_candidates VALUES (?,?,?,?,?,?)",
-                                    (self.catalog, rule, partition.key, identity, CANDIDATE_READER_VERSION,
-                                     encode_enumeration(result)))
-        key = self.consumer_key(rule, partition.key)
-        _ = self.connection.execute("DELETE FROM refill_dependencies WHERE consumer_table='refill_candidates' AND consumer_key=?",
-                                    (key,))
-        _ = self.connection.executemany("INSERT INTO refill_dependencies VALUES ('refill_candidates',?,?,?,?)",
-                                        ((key, kind, source, value) for kind, source, value in partition.dependencies))
+        _ = self.rust("save-partition", self.catalog, rule, partition.key, identity,
+                          CANDIDATE_READER_VERSION, encode_enumeration(result), partition.dependencies)
         return result
 
     def finish(self) -> None:
-        if self.rust:
-            _ = self._request("save-membership", self.catalog, [(rule, key) for rule, keys in self.used.items() for key in keys])
-            return
-        rows = cast(list[tuple[str, str]], self.connection.execute(
-            "SELECT rule,partition FROM refill_candidates WHERE catalog=?", (self.catalog,)).fetchall())
-        for rule, partition in rows:
-            if partition in self.used.get(rule, set()):
-                continue
-            _ = self.connection.execute("DELETE FROM refill_candidates WHERE catalog=? AND rule=? AND partition=?",
-                                        (self.catalog, rule, partition))
-            _ = self.connection.execute(
-                "DELETE FROM refill_dependencies WHERE consumer_table='refill_candidates' AND consumer_key=?",
-                (self.consumer_key(rule, partition),))
+        _ = self.rust("save-membership", self.catalog, [(rule, key) for rule, keys in self.used.items() for key in keys])
 
     def file_enumeration(self, spec: generators.CandidatesSpec, inputs: RefillInputs, path: str) -> generators.Enumeration:
         blob = inputs.blobs[path]
@@ -383,12 +256,7 @@ class RefillFacts:
                                   lambda: inputs.regex(spec, ()))
         identities = {path: input_identity((asdict(spec), (("blob", path, blob), *dependencies), CANDIDATE_READER_VERSION))
                       for path, blob in inputs.blobs.items()}
-        if self.rust:
-            rows = dict(cast(list[tuple[str, str]], self._request("lookup-partitions", self.catalog, rule)))
-        else:
-            rows = dict(cast(list[tuple[str, str]], self.connection.execute(
-                "SELECT partition,input_identity FROM refill_candidates WHERE catalog=? AND rule=?",
-                (self.catalog, rule)).fetchall()))
+        rows = dict(cast(list[tuple[str, str]], self.rust("lookup-partitions", self.catalog, rule)))
         pending = tuple(path for path in sorted(inputs.blobs) if rows.get(path) != identities[path])
         by_path: dict[str, list[generators.Candidate]] = {}
         if pending:
@@ -405,30 +273,14 @@ class RefillFacts:
         return generators.Enumeration(tuple(result), f"regex:{spec.pattern}")
 
     def trait_declarations(self, blob: str, masked: Callable[[], generators.MaskedSource]) -> tuple[tuple[str, int], ...]:
-        if self.rust:
-            saved = cast(list[tuple[str, int]] | None, self._request(
-                "lookup-traits", self.object_store, blob, CANDIDATE_READER_VERSION))
-            if saved is not None:
-                return tuple((name, line) for name, line in saved)
-            declarations = generators.trait_declarations(masked())
-            if blob not in self.failed_blobs:
-                _ = self._request("save-traits", self.object_store, blob, CANDIDATE_READER_VERSION, declarations)
-            return declarations
-        if isinstance(self.fact(blob, "trait_declarations"), UnstoredFact):
-            declarations = generators.trait_declarations(masked())
-            if blob not in self.failed_blobs:
-                _ = self.connection.executemany(
-                    "INSERT OR IGNORE INTO refill_objects "
-                    + "(object_store,object_id,reader_version,fact_kind,fact_key,line_count,declaration_name,source_line) "
-                    + "VALUES (?,?,?,'trait_declaration',?,0,?,?)",
-                    ((self.object_store, blob, CANDIDATE_READER_VERSION, str(line), name, line)
-                     for name, line in declarations))
-                self.store_fact(blob, "trait_declarations", "", "")
-            return declarations
-        return tuple(cast(list[tuple[str, int]], self.connection.execute(
-            "SELECT declaration_name,source_line FROM refill_objects WHERE object_store=? AND object_id=? "
-            + "AND reader_version=? AND fact_kind='trait_declaration' ORDER BY source_line",
-            (self.object_store, blob, CANDIDATE_READER_VERSION)).fetchall()))
+        saved = cast(list[tuple[str, int]] | None, self.rust(
+            "lookup-traits", self.object_store, blob, CANDIDATE_READER_VERSION))
+        if saved is not None:
+            return tuple((name, line) for name, line in saved)
+        declarations = generators.trait_declarations(masked())
+        if blob not in self.failed_blobs:
+            _ = self.rust("save-traits", self.object_store, blob, CANDIDATE_READER_VERSION, declarations)
+        return declarations
 
     def traits(self, rule: str, spec: generators.CandidatesSpec, inputs: RefillInputs) -> generators.Enumeration:
         paths = inputs.rust_paths(inputs.root)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -95,10 +94,6 @@ class EnclosingItem:
     token_end: int
 
     @property
-    def unproved_lines(self) -> range:
-        return self.body_reading.lines if isinstance(self.body_reading, UnreadItemBody) else range(0)
-
-    @property
     def header(self) -> tuple[str, ...]:
         return self.header_reading.tokens if isinstance(self.header_reading, ReadItemHeader) else ()
 
@@ -117,12 +112,11 @@ class NestedSyntax(Enum):
 
 
 class SourceSites:
-    """A single immutable UTF-8 blob; parsing and ownership indexes are shared by its findings."""
+    """Share the source and parsed items of one immutable UTF-8 blob."""
 
     def __init__(self, source: str, reader: Callable[[str], declarations.DeclaredFile] = declarations.read_declarations) -> None:
         self._read_declarations: Callable[[str], declarations.DeclaredFile] = reader
         self._compressed_source: bytes = zlib.compress(source.encode(), level=1)
-        self._owners: dict[int, declarations.DeclaredItem | declarations.NoDeclarationAtLine] = {}
 
     @property
     def source(self) -> str:
@@ -132,38 +126,9 @@ class SourceSites:
     def lines(self) -> tuple[str, ...]:
         return tuple(self.source.splitlines(keepends=True))
 
-    def release_parsed(self) -> None:
-        """Release indexes after the current findings finish their source reads."""
-        self._owners.clear()
-        for name in ("lines", "declared", "identities", "occurrences", "skeleton", "span_reading", "item_reading"):
-            if name in self.__dict__:
-                del self.__dict__[name]
-
     @cached_property
     def declared(self) -> declarations.DeclaredFile:
         return self._read_declarations(self.source)
-
-    def owner(self, line: int) -> declarations.DeclaredItem | declarations.NoDeclarationAtLine:
-        if line not in self._owners:
-            self._owners[line] = self.declared.declaration_at(line)
-        return self._owners[line]
-
-    @cached_property
-    def identities(self) -> Counter[declarations.Declaration]:
-        return Counter(item.declaration for item in self.declared.declared_items)
-
-    @cached_property
-    def occurrences(self) -> dict[declarations.DeclaredItem, Counter[str]]:
-        return {item: Counter(line.strip() for line in self.lines[item.first_line - 1:item.last_line])
-                for item in self.declared.declared_items}
-
-    @cached_property
-    def skeleton(self) -> tuple[str, ...]:
-        """Imports, impl headers and unsupported source remain outside proved fn/type bodies."""
-        covered = {line for item in self.declared.declared_items
-                   if item.declaration.keyword in {'fn', 'struct', 'enum', 'union', 'type', 'trait'}
-                   for line in range(item.first_line, item.last_line + 1)}
-        return tuple(text for line, text in enumerate(self.lines, 1) if line not in covered)
 
     @cached_property
     def span_reading(self) -> tuple[style_footprint.TokenSpan, ...] | style_footprint.UnreadableTokenSpans:
@@ -473,76 +438,6 @@ class SourceSites:
             raise reading
         return reading
 
-    def owner_chain(self, line: int) -> tuple[tuple[str, ...], ...]:
-        if any(line in item.unproved_lines for item in self.items):
-            raise UnreadableSourceItems("site inside an unproved owner body")
-        return tuple(item.identity for item in self.items if item.first <= line <= item.last)
-
-    def same_owner(self, old_line: int, other: SourceSites, new_line: int) -> bool:
-        old = self.owner(old_line)
-        new = other.owner(new_line)
-        chain = self.owner_chain(old_line)
-        if (chain != other.owner_chain(new_line)
-                or any(sum(item.identity == identity for item in self.items) != 1
-                       or sum(item.identity == identity for item in other.items) != 1 for identity in chain)):
-            return False
-        # Names and nesting alone do not retain a judgment across a changed signature.
-        # Headers come from the same item parser; comments and body edits are not headers.
-        if (tuple(item.header for item in self.items if item.first <= old_line <= item.last)
-                != tuple(item.header for item in other.items if item.first <= new_line <= item.last)):
-            return False
-        text = self.lines[old_line - 1].strip()
-        if isinstance(old, declarations.DeclaredItem) and isinstance(new, declarations.DeclaredItem):
-            if any(isinstance(owner, (declarations.UnreadableImplementedType, declarations.UnreadableImplementedTrait))
-                   for owner in (old.implemented_type, old.implemented_trait, new.implemented_type, new.implemented_trait)):
-                return False
-            return ((old.declaration, old.implemented_type, old.implemented_trait)
-                    == (new.declaration, new.implemented_type, new.implemented_trait)
-                    and self.identities[old.declaration] == other.identities[new.declaration] == 1
-                    and self.occurrences[old][text] == other.occurrences[new][text] == 1)
-        if isinstance(old, declarations.DeclaredItem) or isinstance(new, declarations.DeclaredItem):
-            return False
-        # Outside readable declarations require a globally unique line in each file.
-        return (sum(line.strip() == text for line in self.lines)
-                == sum(line.strip() == text for line in other.lines) == 1)
-
-    def locates_subject(self, line: int, subject: str) -> bool:
-        """A type proposal's before text must name source in the item at its anchor."""
-        owner = self.owner(line)
-        if isinstance(owner, declarations.DeclaredItem):
-            source = "".join(self.lines[owner.first_line - 1:owner.last_line])
-        else:
-            enclosing = [item for item in self.items if item.first <= line <= item.last]
-            if not enclosing:
-                return False
-            item = min(enclosing, key=lambda item: item.last - item.first)
-            source = "".join(self.lines[item.first - 1:item.last])
-        before = declarations.source_tokens(subject)
-        words = declarations.source_tokens(source)
-        return bool(before) and any(words[start:start + len(before)] == before
-                                    for start in range(len(words) - len(before) + 1))
-
-    def same_item(self, old_line: int, other: SourceSites, new_line: int) -> bool:
-        old = self.owner(old_line)
-        new = other.owner(new_line)
-        if not isinstance(old, declarations.DeclaredItem) or not isinstance(new, declarations.DeclaredItem):
-            # Impl headers have no named declaration. Use the existing item parser's complete span.
-            before = [item for item in self.items if item.kind == "impl" and item.first <= old_line <= item.last]
-            after = [item for item in other.items if item.kind == "impl" and item.first <= new_line <= item.last]
-            if len(before) != 1 or len(after) != 1:
-                return False
-            a, b = before[0], after[0]
-            return (a.identity == b.identity
-                    and sum(item.identity == a.identity for item in self.items) == 1
-                    and sum(item.identity == b.identity for item in other.items) == 1
-                    and self.lines[a.first - 1:a.last] == other.lines[b.first - 1:b.last]
-                    and self.skeleton == other.skeleton)
-        if old.declaration.keyword not in {'fn', 'struct', 'enum', 'union', 'type', 'trait'}:
-            return False
-        return (self.same_owner(old_line, other, new_line)
-                and self.lines[old.first_line - 1:old.last_line] == other.lines[new.first_line - 1:new.last_line]
-                and self.skeleton == other.skeleton)
-
 
 def unchanged_lines(patch: str, before: SourceSites, after: SourceSites) -> dict[int, int]:
     """Map only equal intervals of the existing diff parser, including the unchanged tail."""
@@ -560,4 +455,3 @@ def unchanged_lines(patch: str, before: SourceSites, after: SourceSites) -> dict
     # Git disregards some line-ending distinctions; byte equality is authoritative.
     return {old: new for old, new in result.items()
             if 1 <= new <= len(after.lines) and before.lines[old - 1] == after.lines[new - 1]}
-

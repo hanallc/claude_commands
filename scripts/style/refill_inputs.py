@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
 from enum import Enum
@@ -18,18 +18,12 @@ from typing import Protocol
 
 from scripts.style import candidate_generators as generators
 from scripts.style import style_reader
-from scripts.style.style_config import ReaderSource
 from scripts.style.git_process import CheckCouldNotRun
 from scripts.style.git_process import GitReadFailed, TreeEntry, blob_contents, run_git
 
 @dataclass(frozen=True)
 class UnstoredFact:
     """The immutable input has no completed fact for this reader."""
-
-
-@dataclass(frozen=True)
-class UnstoredTree:
-    """The tree has no completed entry set for this reader."""
 
 
 class ImmutableCandidateFacts(Protocol):
@@ -40,8 +34,6 @@ class ImmutableCandidateFacts(Protocol):
 
     def fact(self, object_id: str, kind: str, key: str = "") -> str | UnstoredFact: ...
     def store_fact(self, object_id: str, kind: str, key: str, value: str) -> None: ...
-    def tree(self, object_id: str) -> dict[str, TreeEntry] | UnstoredTree: ...
-    def store_tree(self, object_id: str, entries: Mapping[str, TreeEntry]) -> None: ...
     def masked(self, blob: str, text: Callable[[], str]) -> generators.MaskedSource: ...
 
 
@@ -116,86 +108,22 @@ class RefillInputs:
 
     root: Path = Path("/export")
 
-    def __init__(self, repo: Path, tree: str, facts: ImmutableCandidateFacts, *,
-                 reader_source: ReaderSource = ReaderSource.PYTHON) -> None:
+    def __init__(self, repo: Path, tree: str, facts: ImmutableCandidateFacts) -> None:
         self.repo: Path = repo
         self.tree: str = tree
         self.facts: ImmutableCandidateFacts = facts
-        self.blobs: dict[str, str] = {}
-        self.entries: dict[str, TreeEntry] = {}
-        self.trees: set[str] = set()
         self.manifests: dict[str, dict[str, object]] = {}
-        if reader_source == ReaderSource.RUST:
-            try:
-                inventory = style_reader.read_trees(repo, (tree,))[tree]
-            except style_reader.ReaderError as error:
-                raise CheckCouldNotRun(str(error)) from error
-            self.trees = {tree, *(entry.object for entry in inventory.entries.values() if entry.kind == "tree")}
-            self.entries = {path: entry for path, entry in inventory.entries.items() if entry.kind != "tree"}
-            self.blobs = {path: entry.object for path, entry in self.entries.items() if entry.kind == "blob"}
-        else:
-            self._walk(tree, "")
+        try:
+            inventory = style_reader.read_trees(repo, (tree,))[tree]
+        except style_reader.ReaderError as error:
+            raise CheckCouldNotRun(str(error)) from error
+        self.trees: set[str] = {tree, *(entry.object for entry in inventory.entries.values() if entry.kind == "tree")}
+        self.entries: dict[str, TreeEntry] = {path: entry for path, entry in inventory.entries.items() if entry.kind != "tree"}
+        self.blobs: dict[str, str] = {path: entry.object for path, entry in self.entries.items() if entry.kind == "blob"}
         self._verify()
         self.directories: frozenset[str] = frozenset(
             parent.as_posix() for path in self.blobs for parent in PurePosixPath(path).parents
         )
-
-    def _walk(self, tree: str, prefix: str) -> None:
-        pending: list[tuple[str, str]] = [(tree, prefix)]
-        while pending:
-            current = pending
-            pending = []
-            nodes: dict[str, dict[str, TreeEntry]] = {}
-            unread: dict[str, str] = {}
-            for object_id, _ in current:
-                stored = self.facts.tree(object_id)
-                if isinstance(stored, UnstoredTree):
-                    unread[object_id] = object_id
-                else:
-                    nodes[object_id] = stored
-            if unread:
-                nodes.update(self.read_trees(tuple(unread)))
-                for object_id in unread:
-                    self.facts.store_tree(object_id, nodes[object_id])
-            for object_id, directory in current:
-                self.trees.add(object_id)
-                for name, entry in nodes[object_id].items():
-                    path = directory + name
-                    if entry.kind == "tree":
-                        pending.append((entry.object, path + "/"))
-                    else:
-                        self.entries[path] = entry
-                        if entry.kind == "blob":
-                            self.blobs[path] = entry.object
-
-    def read_trees(self, objects: tuple[str, ...]) -> dict[str, dict[str, TreeEntry]]:
-        """Stream changed tree objects through the existing Git batch transport."""
-        command = ("git", "-C", str(self.repo), "cat-file", "--batch")
-        result: dict[str, dict[str, TreeEntry]] = {}
-        with tempfile.TemporaryFile() as output:
-            _ = run_git(command, input="".join(object_id + "\n" for object_id in objects).encode(), output=output)
-            _ = output.seek(0)
-            for object_id in objects:
-                header = output.readline().split()
-                if len(header) != 3 or header[:2] != [object_id.encode(), b"tree"] or not header[2].isdigit():
-                    raise GitReadFailed(command, 0, "invalid candidate tree response")
-                content = output.read(int(header[2]))
-                if len(content) != int(header[2]) or output.read(1) != b"\n":
-                    raise GitReadFailed(command, 0, "incomplete candidate tree response")
-                entries: dict[str, TreeEntry] = {}
-                offset = 0
-                while offset < len(content):
-                    space = content.index(b" ", offset)
-                    end = content.index(b"\0", space)
-                    mode = content[offset:space].decode().zfill(6)
-                    name = content[space + 1:end].decode(errors="replace")
-                    size = len(object_id) // 2
-                    value = content[end + 1:end + 1 + size].hex()
-                    kind = "tree" if mode == "040000" else "commit" if mode == "160000" else "blob"
-                    entries[name] = TreeEntry(mode, kind, value)
-                    offset = end + 1 + size
-                result[object_id] = entries
-        return result
 
     def _verify(self) -> None:
         required = {**dict.fromkeys(self.trees, "tree"), **dict.fromkeys(self.blobs.values(), "blob")}
