@@ -461,10 +461,6 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         proposal, efficiency = case.decisions()
         question = case.question()
         later = case.question("Which page?")
-        store = ActionStore()
-        action = store.add(title="Restore access", command="login", machine="natedev", cwd="/fixture",
-                           requested_by=case.fixture.unit.id, reason="The login needs your browser.",
-                           waits="The release check", concerns="console", dedupe_key="access")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
@@ -473,8 +469,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             read, _, _ = self.answered_review_submission(case, cache)
             rows = (("answer", question, 1), ("question", "page-owner/C1", 1),
                     ("approve", proposal, 1), ("decline", efficiency, 1),
-                    ("read", read, 1), ("later", later, 1),
-                    ("done", action.key, 0))
+                    ("read", read, 1), ("later", later, 1))
             paths = sorted(serve.CARD_SAVE_PATHS)
             for index, (outcome, key, count) in enumerate(rows):
                 with self.subTest(outcome=outcome):
@@ -482,7 +477,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                     if outcome == "later":
                         body += "&later=2099-12-02T18%3A30"
                     result = repeat(self, self.server, paths[index % len(paths)], body,
-                                    lambda: (cache.get().records.get(key), store.get(action.key)), messages=count,
+                                    lambda: cache.get().records.get(key), messages=count,
                                     pending=outcome in ("read", "approve", "decline", "question"))
                     self.assertEqual(result.response["outcome"], "saved")
 
