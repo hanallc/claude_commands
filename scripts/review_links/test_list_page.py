@@ -2072,6 +2072,29 @@ addEventListener('load',async()=>{
 '''.replace('ACTION', action), reduced_motion=True, add_item=action == 'delete')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_studio_shows_a_closed_item_as_closed_while_it_keeps_the_draft(self) -> None:
+        item = self.add("Keep a note when the item closes", number=2)
+        _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check("""
+ const field=(await openRow(row(2))).querySelector('textarea[name=words]');
+ field.value='Keep the delivery note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ row(2).querySelector('.list-toggle').click();
+""")
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            self.studio_review_check("""
+ window.postMessage('console-shown',location.origin);
+ await until(()=>row(2)?.dataset.state==='Closed');
+ check(document.querySelectorAll('[data-list-item][data-number="2"]').length===1,'Show the item once.');
+ const form=(await openRow(row(2))).querySelector('[data-feedback-form]');
+ check(form.elements.words.value==='Keep the delivery note.','Keep the words.');
+ check(!form.querySelector('[value=remove]'),'A closed item has no Close item button.');
+ check(!form.querySelector('[value=tell]').disabled,'The words can go.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
     def test_studio_sends_the_draft_after_a_closed_item_reload(self) -> None:
         item = self.add("Keep a note across a reload", number=2)
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))

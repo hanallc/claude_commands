@@ -1676,7 +1676,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     close = ''
     if bug:
         close = verdict_buttons(entry, members, works_shown=True, suggested=suggestion is SuggestedAction.WORKS)
-    elif study or entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
+    elif entry.item.state is not list_records.ItemState.CLOSED and (
+            study or entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item)):
         close = CLOSE_ITEM_BUTTON
     repair = ''
     if has_report and not bug:
@@ -7283,6 +7284,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer-bar .list-actions{margin:0;gap:8px}
 .list-composer-bar .list-parking-actions{align-items:center;margin:0;padding-left:14px;border-left:1px solid var(--line)}
 .list-composer-bar .list-parking-actions:not(:has(>:not([hidden]))){display:none}
+.list-composer-bar .list-parking-actions:first-child{padding-left:0;border-left:0}
 .list-composer-bar [data-parked-detail]{margin:0 2px 0 0;font-size:13px;color:var(--ink-2);white-space:nowrap}
 .list-composer-bar .list-tell{margin-left:auto;gap:8px}
 [data-feedback-form] .list-composer-bar :is(button,[data-later-toggle]){min-height:32px;padding:0 12px;border-radius:8px;
@@ -8192,8 +8194,8 @@ async function resolveMissingRow(key){
    recordDetails(row).innerHTML=template.content.querySelector('[data-list-card-detail]').innerHTML;
   }
  }catch(_){row=null;}
- const linked=tableView.linkedItem===key;
- if((!linked && !new Set(draftKeys()).has(key)) || rowIn(content,key) || pendingStudioRows.has(key)){
+ const linked=tableView.linkedItem===key,old=rowIn(content,key);
+ if((!linked && !new Set(draftKeys()).has(key)) || (old && (!row || !needsClosedRow(old))) || pendingStudioRows.has(key)){
   missingRows.delete(key);return;
  }
  if(!row){
@@ -8204,7 +8206,8 @@ async function resolveMissingRow(key){
  missingRows.delete(key);
  closedKeys.add(key);
  row.dataset.closedRow='exact';
- content.querySelector('.list-table table').append(row);
+ if(old) old.replaceWith(row);
+ else content.querySelector('.list-table table').append(row);
  closedPending=pendingClosedRows(content);
  if(rowHasWords(row)) retainedRows.add(key);
  if(linked) tableView.followItemLink({inheritFilters:true});
@@ -8706,9 +8709,12 @@ function restoreStudioDrafts(){
  });
  loadDraftRows();
 }
+// A row that stays for its words shows the state from before the item closed. Read it again when its card is not open.
+const needsClosedRow=row=>retainedRows.has(row.dataset.key) && row.dataset.state!=='Closed' && row!==tableView.openItem;
 function loadDraftRows(){
  for(const key of new Set(draftKeys())){
-  if(!pendingStudioRows.has(key) && !rowIn(content,key) && !missingRows.has(key)){
+  const row=rowIn(content,key);
+  if(!pendingStudioRows.has(key) && (!row || needsClosedRow(row)) && !missingRows.has(key)){
    missingRows.set(key,'');
    void resolveMissingRow(key);
   }
@@ -12409,6 +12415,7 @@ function replaceListRows(fresh){
  closedKeys=knownClosedRows(content);
  closedPending=pendingClosedRows(content);
  bindListControls(!patch || freshOwnersChanged);tableView.replace();
+ loadDraftRows();
  if(linkedArrives){
   tableView.followItemLink({inheritFilters:true,revealInView:true});
   if(tableView.openItem?.dataset.key===linked) tableView.releaseLink(linked);
