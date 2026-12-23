@@ -30,7 +30,7 @@ from pathlib import Path
 from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from dataclasses import replace
-from typing import cast, final
+from typing import cast, final, override
 from unittest import mock
 from scripts.style import _rule_request, approved_renames, rules
 from scripts.style import refill_cells, refill_facts, refill_findings, refill_inputs
@@ -185,6 +185,14 @@ class TicketActionTests(unittest.TestCase):
 
 @final
 class StyleLedgerTicketsTests(LedgerTestCase):
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        # Commit IDs determine the order of the stored ancestry rows.
+        date = "2026-01-01T00:00:00+00:00"
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)))
+        super().setUpClass()
+
     def _use_reader_protocol(self) -> None:
         # The fixture changes numeric settings. The reader uses the repository protocol.
         _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
