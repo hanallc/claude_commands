@@ -36,6 +36,8 @@ A new run waits until removal ends. A failed copy removes its own unfinished bas
 
 A stop signal ends the run through its normal exit. The run removes its copy and releases its base.
 A stop that comes during the removal takes effect after the removal ends.
+A stop through the run record gives the run `stop_grace_seconds` from `shutdown.conf`.
+A longer removal is killed. It leaves a part of the base or of the copy.
 A killed program can leave a base without a holder.
 The tool reports the path and size of each such base. It never uses or removes that base.
 A person decides whether to remove it.
@@ -46,7 +48,7 @@ Each base uses about 2.2 GB. Allow space for these bases.
 - One base for new runs.
 - One for each older base that a run still holds.
 - One for each run with `--new-base`.
-- Each base that a killed program left.
+- Each base, or part of a base, that a killed or slow stopped program left.
 
 ### Staff and checkouts
 
