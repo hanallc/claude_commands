@@ -276,8 +276,6 @@ def kept_launch(saved: completion_receipt.OwnedReceipt | completion_receipt.Unpu
                 identity: ShowrunnerLaunch, revision: str
                 ) -> tuple[KeptStart | None, herdr.HerdrPlace | pane_reader.NotInHerdr]:
     """Keep a saved launch that has a conversation or a process."""
-    from scripts.message import sessions
-
     fields = saved.fields
     owner = saved.owner if isinstance(saved, completion_receipt.OwnedReceipt) else None
     family: Literal["claude", "codex"] = "codex" if fields.get("family") == "codex" else "claude"
@@ -285,7 +283,7 @@ def kept_launch(saved: completion_receipt.OwnedReceipt | completion_receipt.Unpu
         family = models_registry.conversation_family(owner)
     place = codex_launch_place(identity) if family == "codex" else launch_place(identity)
     if (family == "claude" and isinstance(place, pane_reader.NotInHerdr)
-            and sessions.latest_transcript(identity.session_id, identity.config_dir / "projects") is None):
+            and not add_unit.has_conversation(identity.session_id)):
         return None, place
     profile = saved_profile(fields, revision) if str(fields.get("profile")).startswith(f"{family}:") else None
     complete = fields.get("unfinished") is not True and isinstance(place, pane_reader.NotInHerdr)
@@ -359,7 +357,6 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
            mode: staff.CodeMode | staff.NoCodeMode = NO_CODE_MODE) -> herdr.PromptSubmitOutcome:
     """Start once and prove the opening prompt reached this showrunner's transcript."""
     from scripts.accounts import accounts
-    from scripts.message import sessions
     from scripts.whoami.account import named_account_environment
 
     session_id = identity.session_id if isinstance(identity, ShowrunnerLaunch) else resume or ""
@@ -400,8 +397,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
             remember_pending=remember_pending,
             bind_recipient=bind_recipient, before_type=before_type, opening_receipt=opening_receipt)
     transcript = herdr.SessionTranscript(selected.dir, session_id)
-    resuming = bool(resume) or (isinstance(identity, ShowrunnerLaunch)
-        and sessions.latest_transcript(transcript.session_id, transcript.config_dir / "projects") is not None)
+    resuming = bool(resume) or isinstance(identity, ShowrunnerLaunch) and add_unit.has_conversation(session_id)
     if not resuming:
         transcript = herdr.SessionTranscript(selected.dir, "")
     prompt = opening_prompt(child.doc, "claude", resuming)
@@ -595,13 +591,12 @@ def _main(argv: list[str], parent_source: Parent) -> int:
         if live and isinstance(place, pane_reader.NotInHerdr) and (pending_fields := add_unit.read_opening(claim)):
             pane = add_unit.codex_start_pane(pending_fields)
             pending_resume = pending_fields.get("resume") or None
-            if pane.runs or pane.place is None and not pending_fields.get("launch_marker") and pending_resume is None:
+            if pane.runs or not pane.owned and not pending_fields.get("launch_marker") and pending_resume is None:
                 if pane.place is not None and pane.place.pane != pending_fields["pane"]:
                     pending_fields["pane"] = pane.place.pane
                     write_text_atomic(claim, json.dumps(pending_fields) + "\n")
             else:
-                if pane.place is not None:
-                    herdr.close_agent(pane.place.session, pane.place.pane)
+                add_unit.close_codex_start_pane(child.name, pane)
                 claim.unlink()
                 if pending_resume is None and kept is None:
                     print(add_unit.dropped_start(child.name))

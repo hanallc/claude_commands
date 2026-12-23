@@ -709,6 +709,11 @@ def _unit_member(production: Production, unit: str, record: staff.StaffSnapshot,
     return record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
 
 
+def has_conversation(session_id: str) -> bool:
+    """Search the folder of each Claude account. An empty transcript holds no conversation."""
+    return any(path.stat().st_size for path in sessions.transcript_locations(session_id))
+
+
 def _has_no_conversation(row: staff.StaffRow) -> bool:
     """Tell whether an interrupted Claude start enrolled this live unit and then made no conversation."""
     if (development_roles.is_test_kind(row.kind)
@@ -716,8 +721,7 @@ def _has_no_conversation(row: staff.StaffRow) -> bool:
             or row.worktree.machine != remote.local_machine()
             or not isinstance(sessions.session_liveness(row.current_session), sessions.SessionNotLive)):
         return False
-    home = row.home.path if isinstance(row.home, staff.SessionHome) else Path.home() / ".claude"
-    return sessions.latest_transcript(row.current_session, home / "projects") is None
+    return not has_conversation(row.current_session)
 
 
 def replace_start_session(row: staff.StaffRow, native: staff.StaffId, family: member_launch.Family, home: Path) -> staff.StaffRow:
@@ -755,7 +759,7 @@ def kept_claude_start(pending: Path) -> KeptClaudeStart | None:
     session_id = str(staff.native_id(fields["session_id"]))
     home = Path(fields["config_dir"]) if fields.get("config_dir") else _opening_home(fields)
     runs = isinstance(observed, LivePendingOpening)
-    if not runs and sessions.latest_transcript(session_id, home / "projects") is None:
+    if not runs and not has_conversation(session_id):
         return None
     settings = (models_registry.LaunchSettings("claude", fields["model"], fields.get("effort", ""), fields.get("service_tier", ""))
                 if fields.get("model") else None)
@@ -805,8 +809,7 @@ def live_codex_start(production: Production, unit: str, record: staff.StaffSnaps
             return True
         codex_role = (member is None or _has_no_conversation(member)) and _role_selects_codex(production, unit, record)
         _clear_unit_intent(production, unit)
-        if pane.place is not None:
-            herdr.close_agent(pane.place.session, pane.place.pane)
+        close_codex_start_pane(unit, pane)
         pending.unlink(missing_ok=True)
         print(dropped_start(unit))
         return codex_role
@@ -834,25 +837,39 @@ def _role_selects_codex(production: Production, unit: str, record: staff.StaffSn
 
 
 class CodexStartPane(NamedTuple):
-    """The present pane of a saved Codex start. No place means that the pane is gone."""
+    """The present pane of a saved Codex start. No place means that the pane is gone.
+
+    `owned` means that the pane has the saved terminal. A pane ID alone can name a pane of another session.
+    """
 
     place: herdr.HerdrPlace | None
     runs: bool
+    owned: bool
+
+
+def close_codex_start_pane(name: str, pane: CodexStartPane) -> None:
+    """Close the pane of a dropped start only when the saved terminal proves it."""
+    if pane.place is None:
+        return
+    if pane.owned:
+        herdr.close_agent(pane.place.session, pane.place.pane)
+    else:
+        print(f"{name}: pane {pane.place.pane} stays open. The saved start has no terminal ID for it.")
 
 
 def codex_start_pane(fields: Mapping[str, str]) -> CodexStartPane:
     """Find the claimed terminal. Refuse a process of this start that runs outside it."""
-    place = None
+    place, owned = None, False
     if fields.get("herdr_session") and fields.get("pane"):
         client, terminal = herdr.Herdr(fields["herdr_session"]), fields.get("terminal", "")
         row = next((row for row in client.panes()
                     if (row.get("terminal_id") == terminal if terminal else row["pane_id"] == fields["pane"])), None)
         if row is not None:
-            place = herdr.HerdrPlace(client.session, row["pane_id"])
+            place, owned = herdr.HerdrPlace(client.session, row["pane_id"]), bool(terminal)
             if not isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
-                return CodexStartPane(place, runs=True)
+                return CodexStartPane(place, runs=True, owned=owned)
     require_no_codex_start_process(fields.get("launch_marker", ""), saved_first_turn(fields))
-    return CodexStartPane(place, runs=False)
+    return CodexStartPane(place, runs=False, owned=owned)
 
 
 def require_no_codex_start_process(marker: str, saved: herdr.AgentProcessIdentity | None) -> None:

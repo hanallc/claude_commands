@@ -360,6 +360,8 @@ If the start has a conversation or a process, the repeat continues it with the s
 This repeat needs no `--resume`. It also accepts `--resume` with the conversation of that start.
 A Claude pane receives the saved model and account in a temporary file. The file ends with that start.
 If the start has no conversation and no process, the repeat drops it, prints one line, and uses the current role and account.
+The search for a conversation reads the folder of each Claude account.
+The repeat closes the pane of a dropped Codex start only if the pane has the saved terminal. Otherwise, it prints the pane and leaves it open.
 A new start also takes the staff row of a stopped Claude start that made no conversation.
 An unknown process read refuses, because a second copy of a conversation can start.
 A test member keeps the strict check of its saved profile and account.
