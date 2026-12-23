@@ -397,8 +397,12 @@ def locked_items(identities: Collection[str]) -> Generator[dict[str, ListItem]]:
 
 
 @contextmanager
-def _locked_items(identities: Collection[str], *, rollback: bool) -> Generator[dict[str, ListItem]]:
-    current = index()
+def _locked_items(identities: Collection[str], *, rollback: bool,
+                  current: Index | None = None) -> Generator[dict[str, ListItem]]:
+    # Another thread can remove an item after the caller read the index.
+    current = current or index()
+    if missing := [identity for identity in identities if identity not in current.items]:
+        raise _errors().RowNotListed(f"{', '.join(missing)} is not on the List")
     keepers = {identity: current.items[identity].keeper for identity in identities}
     stores = {keeper: list_records.item_store(keeper) for keeper in sorted(set(keepers.values()))}
     with ExitStack() as locks:
@@ -453,7 +457,7 @@ def _locked_change(key: str, row: str, destination: str = "") -> Generator[tuple
                 identity = next((name for name, saved in current.items.items()
                                  if name != destination and key in saved.item.record_details), identity)
             names = (destination, identity) if destination else (identity,)
-            with _locked_items(names, rollback=not destination) as items:
+            with _locked_items(names, rollback=not destination, current=current) as items:
                 if key in items[identity].record_details:
                     yield identity, items
                     break

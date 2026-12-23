@@ -6092,7 +6092,8 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
     # The items hold the open changes. The reviewed rows of the table are necessary only for the history and the owners.
     source = source_snapshot(path, include_reviewed=include_reviewed or collect_owners, skipped_row=skipped_row,
                              selected_rows=selected_rows)
-    entries = item_changes.index().entries.get(path.name, {})
+    index = item_changes.index()
+    entries = index.entries.get(path.name, {})
     pending: list[dict[str, str]] = []
     history: list[dict[str, str]] = []
     owners: list[dict[str, str]] = []
@@ -6106,7 +6107,7 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
         elif collect_owners:
             owners.append(row.copy())
     for row in (*source.pending, *source.reviewed):
-        if item_changes.row_key(path, row["#"]) in item_changes.index().holders:
+        if item_changes.row_key(path, row["#"]) in index.holders:
             continue
         if selected_rows and row["#"] not in selected_rows:
             continue

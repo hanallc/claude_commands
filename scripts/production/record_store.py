@@ -1287,7 +1287,8 @@ _item_writes = 0
 _item_writes_lock = Lock()
 
 
-def _count_item_write() -> None:
+def count_item_write() -> None:
+    """Tell each open read of the List that this process changed the file of an item."""
     global _item_writes
     with _item_writes_lock:
         _item_writes += 1
@@ -2081,7 +2082,7 @@ class NumberedRecords:
             write_text(live_list_folder(target) if self.collection == "list" else target, f"---\n{header}\n---\n\n{body}")
         finally:
             if self.collection == "list":
-                _count_item_write()
+                count_item_write()
 
     def records[T](self, load: Callable[[str], T], *, sources: list[Path] | None = None,
                    states: tuple[str, ...] = ()) -> list[T]:

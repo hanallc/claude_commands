@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import cast, override
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from scripts.lib import urgency
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
@@ -156,6 +157,63 @@ class ItemWrites(ListPageFixture):
             self.assertEqual(second.items[self.identity].item, self.saved())
 
         press()
+
+    def test_each_direct_write_of_an_item_file_is_counted(self) -> None:
+        """A press reads the List again only when the count is different."""
+        store = records.item_store(MORTY.id)
+
+        def file_change(title: str) -> None:
+            _ = the_list.add_change_item(title, owner=OWNER.id, review_key=KEY, source="test")
+
+        def replace_file() -> None:
+            the_list.publish_list_replacements((store.path(self.identity),))
+
+        def fail_after_the_move() -> None:
+            with patch.object(the_list, "_save", side_effect=ValueError("stop")), self.assertRaisesRegex(ValueError, "stop"):
+                file_change("Fail to file the change")
+
+        def restore() -> None:
+            with self.assertRaisesRegex(ValueError, "stop"), the_list.rollback_published_changes():
+                with store.locked():
+                    the_list.save_item(store, replace(self.saved(), reviews=(*self.saved().reviews, "sdlc/C2")))
+                raise ValueError("stop")
+
+        def remove() -> None:
+            with self.assertRaisesRegex(ValueError, "stop"), the_list.rollback_published_changes():
+                _ = the_list.add_change_item("File another change", owner=OWNER.id, review_key="sdlc/C9", source="test")
+                raise ValueError("stop")
+
+        saved = self.saved()
+        # The failed save writes the first item, then restores the first item and the target.
+        for case, write, count in (("replacement", replace_file, 1), ("restored item", restore, 2), ("removed item", remove, 2),
+                                   ("failed save", fail_after_the_move, 3)):
+            with self.subTest(case):
+                before = record_store.item_writes()
+                write()
+                self.assertEqual(record_store.item_writes() - before, count)
+                self.assertEqual(self.saved(), saved)
+        before = record_store.item_writes()
+        file_change("File the change")
+        self.assertEqual(record_store.item_writes() - before, 2)
+        self.assertNotIn(KEY, self.saved().reviews)
+
+    def test_a_removed_item_is_not_listed(self) -> None:
+        """Another thread can remove the item between the two reads of a press."""
+        records.item_store(MORTY.id).path(self.identity).unlink()
+        with self.assertRaises(review.RowNotListed), item_changes.locked_items((self.identity,)):
+            self.fail("The item is not on the List.")
+
+    def test_a_new_user_zone_reads_each_kept_item_again(self) -> None:
+        _ = self.add("Check the other switch")
+        items = item_changes.index().items
+        with patch.object(records, "read_item", wraps=records.read_item) as reads:
+            with patch.object(records, "kept_zone", return_value=ZoneInfo("Pacific/Auckland")):
+                for expected in (len(items), 0):
+                    self.assertEqual(item_changes.index().items.keys(), items.keys())
+                    self.assertEqual(reads.call_count, expected)
+                    reads.reset_mock()
+            self.assertEqual(item_changes.index().items, items)
+            self.assertEqual(reads.call_count, len(items))
 
     def test_a_deleted_item_leaves_the_memory(self) -> None:
         other = self.add("Check the other switch")

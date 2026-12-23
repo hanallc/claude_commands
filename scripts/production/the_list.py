@@ -1405,11 +1405,17 @@ def rollback_published_changes() -> Generator[None]:
                         if current is None:
                             continue
                     elif write.original is None:
-                        path.unlink()
-                        sync_folder(path.parent)
+                        try:
+                            path.unlink()
+                            sync_folder(path.parent)
+                        finally:
+                            record_store.count_item_write()
                         continue
                     else:
-                        write_bytes_atomic(path, write.original)
+                        try:
+                            write_bytes_atomic(path, write.original)
+                        finally:
+                            record_store.count_item_write()
                         _publish_list_projection(write.store, path)
                         continue
                 _ = unlink(write.store.owner, path.stem, write.added_reviews, source=_PUBLICATION_ROLLBACK_SOURCE)
@@ -2136,6 +2142,7 @@ def publish_list_replacements(paths: Iterable[Path]) -> None:
     for path in paths:
         if path.parent.name != "list" or path.suffix != ".md":
             continue
+        record_store.count_item_write()
         store = item_store(staff.StaffId(path.parent.parent.name))
         if store.valid_id(path.stem) and path.is_file():
             _publish_list_projection(store, path)
@@ -8940,7 +8947,10 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
                 failed: list[str] = []
                 for path in reversed(attempted):
                     try:
-                        _ = copies[path].replace(path)
+                        try:
+                            _ = copies[path].replace(path)
+                        finally:
+                            record_store.count_item_write()
                         _publish_list_projection(records, path)
                     except OSError:
                         failed.append(path.stem)
@@ -9917,7 +9927,10 @@ def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys
             remaining = _assigned_review_keys(row.item.reviews, row.item.id, assigned)
             updated = _replace_list_fields(before, issues.located_numbered_note(before),
                                            {"reviews": json.dumps(remaining, ensure_ascii=False)})
-            write_bytes_atomic(path, updated.encode())
+            try:
+                write_bytes_atomic(path, updated.encode())
+            finally:
+                record_store.count_item_write()
             _publish_list_projection(previous, path)
         yield
 
@@ -9928,6 +9941,7 @@ def _keep_list_projection_on_error(store: record_store.NumberedRecords, path: Pa
         with record_store.keep_file_on_error(path):
             yield
     except Exception:
+        record_store.count_item_write()
         _publish_list_projection(store, path)
         raise
 
