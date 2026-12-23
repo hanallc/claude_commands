@@ -518,7 +518,9 @@ class CheckpointUrgentTests(MergeCheckpointFixture):
         commit = self.checkpoint()
         before = self.git("rev-parse", "HEAD")
         for cause in ("red", "conflict"):
-            with self.subTest(cause=cause):
+            with (self.subTest(cause=cause),
+                  mock.patch.object(land_queue, "order_producer", return_value="producer"),
+                  mock.patch.object(land_queue, "send_merge_wake", return_value=True) as notice):
                 if cause == "conflict":
                     _ = self.push_main_change("src/alpha.txt", "conflicting edit\n")
                 words = self.ordered_checkpoint(commit, land_queue.OrderKind.FIRST)
@@ -535,9 +537,48 @@ class CheckpointUrgentTests(MergeCheckpointFixture):
                 self.assertIn("merge test 1" if cause == "red" else "conflict", output.lower())
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
                 self.assertEqual(land_queue.pending_urgents(), [])
+                sent = [cast(tuple[str, str], call.args) for call in notice.call_args_list]
+                ended = [(owner, text) for owner, text in sent if text.startswith("The order Merge first of alpha 2 ended: ")]
+                self.assertEqual(len(ended), 3)
+                self.assertEqual(len({owner for owner, _ in ended}), 3)
+                self.assertIn("producer", {owner for owner, _ in ended})
+                self.assertIn("new words from nate", ended[0][1])
                 self.assertEqual(land_queue.take_next(), group.group_id)
                 land_queue.clear_rerun(group.group_id)
                 land_queue.withdraw("alpha 2")
+
+    def test_a_stop_that_the_change_did_not_cause_keeps_the_order(self) -> None:
+        self.prepare_after_merge_gate(blocked=False)
+        commit = self.checkpoint()
+        words = self.ordered_checkpoint(commit, land_queue.OrderKind.FIRST)
+        causes = {
+            "no place for the tests": checkpoint_gate.Stop("test", "blocked", "no place", "send it again"),
+            "red on main without the change": checkpoint_gate.Stop("red", "held", "main fails", "repair main"),
+            "machine fault": OSError("no space left on device"),
+            "stop signal": merge_checkpoint.BatchStopped(),
+        }
+        for cause, error in causes.items():
+            with (self.subTest(cause=cause), mock.patch.object(land_queue, "send_merge_wake") as notice,
+                  mock.patch.object(merge_checkpoint, "run", side_effect=error)):
+                with suppress(OSError):
+                    self.assertNotEqual(self.invoke(words).returncode, 0)
+                claimed, = land_queue.pending_urgents()
+                self.assertTrue(claimed.get("order"))
+                notice.assert_not_called()
+                self.assertEqual(shlex.split(land_queue.take_urgent(land_queue.OrderKind.FIRST)), words)
+
+    def test_an_order_for_documents_only_runs_no_merge_tests(self) -> None:
+        self.prepare_after_merge_gate(blocked=False)
+        for kind in (land_queue.OrderKind.BYPASS, land_queue.OrderKind.FIRST):
+            with self.subTest(kind=kind):
+                commit = self.checkpoint(f"docs/plans/{kind}.md", "# Plan\n")
+                result = self.invoke(self.ordered_checkpoint(commit, kind))
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("test: skipped — docs-only (1 Markdown file)", output)
+                self.assertEqual(self.events("checkpoint-test"), [])
+                self.assertEqual(self.after_merge_gate_runs(), [])
+                self.assertEqual(self.git("merge-base", commit, self.assert_pushed(commit)), commit)
 
     def test_bypass_pushes_before_the_red_gate_and_reverts_the_merge(self) -> None:
         self.prepare_after_merge_gate(red=True, blocked=False)
@@ -777,7 +818,7 @@ class OrderRecoveryTests(GroupBatchFixture):
             self.assertEqual(stopped.returncode, 1, stopped.stderr)
             words = shlex.split(args or land_queue.take_urgent(land_queue.OrderKind.FIRST))
             self.assertIn(beta.commit, words)
-            with self.gate(lambda _: (1, "failed order")):
+            with self.gate(lambda call: (1, "failed order") if "beta" in call.present else (0, "")):
                 failed = self.invoke(words)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("merge test 1", failed.stdout + failed.stderr)
@@ -792,6 +833,41 @@ class OrderRecoveryTests(GroupBatchFixture):
             for commit in (alpha.commit, main):
                 _ = self.git("merge-base", "--is-ancestor", commit, tip, cwd=self.origin)
             self.assertEqual(merge_group_record.load(group_id).step, merge_group_record.Step.DONE)
+
+    def test_a_bypass_before_the_push_of_merge_first_publishes_only_its_own_change(self) -> None:
+        alpha = self.row("alpha", 2467)
+        beta = self.row("beta", 2468)
+        with (mock.patch.dict(os.environ, self.env), mock.patch.object(land_queue, "send_merge_wake", return_value=True),
+              mock.patch.object(staff, "caller_identity", return_value="fixture"),
+              mock.patch.object(merge_checkpoint, "start_gate") as background, mock.patch.object(merge_checkpoint, "deliver_gate_result"),
+              mock.patch.object(merge_checkpoint, "_notify_urgent_owner")):
+            self.queue_rows(alpha, beta)
+            land_queue.order("alpha 2", land_queue.OrderKind.FIRST, "now", "test", STARTED)
+            first = shlex.split(land_queue.take_urgent(land_queue.OrderKind.FIRST))
+
+            def order_a_bypass(_: object) -> tuple[int, str]:
+                if "beta 2" in {row["label"] for row in cast(list[land_queue.LineItem], land_queue.read_items())}:
+                    land_queue.order("beta 2", land_queue.OrderKind.BYPASS, "stop the group", "test", STARTED)
+                return 0, ""
+
+            with self.gate(order_a_bypass):
+                stopped = self.invoke(first)
+            output = stopped.stdout + stopped.stderr
+            self.assertNotEqual(stopped.returncode, 0, output)
+            self.assertIn("Merge first of alpha 2 stops for Bypass of beta 2.", output)
+            self.assertIn("the change keeps its claim; send nothing", output)
+            self.assertEqual(self.origin_tip("production"), self.start)
+            bypass = self.invoke(shlex.split(land_queue.take_urgent()))
+            self.assertEqual(bypass.returncode, 0, bypass.stdout + bypass.stderr)
+            background.assert_called_once()
+            published = self.origin_tip("production")
+            _ = self.git("merge-base", "--is-ancestor", beta.commit, published, cwd=self.origin)
+            self.assertNotIn(alpha.commit, self.git("rev-list", published, cwd=self.origin).split())
+            with self.gate(lambda _: (0, "")):
+                resumed = self.invoke(shlex.split(land_queue.take_urgent(land_queue.OrderKind.FIRST)))
+            self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+            self.assertIn(alpha.commit, self.git("rev-list", self.origin_tip("production"), cwd=self.origin).split())
+            self.assertEqual(land_queue.pending_urgents(), [])
 
 
 if __name__ == "__main__":

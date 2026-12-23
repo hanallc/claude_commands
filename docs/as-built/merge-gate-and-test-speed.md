@@ -1389,15 +1389,25 @@ A group ID holds the claim second and the first row's commit. When that ID exist
 Use `land_queue.py merge-first <label> --words "<words>" --tab "<tab>" --at "<time>"` for Merge first.
 Use `land_queue.py bypass <label> --words "<words>" --tab "<tab>" --at "<time>"` for Bypass.
 Each order replaces the previous order on that row.
+With `add --replace`, a Merge first order stays with the new commit of the row.
+A bypass is for one exact commit. It stays only when the commit is the same.
+When the new commit differs, the bypass ends, and the command says that nate must say it again.
+`add --replace`, `withdraw` and a new order also work on a claim that does not run. They refuse a claim that runs.
 The row records nate's exact words, the tab, the time and the session.
 Merge first respects the holds and tests before the push.
 Each queued test step of a Merge first change goes to place 1 of the build line.
 The queue saves nate's words from the order with that move.
 Bypass ignores the holds and starts the full tests after the push.
+A change of documents only runs no merge tests, also with an order.
 The merge unit runs the command in the order notice, even during a group run.
 `take-bypass` takes a fix for main before a bypass.
 `take-merge-first` takes a Merge first row only when neither has priority.
 The command stops the verified detached run of the same merge unit before it gives the single checkpoint arguments.
+A bypass also stops the verified run of a Merge first change for the same destination branch.
+The Merge first change then goes back to the line with its order. Its owners get one notice, and it runs after the bypass.
+A Merge first run checks for a ready bypass immediately before its push. It then saves the start of the push in its run record.
+A run that pushes does not stop. The bypass waits, and the command prints the reason.
+A fix for main without an order stops no run. It waits for the end of the Merge first run, and the command prints the reason.
 A push delays the order. The group returns the selected member and retains the other members.
 The next `recover-group` continues the group on the current main after success or failure.
 The queue saves each claim by ID before it removes the row.
@@ -1410,8 +1420,11 @@ Workers also share a compatibility lock during claims and execution.
 An older worker holds this lock exclusively, which prevents duplicate execution.
 A refusal releases that worker's claim and returns the same request ID without approval.
 A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
-If an explicit order fails before the push, the queue returns the row without the order.
-A machine fault before the push keeps an automatic fix claim for a retry.
+When the change itself is the cause of a stop before the push, the queue returns the row without the order.
+Such causes are its own red tests, its own input, and a conflict or a validation failure that names one of its files.
+The unit, its showrunner and the producer of the item then each get one notice with the reason.
+Each other stop before the push keeps the claim and its order for a retry.
+Examples are a machine fault, a stop signal, no place for the tests, and a test that is red on main without the change.
 A ready order or open order claim stops groups of the same merge unit and destination branch.
 The group checks the line under its lock before publication. A held Merge first order lets the group continue.
 A failed run whose merge is on its destination branch completes the claim, so the unit can take the next order.

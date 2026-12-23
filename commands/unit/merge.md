@@ -89,7 +89,8 @@ Ask the showrunner to run `migrate` and record each approval as described in `co
 2. Run `land_queue.py take-merge-first` for a Merge first notice, even when your group runs.
 3. If the command reports a higher priority, run `take-bypass` first.
    A fix for an open `merge blocking` item takes priority when it has no explicit order.
-4. If a push blocks the order, repeat the command after the push.
+4. If the command prints a reason to wait, repeat the command after that cause ends.
+   A claim whose run stopped before the push keeps its order. The same command gives its arguments again.
 5. Send the exact claim arguments to `merge_checkpoint.py` as one command.
 6. When no group runs, check `take-bypass` and then `take-merge-first` for remaining orders.
 7. After the orders end, run `land_queue.py recover-group`.

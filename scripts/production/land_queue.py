@@ -603,7 +603,10 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, item: 
         row["items"] = list(row_items)
     if approved_by is not None:
         _store_approval(row, approved_by)
+    ended_bypass = False
     with _reconciled() as (items, _groups):
+        if replace:
+            _reopen_claim(items, label)
         pending = pending_urgents()
         _check_urgent_owner(pending, destination, branch, request)
         if any(item["label"] == label for item in pending):
@@ -621,6 +624,13 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, item: 
             if moved := replaced.get("moved"):
                 row["moved"] = moved
             same_commit = _row_commits(replaced, require_all=False) == set(commits)
+            if proof := replaced.get("order"):
+                # nate named the change for Merge first, and one exact commit for a bypass.
+                if same_commit or proof["kind"] == OrderKind.FIRST:
+                    _check_order(row)
+                    row["order"] = proof
+                else:
+                    ended_bypass = True
             row["held_on"] = [hold for hold in replaced.get("held_on", [])
                               if same_commit or not hold.startswith(_ANCESTOR_HOLD)]
         if any(entry["label"] == label and index != previous for index, entry in enumerate(items)):
@@ -643,6 +653,10 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, item: 
             items.append(row)
         else:
             _remove_request(items, items[previous], "replace", (row,))
+    if ended_bypass:
+        print(f"The bypass order of {label} was for the replaced commit, so it ended. nate must say it again for the new commit.",
+              file=sys.stderr)
+    _wake_order(row)
 
 
 def _person_words(words: str, tab: str, at: str) -> PersonWords:
@@ -673,6 +687,7 @@ def move(label: str, *, place: int, words: str, tab: str, at: str) -> None:
 
 def withdraw(label: str) -> None:
     with _reconciled() as (items, _groups):
+        _reopen_claim(items, label)
         index = position(items, label)
         _free(items[index])
         _remove_request(items, items[index], "withdraw")
@@ -715,20 +730,25 @@ def urgent_label(row: LineItem) -> str:
     return f"{title} of {row['label']}"
 
 
+def _check_order(row: LineItem) -> None:
+    from scripts.production import merge_checkpoint
+
+    entry = _claim_request(row)
+    if entry is None or entry.review_trial_refusal:
+        raise Refusal("Order one checkpoint with a valid saved invocation.")
+    args = merge_checkpoint.checkpoint_parser(batch_item=True, saved_item=True).parse_args(shlex.split(entry.invocation))
+    if (cast(bool, args.shrink) or cast(bool, args.as_built) or not cast(str, args.review_trial)
+            or not (cast(str, args.delivers) or "").strip()):
+        raise Refusal("An order needs a code checkpoint with a review trial and a delivery.")
+
+
 def order(label: str, kind: OrderKind, words: str, tab: str, at: str) -> None:
     proof = _person_words(words, tab, at)
     with _reconciled(skip_unchanged=True) as (items, groups):
+        _reopen_claim(items, label)
         row = items[position(items, label)]
         _check_change(row)
-        entry = _claim_request(row)
-        if entry is None or entry.review_trial_refusal:
-            raise Refusal("Order one checkpoint with a valid saved invocation.")
-        from scripts.production import merge_checkpoint
-
-        args = merge_checkpoint.checkpoint_parser(batch_item=True, saved_item=True).parse_args(shlex.split(entry.invocation))
-        if (cast(bool, args.shrink) or cast(bool, args.as_built) or not cast(str, args.review_trial)
-                or not (cast(str, args.delivers) or "").strip()):
-            raise Refusal("An order needs a code checkpoint with a review trial and a delivery.")
+        _check_order(row)
         if group_id := row.get("claimed_by"):
             group = groups[group_id]
             if _publishing(group):
@@ -1338,6 +1358,71 @@ def _reconcile_claim(items: list[LineItem], claim: UrgentClaim) -> None:
     _save_urgent({**claim, "released": True})
 
 
+def _put_back(items: list[LineItem], claim: UrgentClaim, *, keep_order: bool) -> None:
+    """Return the row of a claim to its place in the line."""
+    row = claim["row"]
+    returned: LineItem = {**row, "request_id": _request_id(row), "approval": None}
+    if not keep_order:
+        _ = returned.pop("order", None)
+    returned["invocation"] = shlex.join(_ordinary_words(row))
+    if any(item["label"] == row["label"] for item in items):
+        returned["label"] = f"{row['label']}-{_urgent_id(claim)}"
+    _save_urgent({**claim, "returned": returned})
+    _reconcile_urgent(items)
+
+
+def _claim_runs(row: LineItem) -> bool:
+    destination = _target(row)[0]
+    running = land_runs.running_lands(destination=destination)
+    return (file_lock.probe_existing_exclusive(_urgent_execution_lock(destination)) is file_lock.LockAvailability.HELD
+            or any(land_runs.holds(running, commit) for commit in row["commits"]))
+
+
+def _reopen_claim(items: list[LineItem], label: str) -> None:
+    """Return a claimed row that no worker runs, so that its owner can change it."""
+    for claim in _active_urgents().values():
+        if claim["row"]["label"] == label:
+            if _claim_runs(claim["row"]):
+                raise Refusal(f"{urgent_label(claim['row'])} runs now.")
+            _put_back(items, claim, keep_order=True)
+            return
+
+
+def _tell_owners(row: LineItem, text: str, key: str) -> None:
+    """Send one notice each to the unit of a change, its showrunner and the producer of its item."""
+    owners: set[str] = set()
+    try:
+        record = staff.snapshot()
+    except _UNREADABLE as error:
+        print(f"land_queue: no notice for {row['label']}: {error}", file=sys.stderr)
+        return
+    request = _request_row(row)
+    unit = record.resolve_member_reference(request.unit) if request is not None else None
+    if isinstance(unit, staff.StaffRow):
+        owners.add(unit.id)
+        if parent := record.parent_of(unit):
+            owners.add(parent.id)
+    else:
+        print(f"Cannot find the unit of {row['label']}.", file=sys.stderr)
+    owners.update(order_producer(item) for item in row.get("items") or [row.get("item", "")] if item)
+    for owner in sorted(owners - {""}):
+        _ = send_merge_wake(staff.StaffId(owner), text, key=f"{key}-{owner}")
+
+
+def start_push() -> None:
+    """Save that this process pushes. A ready bypass stops a Merge first run at its last step before the push."""
+    if not (claim_id := land_runs.own_claim()):
+        return
+    with edited(skip_unchanged=True) as items:
+        claim = _active_urgents().get(claim_id)
+        if claim is not None and _claim_kind(claim["row"]) == OrderKind.FIRST:
+            waiting = open_order(items, *_target(claim["row"])[:2])
+            if waiting is not None and _claim_kind(waiting) == OrderKind.BYPASS:
+                print(f"{urgent_label(claim['row'])} stops for {urgent_label(waiting)}.", flush=True)
+                raise BatchStopped()
+        land_runs.note_push()
+
+
 @dataclass(frozen=True)
 class UrgentExecution:
     claim_id: str
@@ -1358,6 +1443,14 @@ class UrgentExecution:
         if _target(self.row)[:2] != (destination, branch):
             raise Refusal("The destination branch of the urgent claim changed.")
 
+    def refuse(self, reason: str) -> None:
+        """End the claim and its order because of the change itself, and tell its owners once."""
+        self.finish(refused=True)
+        if self.row.get("order"):
+            _tell_owners(self.row, f"The order {urgent_label(self.row)} ended: {' '.join(reason.split())}. "
+                         + "The change waits in the merge line without the order. A new order needs new words from nate.",
+                         f"merge-order-ended-{self.claim_id}")
+
     def finish(self, *, refused: bool = False) -> None:
         with _reconciled(skip_unchanged=True) as (items, _groups):
             claim = _active_urgents().get(self.claim_id)
@@ -1366,15 +1459,8 @@ class UrgentExecution:
             if not refused:
                 _save_urgent({**claim, "merged": True})
                 return
-            row = claim["row"]
             # A refused row waits in the line as an ordinary row, so take-bypass does not run it again at once.
-            returned: LineItem = {**row, "request_id": _request_id(row), "approval": None}
-            _ = returned.pop("order", None)
-            returned["invocation"] = shlex.join(_ordinary_words(row))
-            if any(item["label"] == row["label"] for item in items):
-                returned["label"] = f"{row['label']}-{self.claim_id}"
-            _save_urgent({**claim, "returned": returned})
-            _reconcile_urgent(items)
+            _put_back(items, claim, keep_order=False)
 
 
 def _red_fix_path() -> Path:
@@ -1467,19 +1553,25 @@ def take_urgent(kind: OrderKind = OrderKind.BYPASS, *, retry_filing: RetryFiling
     serves = _caller_serves()
     with _legacy_urgent_lock() as legacy:
         if legacy is file_lock.LockResult.BUSY:
+            print("An older merge worker holds the merge line. Repeat the claim command.", file=sys.stderr)
             return ""
         result = _take_urgent(kind, serves, retry_filing)
-        if isinstance(result, GroupStop):
-            _stop_group(result)
+        if isinstance(result, RunStop):
+            _stop_run(result)
             result = _take_urgent(kind, serves, retry_filing)
-            if isinstance(result, GroupStop):
-                raise Refusal("Another merge group started. Repeat the claim command.")
+            if isinstance(result, RunStop):
+                raise Refusal("Another merge run started. Repeat the claim command.")
         return result
 
 
 @dataclass(frozen=True)
-class GroupStop:
+class RunStop:
+    """The run of a group or of a Merge first claim that an order stops."""
+
+    title: str
+    # No text for the run of a claim.
     group_id: str
+    place: tuple[str, str]
     land: land_runs.LandRecord
     reason: str
     record: Path
@@ -1506,37 +1598,39 @@ def _run_record(land: land_runs.LandRecord) -> Path:
 
     values = environment_values(Path("/proc") / str(land["pid"]) / "environ", ("UNIT_DETACHED_RECORD",))
     if not (name := values.get("UNIT_DETACHED_RECORD")):
-        raise Refusal("The merge group has no detached run record.")
+        raise Refusal(f"The merge run {land['pid']} has no detached run record.")
     return Path(name)
 
 
-def _stop_group(stop: GroupStop) -> None:
+def _stop_run(stop: RunStop) -> None:
     from scripts.agents import detached_runs
     from scripts.lib import process_lineage
     from scripts.production import merge_group_record
 
     land = stop.land
-    group_id = stop.group_id
+
+    def pushes() -> bool:
+        return bool(stop.group_id) and _publishing(merge_group_record.load(stop.group_id))
 
     def matches() -> bool:
+        # A claim saves the start of its push in the land record, so the record no longer matches then.
         command = detached_runs.command_group(stop.record)
         lineage = process_lineage.read_caller_lineage(Path("/proc"), land["pid"], land["start"])
         return (command is not None and isinstance(lineage, process_lineage.ConfirmedCallerLineage)
                 and process_lineage.ProcessIdentity(command.group, command.started) in lineage.processes
                 and land in land_runs.running_land_records()
-                and not _publishing(merge_group_record.load(group_id)))
+                and not pushes())
 
     if not matches():
-        raise Refusal(f"Cannot verify the detached run of group {group_id}.")
+        raise Refusal(f"Cannot verify the detached run of {stop.title}. Repeat the claim command.")
     with edited(skip_unchanged=True) as items:
-        group = merge_group_record.load(group_id)
-        if _publishing(group):
-            raise Refusal(f"{stop.reason} waits for the push of group {group_id}.")
-        order = open_order(items, group.pinned.production, group.pinned.merge_branch)
+        if pushes():
+            raise Refusal(f"{stop.reason} waits for the push of {stop.title}.")
+        order = open_order(items, *stop.place)
         if not order or urgent_label(order) != stop.reason:
             raise Refusal("The order changed before the stop.")
     if not detached_runs.stop_command(stop.record, stop.reason, check=matches):
-        raise Refusal(f"Cannot confirm the stop of group {group_id}. Repeat the claim command.")
+        raise Refusal(f"Cannot confirm the stop of {stop.title}. Repeat the claim command.")
 
 
 def _owner_notices(row: LineItem, groups: Mapping[str, merge_group_record.GroupRecord]) -> dict[str, list[str]]:
@@ -1573,31 +1667,63 @@ def _deliver_claim(claim: UrgentClaim) -> str:
     return shlex.join(_urgent_words(claim))
 
 
-def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: RetryFiling | None) -> str | GroupStop:
+class FirstClaim(Enum):
+    """The state of the Merge first claim of a place."""
+
+    ABSENT = auto()
+    RUNS = auto()
+
+
+def _displace_first(items: list[LineItem], row: LineItem) -> RunStop | FirstClaim:
+    """Make an open Merge first claim of the same place give way to this row. Print the reason when the row must wait."""
+    for claim in _active_urgents().values():
+        first = claim["row"]
+        if _claim_kind(first) != OrderKind.FIRST or not same_destination(row, *_target(first)[:2]):
+            continue
+        name = urgent_label(first)
+        for land in land_runs.running_land_records():
+            if land.get("claim_id") != _urgent_id(claim):
+                continue
+            if land.get("pushing"):
+                print(f"{urgent_label(row)} waits for the push of {name}.", file=sys.stderr)
+                return FirstClaim.RUNS
+            if not row.get("order"):
+                # nate, Dec 11: a fix for a red main without an order stops no run.
+                print(f"{urgent_label(row)} waits for the end of {name}. It has no order, so it stops no run.", file=sys.stderr)
+                return FirstClaim.RUNS
+            return RunStop(name, "", _target(first)[:2], land, urgent_label(row), _run_record(land))
+        if _claim_runs(first):
+            print(f"{urgent_label(row)} waits: {name} starts or ends now. Repeat the claim command.", file=sys.stderr)
+            return FirstClaim.RUNS
+        _put_back(items, claim, keep_order=True)
+        _tell_owners(first, f"{name} waits for {urgent_label(row)}. Its order stays, and it runs after that change.",
+                     f"merge-first-waits-{_urgent_id(claim)}")
+        break
+    return FirstClaim.ABSENT
+
+
+def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: RetryFiling | None) -> str | RunStop:
     from scripts.production import merge_bisect, merge_group_record
 
     with _reconciled() as (items, groups), _check_holds(items, retry_filing) as held:
-        for pending in _active_urgents().values():
-            destination = _target(pending["row"])[0]
-            if not serves(destination):
-                continue
-            if _claim_kind(pending["row"]) != kind:
-                if kind == OrderKind.FIRST:
-                    print("take-bypass comes first.", file=sys.stderr)
-                return ""
-            running = land_runs.running_lands(destination=destination)
-            if (file_lock.probe_existing_exclusive(_urgent_execution_lock(destination)) is file_lock.LockAvailability.HELD
-                    or any(land_runs.holds(running, commit) for commit in pending["row"]["commits"])):
-                return ""
+        claims = [claim for claim in _active_urgents().values() if serves(_target(claim["row"])[0])]
+        if kind == OrderKind.FIRST and any(_claim_kind(claim["row"]) != kind for claim in claims):
+            print("take-bypass comes first.", file=sys.stderr)
+            return ""
+        pending = next((claim for claim in claims if _claim_kind(claim["row"]) == kind), None)
+        if pending is not None and _claim_runs(pending["row"]):
+            print(f"{urgent_label(pending['row'])} runs now.", file=sys.stderr)
+            return ""
+        if pending is not None and kind == OrderKind.BYPASS:
             return _deliver_claim(pending)
         active_checkpoints = {(group.pinned.production, group.pinned.merge_branch, member.row)
                               for group in groups.values() if group.step is not merge_group_record.Step.DONE
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
         # nate, Dec 11: the merge unit takes a fix for a red main first, with no order and no stop of a group.
-        candidates = ((_red_fix(row), index, row) for index, row in enumerate(items) if serves(_target(row)[0]))
-        ordered = sorted(candidates, key=lambda entry: (not entry[0], _claim_kind(entry[2]) == OrderKind.FIRST))
-        for red_fix, index, row in ordered:
+        candidates = ((_red_fix(row), row) for row in items if serves(_target(row)[0]))
+        ordered = sorted(candidates, key=lambda entry: (not entry[0], _claim_kind(entry[1]) == OrderKind.FIRST))
+        for red_fix, row in ordered:
             proof = row.get("order")
             if not (proof or red_fix) or (entry := _claim_request(row)) is None:
                 continue
@@ -1611,6 +1737,14 @@ def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: R
                     print("take-bypass comes first.", file=sys.stderr)
                     return ""
                 continue
+            if pending is not None:
+                break
+            if kind == OrderKind.BYPASS:
+                first = _displace_first(items, row)
+                if isinstance(first, RunStop):
+                    return first
+                if first is FirstClaim.RUNS:
+                    return ""
             if proof:
                 for land in land_runs.running_land_records():
                     if not (group_id := land.get("group_id")) or group_id not in groups:
@@ -1623,7 +1757,8 @@ def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: R
                     if _publishing(group):
                         print(f"{urgent_label(row)} waits for the push of group {group_id}.", file=sys.stderr)
                         return ""
-                    return GroupStop(group_id, land, urgent_label(row), _run_record(land))
+                    return RunStop(f"group {group_id}", group_id, (group.pinned.production, group.pinned.merge_branch), land,
+                                   urgent_label(row), _run_record(land))
             notices = _owner_notices(row, groups)
             if proof and (owner := row.get("claimed_by")):
                 from scripts.production import merge_checkpoint
@@ -1637,6 +1772,7 @@ def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: R
                 active_checkpoints.discard((*_target(row)[:2], entry.row))
             if _ready(row) and (*_target(row)[:2], entry.row) not in active_checkpoints:
                 fixes = _open_red_fixes() if red_fix else {}
+                index = next(place for place, entry in enumerate(items) if entry is row)
                 claim = UrgentClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32), notices=notices)
                 _save_urgent(claim)
                 if red_fix:
@@ -1644,7 +1780,9 @@ def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: R
                     write_text_atomic(_red_fix_path(), json.dumps(fixes, indent=1) + "\n")
                 _remove_request(items, row, f"urgent {_urgent_id(claim)}")
                 return _deliver_claim(claim)
-    return ""
+            print(f"{urgent_label(row)} waits: a merge group still holds this change.", file=sys.stderr)
+        # An open Merge first claim continues only when no bypass and no fix for a red main waits.
+        return _deliver_claim(pending) if pending is not None else ""
 
 
 def _running(group: merge_group_record.GroupRecord, running: dict[str, str]) -> bool:
@@ -1886,13 +2024,10 @@ def same_destination(row: LineItem, production: str, branch: str) -> bool:
 
 
 def open_order(items: list[LineItem], production: str, branch: str) -> LineItem | None:
-    """Read claims first. A group can return its own ordered member before the claim."""
-    for row in pending_urgents():
-        if row.get("order") and same_destination(row, production, branch):
-            return row
+    """The next order of a place: a bypass before Merge first, and an open claim before a row of the same kind."""
     first = None
-    for row in items:
-        if row.get("order") and same_destination(row, production, branch) and ready_order(row):
+    for row in (*pending_urgents(), *(row for row in items if ready_order(row))):
+        if row.get("order") and same_destination(row, production, branch):
             if _claim_kind(row) == OrderKind.BYPASS:
                 return row
             first = first or row

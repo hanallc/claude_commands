@@ -1145,6 +1145,128 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.run_line("take-bypass"), (0, "", ""))
         self.assertEqual(self.run_line("take-merge-first"), result)
 
+    def _first_claim(self) -> str:
+        """Claim the Merge first row "show one" and give the claim id."""
+        self._private_list()
+        self._add_approved("show one", "a" * 40)
+        self._order("show one", "merge-first")
+        return shlex.split(self.run_line("take-merge-first")[1])[3]
+
+    def _assert_first_keeps_its_order(self, bypass: str) -> None:
+        proof = self._rows()["show one"].get("order")
+        assert proof is not None
+        self.assertEqual((proof["kind"], proof["words"]), ("merge-first", " do this now "))
+        self.assertEqual(self.run_line("take-merge-first"), (0, "", "take-bypass comes first.\n"))
+        words = shlex.split(bypass)
+        with land_queue.run_urgent_claim(words[3], words) as execution:
+            execution.finish()
+        self.assertIn("a" * 40, self.run_line("take-merge-first")[1])
+
+    def test_a_bypass_stops_a_running_merge_first_and_keeps_its_order(self) -> None:
+        from scripts.agents import detached_runs
+        from scripts.build_queue import scope_activity
+
+        claim_id = self._first_claim()
+        self._add_approved("show two", "b" * 40, urgent=True)
+        self.wakes.clear()
+        path = self.root / "run.json"
+        calls: list[tuple[Path, str]] = []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(land_runs.landing(["a" * 40], claim_id=claim_id, destination="example"))
+            land, = land_runs.running_land_records()
+            write_text_atomic(path, json.dumps({"status": "running", "command_group": land["pid"],
+                                                 "command_started": land["start"]}))
+
+            def stop(record: Path, reason: str, *, check: Callable[[], bool]) -> bool:
+                calls.append((record, reason))
+                self.assertTrue(check())
+                land_runs.note_push()
+                self.assertFalse(check(), "A run that starts its push must not stop")
+                stack.close()
+                return True
+
+            with (patch.object(scope_activity, "environment_values", return_value={"UNIT_DETACHED_RECORD": str(path)}),
+                  patch.object(detached_runs, "stop_command", side_effect=stop)):
+                status, output, errors = self.run_line("take-bypass")
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(calls, [(path, "Bypass of show two")])
+        self.assertIn("b" * 40, output)
+        waits = [owner for owner, text in self.wakes if text.startswith("Merge first of show one waits for Bypass of show two.")]
+        self.assertIn(RUNNER.id, waits)
+        self.assertEqual(len(waits), len(set(waits)))
+        self._assert_first_keeps_its_order(output)
+
+    def test_a_bypass_waits_for_the_push_of_a_merge_first_run(self) -> None:
+        claim_id = self._first_claim()
+        self._add_approved("show two", "b" * 40, urgent=True)
+        with (land_runs.landing(["a" * 40], claim_id=claim_id, destination="example"),
+              patch.object(land_queue, "_run_record", side_effect=AssertionError)):
+            land_runs.note_push()
+            self.assertEqual(self.run_line("take-bypass"),
+                             (0, "", "Bypass of show two waits for the push of Merge first of show one.\n"))
+        self.assertEqual([row["label"] for row in land_queue.pending_urgents()], ["show one"])
+
+    def test_a_bypass_goes_before_a_merge_first_claim_that_does_not_run(self) -> None:
+        _ = self._first_claim()
+        self._add_approved("show two", "b" * 40, urgent=True)
+        status, output, errors = self.run_line("take-bypass")
+        self.assertEqual(status, 0, errors)
+        self.assertIn("b" * 40, output)
+        self._assert_first_keeps_its_order(output)
+
+    def test_a_red_fix_without_an_order_waits_for_merge_first_and_says_why(self) -> None:
+        claim_id = self._first_claim()
+        red = self._blocker("Main fails")
+        self._add_approved("show fix", "b" * 40, item=red.id)
+        with (land_runs.landing(["a" * 40], claim_id=claim_id, destination="example"),
+              patch.object(land_queue, "_run_record", side_effect=AssertionError)):
+            status, output, errors = self.run_line("take-bypass")
+        self.assertEqual((status, output), (0, ""))
+        self.assertIn("waits for the end of Merge first of show one. It has no order, so it stops no run.", errors)
+        self.assertIn("b" * 40, self.run_line("take-bypass")[1])
+
+    def test_a_merge_first_run_stops_before_its_push_for_a_bypass(self) -> None:
+        claim_id = self._first_claim()
+        with land_runs.landing(["a" * 40], claim_id=claim_id, destination="example"):
+            self._add_approved("show two", "b" * 40, urgent=True)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(merge_checkpoint.BatchStopped):
+                land_queue.start_push()
+            self.assertEqual(out.getvalue(), "Merge first of show one stops for Bypass of show two.\n")
+            self.assertFalse(land_runs.running_land_records()[0].get("pushing"))
+            land_queue.withdraw("show two")
+            land_queue.start_push()
+            self.assertTrue(land_runs.running_land_records()[0].get("pushing"))
+
+    def test_replace_keeps_merge_first_and_ends_a_bypass_for_another_commit(self) -> None:
+        self._private_list()
+        for kind, commit, keeps in (("merge-first", "b" * 40, True), ("bypass", "b" * 40, False), ("bypass", "a" * 40, True)):
+            with self.subTest(kind=kind, commit=commit):
+                self._add_approved("show one", "a" * 40)
+                self._order("show one", kind)
+                status, output, errors = self.run_line("add", *self._row_args("show one", commit), "--replace")
+                self.assertEqual((status, output), (0, ""))
+                self.assertEqual(errors, "" if keeps else "The bypass order of show one was for the replaced commit, "
+                                 + "so it ended. nate must say it again for the new commit.\n")
+                proof = self._rows()["show one"].get("order")
+                self.assertEqual(proof["kind"] if proof else "", kind if keeps else "")
+                if keeps:
+                    self.assertIn(commit, self.run_line(f"take-{kind}")[1])
+                land_queue.withdraw("show one")
+
+    def test_the_owner_changes_a_claim_only_while_it_does_not_run(self) -> None:
+        claim_id = self._first_claim()
+        replacement = ("add", *self._row_args("show one", "b" * 40), "--replace")
+        with land_runs.landing(["a" * 40], claim_id=claim_id, destination="example"):
+            for command in (("withdraw", "show one"), replacement):
+                status, _output, errors = self.run_line(*command)
+                self.assertNotEqual(status, 0)
+                self.assertIn("Merge first of show one runs now.", errors)
+        self.assertEqual(self.run_line(*replacement), (0, "", ""))
+        self.assertIn("b" * 40, self.run_line("take-merge-first")[1])
+        land_queue.withdraw("show one")
+        self.assertEqual((self._rows(), land_queue.pending_urgents()), ({}, []))
+
     def test_order_blocks_publication_and_recovery_until_removed(self) -> None:
         self._private_list()
         self._add_approved("show one", "a" * 40)

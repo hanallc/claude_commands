@@ -1297,6 +1297,10 @@ def _row_refusal(error: checkpoint_gate.Stop) -> bool:
     return error.state == "held" and not isinstance(error, _MachineHold)
 
 
+class _CheckoutConflict(checkpoint_gate.Stop):
+    """A held stop from an open merge or from live files. A group returns the row; an order keeps its claim."""
+
+
 class _MergeInputRefused(checkpoint_gate.Stop):
     """The checkpoint input is refused: no List item, an item conflict, no review line or a closing scope fault.
 
@@ -2121,7 +2125,7 @@ def read_open_merge(path: Path) -> OpenMerge | NoOpenMerge:
 
 def require_closed_merge(checkout: Path) -> None:
     if isinstance(read_open_merge(merge_head_path(checkout)), OpenMerge):
-        raise checkpoint_gate.Stop("push", "held", OPEN_MERGE_ERROR,
+        raise _CheckoutConflict("push", "held", OPEN_MERGE_ERROR,
                                    "the showrunner will inspect the merge branch")
 
 
@@ -2147,6 +2151,7 @@ class MainConflict(checkpoint_gate.Stop):
     def __init__(self, paths: tuple[str, ...], error: str) -> None:
         super().__init__("push", "held", f"origin/main conflicts: {', '.join(paths)}; {error}",
                          "merge origin/main into the merge branch, resolve the conflict, and run the push again")
+        self.paths: tuple[str, ...] = paths
 
 
 def main_merge_subject(production: ProductionDocument) -> str:
@@ -2254,6 +2259,7 @@ def push_git(production: ProductionDocument, tested_tip: str) -> str:
             except (behavior_check.BehaviorCheckError, OSError) as error:
                 raise checkpoint_gate.Stop("push", "held", str(error),
                                            "complete the behavior check and send the checkpoint again") from error
+        land_queue.start_push()
         _ = CHECKPOINT_PUSH_STARTED.set(True)
         return good(git(source, *args), "push")
 
@@ -2369,7 +2375,7 @@ def require_live_files_clear(checkout: Path, tip: str, step: str) -> None:
         raise _MachineHold(step, "held", f"cannot verify live files: {error}",
                            "repair the registered production documents, then resume the merge") from error
     if refusal:
-        raise checkpoint_gate.Stop(step, "held", refusal, "remove the listed conflicts before publication")
+        raise _CheckoutConflict(step, "held", refusal, "remove the listed conflicts before publication")
 
 
 def validate_checkpoint_copy(production: ProductionDocument, base: str, command: list[str], log: Path, *,
@@ -2536,6 +2542,7 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
     # A legacy main production pushes main in push_direct.sh, so its changes go on their items first.
+    land_queue.start_push()
     if before_publish is None:
         promotion.add_before_direct_main(production, tip)
     else:
@@ -3248,8 +3255,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
             docs_paths, gate_rows = checkpoint_test_selection(parents)
         else:
             docs_paths, gate_rows = checkpoint_test_selection(((request, before_merge_tip),))
-        if request.merge_kind in (land_queue.MergeKind.BYPASS, land_queue.MergeKind.FIRST):
-            docs_paths, gate_rows = frozenset[str](), (request,)
         if request.merge_kind != land_queue.MergeKind.BYPASS and gate_rows and isinstance(gate_start, FreshGate) and isinstance(batch_checkout, NoBatchGateRun):
             require_merge_test_programs(request.merge_tests, checkout)
         work_branch = checkpoint_work_branch(request, already_merged=already)
@@ -3410,12 +3415,14 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
             raise
         if isinstance(error, CheckpointValidationFailed) and isinstance(request.production, GateProduction):
             single_green_path(request.production).unlink(missing_ok=True)
+        if urgent_claim is not None and _change_refused(request, error):
+            urgent_claim.refuse(error.detail)
         return report_validation_push_stop(error, ((request, own_paths),))
     except checkpoint_gate.Stop as error:
         if isinstance(batch_checkout, BatchGateRun):
             raise
-        if urgent_claim is not None and urgent_claim.kind == land_queue.MergeKind.FIX and _urgent_refused(request, error):
-            urgent_claim.finish(refused=True)
+        if urgent_claim is not None and _change_refused(request, error):
+            urgent_claim.refuse(error.detail)
         return report_checkpoint_stop(request, error)
     except (OSError, ValueError) as error:
         if isinstance(batch_checkout, BatchGateRun):
@@ -3477,25 +3484,33 @@ def run_single(request: MergeRequest, *, urgent: land_queue.UrgentExecution | No
         return run(request, urgent_claim=urgent)
     except BatchStopped:
         return report_checkpoint_stop(request, checkpoint_gate.Stop(
-            "merge", "stopped", "the checkpoint run was stopped", "send this checkpoint again"))
+            "merge", "stopped", "the checkpoint run was stopped",
+            "send this checkpoint again" if urgent is None else "the change keeps its claim; send nothing"))
     except checkpoint_gate.Stop as error:
-        if urgent is not None and urgent.kind == land_queue.MergeKind.FIX and _urgent_refused(request, error):
-            urgent.finish(refused=True)
+        if urgent is not None and _change_refused(request, error):
+            urgent.refuse(error.detail)
         return report_checkpoint_stop(request, error)
 
 
-def _urgent_refused(request: MergeRequest, error: checkpoint_gate.Stop) -> bool:
-    """Return a claim to the line when the stop refuses its own input and nothing of it reached origin.
+def _change_refused(request: MergeRequest, error: checkpoint_gate.Stop) -> bool:
+    """Whether the change itself caused the stop of its claim, and nothing of it reached origin.
 
-    A machine fault or a stop after the push keeps the claim for a retry.
+    A machine fault, a stop signal, no place for the tests, a red main and a stop after the push keep the claim for a retry.
     """
     if isinstance(error, MissingCheckpoint) or error.step == "input":
         return True
-    if not _row_refusal(error):
+    named = isinstance(error, (MainConflict, ValidationPushFailed))
+    if not named and not isinstance(error, checkpoint_gate.RedCheckpointTests) and (
+            not _row_refusal(error) or error.step == "red" or isinstance(error, _CheckoutConflict)):
         return False
+    checkout = request.production.checkout
     try:
         published = fetch_gate_base(request.production, "urgent")
-        return not batch_ancestor(request.production.checkout, request.commit, published)
+        if batch_ancestor(checkout, request.commit, published):
+            return False
+        # A conflict or a validation failure is of this change only when it names a file of the change.
+        return not named or bool({str(checkout / path) for path in changed_paths(request, published)}
+                                 & {str(checkout / path) for path in error.paths})
     except (checkpoint_gate.Stop, OSError):
         return False
 
@@ -7151,26 +7166,25 @@ def main() -> int:
         with (land_queue.run_urgent_claim(urgent_claim, sys.argv[1:]) if urgent_claim else nullcontext()) as urgent:
             try:
                 request = request_from(args, claim=urgent) if urgent else request_from(args)
-                owners = [f"{request.unit.name} {request.phase}"]
                 if urgent is not None:
                     urgent.check_target(request.production.name, request.production.merge_branch)
-                with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
-                      land_runs.landing([request.commit], owners, destination=request.production.name)):
-                    if urgent is None:
-                        return run_single(request)
-                    with checkpoint_gate.merge_first_run(urgent.first_place):
-                        status = run_single(request, urgent=urgent)
-                    if status == 0 or merge_on_branch(request):
-                        # A refused promotion leaves the merge on its branch, and the next promotion carries it
-                        # to main. The claim closes, so take-bypass runs the next row (List 2467).
-                        urgent.finish()
-                    elif urgent.kind != land_queue.MergeKind.FIX:
-                        urgent.finish(refused=True)
-                    return status
-            except (Refusal, land_queue.Refusal, staff.StaffRefused, ValueError):
+            except (Refusal, land_queue.Refusal, staff.StaffRefused) as error:
                 if urgent is not None:
-                    urgent.finish(refused=True)
+                    urgent.refuse(str(error))
                 raise
+            owners = [f"{request.unit.name} {request.phase}"]
+            with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
+                  land_runs.landing([request.commit], owners, destination=request.production.name,
+                                    claim_id=urgent.claim_id if urgent is not None else "")):
+                if urgent is None:
+                    return run_single(request)
+                with checkpoint_gate.merge_first_run(urgent.first_place):
+                    status = run_single(request, urgent=urgent)
+                if status == 0 or merge_on_branch(request):
+                    # A refused promotion leaves the merge on its branch, and the next promotion carries it
+                    # to main. The claim closes, so take-bypass runs the next row (List 2467).
+                    urgent.finish()
+                return status
     except staff.StaffUnreadable as error:
         checkpoint_gate.report("change review", "failed", f"{error}: the staff record is read before the push")
         return 1
