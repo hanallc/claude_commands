@@ -591,7 +591,7 @@ An explicit private sweep root selects its own `copies` folder instead of the li
 
 Stable session folders retain their short paths and mode `0700`.
 The session hook defines the session temporary root.
-The admission fixture uses `short_socket_directory(prefix)` for its separate short socket parent.
+The admission fixture uses `shared_socket_directory()` for a private subfolder of the short socket folder of its process.
 The service keeps `state.json`, `queue.json`, and `view.json` in the admission folder outside temporary build folders.
 `step_estimator.is_fresh_test()` and the disk sweep read `tmp_sweep.state_dir()` at use.
 `tmp_sweep.TARGET_DELETES_NAME` defines the shared deletion record name.
