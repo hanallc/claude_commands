@@ -1105,6 +1105,55 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
         self.assertIn("CLAUDE_CONFIG_DIR", cast(dict[str, str], start.call_args.args[4]))
 
+    def pending_codex_demotion(self) -> Path:
+        """Stop a live Codex showrunner whose restart as a unit fails."""
+        home = self.root / ".codex1"
+        self.child = staff.set_home(self.child.id, staff.SessionHome(home))
+        self.marked = replace(self.marked, claude=unit_lookup.ClaudeNotRunning(),
+                              process=session_staff.ProvedCodexPaneProcess(4242, "codex"))
+        self.stop.side_effect = None
+        self.stop.return_value = True
+        self.start.side_effect = None
+        self.start.return_value = 2
+        ready = mock.Mock(spec=herdr.PromptInputReady, idle=True)
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "prompt_input_state", return_value=ready))
+        _ = self.enterContext(mock.patch.object(accounts, "codex_home_label", return_value="codex1"))
+        code, output, errors = self.run_command()
+        self.assertEqual(code, 1, output + errors)
+        self.assertIn("unit restart failed", errors)
+        self.stop.assert_called_once_with(self.child_name, self.marked, promote_showrunner.BoundCodexDirector(
+            self.child_name, self.child.current_session, 4242, home))
+        return self.journal()
+
+    def test_pending_demotion_resumes_a_live_codex_session(self) -> None:
+        _ = self.pending_codex_demotion()
+        self.start.return_value = 0
+        self.observed.side_effect = None
+        self.observed.return_value = session_staff.SessionLabelObservations((self.marked,))
+        code, output, errors = self.run_command()
+        self.assertEqual(code, 0, output + errors)
+        arguments = cast(list[str], self.start.call_args.args[0])
+        self.assertEqual(arguments[arguments.index("--resume") + 1], self.child.current_session)
+        self.assertEqual(arguments[arguments.index("--account") + 1], "codex1")
+
+    def test_restore_starts_a_live_codex_showrunner_on_codex(self) -> None:
+        journal = self.pending_codex_demotion()
+        self.assertNotIn("profile_operation", cast(dict[str, object], json.loads(journal.read_text())))
+        session = self.child.current_session
+        saved = models_registry.LaunchSettings("codex", "saved-model", "low", "")
+        with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(session)) as stop,
+              mock.patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              mock.patch.object(herdr, "shared_session", return_value="fixture"),
+              mock.patch.object(herdr.Herdr, "native_session", return_value=session),
+              mock.patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                  "w1:p2", herdr.PromptSubmissionNotRequired())) as start):
+            self.assertEqual(demote.restore(journal), 0)
+        stop.assert_called_once_with(session, "codex")
+        configured = cast(member_launch.ConfiguredLaunch, start.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model), ("codex", "saved-model"))
+        self.assertEqual(start.call_args.args[5], "codex")
+        self.assertFalse(journal.exists())
+
 
 @final
 class PerformanceDemotionTests(DemoteShowrunnerTests):

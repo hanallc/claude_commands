@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Report a Codex worker's shell command to cargo-berth, after the command.
+"""Report the shell command of a Codex director or worker to cargo-berth, after the command.
 
 `pre-tool-use-berth.py` checks an `apply_patch` edit before it writes. A shell command (a heredoc, `sed -i`,
 a redirect) writes with no patch, so cargo-berth sees no path before it. This hook runs for Codex
-`PostToolUse` on `Bash`, after each shell command of a unit's worker (`berth_bound.edits_for_a_unit`).
+`PostToolUse` on `Bash`, after each shell command of a unit or its worker (`berth_bound.edits_for_a_unit`).
 
 1. It gives the payload to `cargo-berth hook post-tool-use`. cargo-berth compares the worktree with its
    saved content fingerprint, so a command that changed no file claims nothing. A changed file is
    widened into, or claimed for, the worker's reservation by cargo-berth itself.
 2. The payload names the worker's berth identity (`CARGO_BERTH_SESSION_ID`, set by the pane launch) in
-   place of the Codex session id, so the change goes to the worker's reservation.
+   place of the Codex session id, so the change goes to the worker's reservation. A director keeps its session id.
 3. When cargo-berth sets `berth.stop`, the hook stops the worker's turn at once, with cargo-berth's reason.
    A stop only for an overlap with another holder is a notice, as in step 4 (the List producer, 2026-12-23, List 6006, under the
    words of nate of that day). The notice has the report of cargo-berth first, because cargo-berth tells an overlap one

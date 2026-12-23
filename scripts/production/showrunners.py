@@ -23,7 +23,7 @@ from typing import Literal, NamedTuple, TypedDict, cast, override
 
 from scripts.lib.atomic_file import write_bytes_atomic
 
-from scripts.lib import conf as tunables
+from scripts.lib import conf as tunables, models_registry
 from scripts.lib.showrunner_state import Showrunner as Showrunner, state_root
 from scripts.message import session_send
 
@@ -276,6 +276,19 @@ class DiscoverSessions(NamedTuple):
 DISCOVER_SESSIONS = DiscoverSessions()
 
 
+def _codex_runner(owner: staff.StaffRow, timer: TimerRegistration, doc: str) -> Showrunner:
+    """Resolve a showrunner whose conversation is a Codex thread, which has no message socket."""
+    from scripts.herdr import herdr
+
+    observed = herdr.read_conversation(owner.current_session, "codex")
+    if isinstance(observed, herdr.UnknownConversation):
+        raise OSError(observed.reason)
+    if isinstance(observed, herdr.StoppedConversation):
+        return Showrunner(session="", socket="", name=timer.name, zone=timer.zone, doc=doc)
+    return Showrunner(session=owner.name, socket="", address=f"codex:{owner.current_session}",
+                      name=timer.name, zone=timer.zone, doc=doc)
+
+
 def _registered(timer: TimerRegistration, *,
                 known_sessions: Mapping[str, SessionRecord] | DiscoverSessions = DISCOVER_SESSIONS,
                 deadline: float = math.inf,
@@ -295,6 +308,8 @@ def _registered(timer: TimerRegistration, *,
             reach.family == "codex" or staff.worktree_host(reach.host) != staff.worktree_host(remote.local_machine())):
         return Showrunner(session="", socket="", address=address, name=timer.name, zone=timer.zone, doc=doc)
     current = owner.current_session
+    if models_registry.member_family(owner) == "codex":
+        return _codex_runner(owner, timer, doc)
     target = "session:" + current
     if isinstance(known_sessions, DiscoverSessions):
         socket = (socket_for(target, deadline=deadline) if math.isfinite(deadline)

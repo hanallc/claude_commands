@@ -143,6 +143,10 @@ class OwningSessionTests(IsolatedBuildHoldTest):
             with mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("No run needs no staff read")):
                 self.assertEqual(session_owner.owning_session(), OwningSession("shell-session"))
 
+    def test_a_codex_shell_owns_its_run(self) -> None:
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "codex-shell", "CLAUDE_CODE_SESSION_ID": ""}):
+            self.assertEqual(session_owner.owning_session(), OwningSession("codex-shell"))
+
     def test_no_matching_staff_run_and_no_shell_session_has_no_owner(self) -> None:
         self.owner(fixture_runtime_id("another-owner"), self.scratch / "another-run")
         with mock.patch.dict(os.environ, {"UNIT_RUN_DIR": str(self.unit_run)}):
@@ -634,6 +638,13 @@ class CommandTests(PrivateReleaseBroadcastTest):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "id-1"}):
             self.assertEqual(build_hold.held_key(folder, None), "fixed-id-1")
         self.assertEqual(build_hold.release_hold(folder, build_hold.read_holder(build_hold.holder_path(folder, "fixed-id-1"))), "released, builds may resume.")
+
+    def test_a_codex_director_takes_and_finds_its_hold_with_no_holder_name(self) -> None:
+        folder = self.scratch / "holders"
+        self.session("id-1", "codex-director")
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "id-1", "CLAUDE_CODE_SESSION_ID": ""}):
+            self.assertIn("natedev is held for one test.", self.hold(folder, None))
+            self.assertEqual(build_hold.held_key(folder, None), "fixed-id-1")
 
     def test_a_hold_taken_under_a_name_before_is_released_by_the_session_that_had_the_name(self) -> None:
         folder = self.scratch / "holders"

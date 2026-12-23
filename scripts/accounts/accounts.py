@@ -11193,12 +11193,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     live = {session["sessionId"]: session for session in running}
     producers = [member for member in staff.active(membership, "producer") if local_member(member)]
 
-    @cache
-    def legacy_producer_family() -> str:
-        settings = producer_settings()
-        return settings.kind if isinstance(settings, models_registry.LaunchSettings) else ""
-
-    producer_family = legacy_producer_family() if producers else ""
+    producer_profile = producer_settings() if producers else InvalidProducerSettings()
+    producer_family = producer_profile.kind if isinstance(producer_profile, models_registry.LaunchSettings) else ""
 
     @cache
     def read_codex_processes() -> dict[str | int, CodexRoleProcess]:
@@ -11267,7 +11263,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             role = "units"
         if owner is not None and owner.kind in ("showrunner", "worker"):
             role = "showrunners" if owner.kind == "showrunner" else "workers"
-        if owner is not None and owner.kind == "producer" and legacy_producer_family() == "claude":
+        if owner is not None and owner.kind == "producer":
             role = "producers"
         label = claude_config_label(directory) if directory is not None else "account unreadable"
         suffix = _moving_role_suffix(role, label, groups)
@@ -11366,6 +11362,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         group: ClaudeGroup = "units" if kind == "unit" else "producers" if kind == "producer" else "showrunners"
         codex_processes = read_codex_processes()
         process = codex_processes.get(identity)
+        program = models_registry.member_family(member)
+        if member.kind == "producer" and program == "assigned":
+            program = producer_family
         if process is not None:
             if test and not codex_process_verified(identity, process):
                 continue
@@ -11374,14 +11373,14 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 continue
         elif test or (isinstance(codex_processes, CodexRoleProcesses) and identity in codex_processes.unproved_launch_ids):
             continue
-        elif member.kind == "producer" and producer_family == "codex":
+        elif program == "codex":
             home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
             if isinstance(home, agent_accounts.NoWorkersHome):
-                session_lines.append(f"producer {member.name}: {home.reason}")
+                session_lines.append(f"{member.kind} {member.name}: {home.reason}")
                 continue
             directory = home
         else:
-            if member.kind == "producer" and producer_family != "claude":
+            if member.kind == "producer" and program != "claude":
                 continue
             selected = group_label(groups, group)
             if not isinstance(selected, str):

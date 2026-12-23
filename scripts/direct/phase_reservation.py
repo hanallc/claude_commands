@@ -2832,9 +2832,7 @@ def _repair_to_reservation(session_dir: Path, directory: Path, root: Path, targe
         raise StateRefused(f"reservation {target} belongs to another worktree")
     if _reservation_claim_run(root, target) != run:
         raise StateRefused(f"reservation {target} belongs to another coordination run")
-    identity = (staff.caller_identity() if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
-                else os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
-    phase_session = phase_berth_session(session_dir, identity, phase)
+    phase_session = phase_berth_session(session_dir, staff.caller_identity(), phase)
     if not phase_session:
         raise StateRefused("phase session id is unavailable")
     files = _read_phase_files(directory)

@@ -524,6 +524,7 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
 ) -> dict[str, BuildHoldTarget]:
     """Protect session workspaces and recently written build trees without reading build output."""
     from scripts.build_hold import build_hold
+    from scripts.herdr import herdr
     from scripts.lib import scratch
     from scripts.message import sessions
 
@@ -540,11 +541,12 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     tree_depth = lint_settings.whole("sweep_max_tree_depth")
     for holder in state.holders:
         folders: list[Path] = []
-        for record in records:
-            if record["sessionId"] != holder.key:
-                continue
+        pids = [record["pid"] for record in records if record["sessionId"] == holder.key]
+        if not pids and isinstance(observed := herdr.read_conversation(holder.key, "codex"), herdr.LiveConversation):
+            pids.extend(observed.pids)
+        for pid in pids:
             try:
-                folder = Path(os.readlink(Path(proc) / str(record["pid"]) / "cwd")).resolve(strict=True)
+                folder = Path(os.readlink(Path(proc) / str(pid) / "cwd")).resolve(strict=True)
             except OSError:
                 continue
             if folder.is_dir():

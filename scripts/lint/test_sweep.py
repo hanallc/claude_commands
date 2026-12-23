@@ -42,6 +42,7 @@ from zoneinfo import ZoneInfo
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_queue import admission_records
+from scripts.herdr import herdr
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
@@ -2951,6 +2952,21 @@ class FloorTests(SweepCase):
         self.assertTrue(own.exists())
         self.assertTrue(copy.exists())
 
+    def test_checkout_held_by_a_codex_session_protects_both_output_roots(self) -> None:
+        base = self.base()
+        mapping, _, _ = self.paired_output(base)
+        self.write_build_hold(base, time.time())
+        proc = base / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cwd").symlink_to(mapping.workspace_root, target_is_directory=True)
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (4242,))) as read,
+              redirect_stdout(io.StringIO()) as output):
+            held = sweep.build_hold_targets([str(mapping.target_directory), str(mapping.build_directory)], {},
+                                            proc=str(proc))
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(set(held), {str(mapping.target_directory), str(mapping.build_directory)})
+        read.assert_called_once_with("holder-session", "codex")
+
     def test_pair_recovery_waits_for_a_process_and_keeps_the_artifact(self) -> None:
         process_uses = sweep.process_uses
         base = self.base()
@@ -4327,6 +4343,7 @@ class FloorTests(SweepCase):
         create_step_index(build_index.index_path())
         _ = enter(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
         _ = enter(mock.patch.object(sessions, "live_sessions", return_value=[]))
+        _ = enter(mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()))
         _ = enter(mock.patch.object(sweep, "process_uses", return_value={}))
         _ = write_config_fixture(conf.path("lint"),
                                  FLOOR_TEST_SETTINGS + f"sweep_ci_targets={base / 'ci-1'} {base / 'ci-2'}\n"

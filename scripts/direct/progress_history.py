@@ -7616,6 +7616,8 @@ def _turn_supplier(state: dict[str, object], reason: str) -> NamedSupplier | NoN
 
 def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | None = None) -> NamedSupplier | NoNamedSupplier:
     """Resolve the supplier alias at arrival, including a restarted showrunner."""
+    from scripts.lib.models_registry import member_family
+
     if identity.startswith("showrunner:"):
         from scripts.message import sessions
 
@@ -7623,6 +7625,8 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
         production = identity.removeprefix("showrunner:")
         records = {item["sessionId"]: item for item in sessions.live_sessions()}
         for row in staff.active(resolver.record, "showrunner"):
+            if row.name == production and member_family(row) == "codex":
+                return NamedSupplier("codex:" + row.current_session)
             if row.name == production and row.current_session in records:
                 return NamedSupplier("uds:" + records[row.current_session]["messagingSocketPath"])
         return NoNamedSupplier("showrunner has no current address")
@@ -7658,6 +7662,8 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
     if len(owners) > 1:
         return NoNamedSupplier(f"supplier alias has {len(owners)} live addresses")
     if owners:
+        if member_family(owners[0]) == "codex":
+            return NamedSupplier("codex:" + owners[0].current_session)
         reference = str(owners[0].current_session)
     else:
         try:
