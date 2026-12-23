@@ -124,7 +124,9 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
             test.assertEqual((notice.action, notice.state), ("not-applied", "sent"))
             test.assertIn(kept_button, notice.words)
             test.assertEqual(notice.recipient, current.producer)
-            test.assertEqual(recipients[-1], f"session:{MORTY.current_session}")
+            producer = staff.snapshot().by_id(current.producer)
+            assert producer is not None
+            test.assertEqual(recipients[-1], f"session:{producer.current_session}")
         else:
             test.assertEqual(len(recipients) + questions.call_count, messages)
         test.assertEqual(record(), first)
@@ -893,7 +895,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
     def test_delete_picture_from_item(self) -> None:
         folder, first, _ = self.joined_picture_delete_forms()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=0\n")
-        _ = repeat(self, self.server, studio_page.PAGE_PATH, urlencode(first), lambda: image_store.is_removed(folder), refusal=400)
+        _ = repeat(self, self.server, studio_page.PAGE_PATH, urlencode(first), lambda: image_store.is_removed(folder),
+                   kept_button="Delete picture")
         self.assertTrue(image_store.is_removed(folder))
 
 

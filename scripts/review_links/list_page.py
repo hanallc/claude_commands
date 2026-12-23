@@ -2662,7 +2662,7 @@ class ListLinks:
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(folder, ()),
+                    () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
                     frozenset(tag.text for item in items.values() for tag in item.tags))
                 for folder, items in folders.items()}
 
@@ -2774,8 +2774,8 @@ class SequenceUnlinkTarget:
         fields = list_action_fields(body)
         keeper, identity, _, _ = _list_request(fields)
         number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
-                                    number, links)
+        folder = record_store.live_list_folder(list_records.list_folder_identity(keeper))
+        return SequenceUnlinkTarget(folder, keeper, int(identity.removeprefix("L")), number, links)
 
 
 type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
@@ -3453,10 +3453,11 @@ class LinkedReviewProjection:
     stamps: Mapping[Path, record_store.FileStamp]
     records: tuple[review_items.ReviewItem, ...]
     completed_questions: frozenset[str] = frozenset()
+    view: record_store.ListView = field(default_factory=record_store.list_view)
 
     def current(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str] | None) -> bool:
         return (self.root == root and self.members == members and self.zone == zone and self.keys == keys
-                and review_sources_current(self.stamps))
+                and self.view == record_store.list_view() and review_sources_current(self.stamps))
 
 
 class LinkedReviewCache:
@@ -3528,7 +3529,7 @@ class LinkedReviewCache:
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
                    sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
                    ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None]:
-        sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
+        sources.extend((root, record_store.list_root(), conf.path('change_review'), conf.path('production')))
         items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope, keys=keys)
         stamps = dict(sources.before_read) if not sources.notices and review_sources_current(sources.before_read) else None
         return tuple(items), stamps
@@ -3977,7 +3978,8 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     parked = the_list.parking_active(item.parked_until, today)
     routing = list_routing(names.members, conf.read("review_links"))
     secret = form_secret(root)
-    held = () if held_unlinks is None else held_unlinks.get(list_records.list_folder_identity(entry.keeper), ())
+    folder = record_store.live_list_folder(list_records.list_folder_identity(entry.keeper))
+    held = () if held_unlinks is None else held_unlinks.get(folder, ())
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
     model = list_settings.read_model(list_records.folder(entry.keeper))
     body = details(entry, today, secret, reviews, names, visibility, replies,
@@ -6366,7 +6368,7 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         index = the_list.projection_links(tuple(grouped))
         if folder in versions:
             published[folder] = versions[folder], index
-        held = () if held_unlinks is None else held_unlinks.get(folder, ())
+        held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
         links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
     with _link_lock:
         _published_links.clear()
@@ -10058,8 +10060,7 @@ function bindAgentReply(form,item,view){
   startListSave();
   let saved=false;
   try{
-   const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
-   const result=await response.json();
+   const {response,result}=await postListAction(data);
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
    agentDrafts.delete(key);
@@ -10353,11 +10354,10 @@ function bindFeedbackForm(form,view=tableView){
    const priority=beginPrioritySave(item,'top');
    let saved=false;
    try{
-    const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
-    const result=await response.json();
+    const {response,result}=await postListAction(data);
     if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
-    saved=true;
-    priority.confirm(result);
+    saved=result.applied!==false;
+    if(saved) priority.confirm(result);
    }catch(error){
     showActionFailure(notice,error.message);
    }finally{
@@ -10572,7 +10572,7 @@ function bindFeedbackForm(form,view=tableView){
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
-   let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
+   let saved=false,notApplied=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
    let keptByFilter=false;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
@@ -10818,6 +10818,17 @@ function bindFeedbackForm(form,view=tableView){
     if(questionRead && response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
     if(questionRead) refused=holdRefused || (!response.ok && response.status<500 &&
      !listHoldMissing(response,result) && !result?.failure_attempt);
+    if(response.ok && result?.applied===false){
+     // The item keeps these words with the reason that the action was not applied.
+     saved=true;
+     if(questionRead && latestRequest()) linkedReviewDrafts.delete(key);
+     if(priorityWithWords){
+      forgetPriorityWords(key,data.get('request'));
+      bindActionWordsRetries(item,view);
+     }
+     clearSavedDraft(stampAtSubmit,attempt.words);
+     return result;
+    }
     if(questionRead && response.ok && result?.words_saved!==true){
      throw new Error(reviewUnreadableSave);
     }
@@ -10874,6 +10885,28 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!latestRequest()) return;
     saved=true;
+    if(result?.applied===false){
+     notApplied=true;
+     delete item.dataset.undoPending;
+     const current=await readSavedItem();
+     if(!latestRequest()) return;
+     stale=!currentRequest();
+     clearConfirmedDraft();
+     hold.restore();
+     view.preserveRecordRowTop(()=>{
+      if(questionIcon) item.querySelector('[data-label="Item"] [data-item-type]').outerHTML=questionIcon;
+      if(staysInPlace) restoreAnswering();
+      if(unparking) restoreParking(stale);
+      if(current) applySavedState(current,{metadataOnly:true});
+      else{syncConfirmed(stale);showListState(item,confirmed.state,confirmed.marks);}
+      removeConfirmedClosed=action==='remove' && confirmed.state==='Closed';
+      if(confirmed.state!=='Closed') restoreLink?.();
+      if(current && !stale) presentListDetail(item,current,view);
+      view.applyAction();
+      view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:'success',message:''});
+     });
+     return;
+    }
     if(makesWorkItem){
      closedKeys.delete(key);
      item.removeAttribute('data-closed-row');
@@ -11104,8 +11137,8 @@ function bindFeedbackForm(form,view=tableView){
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
 ''', WorkPreview(r'''
-     if(!saved) for(const chip of chips) chip.setAttribute('aria-pressed',String(chip!==submitter));
-'''), r'''     priority?.finish(saved);
+     if(!saved || notApplied) for(const chip of chips) chip.setAttribute('aria-pressed',String(chip!==submitter));
+'''), r'''     priority?.finish(saved && !notApplied);
      if(!clearsAwaitingSnapshot.has(key)){
       const closed=closedKeys.has(key) && item.dataset.replyChip!=='answered';
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
@@ -11172,7 +11205,7 @@ function bindFeedbackForm(form,view=tableView){
      }
     }
     if(refreshRefusal && view!==tableView && currentRequest()) await refreshRefusedListOverlay(item,view,{focus});
-    refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
+    refreshAfterListSave(latestRequest() && (notApplied || refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
    }
@@ -12822,12 +12855,19 @@ function sequenceError(section,message){
 function signedSequence(section){
  return {request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken};
 }
+async function postListAction(body){
+ let response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
+ let result=await response.json();
+ // The server has the save, but an earlier save of the item goes first.
+ if(response.headers?.get('X-Send-Hold')==='held'){
+  response=await heldFetch.resume(result.hold,{requestTimeoutSeconds:listRequestSeconds()});
+  result=await response.json();
+ }
+ return {response,result};
+}
 async function postListEdit(body,failure,refused){
- const post=async()=>{
-  const response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
-  return {response,result:await response.json()};
- };
  // The request receipt makes a retry safe when the reply is lost.
+ const post=()=>postListAction(body);
  const {response,result}=await post().catch(post);
  if(!response.ok){
   const reason=result.reason || failure;
@@ -12844,9 +12884,13 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  const body=new URLSearchParams({keeper,id,request,token:signed.token,action,words,until:''});
  linkedItemSaves.add(key);
  startListSave();
- let saved=false;
+ let saved=false,applied=true;
  try{
   const result=await (submit ? submit(body) : postListEdit(body,'The link could not be saved.'));
+  if(result.applied===false){
+   saved=true;applied=false;
+   throw new Error(result.reason);
+  }
   if(result.sequence_key && result.sequence_key!==key){
    const text=await readListDetail(key,'action:'+request);
    const detail=document.createElement('template');detail.innerHTML=text;
@@ -12866,7 +12910,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
   saving--;
   refreshAfterListSave(saved);
  }
- return saved;
+ return saved && applied;
 }
 const pendingPictureDeletes=new Map();
 function itemLinksBox(root){return root.querySelector('.item-links:not([data-linked-items])');}

@@ -4588,12 +4588,12 @@ class WorkerCommandTests(unittest.TestCase):
         atomic_file.write_text_atomic(path, json.dumps(record))
         deliver = detached_runs._send_result  # pyright: ignore[reportPrivateUsage]
 
-        def park_before_delivery(saved_path: Path, saved: detached_runs.RunRecord) -> None:
+        def park_before_delivery(saved_path: Path, saved: detached_runs.RunRecord, *, retry: bool) -> None:
             self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
             closed = worker_panes.close(self.fixture.parent.id, staff.WorkerName.parse(row.name), park=park)
             self.assertIsInstance(closed, worker_panes.Closed)
             self.assertNotIn(pane, self.fixture.world.locations)
-            deliver(saved_path, saved)
+            deliver(saved_path, saved, retry=retry)
 
         restored: list[tuple[str, staff.StaffRow]] = []
 

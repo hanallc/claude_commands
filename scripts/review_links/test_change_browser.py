@@ -24,7 +24,8 @@ class MovedChangeTests(unittest.TestCase):
   const row=document.querySelector('section[data-pending="true"]');
   await save(row,row.querySelector('form'),'works');
   const link=top.document.querySelector('[data-report-receipt] a');
-  if(link?.textContent!=='List item 41' || new URL(link.href).searchParams.get('at.studio')!==studio_url)
+  if(link?.textContent!=='41' || link.parentElement.textContent!=='Saved on List item 41.'
+     || new URL(link.href).searchParams.get('at.studio')!==studio_url)
    failures.push(link?.outerHTML || 'The old form has no item link.');
  }catch(error){failures.push(String(error));}
  await send('/results',{method:'POST',body:JSON.stringify(failures)});

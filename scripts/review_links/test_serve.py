@@ -4360,6 +4360,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.next_code_check = 400.0
         server.bound_address = "127.0.0.1"
         server.root = Path("unused")
+        server.store_folder = root
         with (patch.object(server, "_stopping", threading.Event(), create=True),
               patch.object(time, "monotonic", return_value=100.0) as elapsed,
               patch.object(conf, "read", wraps=conf.read) as read,
