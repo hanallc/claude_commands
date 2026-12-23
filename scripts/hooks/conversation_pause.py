@@ -169,7 +169,7 @@ PromptAnswer = Yes | No | NotAnAnswer
 
 @dataclass(frozen=True)
 class Running:
-    socket: str
+    address: str
 
 
 class NotRunning(Enum):
@@ -183,7 +183,7 @@ SessionLookup = Running | NotRunning
 @dataclass(frozen=True)
 class QuestionDelivery:
     session_id: str
-    socket: str
+    address: str
     due_at: int
 
 
@@ -681,7 +681,22 @@ def _keep(session_id: str) -> bool:
         return True
 
 
+def _codex_lookup(session_id: str) -> SessionLookup:
+    """Find a Codex thread. It has no message socket and no Claude session record."""
+    from scripts.herdr import herdr
+
+    observed = herdr.read_conversation(session_id, "codex")
+    if isinstance(observed, herdr.LiveConversation):
+        return Running(f"codex:{session_id}")
+    return NotRunning.GONE if isinstance(observed, herdr.StoppedConversation) else NotRunning.UNKNOWN
+
+
 def _session_lookup(session_id: str) -> SessionLookup:
+    from scripts.lib import models_registry
+
+    row = session_staff(session_id).by_current_session(session_id)
+    if row is not None and models_registry.conversation_family(row) == "codex":
+        return _codex_lookup(session_id)
     try:
         result = subprocess.run([*sessions_command(), "socket", f"session:{session_id}"],
                                 capture_output=True, text=True, check=False, timeout=10)
@@ -689,14 +704,14 @@ def _session_lookup(session_id: str) -> SessionLookup:
         return NotRunning.UNKNOWN
     socket = result.stdout.strip()
     if result.returncode == 0 and socket:
-        return Running(socket)
+        return Running(f"uds:{socket}")
     return NotRunning.GONE if result.returncode in {0, 1} else NotRunning.UNKNOWN
 
 
 def _send_question(delivery: QuestionDelivery) -> bool:
     try:
         result = subprocess.run(
-            [*send_command(), "--to", f"uds:{delivery.socket}", "--from", WATCHER,
+            [*send_command(), "--to", delivery.address, "--from", WATCHER,
              "--key", f"conversation-pause-{delivery.session_id}", "--text", QUESTION],
             capture_output=True, text=True, check=False, timeout=send_budget.seconds(),
         )
@@ -774,7 +789,7 @@ def _advance(path: Path, record: PauseRecord, now: int, session: SessionLookup,
             words = _return_after_timeout(record, now)
             actions.append(f"automatic updates on: {record.session_id}: {', '.join(words)}")
         elif isinstance(session, Running):
-            questions.append(QuestionDelivery(record.session_id, session.socket, phase.due_at))
+            questions.append(QuestionDelivery(record.session_id, session.address, phase.due_at))
         return
     if isinstance(phase, Asked):
         if now - phase.asked_at < ANSWER_SECONDS:
