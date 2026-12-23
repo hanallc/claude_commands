@@ -62,6 +62,7 @@ HOLD_REVIEW_REFRESH = r"""
  const refreshing=new Promise(resolve=>requested=resolve);
  const held=new Promise(resolve=>release=resolve);
  window.fetch=async(path,options={})=>{
+  if(String(path).endsWith('/confirm')) return original(path,options);
   if(options.method==='POST'){
    posts++;
    return save(path,options);
@@ -123,8 +124,8 @@ class ListPageTests(ListPageFixture):
   await until(undoButton,'Missing Undo.');
   if(posts.length!==1) failures.push('Unpark must create one hold.');
   checkVisible('during Undo');
-  if(undoButton().textContent!=='Undo' || toast().querySelector('span').textContent!=='Saved.')
-   failures.push('The confirmation must say Saved. and offer Undo.');
+  if(undoButton().textContent!=='Undo' || toast().querySelector('span').textContent!=='Sending.')
+   failures.push('The message must say Sending. and offer Undo.');
   undoButton().click();
   if(!row.getClientRects().length || button.hidden || pill()!==parked)
    failures.push('Undo must restore parking before the server answers.');
@@ -227,7 +228,8 @@ class ListPageTests(ListPageFixture):
   if(new URLSearchParams(options?.body).get('action')==='edit-title')
    return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
   if(url==='/send-hold/'+hold) return new Promise(resolve=>{
-   release=()=>resolve(Response.json({title:'Second title',title_sort:'second title'}));
+   release=()=>resolve(Response.json({title:'Second title',title_sort:'second title'},
+    {headers:{'X-Send-Hold-Outcome':'result'}}));
   });
   return original(url,options);
  };
@@ -415,6 +417,7 @@ class ListPageTests(ListPageFixture):
  await until(answer);
  const words=answer().form.elements.feedback;
  words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
  answer().click();
  check(posts===1 && !item.getClientRects().length,'The answer leaves before the reply.');
  reply();
@@ -450,7 +453,9 @@ class ListPageTests(ListPageFixture):
  await openRow(item);
  const answer=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
  await until(answer);
- answer().form.elements.feedback.value='Use the wide layout.';
+ const words=answer().form.elements.feedback;
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
  answer().click();
  await refreshing;
  await paint();
@@ -1200,7 +1205,7 @@ class ListPageTests(ListPageFixture):
 ''', window_size=(500, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_ask_shows_saved_and_keeps_the_named_recipient(self) -> None:
+    def test_browser_ask_shows_sending_and_keeps_the_named_recipient(self) -> None:
         item = self.add("Check the assigned item", number=1)
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         root = self.root / "reviews"
@@ -1252,7 +1257,7 @@ class ListPageTests(ListPageFixture):
                                                                "returnByValue": True}, browser.session)
                 self.assertNotIn("exceptionDetails", result)
                 self.assertEqual(cast(dict[str, object], result["result"])["value"],
-                                 [f"Ask question, {DWIGHT.name}", "Saved.", True])
+                                 [f"Ask question, {DWIGHT.name}", "Sending.", True])
             finally:
                 browser.navigate("about:blank")
                 server.shutdown()
@@ -2500,7 +2505,7 @@ class ListPageTests(ListPageFixture):
         setup = '''<script>
 window.fetch=async(_path,options={})=>{
  if(options.method!=='POST') throw new Error('Fixture refresh refused');
- return {headers:new Headers(),ok:true,json:async()=>({unread:'UNREAD'})};
+ return Response.json({unread:'UNREAD'});
 };
 </script>'''
         probe = '''<script>
@@ -2511,7 +2516,7 @@ window.fetch=async(_path,options={})=>{
  const before=row.dataset.unread==='true' && row.dataset.unread==='true' && form.querySelector('[value="read"]') && !row.hidden;
  form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
  form.requestSubmit(form.querySelector('[value="ACTION"]'));
- await new Promise(resolve=>setTimeout(resolve,0));
+ for(let tries=0;tries<400 && form.dataset.sending;tries++) await new Promise(resolve=>setTimeout(resolve,5));
  const cleared=row.dataset.unread==='false' && row.dataset.unread!=='true' && !form.querySelector('[value="read"]') && !row.hidden;
  const retained=row.dataset.unread==='true' && row.dataset.unread==='true' && form.querySelector('[value="read"]') && !row.hidden;
  const after=EXPECTED_UNREAD ? retained : cleared;
@@ -2593,7 +2598,7 @@ window.fetch=async(_path,options={})=>{
  const signed=template.content.querySelector('[data-feedback-form]').elements;
  const listFetch=window.fetch,holds=[];
  window.fetch=(path,options={})=>{
-  if(options.method==='POST') holds.push(new Headers(options.headers).get('X-Undo-Hold'));
+  if(options.method==='POST' && !String(path).endsWith('/confirm')) holds.push(new Headers(options.headers).get('X-Undo-Hold'));
   return listFetch(path,options);
  };
  check(form.querySelector('[value="tell"]').textContent==='Tell morty',

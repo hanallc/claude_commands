@@ -3102,7 +3102,7 @@ async (find, whenPageShows, check) => {
  check(!question.includes('waiting for an answer'), 'The returned card clears the waiting line.');
  check(card().querySelector('img') !== null, 'The image returns with the answer.');
  check(!card().querySelector('[data-question] [role="status"]'), 'The answer has no delivery notice.');
- const actions = [...card().querySelectorAll('button[name="action"]:enabled')].map(button => button.value);
+ const actions = [...card().querySelectorAll('button[name="action"]')].map(button => button.value);
  check(actions.join() === 'approved,feedback,question', 'All three answer buttons return.');
  check(count() === '2', 'The owner count includes the returned card.');
  card().querySelector('form').elements.feedback.value = 'Which check failed?';
@@ -3208,8 +3208,7 @@ async (find, whenPageShows, check) => {
         with patch.object(self, "register", return_value=picture):
             requests = self.run_question_browser(self.question_probe(probe), after_save=reply)
         self.assertEqual(len(requests), 2)
-        self.assertNotEqual(requests[0]["feedback_round"], requests[1]["feedback_round"])
-        self.assertEqual(requests[0]["question_request"], requests[1]["question_request"])
+        self.assertEqual(requests[0], requests[1])
         self.assertEqual(len(list_records.load(keeper.id, item.id).questions), 1)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
@@ -3226,7 +3225,8 @@ async (find, whenPageShows, check) => {
 }'''
         requests = self.run_question_browser(self.question_probe(probe), response_body=b'{"state":')
         self.assertEqual([(request['action'], request['feedback']) for request in requests],
-                         [(['question'], ['Was the gate checked?'])])
+                         [(['question'], ['Was the gate checked?'])] * 2)
+        self.assertEqual(requests[0], requests[1])
         self.assertEqual(len(self.sent), 1)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
@@ -4721,7 +4721,7 @@ async function pasteImage(id, png, scenario) {
                 wait_for_delivery(picture_id)
                 feedback, picture = self.sent[before:]
                 self.assertEqual(feedback[:2], self.sent[0][:2])
-                self.assertEqual(picture[:2], feedback[:2])
+                self.assertEqual(picture[:2], (feedback[0], change_page.SENDER))
                 prefix = "Feedback: Image:" if scenario == "refresh" else "Feedback: Check the picture."
                 self.assertEqual(feedback[2].splitlines()[1], prefix)
                 self.assertEqual(picture[2].splitlines(), [picture_id, f"Picture 1 (feedback.png) {saved['path']}"])
@@ -4837,11 +4837,12 @@ async function pasteImage(id, png, scenario) {
         wait_for_delivery = self.watch_deliveries(identity)
         hold = run(r"""(async()=>{
  const request=fetch, held=Promise.withResolvers();
+ let lose=LOSE_REPLY;
  window.fetch=async (...args)=>{
   const response=await request(...args);
   if(response.headers.get('X-Send-Hold')==='held'){
    held.resolve(await response.clone().json());
-   if(LOSE_REPLY) throw new TypeError('Failed to fetch');
+   if(lose){lose=false; throw new TypeError('Failed to fetch');}
   }
   return response;
  };

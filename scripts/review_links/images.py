@@ -2327,7 +2327,7 @@ async function submit(event) {
     const response = await hold.post(location.pathname, {
       method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
       itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
-      buttonName: (event.submitter.querySelector('span') ?? event.submitter).textContent.trim() || action,
+      buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
       onRequestId: id => { if (!question) answerId = id; },
       filedReceipt: question ? undefined : feedbackReceipt,
     }, question ? sendReceiver(event.submitter) : undefined);

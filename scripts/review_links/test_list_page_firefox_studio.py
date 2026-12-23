@@ -58,7 +58,7 @@ class ListPageFirefoxTests(ListPageFixture):
  await wait(notice);
  check(notice().textContent==='Unlinked #667. 5 seconds left.Undo' && notice().getAnimations()[0].effect.getTiming().duration===5000 &&
   notice().parentElement.hasAttribute('data-send-undo-stack'),'Undo uses the shared five-second notice.');
- check(posts.length===1 && posts[0].headers.get('X-Undo-Hold')==='1','The page sends the hold at once.');
+ check(posts.length===1 && new Headers(posts[0].headers).get('X-Undo-Hold')==='1','The page sends the hold at once.');
  check((await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
   'Another member shows the held unlink.');
  check((await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
@@ -245,12 +245,13 @@ class ListPageFirefoxTests(ListPageFixture):
  let post,finishPost,failSnapshot,reads=0,posts=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
+  if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
    posts++;
    post=new URLSearchParams(options.body);
-   return new Promise((resolve,reject)=>{
-    finishPost=()=>lostReply ? reject(new Error('The Remove reply was lost.')) :
-     resolve(Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
+   return new Promise(resolve=>{
+    finishPost=()=>resolve(lostReply ? saveResultMissing() :
+     Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
    });
   }
   const query=new URL(url,location.href).searchParams;

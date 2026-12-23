@@ -238,12 +238,14 @@ class ListPageFirefoxTests(ListPageFixture):
   const words='Can I use it on a phone?';
   let releaseHold,replyUndo,finishSend;
   view.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(view.Response.json({}));
    if(String(url).endsWith('/undo')) return new Promise(resolve=>{replyUndo=resolve;});
    if(options?.method!=='POST') return new Promise(resolve=>{finishSend=resolve;});
    return new Promise(resolve=>{releaseHold=()=>resolve(view.Response.json({hold:'a'.repeat(24),seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}}));});
   };
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
   check(!dialog.open && frame.hidden && !toast(),'The List dialog closes before the hold response.');
@@ -259,7 +261,8 @@ class ListPageFirefoxTests(ListPageFixture):
    await until(()=>finishSend,'The card did not request the result.');
    check(!dialog.open && frame.hidden && toast()?.textContent==='Too late to undo. Checking the result\u2026',
     'A late Undo must hide the dialog and show the reason.');
-   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true}));
+   finishSend(view.Response.json({answer:'feedback sent',words_saved:true,detail_closed:true},
+    {headers:{'X-Send-Hold-Outcome':'result'}}));
    await until(()=>!frame.hasAttribute('data-saving'),'The card stayed busy after the result.');
    return;
   }
@@ -888,8 +891,9 @@ async function inspect(){
    'the refused List action ends');
   check(listReads===1 && !dialog.open && button('works').disabled,
    'A refused List action starts one refresh and keeps the saved form disabled.');
+  const sentPosts=reviewPosts;
   submit('works');
-  check(reviewPosts===3,'The saving form sends no second POST during the refresh.');
+  check(reviewPosts===sentPosts,'The saving form sends no second POST during the refresh.');
   releaseRefresh();
  }
  await refreshed;

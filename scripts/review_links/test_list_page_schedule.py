@@ -1249,10 +1249,13 @@ document.body.append(result);
                 original = seen.read_bytes()
                 seen.unlink()
                 seen.mkdir()
+                # A short wait makes the browser repeat the save.
+                waits = patch.object(send_hold, "result_wait", return_value=0.1)
+                _ = waits.start()
                 try:
                     self.studio_click(button)
                     self.studio_wait("[...window.saveOutbox.active.values()].some(entry=>"
-                                     + f"entry.path.includes('delivered-seen=1') && entry.failedAt) && {mark}?.hidden"
+                                     + f"entry.path.includes('delivered-seen=1')) && {mark}?.hidden"
                                      + f" && {notice}.hidden && !{notice}.textContent")
                     if omit_record:
                         path = list_records.folder(MORTY.id) / f"{entry.id}.md"
@@ -1269,6 +1272,7 @@ document.body.append(result);
                 finally:
                     seen.rmdir()
                     _ = seen.write_bytes(original)
+                    waits.stop()
                 _ = self.studio_evaluate("window.dispatchEvent(new Event('online'))")
                 self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
 
@@ -1321,7 +1325,7 @@ document.body.append(result);
                     seen.rmdir()
                     _ = seen.write_bytes(original)
                 self.studio_wait(f"window.deliverySaved && !{mark} && {notice}.hidden && !{notice}.textContent")
-                self.assertEqual(self.studio_evaluate("window.deliveryPosts"), 1)
+                self.assertGreater(cast(int, self.studio_evaluate("window.deliveryPosts")), 1)
                 self.assertIn(list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, entry.id)).delivery_key,
                               list_page.delivered_seen(self.root / "reviews"))
 
@@ -3109,9 +3113,10 @@ window.scheduleChecks=(async function*(){
   const send=window.fetch;
   const response=new Promise(resolve=>{
    window.fetch=async(...args)=>{
+    if(String(args[0]).endsWith('/confirm')) return send(...args);
     if(args[1]?.method==='POST'){
      sentPost=true;
-     if(advanceRun) args[1].headers={'X-Test-Advance-Run':'1'};
+     if(advanceRun) args[1]={...args[1],headers:[...args[1].headers,['X-Test-Advance-Run','1']]};
      if(laterWords){form.elements.words.value=laterWords;edit(form.elements.words);}
     }
     const reply=await send(...args);
@@ -3143,7 +3148,7 @@ window.scheduleChecks=(async function*(){
    if(rule || date) check(!status.textContent,status.textContent);
   }
   const result=await response;
-  if(!advanceRun) check(!result.reason,result.reason);
+  if(!advanceRun) check(!result.reason,result.reason+' '+posted);
   if(scope) check(posted.get('scope')===scope,'The selected scope is sent.');
   if(reason) check(posted.get('words')===reason,'Remove sends the submitted reason.');
   if(date) check(posted.get('until')===date,'The edit sends the selected instant.');
@@ -4229,6 +4234,8 @@ window.scheduleChecks=(async function*(){
  check(refreshedWords.value==='Keep these words.' && document.activeElement===refreshedWords &&
   refreshedWords.selectionStart===2 && refreshedWords.selectionEnd===5,'The draft keeps focus and selection.');
  check(!document.querySelector('[data-show-record-updates]'),'The expanded row has no update control.');
+ // A row with unsent words stays, so the words leave first.
+ refreshedWords.value='';refreshedWords.dispatchEvent(new Event('input',{bubbles:true}));
  await refreshList(REMOVED_PAGE);
  check(!findRow() && !document.querySelector('[data-record-inline-view]'),'The refresh closes a removed row.');
 '''
@@ -6141,7 +6148,8 @@ document.body.append(result);
  const count=document.querySelector('[data-list-count]');
  const changes=[];
  window.fetch=new Proxy(window.fetch,{apply(fetch,receiver,args){
-  changes.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
+  if(!String(args[0]).endsWith('/confirm')) changes.push(args[1]?.method || 'GET');
+  return Reflect.apply(fetch,receiver,args);
  }});
  show('all');
  form.elements.words.value='Which check passed?';

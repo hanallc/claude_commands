@@ -8659,7 +8659,8 @@ const drafts=new Map(),agentDrafts=new Map(),retainedRows=new Set(),linkedReview
 const studioDraftKey='studio-words:'+location.pathname;
 const hasText=draft=>Boolean(draft?.words?.trim() || draft?.schedule?.words?.trim());
 function* draftKeys(){
- for(const [key,draft] of drafts) if(hasText(draft)) yield key;
+ // A saved Not fixed request holds its words until the delivery ends.
+ for(const [key,draft] of drafts) if(hasText(draft) && !repairRequests.holds(key,draft)) yield key;
  for(const [key,draft] of agentDrafts) if(hasText(draft)) yield key.slice(0,key.lastIndexOf('/'));
  for(const map of [reviewDrafts,linkedReviewDrafts]){
   for(const [key,{edit}] of map) if(edit?.draft.feedback?.trim() || edit?.draft.later) yield edit.itemKey ?? key;
@@ -8924,7 +8925,11 @@ const repairRequests=(()=>{
   }).finally(()=>active.delete(key));
   return await Promise.race([delivery,saved.then(result=>({result,delivered:false,clearDraft:false,delivery}))]);
  }
- return {get:key=>records.get(key),sending:key=>active.has(key),begin,rememberDraft,send};
+ function holds(key,draft){
+  const sent=records.get(key)?.payload;
+  return Boolean(sent) && !draft.schedule?.words?.trim() && draft.words===sent.words;
+ }
+ return {get:key=>records.get(key),sending:key=>active.has(key),holds,begin,rememberDraft,send};
 })();
 const unparkMessages={
  cleared:'Unparked',
@@ -9289,10 +9294,14 @@ function bindLinkedChange(card,view){
    },
    confirmedSave:result=>{
     refresh=true;
-    saved=result.applied!==false;
-    // A fresh card shows the saved verdict and accepts a new one.
-    if(!saved){pendingChangeVerdicts.delete(key);undoAll();}
+    saved=true;
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
+   },
+   kept:()=>{
+    refresh=true;
+    // A fresh card shows the saved verdict and accepts a new one.
+    pendingChangeVerdicts.delete(key);undoAll();
+    return view===tableView ? undefined : refreshListOverlay(item,view);
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
@@ -9684,6 +9693,11 @@ function bindStudioQuestion(item,card,form,view){
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
     if(action==='answer' && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
    },
+   kept:result=>{
+    saved=true;
+    if(closes && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
+    return closes ? undefined : loadStudioQuestion(item,card,view);
+   },
    saved:()=>closes ? undefined : loadStudioQuestion(item,card,view),
    refused:()=>{},
    failed:refuse,unconfirmed:showNotice,
@@ -9859,7 +9873,8 @@ const tableView=createRecordTable({content:()=>content,
   }
   owner.focusValuePicker();
  },
- keepVisible:rowHasWords,
+ // A pressed action sends the words with it, so its row can leave.
+ keepVisible:row=>row.dataset.undoPending!=='true' && row.dataset.sendHeld===undefined && rowHasWords(row),
  closeHiddenItem:changingFilters=>!rowHasWords(tableView.openItem) && (changingFilters || !saving),
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
@@ -10289,10 +10304,9 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
   restore:draft=>{
    words.value=draft.words ?? savedWords;
    if(draft.until!==undefined) until.value=pickerUntil=editedUntil=draft.until;
-   if(draft.repeat){choice=draft.repeat.choice;customRule=draft.repeat.rule;repeatEdited=true;}
-   update();
+   recurrence.restore(draft.repeat);
   },
-  clearWords:()=>{words.value=savedWords;update();},
+  clearWords:()=>{words.value=savedWords;recurrence.update();},
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
   data:(action)=>{
    const repeat=action==='schedule' ? recurrence.change() : undefined;
@@ -11139,7 +11153,6 @@ function bindFeedbackForm(form,view=tableView){
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
-    if(result?.applied===false){saved=false;refused=true;return result;}
     const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
     if(holdRefused) refused=true;
     if(listHoldMissing(response,result)) refused=false;
@@ -11154,7 +11167,8 @@ function bindFeedbackForm(form,view=tableView){
       forgetPriorityWords(key,data.get('request'));
       bindActionWordsRetries(item,view);
      }
-     clearSavedDraft(stampAtSubmit,attempt.words);
+     if(action!=='schedule') clearSavedDraft(stampAtSubmit,attempt.words);
+     else if(drafts.get(key)?.stamp===stampAtSubmit) scheduleEditor.clearWords();
      return result;
     }
     if(questionRead && response.ok && result?.words_saved!==true){
@@ -11213,20 +11227,6 @@ function bindFeedbackForm(form,view=tableView){
      result=await post();
     }
     if(!latestRequest()) return;
-    if(result?.applied===false){
-     if(result.words_saved && action==='schedule'){
-      if(drafts.get(key)?.stamp===stampAtSubmit){
-       scheduleEditor.clearWords();
-       retainDraft();
-      }
-      queueMicrotask(releaseDraftRows);
-     }else if(result.words_saved) clearSavedDraft(stampAtSubmit,attempt.words);
-     delete item.dataset.undoPending;
-     restoreAnswering();
-     restoreLink?.();
-     refreshRefusal=true;
-     return;
-    }
     saved=true;
     if(result?.applied===false){
      notApplied=true;

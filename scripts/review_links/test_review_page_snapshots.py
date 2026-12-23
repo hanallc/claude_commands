@@ -836,7 +836,8 @@ class ReviewPageTests(ReviewPageFixture):
         words = "recordDetails(row).querySelector('[data-review-form]').elements.feedback"
         toggle = "row.querySelector('.list-toggle').click();"
         closed = "check(!recordIsOpen(row),'the item closes');"
-        opened = "!!document.querySelector('[data-review] .list-toggle[aria-expanded=\"true\"]')"
+        # The copy of a leaving row is not an item.
+        opened = "!!document.querySelector('[data-review] [data-list-item] .list-toggle[aria-expanded=\"true\"]')"
         with self.subTest(hold='the words of an open item'):
             self.assertEqual(newer_script_reload_results(
                 markup, newer=newer, place=place, placed=opened, start=f"type({words},'typed words');",
@@ -930,8 +931,9 @@ class ReviewPageTests(ReviewPageFixture):
    ask(first);await returnPending();close();toggle().click();
    const reopened=await readyReviewCard(row());
    finishPost(Response.json({reason:'An earlier refusal.'},{status:400}));await settled(first);
-   check(recordIsOpen(row()) && !reopened.querySelector('[data-send-status]').textContent.includes('An earlier refusal.'),
-    'A refusal from before Close stays out of the reopened item.');
+   check(recordIsOpen(row()) && reopened.elements.feedback.value==='Which check passed?' &&
+    reopened.querySelector('[data-send-status]').textContent==='An earlier refusal.',
+    'The reopened item shows the refused words and the reason.');
   }
   const sent=await readyReviewCard(row());
   ask(sent);await returnPending();close();
@@ -1913,6 +1915,7 @@ frame.src=PLACE;
  check(row(1).dataset.updated===updated,'The open card has the later question revision.');
  check(content.dataset.version===snapshots.initial.version,'The index still shows the initial snapshot.');
  form.elements.feedback.value='Use the wide layout.';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  form.requestSubmit(form.querySelector('[value="answer"]'));
  await until(()=>indexRequested && !row(1),'the refresh after the question leaves');
  pendingIndex.resolve(new Response(snapshots.stale.index));

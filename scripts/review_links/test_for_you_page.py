@@ -689,7 +689,8 @@ window.fetch=async(url,options)=>{
     response.headers.get('X-Send-Hold')!=='pending'){
   const result=await response.clone().json();
   wordsSaved=result.words_saved===true;
-  return Response.json({...result,studio_url});
+  return Response.json({...result,studio_url},{status:response.status,
+   headers:{'X-Send-Hold-Outcome':response.headers.get('X-Send-Hold-Outcome')}});
  }
  if(wordsSaved && !partial && url===rowsPath && response.ok){
   const link=document.querySelector('[data-report-receipt] a');

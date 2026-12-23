@@ -856,7 +856,7 @@ function fixtureUndo(){
  };
 """ + UNTIL_SCRIPT + r"""
  const toast=()=>window.top.document.querySelector('[data-send-undo]');
- async function undo(expected='Saved.'){
+ async function undo(expected='Sending.'){
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   const current=toast();
   const button=current.querySelector('button');

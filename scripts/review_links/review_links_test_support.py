@@ -3568,9 +3568,11 @@ class ReviewPageFixture(unittest.TestCase):
  let refused=false;
  window.fetch=(url,options)=>{
   if(String(url).endsWith('/'+'a'.repeat(24))){
-   if(refused) return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'}));
+   const headers={'X-Send-Hold-Outcome':'result'};
+   if(refused) return Promise.resolve(Response.json(
+    {answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'},{headers}));
    refused=true;
-   return Promise.resolve(Response.json({reason},{status:409}));
+   return Promise.resolve(Response.json({reason},{status:409,headers}));
   }
   const query=new URL(url,location.href).searchParams;
   if(refused && (query.has('index') || query.get('version')==='1')) return Promise.resolve(Response.json(fresh));
@@ -3580,6 +3582,7 @@ class ReviewPageFixture(unittest.TestCase):
   first.querySelector('.list-toggle').click();
   const form=await readyReviewCard(first),words='These words belong to the Response.';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>toast()?.getAnimations().length,'The Undo toast did not show.');
   other().querySelector('.list-toggle').click();
@@ -4855,6 +4858,7 @@ let postCount=0;
 window.setInterval=()=>0;
 window.fetch=(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
+ if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  postCount++;
  return new Promise(resolve=>posts.set(new URLSearchParams(options.body).get('row'),resolve));
 };

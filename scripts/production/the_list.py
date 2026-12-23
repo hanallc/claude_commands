@@ -11750,10 +11750,11 @@ def save_priority_words(keeper: staff.StaffId, identity: str, request: str, word
         if isinstance(previous, PageFeedback):
             if not picture_links.same_request_words((previous.form_words, words)):
                 raise ListError("this request already has different words")
-            if (origin is PageNoticeOrigin.LIST_PAGE and item.state is ItemState.WORKING
+            # The browser and the server repeat a save that stopped before the priority write. A settled refusal stays final.
+            if (origin is PageNoticeOrigin.LIST_PAGE and item.state is not ItemState.CLOSED
                     and isinstance(previous.priority, PriorityWordsRequest)
                     and previous.priority.save is PriorityWordsSave.PREPARED
-                    and previous.recipient == item.producer and has_priority_start(item, request)):
+                    and previous.recipient == item.producer):
                 apply = staff.ApplyPriorityRequest(item.producer, staff.TopItem(item.number))
                 settled = _settle_priority_words(store, item, previous, apply)
                 return PriorityWordsSubmission(settled, new_request=True)

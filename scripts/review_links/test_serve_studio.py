@@ -954,7 +954,7 @@ titleWait(()=>recordDetails(titleRow())?.querySelector('[data-feedback-form]'))
         evaluate = self.open_save_form(item)
         _ = evaluate("""
 window.refused=false;
-window.changes=new MutationObserver(()=>{if(document.body.innerText.includes('Not saved')) refused=true;});
+window.changes=new MutationObserver(()=>{if(document.body.innerText.match(/Not saved|not sent/i)) refused=true;});
 changes.observe(document.body,{childList:true,subtree:true,characterData:true});
 """)
         with capture_sender("send_to_staff") as sent, patch.object(send_hold, "result_wait", return_value=0.1):
@@ -977,7 +977,7 @@ titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.')
         keeper = self.configure_list_keeper()
         self.server.verified_tailscale_address = self.server.bound_address
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
-        for action, status in (("tell", 400), ("top", 409)):
+        for action, status, reason in (("tell", 400, "No words."), ("top", 409, "The priority request did not save.")):
             with self.subTest(action=action):
                 item = the_list.add(keeper.id, "Read the page", owner=keeper.id, source="nate",
                                     changes={"state": list_records.ItemState.WORKING})
@@ -985,7 +985,7 @@ titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.')
                 with patch.object(list_page, "save_action", side_effect=ValueError("No words.") if status == 400 else None,
                                   return_value=(list_page.RefusedPriorityWords.NOT_SAVED, None)):
                     self.assertEqual(evaluate(f"watchPost(()=>pressAction('{action}')).then(reply=>reply[0])"), status)
-                    self.assertTrue(evaluate("titleWait(()=>document.body.innerText.includes('Not saved'))"))
+                    self.assertTrue(evaluate("titleWait(()=>document.body.innerText.includes('" + reason + "'))"))
                 self.assertEqual(list_records.load(keeper.id, item.id), item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for Studio.")
@@ -1157,10 +1157,12 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
     def test_a_held_tag_edit_shows_only_the_server_reason(self) -> None:
         probe = """<template id="list-value-picker"></template><script>
 const submit=fetch.bind(window);
-const heldFetch={newId:()=> 'a'.repeat(24)};
+const heldFetch=(url,options)=>window.fetch(url,options);
+heldFetch.newId=()=>'a'.repeat(24);
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;
+const listRequestSeconds=()=>1;
 """ + list_page.TAG_SCRIPT + """
 const key='keeper/L1', edit={action:'add-tag',words:'red'};
 tagRequests.set(key,{request:'request',token:'token'});
@@ -1180,7 +1182,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         case, recipient, body = self.held_new_item()
         self.server.verified_tailscale_address = "127.0.0.1"
         _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=1\n")
-        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        # The worker rebuilds the snapshot that a List stop makes unavailable.
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=True)
         self.addCleanup(cache.close)
         headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
         with (patch.object(self.server, "review_cache", cache),
@@ -1494,16 +1497,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
  box.setSelectionRange(box.value.length,box.value.length);
  box.dispatchEvent(paste);
  check(paste.defaultPrevented,'Studio did not handle the image paste.');
- const preview=()=>box.nextElementSibling?.querySelector('[data-paste-image-name] img');
- // The server checks the image with ImageMagick, which can take the page request time under load.
- const status=()=>box.parentElement.querySelector('.paste-image-status')?.textContent||'no status';
- await until(()=>preview()||status()!=='no status'&&!status().startsWith('Saving'),
-             'Studio did not save the pasted image in time.',30000);
- check(preview(),'Studio did not show the pasted image preview: '+status());
- const saved=await fetch(preview().src);
- check(saved.ok,'The pasted image could not be read.');
- const image=await createImageBitmap(await saved.blob());
- check(box.value.includes('Image: ') && image.width===4,'Studio did not add the saved image.');
+ // The page keeps the picture until the words are sent. Studio shows it at once.
+ const preview=box.nextElementSibling?.querySelector('[data-upload="pending"] img');
+ check(preview,'Studio did not show the pasted image preview.');
+ const pasted=await fetch(preview.src);
+ check(pasted.ok,'The pasted image could not be read.');
+ const image=await createImageBitmap(await pasted.blob());
+ check(page.hasUnresolvedImagePaste(box) && image.width===4,'Studio did not keep the pasted image.');
  image.close();
 """))
 
@@ -3693,9 +3693,10 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertTrue(hold_file.is_file())
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
-        restarted = send_hold.Holds(hold_folder, send_hold.replay_to('127.0.0.1', self.port))
+        reopened = serve.ReviewSaveAttempts(folder)
+        restarted = serve.StudioSendHolds(hold_folder, send_hold.replay_to('127.0.0.1', self.port), attempts=reopened)
         self.addCleanup(restarted.stop_if_idle)
-        with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
+        with (patch.object(self.server, 'review_attempts', reopened),
               patch.object(self.server, 'send_holds', restarted), patch.object(change_page, 'send_to_staff')):
             restarted.recover()
             self.assertEqual(self.review_save_report(form, attempt, 'The admission reply was lost.'),
@@ -3811,8 +3812,12 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 self.assertTrue(holds.stop_when_idle(TEST_HANG_GUARD_SECS))
                 save.assert_not_called()
             self.assertEqual(self.hold_states(), ["pending" if failure in ("write", "read only") else "applying"])
-            self.assertEqual(self.review_save_report(form, attempt, "The held reply was lost."),
-                             (202, {"outcome": "pending"}))
+            status, report = self.review_save_report(form, attempt, "The held reply was lost.")
+            if failure in ("write", "read only"):
+                self.assertEqual((status, report), (
+                    503, {"code": "console_down", "reason": "The server could not record the hold."}))
+            else:
+                self.assertEqual((status, report), (202, {"hold": ANY, "seconds": 0}))
             self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
         restarted = serve.StudioSendHolds(folder, send_hold.replay_to("127.0.0.1", self.port),
@@ -3959,11 +3964,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         replay.assert_not_called()
         with patch.object(send_hold, 'result_keep_seconds', return_value=-1):
             restarted.expire()
+            self.assertIs(restarted.result(hold_id, wait=0), send_hold.HoldState.CONFIRMED)
+            restarted.expire()
         self.assertIs(restarted.result(hold_id, wait=0), send_hold.HoldState.MISSING)
         with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(attempts_folder)),
               patch.object(self.server, 'send_holds', restarted)):
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
-                             (200, {'outcome': 'unknown'}))
+                             (202, {'outcome': 'unknown'}))
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
                              (202, 'held', {'hold': hold_id, 'seconds': 0}))
             self.assertFalse(restarted.send_now(hold_id))
@@ -3987,6 +3994,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertTrue(self.review_posts.wait_until_none_run())
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
         self.assert_save_fault(report)
+        self.assertTrue(self.review_posts.wait_until_none_run())
         next_attempt, next_hold = secrets.token_hex(16), send_hold.new_hold_id()
         with patch.object(send_hold, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as write:
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
@@ -4682,7 +4690,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual((status, hold), (200, ""), result)
         self.assertEqual(result.get("send_failure"), "Delivery failed: The owner is offline.")
-        self.assertIs(result["delivery_pending"], False)
+        self.assertIs(result["delivery_pending"], True)
         self.assertIs(result["words_saved"], True)
         self.assertIn(words, cast(str, send.call_args.args[2]))
         saved = update_registration.read_review_question(sent.path, owner.id)

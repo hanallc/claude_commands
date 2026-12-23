@@ -17,7 +17,6 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production import staff
 from scripts.review_links import list_page
 from scripts.review_links import change_page
-from scripts.review_links import send_hold
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, DWIGHT, load_tests as load_tests,
 )
@@ -184,8 +183,7 @@ class ListPageDeliveryTests(ListPageFixture):
  };
  repairButton().click();
 """)
-                self.studio_wait("window.originalRepairCheck && repairStatus().includes('lost the held result')")
-                _ = self.studio_evaluate("repairButton().click()")
+                # The page repeats the lost check without another press.
                 self.studio_wait("followedRepairChecks.length && repairRow().dataset.state==='Working'")
                 self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
                               True)
@@ -334,14 +332,13 @@ class ListPageDeliveryTests(ListPageFixture):
         _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=4\n")
         _ = self.file_repaired_report("Fix the menu")
         steps = r"""
- const originalFetch=window.fetch,deadlines=new Map();
+ const originalFetch=window.fetch,limit=AbortSignal.timeout;
  const configured=Number(document.querySelector('[data-list]').dataset.requestTimeoutSeconds)*1000;
  AbortSignal.timeout=milliseconds=>{
-  const {signal}=new AbortController();
-  deadlines.set(signal,milliseconds);
-  return signal;
+  lastTimeout=milliseconds;
+  return limit.call(AbortSignal,milliseconds);
  };
- let heldPost,resultRead,resumedRead,receiptRead,retryPost,holdReads=0;
+ let heldPost,resultRead,repeatedRead,receiptRead,retryPost,holdReads=0,lastTimeout;
  const button=form.querySelector('[value="not works"]');
  const until=async(condition,message)=>{
   const end=performance.now()+4000;
@@ -351,14 +348,16 @@ class ListPageDeliveryTests(ListPageFixture):
   }
  };
  window.fetch=async(path,options={})=>{
-  const timeout=deadlines.get(options.signal);
+  const timeout=lastTimeout;
+  if(String(path).endsWith('/confirm')) return Response.json({});
   if(String(path).startsWith('/send-hold/')){
    if(++holdReads===1){
     resultRead=timeout;
     return Response.json({reason:'The fixture lost the result.'},{status:503});
    }
-   resumedRead=timeout;
-   return Response.json({keep_seconds:2592000}, {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   repeatedRead=timeout;
+   return Response.json({unread:'true',not_fixed_receipt:{request:requests[0].get('request'),state:'accepted'}},
+    {headers:{'X-Send-Hold-Outcome':'result'}});
   }
   if(new URL(path,location.href).searchParams.has('not-fixed-request')){
    receiptRead=timeout;
@@ -373,8 +372,9 @@ class ListPageDeliveryTests(ListPageFixture):
   }
   retryPost=timeout;
   check(!new Headers(options.headers).has('X-Undo-Hold'),'An accepted send retries without Undo.');
-  return Response.json({reason:'The fixture did not confirm delivery.'},{status:503});
+  return Response.json({unread:'true',not_fixed_receipt:{request:requests[0].get('request'),state:'delivered'}});
  };
+ show('all');
  form.elements.words.value='The last menu choice still disappears.';
  form.elements.words.dispatchEvent(new Event('input'));
  submit('not works');
@@ -382,16 +382,12 @@ class ListPageDeliveryTests(ListPageFixture):
  button.click();
  await until(()=>requests.length===2 && !form.dataset.sending,'The accepted retry did not finish.');
  check(heldPost===configured,'The held POST uses the configured timeout.');
- const allowsGrace=timeout=>timeout>configured && timeout<=configured+RELEASE_GRACE_MS;
- check(allowsGrace(resultRead),
-  'The held result uses the configured timeout plus the remaining Undo grace.');
- check(allowsGrace(resumedRead),
-  'The resumed result uses the configured timeout plus the remaining Undo grace.');
+ check(resultRead===configured,'The held result uses the configured timeout.');
+ check(repeatedRead===configured,'The repeated result read uses the configured timeout.');
  check(receiptRead===configured,'The receipt read uses the configured timeout.');
  check(retryPost===configured,'The accepted retry POST uses the configured timeout.');
 """
-        self.browser_action_sequence(steps.replace("RELEASE_GRACE_MS", str(send_hold.RELEASE_GRACE_SECONDS * 1000)),
-                                     add_item=False, reduced_motion=True)
+        self.browser_action_sequence(steps, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_not_fixed_keeps_the_draft_until_delivery_is_confirmed(self) -> None:

@@ -68,6 +68,8 @@ class SaveOutboxTests(unittest.TestCase):
         self.lose_confirm = False
         self.undo = False
         self.block_first = False
+        self.block_result = False
+        self.reading = threading.Event()
         self.manifest = ""
         self.uploads: dict[str, list[tuple[str, str, bytes, str]]] = {}
         self.hanging = threading.Event()
@@ -103,6 +105,10 @@ class SaveOutboxTests(unittest.TestCase):
                 if self.path.startswith("/send-hold/"):
                     request = self.path.split("/")[-1]
                     case.reads += 1
+                    if case.block_result and case.reads == 1:
+                        case.reading.set()
+                        _ = case.release.wait(30)
+                        return
                     if request in case.completed:
                         self.reply("{}", 404, outcome="confirmed")
                     elif request not in case.replies:
@@ -326,6 +332,14 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
                 _ = self.browser.script("document.querySelector('iframe').remove();", [])
                 self.check_result()
 
+    def test_closing_the_frame_continues_the_result_read(self) -> None:
+        self.block_result = True
+        self.open_sender(framed=True)
+        self.assertTrue(self.reading.wait(10))
+        _ = self.browser.script("document.querySelector('iframe').remove();", [])
+        self.check_result()
+        self.assertEqual((len(self.posts), self.reads), (1, 2))
+
     def test_two_tabs_send_the_same_request(self) -> None:
         self.block_first = True
         self.open_sender()
@@ -481,7 +495,7 @@ async function resume(id,pressedAt){
 })();
 </script>"""
         with self.browser.page(self.origin + "/resume", 1000, 760):
-            self.until("document.body.dataset.result && !localStorage.length")
+            self.until("document.body?.dataset.result && !localStorage.length")
             self.assertEqual(self.applications, {"b" * 24: [b"words=Keep"]})
             self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.result);", []),
                              [True, True, self.confirmations[0][1]])

@@ -558,35 +558,29 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.assertEqual(list_records.load(MORTY.id, item.id).tags, (list_records.Tag("valid"),))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_tag_removal_reads_the_record_after_a_lost_response(self) -> None:
+    def test_list_tag_removal_repeats_after_a_lost_response(self) -> None:
         item = self.add("Read the tag after a lost response", number=1)
         _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("review flow"), source="morty")
         self.check_collapsed_row_tags(r"""
  const calls=[],fetchPage=window.fetch;
  window.fetch=async (url,options)=>{
   if(new URLSearchParams(options?.body).get('action')==='remove-tag'){
-   calls.push('remove');
+   calls.push(new URLSearchParams(options.body).get('request'));
    const response=await fetchPage(url,options);
    check(response.ok,'The server saved the removal.');
-   throw new Error('The save response was lost.');
-  }
-  const query=new URL(url,location.href).searchParams;
-  if(query.has('item-state')){
-   calls.push('read');
-   return fetchPage(url,options);
+   if(calls.length===1) throw new Error('The save response was lost.');
+   return response;
   }
   if(String(url)===location.pathname) throw new Error('The full page refresh is unavailable.');
   return fetchPage(url,options);
  };
  editor().querySelector('[data-value-pill] button').click();
- const error=()=>editor().querySelector('[data-tag-error]');
- await wait(()=>!error().hidden);
- check(calls.join()==='remove,read','The browser immediately reads the saved item.');
+ const undo=()=>document.querySelector('[aria-label="Undo removal of review flow"]');
+ await wait(undo);
+ check(calls.length===2 && calls[0]===calls[1],'The browser repeats the same request after a lost reply.');
  check(!row().querySelector('[data-value-pill]') && !editor().querySelector('[data-value-pill] button'),
        'The row and editor show the tags from the saved item.');
- check(error().textContent==='The save response was lost.' &&
-       document.querySelector('[aria-label="Undo removal of review flow"]'),
-       'The browser shows the error and offers Undo for the removal.');
+ check(editor().querySelector('[data-tag-error]').hidden,'The browser shows no error.');
 """)
         self.assertEqual(list_records.load(MORTY.id, item.id).tags, ())
 

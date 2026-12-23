@@ -16,6 +16,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  const active=new Map(),running=new WeakMap(),slots=new Map();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
+ const frameSignals=new WeakMap();
  const canceled=new WeakSet();
  const unavailable=Symbol('storage unavailable');
  let order=0;
@@ -149,9 +150,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
     throw new DOMException('Canceled','AbortError');
    }
    let code;
+   const frame=frameSignals.get(entry);
    try{
     const timeout=AbortSignal.timeout(entry.timeout);
-    const signal=!attempt && initialSignal ? AbortSignal.any([initialSignal,timeout]) : timeout;
+    const ends=[!attempt && initialSignal,!frame?.aborted && frame].filter(Boolean);
+    const signal=ends.length ? AbortSignal.any([...ends,timeout]) : timeout;
     const response=await sender(entry).fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
     const state=response.headers.get('X-Send-Hold');
     const outcome=response.headers.get('X-Send-Hold-Outcome');
@@ -366,7 +369,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(view && view!==window){
     senders.set(entry,view);
     // A closed frame never settles its own promises. Continue here without its answer.
-    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);done();},{once:true}));
+    // Its requests never settle either, so stop them. The next attempt uses this window.
+    const closing=new AbortController();
+    frameSignals.set(entry,closing.signal);
+    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);closing.abort();done();},{once:true}));
     const heldView=onHeld,pendingView=onPending;
     onHeld=heldView && (reply=>Promise.race([heldView(reply),closed]));
     onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>true)]));

@@ -4798,12 +4798,12 @@ async function saveReviewAction(data,{
   }
   if(result?.applied===false){
    hold.restore();
+   confirmed=true;
    if(result.words_saved===true){
-    confirmed=true;
     if(confirmItemWords) confirmItemWords();
     else confirmReviewDraft(key,edit,confirmedReviewWords(data,result),form);
    }
-   kept?.(result);
+   await kept?.(result);
    return;
   }
   const sendFailure=reviewReplyDeliveryFailure(result);
@@ -4921,8 +4921,10 @@ function showCard(row){
   resizeBox.observe(element,{box:'border-box'});
  fitReviewBox();
 }
-async function readCard(){
+async function readCard({keepDraft=false}={}){
  const response=await reviewFetch(location.href,{cache:'no-store',signal:reviewRequestSignal()});
+ // A card with unsent words stays after its item leaves.
+ if(keepDraft && response.status===404 && boxFrame?.reviewDraft?.hasDraft()) return null;
  if(!response.ok) throw new Error('HTTP '+response.status);
  const template=document.createElement('template');
  template.innerHTML=await readCompleteDetail(response,'The card is unavailable.');
@@ -5143,14 +5145,14 @@ if(boxFrame){
   const form=card.querySelector('[data-review-form]');
   const revision=form?.elements.revision?.value;
   const current=()=>form.isConnected && !cardSubmitBlocked(form) && showUpdates.hidden && !pickerBlocksRefresh();
-  if(reading || !revision || !current() || boxFrame?.reviewDraft?.hasDraft()) return;
+  if(reading || !revision || !current()) return;
   reading=true;
   try{
    const beforeRead=typingPause(current);
    if(beforeRead) await beforeRead;
    if(!current()) return;
-   const fresh=await readCard();
-   if(fresh.revision===revision || !current()) return;
+   const fresh=await readCard({keepDraft:true});
+   if(!fresh || fresh.revision===revision || !current()) return;
    const beforeApply=typingPause(current);
    if(beforeApply) await beforeApply;
    if(!current()) return;
@@ -5980,7 +5982,7 @@ async function refreshReview(current,pauseForTyping){
  const pause=pauseForTyping();
  if(pause) await pause;
  if(!current()) return;
- const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0 || [...reviewDrafts.keys()].some(reviewDraftWords));
+ const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
  if(newer) return newer;
  const sameVersion=version.version===content.dataset.version;
  if((version.facts || !sameVersion) && !currentReviewSnapshot(version.facts)) return;

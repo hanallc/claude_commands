@@ -65,7 +65,7 @@ class MovedSubmissionTests(ReviewLinksServerFixture):
                 review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
             self.assertIn(first.address.request_id, errors.getvalue())
             self.assertIn("The item is busy.", errors.getvalue())
-            self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [first])
+            self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [first], errors.getvalue())
             sent.assert_called_once()
             review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
             self.assertEqual(sent.call_count, 2)
