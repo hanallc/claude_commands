@@ -19,7 +19,7 @@ from scripts.copies import copies
 
 from scripts.production.checkpoint_gate import (
     PLACEMENT_FAULT, BumpGateRecord, Stop, checkpoint_gate_targets, complete_gate, first_test_call, read_record, record_lock,
-    run_checkpoint_test_steps, save_record, send_result, test_steps,
+    main_gate_command, run_checkpoint_test_steps, save_record, send_result, test_steps,
 )
 from scripts.production.production_doc import ProductionDocument
 from scripts.message import sessions
@@ -63,8 +63,9 @@ def run_gate(path: Path) -> int:
                 production = replace(production, checkout=clone)
                 os.environ["BUILDLOG_UNIT"] = record["unit"]
                 tests_started = True
+                commands = tuple(tuple(main_gate_command(command)) for command in record["merge_tests"])
                 detail = run_checkpoint_test_steps(
-                    production, tuple(record["paths"]), tuple(tuple(command) for command in record["merge_tests"]),
+                    production, tuple(record["paths"]), commands,
                     frozenset(record["flakes"]), frozenset(record["flaky_tests"]), Path(record["log"]),
                 )
         if complete_gate(path, record, "green", detail, tests_started=True):
