@@ -193,8 +193,11 @@ class ListPageDeliveryTests(ListPageFixture):
  check(result.result==='stored' && sends.length===1 && uploads.length===1 &&
   uploads[0].get('hold')===sends[0] && uploads[0].get('number')==='1' &&
   uploads[0].get('name')==='gate.png','The picture uses the Tell request once.');
- await until(()=>!form.dataset.sending && words.value==='');
- check(!document.hasUnresolvedImagePaste(words),'The delivered Tell clears the box and picture.');
+ // The refresh after the save can install a new form.
+ const box=()=>recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
+ await until(()=>!box().form.dataset.sending && !box().value,new Promise(done=>setTimeout(done,15000)).then(()=>
+  'The delivered Tell keeps its words. '+JSON.stringify([box()===words,box().value,box().form.innerText])));
+ check(!document.hasUnresolvedImagePaste(box()),'The delivered Tell clears the box and picture.');
 """.replace("PNG_DATA", PNG))
         saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
         self.assertEqual([entry.words for entry in saved.values() if entry.action == "tell"], ["Image:"])
