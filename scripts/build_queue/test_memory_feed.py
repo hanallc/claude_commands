@@ -1227,6 +1227,8 @@ document.getElementById("result").textContent =
                              [memory_feed.MachineWait(machine=machine, place=place, reason=reason)
                               for machine, place, reason in expected])
             self.assertEqual(main.get("because"), because)
+            # A machine that can never take the run is not a machine that is off.
+            self.assertNotIn("off_targets", main)
         native = next(row for row in before["waiters"] if row["pid"] == 8102)
         self.assertEqual(native["machine_waits"], [memory_feed.MachineWait(machine="mac", place=2, reason="its turn")])
         with mock.patch.object(target_availability.MacRoutes, "holds", return_value="") as holds:
@@ -1278,7 +1280,7 @@ document.getElementById("result").textContent =
         for row in rows:
             self.assertEqual((row.get("targets"), row.get("runs_on"), row["machine_waits"]), ([], "", []))
             self.assertIn("aws: the target is off", row["reason"])
-            self.assertTrue(row.get("show_reason"))
+            self.assertEqual(row.get("off_targets"), ["aws"])
             if row.get("kind") == "cloud":
                 self.assertEqual(row.get("chart_status"), "")
 
@@ -1472,22 +1474,32 @@ document.getElementById("result").textContent =
                     _ = write_config_fixture(self.root / "build_targets.conf", f"enabled.mac={switch}\n")
                     page = memory_feed.reading()
                     self.assertEqual([row["pid"] for row in page["waiters"]], [8100, 8101, 8102])
+                    # The first row keeps the "unreachable" reason of the queue, so the legend shows the Mac as its row does.
+                    self.assertIn("mac", page.get("off_targets", []))
+                    payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                    tips, table = self.render_assignment_table(payload)
+                    self.assertNotIn("data-inline-wait-reason", table.split('data-tip="wait:', 2)[1])
                     if switch == "off":
-                        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
-                        tips, table = self.render_assignment_table(payload)
-                        self.assertEqual(table.count('<td class="machine" colspan="5">—</td>'), 3)
+                        self.assertNotIn("data-inline-wait-reason", table)
+                        cells = dict(cast(list[tuple[str, str]], re.findall(
+                            r'<tr[^>]*data-tip="wait:([^"]+)"[^>]*>(.*?)</tr>', table, flags=re.S)))
+                        for row in page["waiters"]:
+                            self.assertEqual(machine_icons(cells[str(row.get("key"))]), [("off", "mac")])
+                        self.assertEqual(table.count('class="machine-off"'), 3)
                         self.assertIn("mac: the target is off", "\n".join(tips["waiters"][0]))
                     for index, row in enumerate(page["waiters"]):
                         if switch == "off" or index == 0:
                             self.assertEqual(row.get("targets"), [])
                             self.assertEqual(row.get("runs_on"), "")
                             self.assertEqual(row["machine_waits"], [])
+                            self.assertEqual(row.get("off_targets"), ["mac"])
                             reason = "the target is off" if switch == "off" else "the target does not answer"
                             self.assertIn(f"mac: {reason}", row["reason"])
                             self.assertEqual(row.get("why"), "target")
                             self.assertEqual(row.get("because"), row["reason"])
                         else:
                             self.assertEqual(row.get("targets"), ["mac"])
+                            self.assertNotIn("off_targets", row)
                             self.assertEqual(row.get("runs_on"), "mac")
                             self.assertEqual([wait["place"] for wait in row["machine_waits"]], [index])
                             self.assertNotIn("is off", str(row))
@@ -1506,9 +1518,29 @@ document.getElementById("result").textContent =
             with (self.subTest(states=states, backoff=backoff),
                   mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
                   mock.patch.object(target_availability, "read_snapshots", return_value=(snapshot,))):
-                row, = memory_feed.reading()["waiters"]
+                page = memory_feed.reading()
+                row, = page["waiters"]
                 self.assertEqual(row.get("targets"), expected)
+                self.assertEqual(row.get("off_targets", []), [] if expected else ["mac"])
+                self.assertEqual("mac" in page.get("off_targets", []), not expected)
                 self.assertEqual([wait["machine"] for wait in row["machine_waits"]], expected)
+
+    def test_off_machines_leave_out_a_machine_that_can_never_take_the_step(self) -> None:
+        base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
+        first, = base.view.waiting
+        off = limits_view.TargetSwitch("enabled", "off", True)
+        machines = memory_feed.WaitingMachines({"mac": off, "claude-aws": off}, {}, ("claude-aws",))
+        repo = placement.FixedExclusion("repo")
+        cases = ((placement.TemporaryExclusion("busy"), ("mac",)), (repo, ()))
+        for state, expected in cases:
+            candidate = placement.CandidateEligibility(
+                placement.PlacementDestination("mac", "mac", "mac", RepositoryScope("hana")), state)
+            for cause in (first.reason, placement.AllTargetsExcluded((placement.TargetExclusion("mac", "off"),))):
+                with self.subTest(state=state, cause=cause):
+                    _step, excluded = machines.display_step(replace(first, reason=cause, placement_candidates=(candidate,)))
+                    available = machines.available(("mac",), excluded)
+                    self.assertEqual((available.targets, available.off), ((), expected))
+        self.assertEqual(machines.off_targets(), ["mac", "claude-aws", "aws"])
 
     def test_restored_candidates_count_named_and_unnamed_waits(self) -> None:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
@@ -1742,6 +1774,14 @@ document.getElementById("result").textContent =
         _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
         updated, = memory_feed.reading()["held_places"]
         self.assertEqual((updated["position"], updated["targets"]), (2, ("natedev",)))
+        self.assertNotIn("off_targets", updated)
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\nenabled.natedev=off\n")
+        page = memory_feed.reading()
+        updated, = page["held_places"]
+        self.assertEqual((updated["targets"], updated.get("off_targets")), ((), ["natedev", "mac"]))
+        _tips, table = self.render_assignment_table(cast(dict[str, object], json.loads(memory_feed.page_json(page))))
+        cell = table.split(f'data-tip="held:{row["key"]}" tabindex="0"', 1)[1].split("</tr>", 1)[0]
+        self.assertEqual(machine_icons(cell), [("off", "natedev"), ("off", "mac")])
 
     def test_failed_run_replacement_shows_the_full_wait_and_its_parts(self) -> None:
         base = queued_reading(reservation_reading(), ())
@@ -4585,14 +4625,15 @@ class BuildsMergeGroupTests(unittest.TestCase):
 def machine_icons(row: str) -> list[tuple[str, str]]:
     """Return the state and name of each machine in the Machine cell of one rendered table row.
 
-    An icon has the state "run" or "dim" and its name as its accessible name. An unknown machine is text, with no state.
+    An icon has the state "run", "dim" or "off". Its accessible name is its name, and an "off" icon adds "(not available)".
+    An unknown machine is text, with no state.
     """
     cell = re.search(r'<td class="machine"(?: colspan="\d+")?>(.*?)</td>', row, flags=re.S)
     assert cell is not None
     machines = cast(list[tuple[str, str, str]], re.findall(
-        r'<span class="machine(?: machine-icon (run|dim))?" data-machine="([^"]+)"(?:[^>]* role="img" aria-label="([^"]+)")?>',
+        r'<span class="machine(?: machine-icon (run|dim|off))?" data-machine="([^"]+)"(?:[^>]* role="img" aria-label="([^"]+)")?>',
         cell.group(1)))
-    assert all(label == (name if state else "") for state, name, label in machines), machines
+    assert all(label == (f"{name} (not available)" if state == "off" else name if state else "") for state, name, label in machines), machines
     return [(state, name) for state, name, _ in machines]
 
 

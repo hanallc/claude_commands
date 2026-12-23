@@ -1276,10 +1276,15 @@ class RunsOn:
 
     targets: tuple[str, ...]
     reason: str = ""
+    # The machines of the step that are off or do not answer.
+    off: tuple[str, ...] = ()
 
     def text(self) -> str:
         """Name the machines that can take the step, without the reason (nate, L2918: no "only")."""
         return " or ".join(self.targets)
+
+
+TARGET_NO_ANSWER = "the target does not answer"
 
 
 class WaitingRestriction(Enum):
@@ -1294,7 +1299,7 @@ def waiting_restriction(reason: str) -> WaitingRestriction:
     text = placement.PLACEMENT_REASON_TEXT
     if words in (text["off"], text["mac_linux_off"], placement.CLOUD_GATE_OFF_REASON):
         return WaitingRestriction.OFF
-    if words in ("unreachable", "backoff", text["mac_linux_backoff"], text[placement.MAC_LINUX_NO_ANSWER],
+    if words in (TARGET_NO_ANSWER, "unreachable", "backoff", text["mac_linux_backoff"], text[placement.MAC_LINUX_NO_ANSWER],
                  placement.MAC_OUTAGE_WAIT):
         return WaitingRestriction.NO_ANSWER
     return WaitingRestriction.OTHER
@@ -1324,9 +1329,9 @@ class WaitingMachines:
         if value == "off" or (value != "on" and probe is WaitingRestriction.OFF):
             return "off"
         if prior is WaitingRestriction.NO_ANSWER:
-            return "the target does not answer" if saved == "unreachable" else saved
+            return TARGET_NO_ANSWER if saved == "unreachable" else saved
         if probe is WaitingRestriction.NO_ANSWER:
-            return "the target does not answer"
+            return TARGET_NO_ANSWER
         if prior is WaitingRestriction.OFF and value != "on":
             return saved
         return ""
@@ -1344,7 +1349,7 @@ class WaitingMachines:
             name = candidate.destination.target
             state = candidate.eligibility
             if isinstance(state, placement.FixedExclusion):
-                _ = excluded.setdefault(name, state.reason)
+                excluded[name] = state.reason
             else:
                 saved = "" if isinstance(state, placement.AllowedHost) else state.reason
                 reason = self.restriction(name, saved)
@@ -1366,16 +1371,24 @@ class WaitingMachines:
         return waiter, excluded
 
     def available(self, names: Sequence[str], excluded: Mapping[str, str]) -> RunsOn:
-        """Keep a place for a capacity wait or a hold."""
+        """Keep a place for a capacity wait or a hold. A machine that can never take the step is not in the off list."""
         kept: list[str] = []
         reasons: list[str] = []
+        off: list[str] = []
         for name in dict.fromkeys(names):
-            reason = self.restriction(name) or excluded.get(name, "")
+            reason = excluded.get(name) or self.restriction(name)
             if reason:
                 reasons.append(f"{name}: {placement.candidate_reason_words(reason)}")
+                if waiting_restriction(reason) is not WaitingRestriction.OTHER:
+                    off.append(name)
             else:
                 kept.append(name)
-        return RunsOn(tuple(kept), " · ".join(reasons))
+        return RunsOn(tuple(kept), " · ".join(reasons), tuple(off))
+
+    def off_targets(self) -> list[str]:
+        """The machines that are off or do not answer, for the page legend."""
+        names = dict.fromkeys((*self.switches, *self.probes, placement.SCALER_GATE_REASON_LABEL))
+        return [name for name in names if self.restriction(name)]
 
 
 def waiting_machines(settings: limits_view.LaneTableSettings, snapshots: target_availability.Snapshots,
@@ -1430,6 +1443,8 @@ class TargetNotes(TypedDict):
     mac_text: str
     runs_on: str
     targets: list[str]
+    # The machines of a waiting step when each of them is off or does not answer (nate, L2918).
+    off_targets: NotRequired[list[str]]
     target_providers: NotRequired[dict[str, placement.PlacementProvider]]
     because: NotRequired[str]
     mac_state: NotRequired[str]
@@ -2656,6 +2671,7 @@ class HeldPlaceRow(TypedDict):
     since: float
     position: int
     targets: tuple[str, ...]
+    off_targets: NotRequired[list[str]]
     reason: NotRequired[str]
     failed_run: str
     failed_step: str
@@ -2763,6 +2779,7 @@ class CloudRunRow(CloudWorkRow, RunFolderField, RunningMachineFields):
 
 
 class CloudWaitRow(CloudWorkRow, WaitingMachineFields):
+    off_targets: NotRequired[list[str]]
     since: float
     reason: str
 
@@ -2945,6 +2962,7 @@ class MemoryPage(TypedDict):
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     local_targets: NotRequired[list[str]]
+    off_targets: NotRequired[list[str]]
     cloud_slots_used: int
     cloud_slots: int
     tokens: TokenPool | TokenPoolUnavailable
@@ -6161,6 +6179,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = available.reason or notes.get("because") or reason
             notes["because"] = reason
             _ = notes.pop("because_parts", None)
+            if available.off:
+                notes["off_targets"] = list(available.off)
         elif targets and not isinstance(cause, (admission_records.HomeHeld, placement.AllTargetsExcluded)) and not floor_wait:
             reason = f"waiting for {available.text()}"
         wait_reasons[place] = machine_wait_reasons(waiter, notes, mac_routes_by_target, note_routes)
@@ -6185,7 +6205,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **call,
                         **notes,
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
-        if "hana-gpu" in notes["targets"] and (kind := aws_prices.waiting_hana_kind(waiter, row_id)) != "unavailable":
+        if "hana-gpu" in (*notes["targets"], *notes.get("off_targets", ())) and (kind := aws_prices.waiting_hana_kind(waiter, row_id)) != "unavailable":
             waiters[place]["target_machine_kinds"] = {"hana-gpu": kind}
         if not available.targets:
             waiters[place]["show_reason"] = True
@@ -6350,6 +6370,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     "runs_on": CLOUD_RUNS_ON if cloud_targets.targets else "",
                     "because": cloud_targets.reason or gate_reasons or fallback,
                     "targets": list(cloud_targets.targets), "machine_waits": []}
+                if cloud_targets.off:
+                    cloud_waiters[cloud.owner]["off_targets"] = list(cloud_targets.off)
             else:
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported(),
@@ -6520,6 +6542,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         held["targets"] = remaining.targets
         if not remaining.targets and remaining.reason:
             held["reason"] = remaining.reason
+            held["off_targets"] = list(remaining.off)
+    # A row can also use the reason that the queue saved. The legend shows the same machines as the rows.
+    page["off_targets"] = list(dict.fromkeys((*waiting_hosts.off_targets(),
+        *(name for row in (*waiting_rows, *page["held_places"]) for name in row.get("off_targets") or []))))
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()
