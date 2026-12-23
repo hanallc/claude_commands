@@ -13,6 +13,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib import unit_runs
+from scripts.agents import detached_runs
 from scripts.usage.agents_log import Assignment
 
 import argparse
@@ -11091,6 +11092,19 @@ class StaffProgressHistoryTests(StaffTestCase):
                 recover(argparse.Namespace(root=""))
             ended.assert_called_once_with(run, progress_history.RetryRunEnd.RECOVER)
             self.assertEqual(authority.call_count, int(isinstance(retained, staff.StaffAbsent)))
+
+    def test_run_end_recovery_checks_lost_runs_in_open_and_staff_run_folders(self) -> None:
+        run = self.root / "run"
+        opened = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))
+        idle = fixture_member("showrunner", name="no-open-run")
+        recover = cast(Callable[[argparse.Namespace], None], getattr(progress_history, "_recover_run_ends"))
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((opened, idle))),
+              patch.object(progress_history, "end_run", return_value=progress_history.RunEndSettled.OPEN) as ended,
+              patch.object(detached_runs, "recover_lost_runs") as lost):
+            recover(argparse.Namespace(root=""))
+        ended.assert_called_once_with(run, progress_history.RetryRunEnd.RECOVER)
+        self.assertEqual([cast(Path, call.args[0]) for call in lost.call_args_list],
+                         [run, unit_runs.staff_run_folder(opened.id), unit_runs.staff_run_folder(idle.id)])
 
     def test_selected_events_follow_staff_for_multiple_worktrees_without_parsing_other_events(self) -> None:
         owner = fixture_member("showrunner", name="records")
