@@ -619,10 +619,10 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertTrue(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
 
     def test_later_producer_change_stays_after_the_producer_recovery(self) -> None:
-        other = fixture_member("producer", name="page-owner")
         for returned in (False, True):
             with self.subTest(returned=returned):
                 saved, item, _, status = self.new_moved_investigation()
+                other = fixture_member("producer", name="page-owner")
                 keeper = item.producer
                 _ = the_list.update(keeper, item.id, {"producer": other.id}, source="nate")
                 if returned:
@@ -642,7 +642,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, row.keeper), words=words,
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         held = send_hold.new_hold_id()
-        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: held}
+        headers = {"Origin": f"http://127.0.0.1:{self.port}", send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: held}
         before = {item.id for item in the_list.records(row.keeper)}
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
             reply = self.new_item_http(self.new_item_body(request), headers=headers)
