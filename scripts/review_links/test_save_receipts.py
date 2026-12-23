@@ -124,7 +124,9 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
             test.assertEqual((notice.action, notice.state), ("not-applied", "sent"))
             test.assertIn(kept_button, notice.words)
             test.assertEqual(notice.recipient, current.producer)
-            test.assertEqual(recipients[-1], f"session:{MORTY.current_session}")
+            producer = staff.snapshot().by_id(current.producer)
+            assert producer is not None
+            test.assertEqual(recipients[-1], f"session:{producer.current_session}")
         else:
             test.assertEqual(len(recipients) + questions.call_count, messages)
         test.assertEqual(record(), first)
