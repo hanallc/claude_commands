@@ -8991,10 +8991,13 @@ def own_session_name() -> str:
     return as_str(record.get("name"))
 
 
+DEFAULT_SENDER = "send.py in "
+
+
 def default_sender() -> str:
     """send.py, and the Claude session it runs under when there is one."""
     name = own_session_name()
-    return f"send.py in {name}" if name else "send.py"
+    return DEFAULT_SENDER + name if name else "send.py"
 
 
 def auto_mode_values(values: dict[str, str], commands: list[str], sender: str) -> dict[str, str]:
@@ -9521,7 +9524,7 @@ def agent_text(message: Message, *, via_relay: bool = False) -> str:
 
 
 def delivered_text(message: Message, entry_id: str) -> str:
-    name = MESSAGE_LINE_BREAK.sub(" ", message.sender.removeprefix("send.py in "))
+    name = MESSAGE_LINE_BREAK.sub(" ", message.sender.removeprefix(DEFAULT_SENDER))
     summary = MESSAGE_LINE_BREAK.sub(" ", message.summary)
     shown = shown_sender_line(message.sender, message.shown_sender)
     if shown:
@@ -10669,7 +10672,10 @@ def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
                     or membership.completeness is not staff.StaffCompleteness.COMPLETE
                     or membership.by_member_reference(address.removeprefix(STAFF_PREFIX)) is not None):
         return address
-    # A free name such as "send.py in unit" is no address. A removed or retired sender reads no mailbox.
+    if not address and not entry.get("implicit_sender") and not entry["from"].startswith(DEFAULT_SENDER):
+        # The saved IDs of a program name the agent that started it. That agent did not write the message.
+        return ""
+    # A default name such as "send.py in unit" is no address. A removed or retired sender reads no mailbox.
     # The saved IDs can still identify a live sender.
     for reference in (entry.get("sender_staff_id", ""), native.partition(":")[2]):
         row = membership.by_member_reference(reference) if reference else None

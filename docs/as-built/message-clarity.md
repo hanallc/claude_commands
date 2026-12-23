@@ -520,7 +520,8 @@ The worker restores a deadline for older session rows that report no live sessio
 It sends one late notice to each author if delivery takes too long.
 If a busy lock stops the first late notice, the author's mailbox keeps the notice for a retry.
 After the worker confirms absence, it saves the reason and stops retries.
-If the shown sender name is no address, the saved sender IDs select the reader of these notices.
+If the shown name has the form `send.py in <session>`, the saved sender IDs select the reader of these notices.
+If the shown name is another name without an address, such as a program name, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If the sender has no staff row, or ends before its notice arrives, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 The session can collect the saved messages when it returns.
 The worker delivers other older rows without `kept_notice_at` without a late notice.

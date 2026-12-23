@@ -5650,6 +5650,7 @@ with open(sys.argv[1], "a") as log:
         entry: send.QueuedMessage = {"time": "", "turn_order": 0, "to": "session:retired", "from": "send.py in unit",
                                      "key": None, "summary": "", "text": "Report.", "reason": "", "sender_staff_id": origin.id}
         self.assertEqual(send.queued_reader(entry, staff.StaffSnapshot((origin,))), "staff:origin")
+        self.assertEqual(send.queued_reader({**entry, "from": "nightly job"}, staff.StaffSnapshot((origin,))), "")
         retired = replace(origin, kind="producer", unknown_fields={staff.LEGACY_PRODUCER_MARK: {}})
         self.assertEqual(send.queued_reader(entry, staff.StaffSnapshot((retired,))), "")
 
