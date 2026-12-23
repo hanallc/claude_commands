@@ -382,11 +382,44 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assertEqual(sorted(path.name for path in (self.root / "mac-folder/0/shots").iterdir()), ["one.png"])
         self.assertEqual(sorted(path.name for path in shots.iterdir()), ["large.png", "one.png"])
 
+    def test_names_that_the_mac_disk_mixes_are_not_sent(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        for name in ("A.png", "a.png"):
+            _ = (shots / name).write_text(name)
+        with named_paths.hold((("HANA_SHOTS", str(shots)),), self.repository, self.root / "held", 1) as named:
+            self.assertEqual(list((named.stage / named_paths.FOLDER / "0/shots").iterdir()), [])
+            self.assertEqual(named.sent_mib, 0)
+
+    def test_a_full_disk_sends_no_part_of_a_file(self) -> None:
+        scene = self.root / "scene.json"
+        _ = scene.write_text("scene")
+
+        def full(_source: Path, destination: Path) -> None:
+            _ = destination.write_text("sc")
+            raise OSError("disk full")
+
+        with (mock.patch("shutil.copyfile", side_effect=full),
+              named_paths.hold((("HANA_SCENE", str(scene)),), self.repository, self.root / "held", 1) as named):
+            self.assertEqual(list((named.stage / named_paths.FOLDER / "0").iterdir()), [])
+
+    def test_old_files_do_not_use_the_limit_of_the_new_files(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        _ = (shots / "old.png").write_bytes(bytes(named_paths.MIB))
+        self.config["fetch_limit_mib"] = "1"
+        self.sync_config()
+        self.configure_fetch(fetch_answer="fetch_kib=2048\nrc=0")
+        answer = self.run_with_named_path(shots, 'printf new > "$shots/one.png"')
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assertEqual((shots / "one.png").read_text(), "new")
+
     def test_only_an_outside_path_becomes_a_named_path(self) -> None:
         shots = self.root / "shots"
         shots.mkdir()
         environment = tuple(enumerate((str(shots), str(shots / "one.png"), "target/shots", str(self.repository / "shots"),
-                                       str(self.root), "/absent-folder", "/dev/null", f"{shots}:{shots}", "1")))
+                                       str(self.root), "/absent-folder", "/dev/null", "/dev/stdout",
+                                       f"{shots}:{shots}", "1")))
         with named_paths.hold(tuple((str(name), value) for name, value in environment), self.repository,
                               self.root / "held", 1) as named:
             self.assertEqual([path.local for path in named.paths], [shots])

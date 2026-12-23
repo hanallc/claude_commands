@@ -3749,8 +3749,10 @@ def fetch_into_folder(controller: ProcessController, config: OffloadConfig, requ
         if measured is None:
             return FetchFailed("the Mac folder size was not usable")
         kib = int(measured.group(1))
-        if kib > config.fetch_limit_mib * 1024:
-            return FetchTooLarge(kib, config.fetch_limit_mib)
+        # The sent files of a named path come back too, so its limit applies to the new content.
+        limit_mib = config.fetch_limit_mib + (request.named.sent_mib if folder.value == named_paths.FOLDER else 0)
+        if kib > limit_mib * 1024:
+            return FetchTooLarge(kib, limit_mib)
         session_move.require_parent_path(fetched.resolve(strict=True), parent)
         os.mkdir(partial.name, dir_fd=parent)
         observed = os.stat(partial.name, dir_fd=parent, follow_symlinks=False)
@@ -5072,6 +5074,11 @@ def run_offload(
             except copies.BusyRemoteMirror:
                 write_mirror_busy(config, repository.name, request.target)
                 return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
+            if request.verb == "nextest" and not request.copy:
+                # Before the claim: a stop during this copy leaves nothing on the Mac.
+                request = replace(request, named=admission_leases.enter_context(named_paths.hold(
+                    request.environment, request.repo_root, eligibility.state_directory(request.target) / "fetched",
+                    config.fetch_limit_mib)))
             result = leased_offload(controller, config, request, repository, started, admission_leases,
                                     mac_repository=mac_repository, retire_wait=retire_wait,
                                     cleanup_takeover=cleanup_takeover)
@@ -5249,11 +5256,6 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 if isinstance(error, MacFolderReceiptUnavailable):
                     return DeclinedMacRun("unreachable", elapsed_seconds(started), str(error))
                 return MacFolderStateRefusal(elapsed_seconds(started), str(error))
-            if selected.verb == "nextest" and not selected.copy:
-                named = remote_folder.enter_context(named_paths.hold(
-                    selected.environment, selected.repo_root, eligibility.state_directory(selected.target) / "fetched",
-                    config.fetch_limit_mib))
-                selected = replace(selected, named=named)
             result = claimed_run(controller, config, selected, repository, started)
             process_refusal = isinstance(result, BusyMacDecline) and _mirror_process_holder(result.holder)
     finally:

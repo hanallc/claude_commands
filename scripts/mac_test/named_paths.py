@@ -10,14 +10,16 @@ import filecmp
 import os
 import shutil
 import tempfile
+import unicodedata
 from collections.abc import Generator, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 # Not below target: the Mac trim must not read it. The next source copy removes it.
 FOLDER = ".mac-named-paths"
 MIB = 1024 * 1024
+BLOCK = 4096
 
 
 @dataclass(frozen=True)
@@ -30,11 +32,12 @@ class NamedPath:
 
 @dataclass(frozen=True)
 class NamedPaths:
-    """The outside paths of one run, their sent content, and the new value of each variable."""
+    """The outside paths of one run, their sent content and its size on disk, and the new value of each variable."""
 
     stage: Path
     paths: tuple[NamedPath, ...]
     values: tuple[tuple[str, str], ...]
+    sent_mib: float = 0.0
 
     def mac_place(self, value: str) -> str:
         """The place of a variable value below the Mac work folder, or an empty text."""
@@ -44,6 +47,11 @@ class NamedPaths:
 NO_NAMED_PATHS = NamedPaths(Path(), (), ())
 
 
+def system_path(path: Path) -> bool:
+    """A device, process or kernel path. /dev/shm holds normal files."""
+    return any(path.is_relative_to(root) for root in ("/dev", "/proc", "/sys")) and not path.is_relative_to("/dev/shm")
+
+
 def outside_path(value: str, checkout: Path) -> Path | None:
     """The path that a value names, if a test can read or create it outside the work folder."""
     if not value.startswith("/") or os.pathsep in value or "\n" in value:
@@ -51,6 +59,9 @@ def outside_path(value: str, checkout: Path) -> Path | None:
     try:
         path = Path(value).resolve()
         if path.is_relative_to(checkout) or checkout.is_relative_to(path):
+            return None
+        # /dev/stdout resolves to the live log of the caller.
+        if system_path(Path(os.path.normpath(value))) or system_path(path):
             return None
         if path.is_dir() or path.is_file():
             return path
@@ -80,20 +91,63 @@ def make_folders(source: Path, destination: Path) -> None:
             (destination / Path(folder).relative_to(source)).mkdir(parents=True, exist_ok=True)
 
 
-def send_copy(local: Path, place: Path, limit: int) -> int:
-    """Copy the content for the Mac run and return its size. Raise ValueError above the limit."""
-    size = 0
+def check_mac_names(files: list[tuple[Path, Path]]) -> None:
+    """Raise ValueError for names that the Mac disk cannot store, or cannot keep apart."""
+    names = {os.fspath(name) for _, relative in files for name in (relative, *relative.parents)}
+    mac_names: set[bytes] = set()
+    for name in names:
+        # A name that is not UTF-8 text raises UnicodeEncodeError, a ValueError.
+        mac_name = unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold()).encode()
+        if mac_name in mac_names:
+            raise ValueError(f"the Mac disk cannot keep the name {name} apart from another name")
+        mac_names.add(mac_name)
+
+
+def send_copy(local: Path, place: Path, limit: int) -> tuple[int, int]:
+    """Copy the content for the Mac run. Return its size and its size on disk.
+
+    Raise ValueError when the Mac cannot take the content.
+    """
+    size = disk = 0
     files: list[tuple[Path, Path]] = []
     for source, relative in regular_files(local):
-        size += source.stat().st_size
+        file_size = source.stat().st_size
+        size += file_size
+        disk += -(-file_size // BLOCK) * BLOCK
         if size > limit:
             raise ValueError(f"it has more than the limit of {limit // MIB} MiB")
         files.append((source, relative))
+    check_mac_names(files)
     make_folders(local, place)
     for source, relative in files:
         _ = shutil.copyfile(source, place / relative)
         shutil.copymode(source, place / relative)
-    return size
+    return size, disk
+
+
+def prepare(stage: Path, roots: list[Path], found: dict[str, Path], limit_mib: float) -> NamedPaths:
+    remaining = int(limit_mib * MIB)
+    disk = 0
+    paths: list[NamedPath] = []
+    for index, local in enumerate(roots):
+        path = NamedPath(local, f"{index}/{local.name}")
+        place = stage / FOLDER / path.place
+        place.parent.mkdir(parents=True)
+        try:
+            size, on_disk = send_copy(local, place, remaining)
+            remaining -= size
+            disk += on_disk
+        except (OSError, ValueError) as error:
+            print(f"mac_test: the Mac test starts without the content of {local}: {error}", flush=True)
+            if place.is_dir():
+                shutil.rmtree(place)
+            place.unlink(missing_ok=True)
+            if local.is_dir():
+                place.mkdir()
+        paths.append(path)
+    values = tuple((value, str(Path(FOLDER, path.place, named.relative_to(path.local))))
+                   for value, named in found.items() for path in paths if named.is_relative_to(path.local))
+    return NamedPaths(stage, tuple(paths), values, disk / MIB)
 
 
 @contextmanager
@@ -106,26 +160,15 @@ def hold(environment: tuple[tuple[str, str], ...], checkout: Path, parent: Path,
     if not roots:
         yield NO_NAMED_PATHS
         return
-    parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="named-", dir=parent) as name:
-        stage = Path(name)
-        remaining = int(limit_mib * MIB)
-        paths: list[NamedPath] = []
-        for index, local in enumerate(roots):
-            path = NamedPath(local, f"{index}/{local.name}")
-            place = stage / FOLDER / path.place
-            place.parent.mkdir(parents=True)
-            try:
-                remaining -= send_copy(local, place, remaining)
-            except (OSError, ValueError) as error:
-                print(f"mac_test: the Mac test starts without the content of {local}: {error}", flush=True)
-                shutil.rmtree(place, ignore_errors=True)
-                if local.is_dir():
-                    place.mkdir()
-            paths.append(path)
-        values = tuple((value, str(Path(FOLDER, path.place, named.relative_to(path.local))))
-                       for value, named in found.items() for path in paths if named.is_relative_to(path.local))
-        yield NamedPaths(stage, tuple(paths), values)
+    with ExitStack() as held:
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            stage = held.enter_context(tempfile.TemporaryDirectory(prefix="named-", dir=parent, ignore_cleanup_errors=True))
+            named = prepare(Path(stage), roots, found, limit_mib)
+        except OSError as error:
+            print(f"mac_test: the Mac test gets no copy of {', '.join(map(str, roots))}: {error}", flush=True)
+            named = NO_NAMED_PATHS
+        yield named
 
 
 def replace_file(source: Path, target: Path) -> None:
