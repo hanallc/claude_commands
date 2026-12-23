@@ -8,6 +8,7 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import io
@@ -3031,6 +3032,16 @@ sys.exit(1)
             bottom /= "d"
             bottom.mkdir()
         (bottom / "data").touch()
+        closed = private / "closed"
+        closed.mkdir()
+        for mode in (0, 0o100, 0o300, 0o400):
+            inner = closed / f"inner-{mode:o}"
+            inner.mkdir()
+            (inner / "data").touch()
+            self.addCleanup(restore, inner)
+            inner.chmod(mode)
+        self.addCleanup(restore, closed)
+        closed.chmod(0)
         for folder in (bottom, nested, backup, private, outside):
             self.addCleanup(restore, folder)
             folder.chmod(0o500)
@@ -3058,6 +3069,15 @@ sys.exit(1)
         target = self.reserve_temp(mounted) / "mount"
         target.mkdir()
         self.assertEqual(source.stat().st_dev, target.stat().st_dev)
+        closed = external / "closed"
+        closed.mkdir()
+        _ = (closed / "keep").write_text("original")
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        blocked = self.finished_run("blocked", pid=DEAD_PID)
+        mount = self.reserve_temp(blocked) / "mount"
+        mount.mkdir()
+        self.assertEqual(closed.stat().st_dev, mount.stat().st_dev)
         linked = self.finished_run("linked", pid=DEAD_PID)
         link = self.reserve_temp(linked)
         link.rmdir()
@@ -3088,7 +3108,7 @@ print(detached_runs.prune_finished(path.parent))
             if log := os.environ.get(name):
                 folder = str(Path(log).absolute().parent)
                 command.extend(["--bind", folder, folder])
-        command.extend(["--bind", str(source), str(target)])
+        command.extend(["--bind", str(source), str(target), "--bind", str(closed), str(mount)])
         result = subprocess.run([*command, "--", sys.executable, "-c", script, str(child)],
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -3096,6 +3116,10 @@ print(detached_runs.prune_finished(path.parent))
         self.assertEqual(source.stat().st_mode & 0o7777, 0o500)
         self.assertEqual((source / "keep").read_text(), "original")
         self.assertIn(str(mounted), result.stderr)
+        self.assertEqual(closed.stat().st_mode & 0o7777, 0)
+        closed.chmod(0o700)
+        self.assertEqual((closed / "keep").read_text(), "original")
+        self.assertIn(f"kept {blocked}: [Errno {errno.EXDEV}]", result.stderr)
         self.assertIn(str(linked), result.stderr)
         self.assertIn(str(changed), result.stderr)
         self.assertTrue(link.is_symlink())

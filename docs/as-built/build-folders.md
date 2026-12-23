@@ -591,6 +591,16 @@ The build log records each removal with the cause `finished worktree`. The next 
 The same sweep reads the session root (`scripts/lint/session_sweep.py`, List 2828, bob's rule set m2196).
 It does not read a dot name, `claude-<uid>` (`tmp_sweep`) or `run` (`unit_runs`).
 
+Claude starts share publication holds on `.holds`, `.id` and `.lock`.
+Each start holds its candidate folder names exclusively while it checks the session registry.
+The launcher keeps a folder if its session runs or the launcher cannot confirm that the session ended.
+The root lock protects the final selection, the records and the index.
+Claude inherits the folder lock and uses `<session folder>/unit/tmp` as `TMPDIR`.
+The launcher retries a busy lock until the earlier of the caller's deadline and the `session.lock_wait_seconds` limit.
+The launcher skips retries when it borrows a publication hold.
+If an interactive start cannot get a folder, Accounts records a fixed reason in `~/.local/state/accounts/launch_warnings.json`.
+A successful start prints no warning about a held publication name.
+
 Rule A: an ended session folder goes whole. The session ended when all of these are true:
 
 1. No process holds the folder lock.
@@ -608,6 +618,7 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    Use `refs/remotes/<remote>/main`, or `refs/remotes/<remote>/master` if that remote has no main.
    The remote name must come from `git remote`.
    For a file remote, use the source's `refs/heads/main`, or `refs/heads/master` if the source has no main.
+   If the source worktree is gone, the sweep reads main from the verified main checkout of the repository.
    The temporary sweep uses the same Git check.
 7. The folder has no loose regular file at any depth. The sweep skips links and keeps unreadable folders.
    The sweep exempts tracked files in a saved repository and its `.git` marker.

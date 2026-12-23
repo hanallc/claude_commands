@@ -361,6 +361,7 @@ class MacTestCommandTests(NotificationGuardedTestCase):
 
         terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "proc").mkdir()
         self.state_directory = self.root / "state"
         self.stub_directory = self.root / "stubs"
         self.bin_directory = self.root / "bin"
@@ -520,8 +521,17 @@ class MacTestCommandTests(NotificationGuardedTestCase):
             return real_run(command, capture_output=capture_output, text=text, check=check,
                             timeout=timeout, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr)
 
-        with (mock.patch.object(subprocess, "run", side_effect=run),
+        with (ExitStack() as stack, mock.patch.object(subprocess, "run", side_effect=run),
               mock.patch.object(mac_test, "start_hold_recorder", side_effect=record)):
+            if (arguments[:1] == ("block",) and not self.children
+                    and not (self.state_directory / "run.json").exists()
+                    and not (self.state_directory / "claims").exists()
+                    and not (Path(selected_environment["BUILDLOG_DIR"]) / "admission/state.json").exists()):
+                from scripts.build_hold import build_hold
+
+                # Load the enforcer before the patch so its default arguments keep the real process table.
+                _ = build_hold.hold_enforcer()
+                _ = stack.enter_context(mock.patch.object(build_hold, "PROC_ROOT", self.root / "proc"))
             return invoke_cli(mac_test, mac_test.main, list(arguments), selected_environment, self.root)
 
     def start_command(
