@@ -102,6 +102,14 @@ class StateTests(unittest.TestCase):
         reordered = berth_board.Board((two, replace(one, scopes=tuple(reversed(one.scopes)))))
         self.assertEqual(state(board).value(), state(reordered).value())
 
+    def test_board_pass_identifies_the_read_after_the_wait(self) -> None:
+        first = state(berth_board.BoardUnavailable("berth down"))
+        self.assertEqual(first.value()["board_pass"], {
+            "first": {"status": "unavailable", "reason": "the adapter has not read the reservation board"}})
+        second = replace(first, wait_registered=True, board=berth_board.Board(())).value()
+        self.assertEqual(second["board_pass"], "after_wait")
+        self.assertEqual(second["board"], {"status": "available", "reservations": []})
+
     def test_the_state_file_sorts_sets_and_names_each_scope(self) -> None:
         value = state(berth_board.BoardUnavailable("berth down")).value()
         self.assertEqual(value["first_files"], ["a.rs", "b.rs"])
@@ -190,9 +198,9 @@ class OutcomeTests(unittest.TestCase):
             ({"status": "resume", "ticket": "4"}, style_plan.Resumed("4")),
             ({"status": "merge_wait", "ticket": "4", "checkpoint": "abc", "reason": "two waiting checkpoints",
               "families": families}, style_plan.WaitingForMerge("4", "abc", "two waiting checkpoints", reasons)),
-            ({"status": "sync_wait", "count": 2, "reason": "queued main sync", "families": families},
+            ({"status": "sync_wait", "unclassified": 2, "reason": "queued main sync", "families": families},
              style_plan.WaitingForSync(2, "queued main sync", reasons)),
-            ({"status": "structure_wait", "crates": ["crates/alpha"], "count": 1, "families": families},
+            ({"status": "structure_wait", "crates": ["crates/alpha"], "unclassified": 1, "families": families},
              style_plan.WaitingForStructure(("crates/alpha",), 1, reasons)),
             ({"status": "merge_style_branch_first", "cell_count": 3, "unit_tip": "u", "style_branch": "s",
               "families": families}, style_plan.MergeStyleBranchFirst(3, "u", "s", reasons)),
@@ -663,7 +671,7 @@ class RefusedAssignmentTests(StylePlanFixture):
         wait = [{"kind": "wait_for_sync", "unit": unit}]
         merge: dict[str, object] = {"status": "merge_wait", "ticket": "1", "checkpoint": self.tip,
                                     "reason": "two waiting checkpoints", "changed": {"status": "unread"}}
-        sync_wait = {"status": "sync_wait", "count": 0, "changed": known, "effects": wait}
+        sync_wait = {"status": "sync_wait", "unclassified": 0, "changed": known, "effects": wait}
         unavailable: dict[str, object] = {"status": "unavailable", "changed": known,
                                           "prerequisite": {"kind": "board", "reason": "board down"}}
         cases: tuple[tuple[str, dict[str, object], int], ...] = (
@@ -724,7 +732,7 @@ class RefusedAssignmentTests(StylePlanFixture):
                              "crate_targets": "library", "review_scope": "production"}
                 else:
                     effects.append({"kind": "start", "issue": str(issue)})
-                return {"observed": observed, "status": "selected", "ticket": {"id": ticket, "phase": phase},
+                return {"observed": observed, "status": "selected", "unclassified": 0, "ticket": {"id": ticket, "phase": phase},
                         "decisions_read": decision_reads(issue.parent, self.doc, issue), "effects": effects}
 
         with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as rust_select,
@@ -756,7 +764,7 @@ class RefusedAssignmentTests(StylePlanFixture):
             row = {"id": identity, "unit": unit, "kind": "proposal", "family": "names", "crate": "crates/alpha",
                    "files": [probe], "rules": [rule], "rule": "", "sites": [], "cells": [], "proposal": str(issue),
                    "finding_ids": [finding.finding_id], "rule_blobs": {rule: finding.rule_blob}}
-            return {"observed": observed, "status": "selected", "ticket": {"id": identity},
+            return {"observed": observed, "status": "selected", "unclassified": 0, "ticket": {"id": identity},
                     "decisions_read": decision_reads(issue.parent, self.doc, issue), "effects": [
                         {"kind": "advance_ticket_counter", "value": number}, {"kind": "ticket_add", "row": row},
                         {"kind": "ticket_assign", "ticket": identity, "branch": "demo-style-names"},

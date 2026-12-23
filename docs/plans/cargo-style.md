@@ -93,7 +93,7 @@ Both paths release the queued ticket. After a refusal, refill selects again.
    3. A later `cargo-style` release drops the old protocol.
 5. Remove the build on use: `VERIFY_SCRIPT` (`:31`), `_build` (`:425`), the build in `reader_binary` (`:451`), and the Git-tree stamp.
 6. `STYLE_READER_BINARY` selects the reader executable. The installation test uses it to select a fixed reply.
-7. Refill uses the installed executable. The extension must support ticket protocol 2.
+7. Refill uses the installed executable. The executable and the extension must support ticket protocol 3.
 
 **Proof:** the refill runs on natedev and the Mac with the installed binary and the same result digest as before. The full style module set passes with tripwire cargo on PATH.
 

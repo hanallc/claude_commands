@@ -122,10 +122,7 @@ class SelectionState:
             "production_id": self.production_id,
             "mechanical_rules": sorted(self.mechanical_rules),
         }
-        if self.wait_registered:
-            state["wait_registered"] = True
-        else:
-            state["second_board"] = _board_value(BoardNotRead())
+        state["board_pass"] = "after_wait" if self.wait_registered else {"first": _board_value(BoardNotRead())}
         if self.pending_sync is not None:
             state["pending_sync"] = self.pending_sync
         if self.proposals_folder is not None:

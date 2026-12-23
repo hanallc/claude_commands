@@ -3577,18 +3577,18 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
             identity = text(ticket["id"])
             write_rust_phase(refill.ledger, refill.ledger.ticket_get(identity), refill.plan, refill.text,
                              style_reader.json_object(ticket["phase"]), write=write)
-            return PhaseWritten(identity, number(reply.get("count", 0)))
+            return PhaseWritten(identity, number(reply["unclassified"]))
         case "resume":
             return Resumed(text(reply["ticket"]))
         case "merge_wait":
             return WaitingForMerge(text(reply["ticket"]), text(reply["checkpoint"]), text(reply["reason"]), families)
         case "sync_wait":
-            return WaitingForSync(number(reply["count"]), text(reply["reason"]), families)
+            return WaitingForSync(number(reply["unclassified"]), text(reply["reason"]), families)
         case "no_work":
             return WaitingForSync(0, families=families)
         case "structure_wait":
             crates = tuple(text(item) for item in style_reader.json_list(reply["crates"]))
-            return WaitingForStructure(crates, number(reply["count"]), families)
+            return WaitingForStructure(crates, number(reply["unclassified"]), families)
         case "merge_style_branch_first":
             return MergeStyleBranchFirst(number(reply["cell_count"]), text(reply["unit_tip"]),
                                          text(reply["style_branch"]), families)
