@@ -4115,7 +4115,7 @@ def answer_failures(root: Path, ids: Iterable[str], members: staff.StaffSnapshot
             continue
         missing = reported_recipients(entry, members)
         messages[entry["ask"]] = (f'{entry["what"]} Not sent to {missing}.' if missing else
-                                  NO_DELIVERY_UNCONFIRMED if pending_go_recipients(entry) else "")
+                                  NO_DELIVERY_UNCONFIRMED if go_ledger.is_unsent(entry) and not go_ledger.sending(entry) else "")
     return messages
 
 

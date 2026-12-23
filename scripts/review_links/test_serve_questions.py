@@ -252,6 +252,64 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertTrue(f"{what} Not sent to {unit.name}, {morty.name}." in page, what)
         self.assertTrue(f">Not sent to {unit.name}.</small>" in page, "No")
 
+    def test_list_answer_shows_no_failure_during_its_send(self) -> None:
+        _morty, _unit, _item, forms = self.list_answer_forms()
+        started, release = threading.Event(), threading.Event()
+        unconfirmed = html.escape(json.dumps(list_page.NO_DELIVERY_UNCONFIRMED), quote=True)
+
+        def slow(*_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            started.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The page did not load before the send ended.")
+            return change_page.DeliveryUnconfirmed()
+
+        def page_shows_failure() -> bool:
+            page = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(page.status, 200)
+            return unconfirmed in page.body.decode()
+
+        retry = {"Retry": (go_ledger.GO_PATH, forms["Go"][1] + "&delivery-mode=retry")}
+        for name, (path, body) in ({"Go": forms.pop("Go")} | retry | forms).items():
+            with self.subTest(name), patch.object(change_page, "send_to_staff", side_effect=slow):
+                started.clear()
+                release.clear()
+                try:
+                    code, reply = self.post(path, body)
+                    self.assertEqual(code, 200, reply)
+                    check = cast(dict[str, str], json.loads(reply))["delivery"]
+                    self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                    self.assertEqual([page_shows_failure() for _ in range(2)], [False, False])
+                finally:
+                    release.set()
+                result = self.list_send_status(path, body.removesuffix("&delivery-mode=retry"), check)
+                self.assertEqual((result["words_delivery"], result["send_failure"]),
+                                 ("unconfirmed", list_page.NO_DELIVERY_UNCONFIRMED))
+                # The record of the Go did not change. The kept page must still show the end of the send.
+                if name != "No":
+                    self.assertTrue(page_shows_failure())
+                if name == "Go":
+                    continue  # Retry needs a Go without a confirmation.
+                for entry in self.go_ledger_records():
+                    go_ledger.mark_sent(self.root, entry.stem, map(staff.StaffId, go_ledger.read(self.root, entry.stem)["sent"]), set())
+                self.assertFalse(page_shows_failure())
+
+    def test_list_answer_keeps_the_text_of_a_failed_send(self) -> None:
+        _morty, _unit, _item, forms = self.list_answer_forms()
+        labels = {"Go": "the Go", "No": "No", "Undo": "the answer"}
+        for name, (path, body) in forms.items():
+            sender = "deliver_go_no" if name == "No" else "deliver_go"
+            with self.subTest(name), patch.object(list_page, sender, side_effect=OSError("disk")):
+                code, reply = self.post(path, body)
+                self.assertEqual(code, 200, reply)
+                result = self.list_send_status(path, body, cast(dict[str, str], json.loads(reply))["delivery"])
+                self.assertEqual((result["words_delivery"], result["send_failure"]),
+                                 ("unconfirmed", f"The server saved {labels[name]} but could not confirm delivery."))
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            retry = self.retry_saved_words(go_ledger.GO_PATH, forms["Go"][1] + "&delivery-mode=retry")
+            result = self.list_send_status(go_ledger.GO_PATH, forms["Go"][1], retry)
+        self.assertEqual((result["words_delivery"], result["send_failure"]), ("failed", "Delivery failed: offline"))
+
     def test_list_answer_goes_after_a_stop_between_the_answer_and_the_send(self) -> None:
         _morty, unit, _item, forms = self.list_answer_forms()
         for name, (path, body) in forms.items():

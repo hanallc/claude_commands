@@ -35,7 +35,7 @@ import os, signal, sys, threading, time
 from pathlib import Path
 from http.client import HTTPConnection
 from scripts.production import the_list, queue_order
-from scripts.review_links import change_page, serve, send_hold, studio_page, settings_page
+from scripts.review_links import change_page, go_ledger, list_page, serve, send_hold, studio_page, settings_page
 from scripts.review_links.list_page_test_support import NOW
 
 root, step, request, body, second = sys.argv[1:]
@@ -69,15 +69,19 @@ with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
     holds = server.send_holds
     if step == "stored":
         assert holds.stop_when_idle(10)
-    def post(key, data):
+    def post(key, data, path=studio_page.PAGE_PATH):
         conn = HTTPConnection("127.0.0.1", port, timeout=15)
         headers = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/x-www-form-urlencoded",
                    send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key}
-        conn.request("POST", studio_page.PAGE_PATH, data, headers)
+        conn.request("POST", path, data, headers)
         response = conn.getresponse()
         assert response.status == 202, response.read()
         conn.close()
-    post(request, body)
+    if step == "go":
+        list_page.save_go = lambda *args, **kwargs: stop()
+    elif step == "go saved":
+        interrupt_after(list_page, "save_go")
+    post(request, body, go_ledger.GO_PATH if step.startswith("go") else studio_page.PAGE_PATH)
     if step == "stored":
         stop()
     if step == "applying":
@@ -99,7 +103,7 @@ with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
 class ListStopTests(ListPageFixture):
     def test_server_recovers_after_sigkill(self) -> None:
         root = self.root / "reviews"
-        for step in ("stored", "applying", "list", "message", "result", "start", "move"):
+        for step in ("stored", "applying", "go", "go saved", "list", "message", "result", "start", "move"):
             with self.subTest(step=step):
                 item = self.add(step, list_records.ItemState.NEW if step in ("start", "move")
                                 else list_records.ItemState.WORKING)
@@ -114,6 +118,11 @@ class ListStopTests(ListPageFixture):
                     later = urlencode(self.fields(other, "queue-top"))
                 elif step == "start":
                     fields = self.fields(item, "queue-start")
+                elif step.startswith("go"):
+                    ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push it.",
+                                           why="The push needs a Go.", config=False, requester=MORTY.id, source="morty")
+                    token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+                    fields = {"keeper": MORTY.id, "id": item.id, "ask": ask.ask_id, "token": token, "page": list_page.PAGE_PATH}
                 else:
                     fields = self.fields(item, "tell", words=words)
                 run = subprocess.run([sys.executable, "-c", INTERRUPT_SERVER, str(root), step, request,
@@ -148,6 +157,12 @@ class ListStopTests(ListPageFixture):
                 saved = list_records.load(MORTY.id, item.id)
                 if later:
                     self.assertEqual(queue_order.read(OWNER.id)[:2], (other.id, item.id))
+                elif step.startswith("go"):
+                    ask, = saved.asks
+                    entry = go_ledger.read(root, ask.go_id)
+                    self.assertFalse(ask.is_open)
+                    self.assertTrue(all(entry["sent"].values()))
+                    self.assertEqual((root / "messages").read_text().splitlines().count(request), len(entry["sent"]))
                 else:
                     notice, = the_list.feedback_requests(saved).values()
                     self.assertEqual((notice.request, notice.state), (fields["request"], "sent"))

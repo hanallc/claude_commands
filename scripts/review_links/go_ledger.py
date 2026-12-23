@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import threading
+from collections import Counter
 from collections.abc import Generator, Iterable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
@@ -26,6 +28,9 @@ GO_ID = re.compile(r"[0-9a-f]{32}")
 # the threads of one process and lets a holder take the ledger lock again.
 _thread_lock = threading.RLock()
 _holders: list[Path] = []
+_sends_lock = threading.Lock()
+_sends: Counter[tuple[str, str]] = Counter()
+"""The item and the ask of each answer that this server saves or sends now."""
 
 
 class GoRecord(TypedDict):
@@ -187,6 +192,58 @@ def mark_reported(root: Path, go_id: str, recipients: Iterable[staff.StaffId]) -
         atomic_file.write_text_atomic(path, json.dumps(entry, ensure_ascii=False))
 
 
+class GoSend:
+    """Hold one answer from its save to the end of its send, so the pages do not call the send unconfirmed.
+
+    The send leaves the block before the page gets the result. A press without a send leaves it at the end of the request.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self._root: Path = root
+        self._ask: tuple[str, str] | None = None
+        self._go_id: str = ""
+
+    def __enter__(self) -> GoSend:
+        return self
+
+    def start(self, item: str, ask_id: str) -> None:
+        self._ask = (item, ask_id)
+        with _sends_lock:
+            _sends[self._ask] += 1
+
+    def saved(self, go_id: str) -> None:
+        self._go_id = go_id
+
+    def draw_again(self) -> None:
+        """Change the stamp of an unconfirmed record. The pages keep a row while the stamp of its record stays the same."""
+        with suppress(OSError, ValueError):
+            if self._go_id and is_unsent(read(self._root, self._go_id)):
+                os.utime(_path(self._root, self._go_id))
+
+    def end(self) -> None:
+        if self._ask is None:
+            return
+        with _sends_lock:
+            _sends[self._ask] -= 1
+            if not _sends[self._ask]:
+                del _sends[self._ask]
+        self._ask = None
+        self.draw_again()
+
+    def __exit__(self, *_error: object) -> None:
+        self.end()
+
+
+def sending(entry: GoRecord) -> bool:
+    """Tell if this server saves or sends this answer now."""
+    with _sends_lock:
+        return (entry["item"], entry["ask"]) in _sends
+
+
+def is_unsent(entry: GoRecord) -> bool:
+    return not all(entry["sent"].values()) or bool(entry.get("words_unconfirmed"))
+
+
 def unsent(root: Path) -> tuple[str, ...]:
     """Find each Go with an unsent message or unconfirmed words."""
     found: list[str] = []
@@ -195,7 +252,7 @@ def unsent(root: Path) -> tuple[str, ...]:
             entry = read(root, path.stem)
         except (OSError, ValueError):
             continue
-        if not all(entry["sent"].values()) or entry.get("words_unconfirmed"):
+        if is_unsent(entry):
             found.append(entry["go_id"])
     return tuple(found)
 

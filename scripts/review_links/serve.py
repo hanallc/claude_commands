@@ -2005,6 +2005,13 @@ def builds_operator(peer: tuple[str, int]) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class SendFault(change_page.DeliveryUnconfirmed):
+    """The send of a saved action ended with an error of the server."""
+
+    label: str = ""
+
+
 def held_delivery_result(outcome: change_page.DeliveryOutcome, no_message: bool = False) -> dict[str, object]:
     """Report the transport result without changing the status of the saved action."""
     if no_message:
@@ -2012,7 +2019,9 @@ def held_delivery_result(outcome: change_page.DeliveryOutcome, no_message: bool 
     if isinstance(outcome, change_page.FailedDelivery):
         return {"send_failure": "Delivery failed: " + outcome.last_error}
     if isinstance(outcome, change_page.DeliveryUnconfirmed):
-        return {"send_failure": "The sender has not confirmed delivery.", "delivery_unconfirmed": True}
+        text = (f"The server saved {outcome.label} but could not confirm delivery." if isinstance(outcome, SendFault) else
+                "The sender has not confirmed delivery.")
+        return {"send_failure": text, "delivery_unconfirmed": True}
     return {}
 
 
@@ -6226,17 +6235,24 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except OSError as error:
                     print(f"review-links delivery status: {error}", file=sys.stderr)
 
-    def reply_then_send(self, reply: dict[str, object], send: Callable[[], object], name: str) -> None:
-        """Answer a saved action before its send. The page reads the result of the send with the delivery key of the answer."""
+    def reply_then_send(self, reply: dict[str, object], send: Callable[[], change_page.DeliveryOutcome | None], name: str,
+                        fault: str = "") -> None:
+        """Answer a saved action before its send. The page reads the result of the send with the delivery key of the answer.
+
+        Without a result from `send`, the page reads the saved record. `fault` names the action in the text of a server error.
+        """
         server = cast(ReviewLinksServer, self.server)
         with server.item_delivery(True) as check:
             try:
                 self.json_response(200, {**reply, "delivery": check})
             finally:
                 try:
-                    _ = send()
+                    outcome = send()
                 except (OSError, ValueError) as error:
                     print(f"review-links {name} delivery: {error}", file=sys.stderr)
+                    outcome = SendFault(label=fault) if fault else None
+                if outcome is not None:
+                    server.keep_send_result(check, outcome)
 
     def send_continues(self, fields: dict[str, list[str]]) -> bool:
         """Tell the page to ask again when the send of its action still runs."""
@@ -6269,7 +6285,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             delivery = list_page.ListFeedbackDelivery(address.keeper, address.identity, notice.request)
             if not retry:
-                outcome = list_page.words_delivery_status(delivery)
+                outcome = server.take_send_result(fields) or list_page.words_delivery_status(delivery)
                 result = words_delivery_result(outcome)
                 if isinstance(priority, list_records.PriorityWordsRequest):
                     result["priority_outcome"] = "saved"
@@ -6285,14 +6301,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, result)
                 return
 
-        def send() -> None:
+        def send() -> change_page.DeliveryOutcome:
             with change_page.retry_saved_words():
-                _ = list_page.deliver_with_outcome(delivery, retry_words=True)
+                return list_page.deliver_with_outcome(delivery, retry_words=True)
 
         self.reply_then_send(SEND_CONTINUES, send, "List words")
 
     def go_post(self) -> None:
         """Write the ledger record, close the ask and send the Go. A Go from any device counts, natedev included."""
+        with go_ledger.GoSend(cast(ReviewLinksServer, self.server).store_folder) as sending:
+            self.save_and_send_go(sending)
+
+    def save_and_send_go(self, sending: go_ledger.GoSend) -> None:
         server = cast(ReviewLinksServer, self.server)
         client = self.client_address[0]
         label = "Go"
@@ -6304,13 +6324,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             mode = fields.get("delivery-mode", [""])[0]
+            if mode != "status":
+                keeper, identity, ask_id = (fields.get(name, [""])[0] for name in ("keeper", "id", "ask"))
+                sending.start(f"{keeper}/{identity}", ask_id)
             if mode == "retry":
                 with server.list_store_access():
                     saved_go = list_page.saved_go(server.root, server.store_folder, body)
+                sending.saved(saved_go)
+                sending.draw_again()
 
-                def send_again() -> None:
-                    with change_page.retry_saved_words():
-                        _ = list_page.deliver_go(server.store_folder, saved_go, retry_words=True)
+                def send_again() -> change_page.DeliveryOutcome:
+                    with sending, change_page.retry_saved_words():
+                        return list_page.deliver_go(server.store_folder, saved_go, retry_words=True)
 
                 self.reply_then_send(SEND_CONTINUES, send_again, "List Go")
                 return
@@ -6319,7 +6344,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return
                 with server.list_store_access():
                     go_id = list_page.saved_go(server.root, server.store_folder, body)
-                    outcome = list_page.go_words_status(server.store_folder, go_id)
+                    outcome = server.take_send_result(fields) or list_page.go_words_status(server.store_folder, go_id)
                     result = words_delivery_result(outcome)
                     entry = go_ledger.read(server.store_folder, go_id)
                     if entry.get("feedback") and not isinstance(outcome, change_page.DeliveryConfirmed):
@@ -6331,6 +6356,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.list_store_access(), server.staff_save_scope():
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    review_records=server.list_review_records())
+            sending.saved(go_id)
         except the_list.ActionChanged as error:
             self.keep_action(fields, str(error))
             return
@@ -6351,7 +6377,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             reply["saved_answer"] = fields["answer"][0]
         if carries_words:
             reply["words_receipt"] = True
-        self.reply_then_send(reply, lambda: list_page.deliver_go(server.store_folder, go_id), "List Go")
+
+        def send() -> change_page.DeliveryOutcome | None:
+            with sending:
+                outcome = list_page.deliver_go(server.store_folder, go_id)
+            return None if carries_words else outcome
+
+        self.reply_then_send(reply, send, "List Go", "" if carries_words else f"the {label}")
 
     def go_no_post(self) -> None:
         """Close an open Go request when nate presses No, then tell its team to drop the step."""
@@ -6367,7 +6399,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if self.send_continues(fields):
                     return
                 with server.list_store_access():
-                    outcome = list_page.go_no_status(server.root, body)
+                    outcome = server.take_send_result(fields) or list_page.go_no_status(server.root, body)
                 result = words_delivery_result(outcome)
                 if isinstance(outcome, change_page.FailedDelivery):
                     result["send_failure"] = list_page.NO_NOT_RECEIVED
@@ -6388,7 +6420,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "The No could not be saved. Try again.", error)
             return
-        self.reply_then_send({"state": "closed"}, lambda: list_page.deliver_go_no(closed), "List No")
+
+        def send() -> None:
+            _ = list_page.deliver_go_no(closed)
+
+        self.reply_then_send({"state": "closed"}, send, "List No", "No")
 
     def go_check(self, query: str) -> None:
         """Answer go_check.py: accept one use of a Go by its target session."""
@@ -7563,6 +7599,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
         self.refusal_index_check: RepairCheck = RepairCheck(self.refusal_index.folder_stamps)
         self._item_deliveries: dict[str, threading.Event] = {}
+        self._send_results: dict[str, change_page.DeliveryOutcome] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
@@ -7944,6 +7981,15 @@ class ReviewLinksServer(ThreadingHTTPServer):
         finally:
             with self._item_delivery_lock:
                 del self._repair_deliveries[delivery]
+
+    def keep_send_result(self, check: str, outcome: change_page.DeliveryOutcome) -> None:
+        with self._item_delivery_lock:
+            self._send_results[check] = outcome
+
+    def take_send_result(self, fields: dict[str, list[str]]) -> change_page.DeliveryOutcome | None:
+        """Give the page the result of its send one time. After that, the page reads the saved record."""
+        with self._item_delivery_lock:
+            return self._send_results.pop(fields.get("delivery", [""])[0], None)
 
     def item_delivery_pending(self, check: str) -> bool:
         with self._item_delivery_lock:
