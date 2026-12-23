@@ -1046,12 +1046,15 @@ raise SystemExit(2)
     def test_rename_keeps_empty_folders_that_it_did_not_move(self) -> None:
         move = self.rename_fixture()
 
-        def replace_folders() -> None:
-            for folder in (move.source, move.old_build):
-                _ = folder.rename(folder.with_name(folder.name + "-former"))
-                folder.mkdir()
+        remove = worktrees.UnitFolderRename._remove_former_folder  # pyright: ignore[reportPrivateUsage]
 
-        printed = self.run_rename(move, before_end=replace_folders)
+        def replace_first(folder: Path, moved: worktree_records.FolderIdentity | None) -> None:
+            _ = folder.rename(folder.with_name(folder.name + "-former"))
+            folder.mkdir()
+            remove(folder, moved)
+
+        with patch.object(worktrees.UnitFolderRename, "_remove_former_folder", side_effect=replace_first):
+            printed = self.run_rename(move)
         for folder in (move.source, move.old_build):
             self.assertTrue(folder.is_dir())
             self.assertTrue(folder.with_name(folder.name + "-former").is_dir())
