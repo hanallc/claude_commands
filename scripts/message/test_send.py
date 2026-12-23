@@ -1108,6 +1108,7 @@ class SendTests(SendFixture):
                   mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(session_folder, "configured_root", return_value=self.root),
+                  mock.patch.object(session_folder, "_lock_wait_seconds", return_value=0),
                   mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
                   mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
                   mock.patch.object(send, "run", return_value=(0, events, ""))):
@@ -3731,7 +3732,7 @@ class SendTests(SendFixture):
                 key = f"install-{old_sends}"
                 records = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
                 review_hold.write_message_keys(send.STATE, records)
-                review_hold.prepare_message_keys(send.STATE)
+                review_hold.prepare_message_keys(send.STATE, send.now())
                 if old_sends:
                     with send.key_states(require_readable=True) as states:
                         del states[key]["once_accepted"]

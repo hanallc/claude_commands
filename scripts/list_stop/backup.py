@@ -11,7 +11,9 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TypedDict, cast
 
-from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
+from scripts.lib.atomic_file import sync_folder, temporary_target, write_bytes_atomic, write_text_atomic
+from scripts.lib.showrunner_state import state_root
+from scripts.list_stop import admission
 from scripts.list_copy.box import copy_store
 from scripts.list_copy.manifest import Store
 
@@ -109,6 +111,32 @@ def _check(name: str, wanted: Entries, found: Entries) -> None:
         raise BackupFault(f"store {name} is different at {len(changed)} paths, first {changed[0]}")
 
 
+TEMPORARY_NOTICE = "Temporary file: "
+
+
+def _temporary_files(stores: tuple[Store, ...]) -> set[Path]:
+    """Select the target of each temporary file, even when the store excludes the temporary name."""
+    found: set[Path] = set()
+    single = {state_root() / admission.STATE_FILE}
+    for store in stores:
+        if not store.path.is_dir():
+            single.add(store.path)
+            continue
+        for current, folders, names in os.walk(store.path):
+            place = PurePosixPath(Path(current).relative_to(store.path).as_posix())
+            folders[:] = [name for name in folders if not store.leaves_out(place / name)]
+            for name in names:
+                target = temporary_target(name)
+                if target and store.holds(place / target):
+                    found.add(Path(current) / name)
+    for parent in {path.parent for path in single}:
+        for path in parent.glob(".*.tmp"):
+            target = temporary_target(path.name)
+            if target and parent / target in single and path.is_file():
+                found.add(path)
+    return found
+
+
 def restore(stores: tuple[Store, ...], folder: Path) -> None:
     """Give each store and each named file the content of the backup. A named file that was absent goes away.
 
@@ -124,6 +152,8 @@ def restore(stores: tuple[Store, ...], folder: Path) -> None:
     for store in stores:
         _restore_store(store, saved[store.name], folder / store.name)
         _check(store.name, saved[store.name], scan(store))
+    for path in sorted(_temporary_files(stores)):
+        print(f"{TEMPORARY_NOTICE}{path}")
 
 
 def _restore_store(store: Store, wanted: Entries, copy: Path) -> None:

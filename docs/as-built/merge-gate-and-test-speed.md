@@ -477,7 +477,7 @@ The submitted command uses `--repo '{tree}'` for the prepared checkout.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, type checks, all tests, affected tests, or selected modules from the arguments.
-Targeted tests select modules by direct imports, file tokens, changed test modules, and folders of changed Python source files.
+Targeted tests select modules by direct imports, file tokens, stated modules, changed test modules, and folders of changed Python source files.
 File tokens can occur in a test or its imported test-support modules.
 A changed shell script (a non-Python file under `scripts/` that ends in `.sh` or has an execute bit) also selects the tests that name any script that calls it, directly or through other scripts.
 A script calls another when it names its path by the test rule, by a token that ends in `/` and the full path, or by a token that ends in `/` and the name in the same folder (`"$SCRIPT_DIR/board.sh"`).
@@ -802,12 +802,14 @@ A tie keeps the certified base first, then the branch order in the config.
 The selector ignores missing refs and refs without a common ancestor.
 A landing candidate can replace a missing certified base.
 The changed set includes changes from the base to `HEAD`, plus dirty paths.
-A static Python graph selects a test module under four rules:
+A static Python graph selects a test module under five rules:
 
 1. The test module changed.
 2. The test module directly imports a changed Python file.
 3. The test or an imported `*_test_support.py` module names a changed file through tokens.
 4. The test module shares a folder with a changed non-test Python file and names its stem as a whole word.
+5. The test or its test-support module uses `module_budget.loaded_modules`, and a script that it directly imports names a changed Python module by its dotted name.
+   A changed package file counts when the script names a module of the package.
 
 The third rule follows imports only through `*_test_support.py` modules.
 A whole path token matches any changed file, including a repository-root file.
@@ -985,7 +987,17 @@ At or after the deadline, the check sends `nightly.unassigned` only if the assig
 It retries a failed push with the same result ID until the sender accepts it or a unit takes the fix.
 A pending notice to an assigned unit never triggers a push.
 The check skips other branches, manual type checks and old full runs.
-The separate `main-red` alerts use the `nightly_assign_minutes` interval.
+Only the merge programs start test gates that count for `main-red`.
+These include merge groups, bumps, reruns and probes of pinned main.
+The nightly run checks types only.
+A unit or worker run cannot open or close a result or save a candidate.
+A finished test gate counts on a clean commit in the first-parent history of `origin/main`.
+If only the first parent is on main, the gate saves the candidate until main receives that commit.
+The gate sends the team one notice when a module fails. A later pass on a newer main commit closes the result.
+Each `nightly-check` retries an undelivered notice with the same key and text until delivery, assignment or closure.
+The sender accepts a notice when it sends it or saves it for a batch.
+Only after delivery can the check send an alert for an unassigned fix.
+These alerts use the `nightly_assign_minutes` interval.
 
 Use `gate.py nightly-assigned --result ID --unit UNIT` to move a fix to another unit.
 The command accepts a staff ID, a `<production>/<unit>` path or a unit name in the caller's production.

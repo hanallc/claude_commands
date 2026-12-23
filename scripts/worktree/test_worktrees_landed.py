@@ -1233,6 +1233,14 @@ class CheckoutProcessTests(unittest.TestCase):
                                  f"a process works in the checkout: {expected}, and 2 more")
                 self.assertEqual(ps.call_count, 1 if agent == "shell" else 2)
 
+    def test_finish_keeps_a_checkout_that_a_sealed_program_mounts(self) -> None:
+        tree = Path("/fixture")
+        scan = checkout_safety.ProcessDirectoriesRead(
+            (checkout_safety.ProcessDirectory(11, Path("/box")),), sealed_folders=(tree / "home",))
+        with patch.object(checkout_safety, "process_directories", return_value=scan):
+            self.assertEqual(finished_worktrees.checkout_process_reason(tree), "a process works in the checkout")
+            self.assertEqual(finished_worktrees.checkout_process_reason(Path("/other")), "")
+
 
 class KeptBranchReceiverTests(unittest.TestCase):
     def test_the_line_names_the_holder_of_the_kept_branches_duty(self) -> None:

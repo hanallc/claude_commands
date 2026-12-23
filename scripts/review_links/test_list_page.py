@@ -54,6 +54,61 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_item_log_shows_unit_values_as_owners(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        other_unit = replace(OTHER, kind="unit")
+        members = staff.StaffSnapshot((MORTY, DWIGHT, OWNER, other_unit))
+        with staff.supplied_snapshot(members):
+            list_settings.write_model(folder, list_settings.Model.OLD)
+            item = the_list.add(MORTY.id, "Check the release", owner=other_unit.id, source="nate",
+                                changes={"item_type": list_records.ItemType.BUG, "unit": other_unit.name})
+            keys = MORTY.id, item.id
+            _ = the_list.update(*keys, {"owner": OWNER.id, "unit": "unknown-team",
+                                        "next_step": "Read the release notes."}, source="nate")
+            _ = the_list.update(*keys, {"unit": other_unit.name}, source="nate")
+            _ = the_list.update(*keys, {"unit": ""}, source="nate")
+            saved = the_list.update(*keys, {"unit": "last-team"}, source="nate")
+            old = self.render_sequence_detail(saved)
+            list_settings.write_model(folder, list_settings.Model.NEW)
+            new = self.render_sequence_detail(saved)
+
+        def rows(detail: str) -> dict[str, str]:
+            log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+            return dict(re.findall(r'data-log-index="([0-9]+)">(.*?)</li>', log, re.DOTALL))
+
+        previous = rows(old)
+        self.assertEqual(list(previous), ["4", "3", "2", "1", "0"])
+        self.assertIn("Log <b>5</b>", old)
+        for row in previous.values():
+            self.assertIn(">Unit<", row)
+        self.assertIn("Not recorded", previous["3"])
+        self.assertIn("unknown-team", previous["1"])
+        self.assertIn(other_unit.name, previous["2"])
+        self.assertEqual(previous["0"].count(">Owner<"), 1)
+
+        current = rows(new)
+        self.assertEqual(list(current), ["4", "2", "1", "0"])
+        self.assertIn("Log <b>4</b>", new)
+        self.assertNotIn(">Unit<", new)
+        self.assertEqual(current["0"].count(">Owner<"), 1)
+        owner_row = re.search(r"<dt>[^<]*Owner</dt><dd>.*?</dd>", previous["0"])
+        assert owner_row is not None
+        self.assertIn(owner_row.group(), current["0"])
+        self.assertIn(owner_row.group(), current["2"])
+        self.assertEqual(current["1"].count(">Owner<"), 2)
+        self.assertLess(current["1"].index(OWNER.name), current["1"].index("unknown-team"))
+        self.assertIn("Read the release notes.", current["1"])
+        self.assertIn(">Owner</dt><dd>last-team</dd>", current["4"])
+        added = saved.log[0]
+        assert isinstance(added.what, list_records.FieldChange)
+        named = replace(added, what=replace(added.what, fields={**added.what.fields, "owner": other_unit.name}))
+        with staff.supplied_snapshot(members):
+            legacy = rows(self.render_sequence_detail(replace(saved, log=(named, *saved.log[1:]))))
+        self.assertEqual(legacy["0"].count(">Owner<"), 1)
+        record = list_records.load(*keys)
+        self.assertEqual(record.unit, "last-team")
+        self.assertEqual(record.log, saved.log)
+
     def test_workflow_words_and_fixed_values(self) -> None:
         root = self.root / "reviews"
         bug = self.add("Check the page", item_type=list_records.ItemType.BUG)
@@ -446,10 +501,12 @@ class ListPageTests(ListPageFixture):
                 delivery, state = list_page.save_action(root, urlencode(fields), include_detail=True)
                 if choice in (list_records.FoundWorkAnswer.START, list_records.FoundWorkAnswer.QUEUE):
                     fields["request"] += "." + "a" * 32
-                    fields["words"] = "Different words after a reload."
                     retry, _ = list_page.save_action(root, urlencode(fields))
                     self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
                     self.assertEqual(retry, delivery)
+                    fields["words"] = "Different words after a reload."
+                    with self.assertRaises(list_records.ActionChanged):
+                        _ = list_page.save_action(root, urlencode(fields))
                 assert state is not None
                 self.assertIn(choice.label, state.get("detail_html", ""))
                 self.assertEqual(state.get("work_question"), "false")
@@ -655,7 +712,7 @@ class ListPageTests(ListPageFixture):
                     item = self.add("Second review", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
                     body = urlencode(self.fields(item, "top", words=words))
                 with (patch.object(staff, write, side_effect=OSError("Disk full")),
-                      self.assertRaisesRegex(list_records.ListError, "started.*priority save failed")):
+                      self.assertRaisesRegex(OSError, "Disk full")):
                     _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
                 started = list_records.load(MORTY.id, item.id)
                 self.assertIs(started.state, list_records.ItemState.WORKING)
@@ -1831,7 +1888,7 @@ localStorage.setItem('studio-view','org-chart');
 localStorage.setItem('studio-org-person',OWNER_ID);
 const studioTestFetch=window.fetch.bind(window);
 window.orgTest={chartFails:false,save:null,pause:null};
-const refused=reason=>({ok:false,status:409,json:async()=>({reason})});
+const refused=reason=>Response.json({reason},{status:409});
 window.fetch=(path,options)=>{
  const url=new URL(path,location.href);
  if(url.searchParams.has('org-chart')) return Promise.resolve(orgTest.chartFails
@@ -3031,6 +3088,44 @@ addEventListener('load',async()=>{
         self.assertEqual(restored.title, item.title)
         self.assertEqual(restored.log[-1].source, "nate")
         self.assertEqual(restored.log[-1].what, list_records.FieldChange("Updated", {"title": item.title}))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_kept_edits_close_and_reload_the_item(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        item = self.add("Earlier title", number=1)
+        _ = the_list.update(MORTY.id, item.id, {"description": "Earlier description"}, source="morty")
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, """
+ const originalFetch=window.fetch;
+ window.fetch=(url,options)=>['edit-title','edit-description'].includes(options?.body?.get?.('action'))
+  ? Promise.resolve(Response.json({state:'saved',applied:false})) : originalFetch(url,options);
+ titleRow(1).querySelector('.list-toggle').click();
+ titleWait(()=>recordDetails(titleRow(1))?.querySelector('[data-description-editor]'));
+""")
+            for field in ("title", "description"):
+                with self.subTest(field=field):
+                    if field == "title":
+                        _ = the_list.update(MORTY.id, item.id, {"title": "Original title"}, source="morty")
+                    else:
+                        _ = the_list.update(MORTY.id, item.id, {"description": "Original description"}, source="morty")
+                    self.assertEqual(self.title_eval(browser, """
+(async field=>{
+ const row=titleRow(1);
+ const scope=row=>field==='title' ? row : recordDetails(row);
+ scope(row).querySelector('[data-edit-'+field+']').click();
+ const form=scope(row).querySelector('[data-'+field+'-editor]');
+ form.elements[field].value='Changed '+field;
+ form.requestSubmit();
+ await titleWait(()=>{
+  const current=titleRow(1);
+  if(!current || !scope(current)?.querySelector('[data-'+field+'-editor]')?.hidden) return false;
+  const value=field==='title' ? titleText(1) : scope(current).querySelector('[data-description]').dataset.description;
+  return value==='Original '+field;
+ });
+ const fresh=scope(titleRow(1));
+ return [fresh.querySelector('[data-'+field+'-editor]').hidden,
+         field==='title' ? titleText(1) : fresh.querySelector('[data-description]').dataset.description];
+})(""" + json.dumps(field) + ")"), [True, "Original " + field])
 
     def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
         first = self.add("Ship the store", list_records.ItemState.DELIVERED, number=1)
@@ -5475,7 +5570,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.check_studio_linked_changes(r"""
  itemRead().click();
  const detail=()=>recordDetails(row(1));
- await ready(()=>detail().querySelector('[data-send-status]')?.textContent.includes('A new answer arrived'),
+ await ready(()=>detail().querySelector('.unapplied-save')?.textContent.includes('A new answer arrived'),
              'the stale read message');
  check(state()==='Answered','The stale read keeps the Question open.');
 """)
@@ -5703,7 +5798,7 @@ window.fetch=()=>new Promise(resolve=>{
 let holdChartRead=false;
 window.fetch=async(path,options)=>{
  if(options?.body?.get('action')==='edit-title')
-  return {ok:true,json:async()=>({title:'Camera view',title_sort:'camera view'})};
+  return Response.json({title:'Camera view',title_sort:'camera view'},{status:200});
  if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
  return {ok:true,text:async()=>ORG_MARKUP};
 };

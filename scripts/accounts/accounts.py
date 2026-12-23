@@ -2077,6 +2077,13 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                   ) -> int:
     from scripts.production import development_roles, staff
 
+    held_folder = ""
+
+    def publication_held(line: str) -> None:
+        nonlocal held_folder
+        held_folder = line
+        _record_folder_warning(LaunchWarningKind.SESSION_FOLDER_HELD)
+
     try:
         environment = environment.copy()
         codex_settings: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
@@ -2172,7 +2179,9 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             if (tool == "claude" and not isinstance(source, BackgroundClaudeWorker)
                     and session_folder.claude_starts_session(arguments)):
                 launch = session_folder.claude_launch(arguments)
-                environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
+                environment = scope.enter_context(session_folder.prepare_launch(
+                    launch, environment, Path.cwd(), member=member,
+                    on_publication_held=publication_held, on_error=_record_folder_error))
                 arguments = launch.arguments
                 if (prepared_pane or member != session_folder.FolderOwner.LOOK_UP_SESSION
                         or isinstance(configured, member_launch.ConfiguredLaunch)
@@ -2193,6 +2202,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 argv = [program, *arguments]
             os.execvpe(program, argv, environment)
     except (OSError, member_launch.LaunchConfigurationRefused) as error:
+        if held_folder:
+            print(f"session folder: {held_folder}", file=sys.stderr)
         raise AccountsError(f"accounts: could not start {tool}: {' '.join(str(error).splitlines())}") from error
 
 
@@ -9396,6 +9407,9 @@ class LaunchWarningKind(Enum):
         "pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
 
+    SESSION_FOLDER_HELD = ("session folder: publication name held", "session folder: publication name held")
+    SESSION_FOLDER_ERROR = ("session folder: preparation failed", "session folder: preparation failed")
+
     def __init__(self, pattern: str, message: str) -> None:
         self.pattern = re.compile(pattern)
         self.message = message
@@ -9414,6 +9428,10 @@ class LaunchWarningKind(Enum):
     def local_reason(self, value: object) -> str:
         if not isinstance(value, str):
             return ""
+        if self is LaunchWarningKind.SESSION_FOLDER_ERROR:
+            return value if value in errno.errorcode.values() or value in {
+                "lock or selection timeout", "lock busy", "invalid folder or session", "file operation failed",
+            } else ""
         # Error text can contain local data. Keep only fixed reasons from the pane scan.
         if self is not LaunchWarningKind.ROW_PANE_STARTING and _PANE_SCAN_TIMEOUT_REASON.fullmatch(value):
             return value
@@ -9536,6 +9554,26 @@ class LaunchWarningStream(DiagnosticStream):
             return
 
 
+def _record_folder_warning(kind: LaunchWarningKind, reason: str = "") -> None:
+    try:
+        _record_launch_warning(_launch_warning_record(), kind, kind.message, reason, _launch_warning_now(), set())
+    except OSError as error:
+        _launch_warning_error("could not record the session folder warning", error)
+
+
+def _record_folder_error(error: OSError | ValueError) -> None:
+    # Paths and process arguments can contain private data.
+    if isinstance(error, TimeoutError):
+        reason = "lock or selection timeout"
+    elif isinstance(error, BlockingIOError):
+        reason = "lock busy"
+    elif isinstance(error, ValueError):
+        reason = "invalid folder or session"
+    else:
+        reason = errno.errorcode.get(error.errno or 0, "file operation failed")
+    _record_folder_warning(LaunchWarningKind.SESSION_FOLDER_ERROR, reason)
+
+
 def _launch_warning_record() -> Path:
     return _accounts_state_dir() / "launch_warnings.json"
 
@@ -9647,6 +9685,10 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
 def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning) -> LaunchWarningReport:
     name = key.kind.name.lower().replace("_", " ")
     stamp = item.first_seen.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+    if key.kind in (LaunchWarningKind.SESSION_FOLDER_HELD, LaunchWarningKind.SESSION_FOLDER_ERROR):
+        detail = f" ({item.reason})" if item.reason else ""
+        return LaunchWarningReport(key, f"Claude launch without a session folder. {key.kind.message}{detail}. "
+                                   + f"First seen {stamp}. Count {item.read_count}.")
     reads = "read" if item.read_count == 1 else "reads"
     timing = f"{item.reason} " if _PANE_SCAN_TIMEOUT_REASON.fullmatch(item.reason) else ""
     return LaunchWarningReport(key,
@@ -10224,10 +10266,6 @@ def _worker_transcript_records(source: Path, started: datetime, *, thread: str =
                 raise ValueError("the Codex rollout has an undated record")
 
 
-def _codex_footer_is_cut(footer: tuple[str, ...]) -> bool:
-    return any(line.rstrip().endswith("…") for line in footer)
-
-
 class SessionModelReader:
     """Read a live footer, a saved pair, or the launch arguments."""
 
@@ -10280,6 +10318,14 @@ class SessionModelReader:
 
     def codex(self, home: Path, identity: str, *, staff_pane: str = "",
               process: CodexRoleProcess | None = None) -> SessionModel:
+        launch = None
+        if process is not None and process.started and not staff_pane and identity not in self._panes:
+            pane = self._codex_process_pane(identity, process)
+            if pane:
+                launch = self._worker_launch(identity, "codex", pane, None)
+                if launch is None or launch.pid != process.pid or launch.started != process.started:
+                    return SessionModelUnknown()
+                staff_pane = pane
         footer = self._footer(identity, codex=True, staff_pane=staff_pane)
         if footer:
             if home not in self._codex_catalogs:
@@ -10291,14 +10337,31 @@ class SessionModelReader:
                     return ObservedSessionModel(current.model, current.effort)
             if shown:
                 return SessionModelUnknown()
-        if process is not None and process.started and _codex_footer_is_cut(footer):
+        if process is not None and process.started:
             key = WorkerModelKey(str(home), identity, "codex", process.pid, process.started, strict_codex=True)
             if self._recorder is not None:
                 self._recorder.observe(key)
             saved = self._saved_worker_models if self._recorder is None else self._recorder.models
             if (model := saved.get(key)) and _full_session_model(model.model) and model.effort in MODEL_EFFORTS:
                 return model
+            if launch is None:
+                pane = self._panes.get(identity, staff_pane)
+                launch = self._worker_launch(identity, "codex", pane, None if pane else process.pid)
+            if launch is not None and launch.pid == process.pid and launch.started == process.started:
+                return self._launch_model("codex", launch)
         return SessionModelUnknown()
+
+    @staticmethod
+    def _codex_process_pane(identity: str, process: CodexRoleProcess) -> str:
+        from scripts.herdr import pane_reader
+
+        try:
+            native = pane_reader.native_process(process.pid, "codex")
+            if native.started == process.started and native.current_identity == identity:
+                return native.environment.get("HERDR_PANE_ID", "")
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return ""
 
     def worker(self, home: Path, identity: str, kind: Literal["claude", "codex"], *,
                staff_pane: str = "", pid: int | None = None) -> SessionModel:
@@ -10321,6 +10384,10 @@ class SessionModelReader:
         saved = (self._saved_worker_models if self._recorder is None else self._recorder.models).get(key)
         if saved:
             return saved
+        return self._launch_model(kind, launch)
+
+    @staticmethod
+    def _launch_model(kind: Literal["claude", "codex"], launch: WorkerModelLaunch) -> SessionModel:
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
         settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), launch.arguments)
         if _full_session_model(settings.model) and settings.effort in MODEL_EFFORTS:

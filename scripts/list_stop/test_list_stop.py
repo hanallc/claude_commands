@@ -9,7 +9,8 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import IO, cast, override
@@ -20,6 +21,8 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import manifest
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import Admission, StopState
+from scripts.production import list_settings
+from scripts.production.list_settings import Family, Route
 
 ROOT = Path(__file__).resolve().parents[2]
 IN_FLIGHT = """
@@ -342,6 +345,19 @@ class ListStopTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(store.holds(PurePosixPath(path)))
 
+        stores = (replace(store, path=self.root),)
+        folder = self.item.parent
+        saved = self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        list_settings.write_routes(folder, {Family.QUESTIONS: Route.MOVED})
+        backup.back_up(stores, saved)
+        list_settings.write_routes(folder, {Family.QUESTIONS: Route.SOURCE, Family.CHANGES: Route.MOVED})
+        self.assertIs(list_settings.read_routes(folder)[Family.QUESTIONS], Route.SOURCE)
+        backup.restore(stores, saved)
+        restored = list_settings.read_routes(folder)
+        self.assertIs(restored[Family.QUESTIONS], Route.MOVED)
+        self.assertIs(restored[Family.CHANGES], Route.SOURCE)
+
     def test_a_restore_of_a_shared_folder_changes_only_the_named_files(self) -> None:
         shared = self.root.parent / "shared"
         shared.mkdir()
@@ -358,6 +374,27 @@ class ListStopTest(unittest.TestCase):
         self.assertEqual(named.read_text(encoding="utf-8"), "one")
         self.assertFalse(added.exists())
         self.assertEqual(other.read_text(encoding="utf-8"), "two")
+
+    def test_recovery_names_only_temporary_files_for_selected_targets(self) -> None:
+        store = manifest.Store("list", self.root, ("*.lock",), ("*/list/L*.md", ".list-exchanges"))
+        named = self.root.parent / "plan.json"
+        saved = self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        receipts = self.root / ".list-exchanges"
+        receipts.mkdir()
+        backup.back_up((store,), saved, (named,))
+        receipt = receipts / ".one.saved.123.example.tmp"
+        targets = (self.item, named, self.root / admission.STATE_FILE)
+        paths = [target.with_name(f".{target.name}.123.example.tmp") for target in targets]
+        for path in (*paths, receipt, self.item.with_name(".note.123.example.tmp"), named.with_name(".other.123.example.tmp")):
+            _ = path.write_text("pending")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            backup.restore((store,), saved)
+        self.assertFalse(receipt.exists())
+        self.assertCountEqual(output.getvalue().splitlines(), [f"Temporary file: {path}" for path in paths])
+        for path in paths:
+            self.assertEqual(path.read_text(), "pending")
 
     def test_a_changed_backup_is_not_restored(self) -> None:
         stores, saved = list_stop.read_settings().stores, self.root.parent / "saved"
