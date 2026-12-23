@@ -167,6 +167,9 @@ class DirectSave:
     hold: str
     result: HeldResponse | HoldState = field(default_factory=lambda: HoldState.PENDING)
 
+    def finished(self) -> bool:
+        return isinstance(self.result, HeldResponse) and not self.result.needs_retry()
+
 
 @dataclass(frozen=True)
 class ListCommit:
@@ -287,6 +290,7 @@ class Holds:
         self._waiting_for_list: set[str] = set()
         self._releasing: set[str] = set()
         self._active: dict[str, PendingFile] = {}
+        self._direct: dict[str, DirectSave] = {}
         self._list_commits: dict[str, ListCommit] = {}
         # A replay to one of these paths carries a proof that its handler claims with replay_handler.
         self._tracked_paths: frozenset[str] = tracked_paths
@@ -439,6 +443,8 @@ class Holds:
             yield held
             return
         action = DirectSave(key)
+        with self._lock:
+            self._direct[key] = action
         try:
             yield action
         finally:
@@ -450,6 +456,7 @@ class Holds:
                         self._retrying.add(key)
             finally:
                 with self._lock:
+                    del self._direct[key]
                     self._releasing.remove(key)
                     self._finish_release(key)
                     self._lock.notify_all()
@@ -510,9 +517,14 @@ class Holds:
         return {"hold": hold_id, "seconds": seconds}
 
     def active_bodies(self, path: str) -> tuple[bytes, ...]:
-        """Return the bodies of scheduled sends and replays for this path."""
+        """Return the bodies of unfinished sends for this path.
+
+        A direct save sets its result before the reply leaves. A page read after the reply shows the card.
+        """
         with self._lock:
-            bodies = [saved.get("body", "") for saved in self._active.values() if saved.get("path") == path]
+            finished = {key for key, action in self._direct.items() if action.finished()}
+            bodies = [saved.get("body", "") for key, saved in self._active.items()
+                      if saved.get("path") == path and key not in finished]
         decoded: list[bytes] = []
         for body in bodies:
             try:
