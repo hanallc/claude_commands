@@ -826,9 +826,28 @@ class ProducerLifecycleTests(unittest.TestCase):
                  "other.md": "See subdwight/x, documents/dwight-2/x and dwight.md\n"}
         for name, text in files.items():
             _ = (documents / name).write_text(text)
+        folder = documents / "dwight"
+        moved = documents / "new"
+        history = documents / "archive/history.md"
+        history.parent.mkdir()
+        _ = history.write_text("Ask dwight.\n")
+        own = {"README.md": b"# dwight\n", "link.md": b"See dwight/x.\n", ".gitignore": b"ignored.md\n",
+               "joined.md": b"dwight-2 dwight_old subdwight dwightly Dwight\n", "binary": b"\0dwight\n",
+               "ignored.md": b"dwight\n"}
+        for name, content in own.items():
+            _ = (folder / name).write_bytes(content)
+        # Track the link at its destination so both searches find it after the move.
+        _ = folder.rename(moved)
         environment = fixture_git_environment(self.root)
         _ = subprocess.run(["git", "init", "-q"], cwd=documents, check=True, env=environment)
         _ = subprocess.run(["git", "add", "."], cwd=documents, check=True, env=environment)
+        for setting, value in (("grep.fullName", "true"), ("submodule.recurse", "true"), ("color.grep", "always")):
+            _ = subprocess.run(["git", "config", setting, value], cwd=documents, check=True, env=environment)
+        _ = moved.rename(folder)
+        (folder / "notes").mkdir()
+        for name, content in (("notes/plan.md", b"dwight's plan\n"), ("file.md", b"dwight.md\n"), ("end.md", b"dwight.\n")):
+            own[name] = content
+            _ = (folder / name).write_bytes(content)
         added = documents / "added.txt"
         _ = added.write_bytes(b"dwight wrote ~/documents/dwight/a and documents/dwight/b.\r\n\xff documents/dwight/\r\ndwight")
         sent: list[str] = []
@@ -846,8 +865,11 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertIn(f"still have documents/dwight/:\n{added}\n{documents / 'full.md'}\nRun agents rename dwight new again.",
                           errors)
             self.assertTrue(producer_lifecycle.pending_rename(old.name))
-            self.assertEqual(sent, ["\n".join((f"dwight is now new. These tracked vault files link to {documents}/dwight/:",
-                                               str(documents / "full.md"), str(documents / "index.md"), "Correct them in your own commit."))])
+            self.assertEqual(sent, ["\n".join((
+                f"dwight is now new. These files in {moved} still name dwight:",
+                "README.md", "end.md", "file.md", "link.md", "notes/plan.md",
+                f"These tracked vault files link to {documents}/dwight/:",
+                str(documents / "full.md"), str(documents / "index.md"), "Correct them in your own commit."))])
             sent.clear()
             code, output, errors = command("rename", old.name, "new")
         self.assertEqual((code, sent), (0, []), errors)
@@ -857,6 +879,9 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertEqual((documents / "full.md").read_text(), f"Open {documents}/new/notes.md\n")
         for name in ("index.md", "other.md"):
             self.assertEqual((documents / name).read_text(), files[name])
+        self.assertEqual(history.read_text(), "Ask dwight.\n")
+        for name, content in own.items():
+            self.assertEqual((moved / name).read_bytes(), content)
 
     def test_retirement_records_a_kept_handoff_request(self) -> None:
         row = self.producer("dwight")
