@@ -4114,7 +4114,11 @@ def hold_retired_output_lock(output: Path, held: ExitStack) -> tuple[frozenset[s
         raise changed
 
     def check_lock() -> None:
-        if not build_folder_lock.lock_current(output, directory, descriptor):
+        inode = os.fstat(descriptor)
+        if not (build_folder_lock.parent_current(output, directory)
+                and build_folder_lock.lock_current(output, directory, descriptor)
+                and inode.st_nlink == 1
+                and build_folder_lock.is_marked_lock(name, directory, inode)):
             raise changed
 
     return frozenset({name}), check_lock
@@ -4138,11 +4142,9 @@ def remove_test_unit_folders(folders: tuple[Path, ...], *, kind: Literal["output
                 reason = (build_folders.staff_home_output_use(folder, build_folders.build_root())
                           if kind == "output" else unit_workspace_use(folder, names))
                 if not reason:
-                    if allowed and folder == folders[0].parent:
-                        session_move.remove_retired_folder(folder.parent, folder.name, allowed=allowed,
-                                                           before_remove=before_remove)
-                    else:
-                        session_move.remove_retired_folder(folder.parent, folder.name, allowed=frozenset())
+                    session_move.remove_retired_folder(
+                        folder.parent, folder.name, allowed=allowed if folder == folders[0].parent else frozenset(),
+                        before_remove=before_remove)
                     continue
             except session_move.UnexpectedEntry as error:
                 reason = error

@@ -649,8 +649,10 @@ Retirement removes folders only for a test unit when it keeps no work.
 The journal saves the verified build output path before checkout removal.
 After retirement clears the staff receipt, it checks the path again.
 Retirement takes the build folder lock without a wait if the lock file has the build lock mark.
-If another process holds the lock or the lock changes, retirement keeps both folders and reports the reason.
+Before each removal, retirement checks the parent, the lock file, its link count, and its mark.
+If another process holds the lock or the first check fails, retirement keeps both folders and reports the reason.
 Otherwise, retirement removes the empty output folder.
+If the second check fails, retirement keeps the parent and reports the reason.
 It removes the parent if the parent is empty or contains only the free, marked lock file with one link.
 If retirement cannot verify the output, it reports the reason and keeps the output.
 

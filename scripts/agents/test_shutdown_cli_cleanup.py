@@ -129,7 +129,8 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_retirement_removes_only_empty_test_unit_folders(self) -> None:
         for scenario in ("empty", "file", "interrupted", "live", "replaced", "renamed", "unverifiable", "reassigned",
-                         "unit file", "shared", "unit retry", "outside", "linked root", "lock", "held lock", "foreign lock"):
+                         "unit file", "shared", "unit retry", "outside", "linked root", "lock", "held lock", "foreign lock",
+                         "changed lock"):
             with self.subTest(scenario=scenario), ExitStack() as stack:
                 case = RetireUnitTests()
                 case.setUp()
@@ -167,12 +168,23 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertTrue(output.is_relative_to(root))
                 output.mkdir(parents=True)
                 lock = output.with_name(output.name + ".lock")
-                if scenario in ("lock", "held lock"):
+                if scenario in ("lock", "held lock", "changed lock"):
                     with lock.open("xb+") as marker:
                         build_folder_lock.mark_lock(marker.fileno())
                     if scenario == "held lock":
                         holder = stack.enter_context(lock.open("rb+"))
                         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    elif scenario == "changed lock":
+                        hold_lock = build_folder_lock.hold_named_lock
+
+                        @contextmanager
+                        def change_after_lock(path: Path, root: Path, *, mode: int, create: bool,
+                                              busy: BlockingIOError, changed: Exception) -> Generator[int | None]:
+                            with hold_lock(path, root, mode=mode, create=create, busy=busy, changed=changed) as descriptor:
+                                _ = lock.write_text("other-folder-lock\n")
+                                yield descriptor
+
+                        _ = stack.enter_context(mock.patch.object(build_folder_lock, "hold_named_lock", change_after_lock))
                 elif scenario == "foreign lock":
                     _ = lock.write_text("keep")
                 record = worktrees.new_record(case.worktree, "alpha-branch", case.checkout,
@@ -252,6 +264,11 @@ class RetireUnitTests(RetireUnitFixture):
                 elif scenario == "held lock":
                     self.assertCountEqual(output.parent.iterdir(), [output, lock])
                     self.assertIn(f"Keeping {output}. another process holds the build folder lock. It stays.", report.splitlines())
+                elif scenario == "changed lock":
+                    self.assertTrue(output.is_dir())
+                    self.assertCountEqual(output.parent.iterdir(), [output, lock])
+                    self.assertEqual(lock.read_text(), "other-folder-lock\n")
+                    self.assertIn(f"Keeping {output}. the build folder lock changed. It stays.", report.splitlines())
                 elif scenario == "foreign lock":
                     self.assertEqual(list(output.parent.iterdir()), [lock])
                     self.assertEqual(lock.read_text(), "keep")
