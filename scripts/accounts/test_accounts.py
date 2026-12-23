@@ -12715,7 +12715,7 @@ class PickerTests(unittest.TestCase):
         path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"test":{"codex":"codex2"}}')
-        self.assertEqual(moves.member_move_revision("workers", member=worker.id, target="codex3"), "")
+        self.assertEqual(moves.member_move_revision("workers", member=worker.id, target="codex3", test_member=True), "")
         target = accounts.quota_recovery_target(worker, record, "codex", "codex1", self.now)
         assert isinstance(target, accounts.PickedAccount)
         self.assertEqual(target.label, "codex2")
@@ -12740,7 +12740,7 @@ class PickerTests(unittest.TestCase):
             selected = accounts.quota_recovery_target(row, record, "codex", "codex1", self.now)
             assert isinstance(selected, accounts.PickedAccount)
             self.assertEqual(selected.label, "codex2")
-            revision.assert_called_once_with("workers", member=identity, target="codex2", test_role=False)
+            revision.assert_called_once_with("workers", member=identity, target="codex2", test_member=False)
         with patch.object(moves, "member_move_revision", return_value=""):
             self.assertIsInstance(accounts.quota_recovery_target(row, record, "codex", "codex1", self.now),
                                   accounts.NoAccountWithRoom)
@@ -12748,7 +12748,7 @@ class PickerTests(unittest.TestCase):
         with patch.object(moves, "member_move_revision", return_value="") as revision:
             self.assertIsInstance(accounts.quota_recovery_target(row, record, "codex", "codex1", self.now),
                                   accounts.NoAccountWithRoom)
-        revision.assert_called_once_with("workers", member=identity, target="codex3", test_role=False)
+        revision.assert_called_once_with("workers", member=identity, target="codex3", test_member=False)
 
     def test_quota_stop_checks_the_admitted_claim_for_the_current_session(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.home / "staff.jsonl", {}, private_model_config=True))
@@ -12809,7 +12809,7 @@ class PickerTests(unittest.TestCase):
         path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"test":{"claude":"claude1"}}')
-        self.assertTrue(moves.pin_member(unit.id, "units", "claude1", test_pin=True))
+        self.assertTrue(moves.pin_member(unit.id, "units", "claude1", test_member=True))
         self.store_fable("claude1", 0)
         self.assertTrue(accounts.account_quota_available("claude", "claude1", accounts.account_dir("claude1"), self.now))
         self.assertIsInstance(accounts.quota_recovery_target(unit, record, "claude", "claude2", self.now),
