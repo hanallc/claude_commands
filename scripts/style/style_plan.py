@@ -3685,7 +3685,7 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
     tip = ledger.synced_commit()
     cache.warm(tip)
     scopes = family_pilot_scopes(doc, ledger.repo)
-    ranked_work = style_proposals.ranked_work(ledger, ledger.cells(), scopes)
+    ranked_work: style_proposals.RankedWork | None = None
     exemptions = SplitRankExemptions(ledger, tip, cache)
     edits = SplitEditedFiles(ledger.repo, ledger, base, cache)
     sites = style_proposals.MovedSites(ledger, tip)
@@ -3784,6 +3784,8 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                         value = isinstance(ledger.judged_again_without(finding, definition),
                                            style_ledger.SupersedingJudgment)
                     case "waits":
+                        if ranked_work is None:
+                            ranked_work = style_proposals.ranked_work(ledger, ledger.cells(), scopes)
                         value = finding.path in ranked_work.waits(family)
                     case "exempt":
                         value = exemptions.allows(finding, family)
