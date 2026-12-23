@@ -128,7 +128,7 @@ A failed write prints `buildlog sample: machine facts not saved: <error>` and th
 ### Memory stop notices
 
 The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
-Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, a kernel OOM at the `builds.slice` limit, or a kernel OOM at the limit of an agent pane scope.
+Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, a kernel OOM at the `builds.slice` limit, or a kernel OOM at the limit of an agent pane scope or a direct test scope.
 The kernel limit must give the full path of the queue slice in `oom_memcg`.
 The watch gets the queue slice path from `cgroup_capture.builds_path()`.
 The watch skips journal records that have no boot ID.
@@ -152,6 +152,11 @@ The value `max` gives `no limit` for memory and `no swap limit` for swap.
 If either file is unavailable, the message gives `not known` for the limit.
 The message says that the pane used more memory than the limit and that the other processes continue.
 The key ends in `:pane`. The Memory stop switch on the Alerts page also turns this message off.
+
+A stop at the memory limit of a direct Python test (List 6147) goes to the agent that started the test. The `oom_memcg` path is a `claude-direct-test-` scope, and its name carries the session of the agent.
+The message names the agent, `direct_test.memory_limit_mib` of `test_times.conf`, the stop time, and the stopped program with its PID. It gives `not known` when the journal record names no program.
+When no agent is known or its session is stopped, the message goes to the `unrouted-alerts` duty holder.
+The key contains the host and the scope, so one stop that kills more than one process sends one message.
 
 On a stop, the watch names each queue step that ran at the stop time: admitted before the stop and not ended at it.
 `loan_starts.queue_starts` reads these steps from the queue lifecycle log, `admission/queue_times.jsonl`, over `DEFAULT_LOOKBACK_HOURS`.
