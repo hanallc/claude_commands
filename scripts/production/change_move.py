@@ -448,6 +448,10 @@ def read(key: str, path: Path, item: ListItem, members: staff.StaffSnapshot) -> 
         # A change with a verdict is done, so none of its questions waits. A live save can still add one later.
         pairs = tuple(replace(pair, answer=ex.QuestionWithoutAnswer.CLOSED)
                       if pair.answer is ex.QuestionWithoutAnswer.OPEN else pair for pair in pairs)
+        if not row.get(tables.ITEM):
+            # The List item never showed an answer of such a change, so the move adds no unread answer.
+            pairs = tuple(replace(pair, answer=replace(pair.answer, read=ex.AnswerRead.READ))
+                          if isinstance(pair.answer, ex.ExchangeAnswer) else pair for pair in pairs)
     return ChangeHistory((Publication(report, details(path, row, slots), log, pairs),))
 
 

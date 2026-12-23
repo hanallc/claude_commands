@@ -570,6 +570,32 @@ class ChangeMoveTests(ListPageFixture):
                 with self.assertRaises(r.ListError):
                     move.verify(KEY, self.path, opened, item, staff.snapshot())
 
+    def test_answer_of_a_change_with_a_verdict_keeps_its_mark(self) -> None:
+        # The table names the item only for some changes. The page shows an unread answer only for those changes.
+        def chip(item: r.ListItem) -> str:
+            return list_page.action_state(MORTY.id, item)["reply_chip"]
+
+        folder = r.item_store(MORTY.id).folder()
+        environment = {"CHANGE_REVIEW_DIR": str(self.path.parent), "REVIEW_LINKS_ROOT": str(self.root / "reviews")}
+        self.enterContext(patch.dict(os.environ, environment))
+        for named in (True, False):
+            with self.subTest(named=named):
+                list_settings.write_routes(folder, {list_settings.Family.CHANGES: list_settings.Route.SOURCE})
+                item = replace(self.add("Check a finished change", ItemState.NEW), reviews=(KEY,))
+                the_list.save_item(r.item_store(MORTY.id), item)
+                values = row("C1", item, verdict="works", events=(ASK, REPLY))
+                if not named:
+                    values["Item"] = ""
+                _ = self.path.write_text(table(values))
+                _ = self.delivery(question={"question_id": SLOT, "text": QUESTION, "answer": ANSWER})
+                before = chip(item)
+                self.assertEqual(before == "answered", named)
+                saved = self.save(item, self.history(item))
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+                list_settings.write_routes(folder, {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+                self.assertEqual(chip(r.load(MORTY.id, item.id)), before)
+
     def test_slot_answer_takes_its_author_and_time_from_the_log(self) -> None:
         feedback = review_events.ReviewLog(ASKED, "nate", "feedback: " + QUESTION)
         reply = replace(REPLY, feedback_request_id="")
