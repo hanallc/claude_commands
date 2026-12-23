@@ -1,7 +1,11 @@
 """Run a bounded SSH command and read its text output."""
 
+import os
+import shlex
 import subprocess
 import sys
+
+from scripts.lib import conf, peer_reach
 
 DEFAULT_TIMEOUT_SECONDS = 120
 
@@ -40,3 +44,71 @@ def run_command(command: list[str], timeout: float) -> subprocess.CompletedProce
         return timeout_detail(error)
     except OSError as error:
         return str(error)
+
+
+def _natedev_seconds() -> int:
+    return conf.read_or_repository("live_settings").whole("natedev_forward_seconds")
+
+
+def run_natedev(remote: str, *, ssh_program: str) -> subprocess.CompletedProcess[str] | str:
+    """Run the command on natedev or return the reason it could not run.
+
+    A failed connection ends after the short limit of peer_reach, and its record answers the next calls at once.
+    """
+    timeout = _natedev_seconds()
+
+    def call(command: list[str]) -> peer_reach.Reply:
+        done = run_command([ssh_program, *command[1:]], timeout)
+        return (None, "", done) if isinstance(done, str) else (done.returncode, done.stdout, done.stderr)
+
+    code, output, errors = peer_reach.run("natedev", [remote], call)
+    return errors if code is None else subprocess.CompletedProcess(remote, code, output, errors)
+
+
+def no_answer(done: subprocess.CompletedProcess[str] | str, unknown: str) -> str | None:
+    """Say why natedev gave no answer, or return None after an answer. Without a connection nothing was sent."""
+    if isinstance(done, str):
+        reason, result = done, unknown
+    elif done.returncode != peer_reach.SSH_NOT_CONNECTED:
+        return None
+    else:
+        reason = " ".join(done.stderr.split())
+        result = "Nothing was sent." if not done.stdout and peer_reach.NOT_CONNECTED.search(done.stderr) else unknown
+    return f"{reason}. {result}" if result else reason
+
+
+def _natedev_command(script: str, arguments: list[str], *, record: bool) -> str:
+    command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" '
+    if record:
+        # Each value stays in its own variable, because the name tells the session family.
+        command = "".join(f"{name}={shlex.quote(os.environ.get(name, ''))} "
+                          for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")) + command
+        # A relative path must not find a file of the natedev home folder.
+        command = "cd / && " + command
+    return command + shlex.join(arguments)
+
+
+def read(script: str, arguments: list[str], *, ssh_program: str) -> subprocess.CompletedProcess[str]:
+    """Return the answer of natedev to a read that carries its caller. Raise NatedevSilent without an answer."""
+    done = run_natedev(_natedev_command(script, arguments, record=True), ssh_program=ssh_program)
+    if isinstance(done, str) or done.returncode == peer_reach.SSH_NOT_CONNECTED:
+        errors = done if isinstance(done, str) else done.stderr
+        raise NatedevSilent(f"natedev does not answer ({' '.join(errors.split())})")
+    return done
+
+
+def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
+    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
+    done = run_natedev(_natedev_command(script, arguments, record=record), ssh_program=ssh_program)
+    unknown = "The result is not known. Read the record before you repeat the command." if record else ""
+    if (failure := no_answer(done, unknown)) is not None:
+        print(f"{label}: natedev: {failure}", file=sys.stderr)
+        if isinstance(done, str):
+            return 1
+        print(done.stdout, end="")
+        return done.returncode
+    assert not isinstance(done, str)
+    _ = show(done)
+    if record and done.returncode and any(os.path.isfile(part) for arg in arguments for part in (arg, arg.partition("=")[2])):
+        print("natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.", file=sys.stderr)
+    return done.returncode

@@ -19,7 +19,7 @@ from typing import cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.lib import land_main, live_settings, main_publish, main_sync, tune, waiting_rows, zone
+from scripts.lib import land_main, live_settings, main_publish, main_sync, ssh_command, tune, waiting_rows, zone
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.main_push_lock_test_support import publish_after_contender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -798,8 +798,8 @@ class MainPublishTests(PublicationTestCase):
                     fake.chmod(0o700)
                     shown = io.StringIO()
                     with redirect_stderr(shown):
-                        code = main_publish.forward("production/the_list.py", ["show"], label="the_list",
-                                                    ssh_program=str(fake), record=True)
+                        code = ssh_command.forward("production/the_list.py", ["show"], label="the_list",
+                                                   ssh_program=str(fake), record=True)
                     self.assertEqual((code, shown.getvalue()), (255, f"the_list: natedev: {error}. {words}\n"))
                     sent = calls.read_text().splitlines()
                     self.assertEqual(len(sent), 1)

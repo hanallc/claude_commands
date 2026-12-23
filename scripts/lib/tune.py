@@ -13,7 +13,7 @@ import platform
 import re
 import sys
 
-from scripts.lib import conf, live_settings, main_publish
+from scripts.lib import conf, live_settings, main_publish, ssh_command
 from scripts.build_hold.override_guard import refuse_overrides
 
 SUBJECT = "tune("
@@ -123,7 +123,7 @@ def main(arguments: list[str] | None = None) -> int:
                     or args.value not in ("on", "off") or not live_settings.is_codex_credit_label(args.credit_use_for)):
                 raise main_publish.Refusal("Use --credit-use-for with accounts codex_credit_accounts on|off and a codexN label.")
         if platform.system() == "Darwin":
-            return main_publish.forward("lib/tune.py", argv, label="tune", ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+            return ssh_command.forward("lib/tune.py", argv, label="tune", ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         return change(args)
     except SystemExit as error:
         return error.code if isinstance(error.code, int) else 2

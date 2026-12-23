@@ -1868,10 +1868,10 @@ def record_command(script: str, argv: list[str], local: Callable[[list[str]], in
     """Run a record command on the staff owner before the local handler takes any locks."""
     if is_owner():
         return local(argv)
-    from scripts.lib import main_publish
+    from scripts.lib import ssh_command
     path = Path(script)
-    return main_publish.forward(f"{path.parent.name}/{path.name}", argv, record=True,
-                                label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+    return ssh_command.forward(f"{path.parent.name}/{path.name}", argv, record=True,
+                               label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 
 def natedev_path(path: Path) -> str:
@@ -1882,9 +1882,9 @@ def natedev_path(path: Path) -> str:
 
 def natedev_read(script: str, argv: list[str]) -> subprocess.CompletedProcess[str]:
     """Ask natedev for a fact that the Mac cannot see. Raise ssh_command.NatedevSilent without an answer."""
-    from scripts.lib import main_publish
+    from scripts.lib import ssh_command
     path = Path(script)
-    return main_publish.read(f"{path.parent.name}/{path.name}", argv, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+    return ssh_command.read(f"{path.parent.name}/{path.name}", argv, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:

@@ -39,7 +39,7 @@ from scripts.list_stop import admission
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_deadline
+from scripts.lib import atomic_file, conf, file_lock, operation_deadline, ssh_command
 from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
@@ -3161,18 +3161,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         receipt = subprocess.CompletedProcess(["ssh"], 0, f"confirmed {item.id}\n", "")
         with (patch.object(remote, "local_machine", return_value="mac"),
               patch.object(staff, "is_owner", return_value=False),
-              patch.object(main_publish, "ssh", return_value=receipt) as ssh):
+              patch.object(ssh_command, "run_command", return_value=receipt) as ssh):
             the_list.fire_scheduled(UPKEEP_INTERVAL)
             self.assertEqual(attempted.read_text(), "")
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(self.command("confirm", "--id", item.id, "--run", run_key),
                              (0, f"confirmed {item.id}\n", ""))
-            args = cast(tuple[str, ...], ssh.call_args.args)
-            self.assertEqual(shlex.split(args[0]), ["cd", "/", "&&", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
+            ssh.assert_called_once()
+            command, limit = cast(tuple[list[str], float], ssh.call_args.args)
+            self.assertEqual((command[0], command[-2], limit), (os.environ.get("ZONE_SSH") or "ssh", "natedev", 45))
+            self.assertEqual(shlex.split(command[-1]), ["cd", "/", "&&", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
                              "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/production/the_list.py",
                              "confirm", "--id", item.id, "--run", run_key])
-            ssh.assert_called_once_with(args[0], ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev",
-                                        time_limit=main_publish.CommandTimeLimit(45))
 
     def test_repeat_series_limit_uses_the_live_setting(self) -> None:
         start = "2026-11-30T17:00:00Z"

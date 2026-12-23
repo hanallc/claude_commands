@@ -14,7 +14,7 @@ from unittest.mock import patch
 from scripts.production import display_cells, list_records, list_settings, owner_work, queue_order, session_work, showrunners, staff
 from scripts.production import test_the_list, the_list, unit_phases, unit_queue, unit_queue_map
 from scripts.direct import plan_tool
-from scripts.lib import main_publish, peer_reach
+from scripts.lib import peer_reach, ssh_command
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 
 KEEPER = test_the_list.MORTY.id
@@ -108,7 +108,7 @@ class SessionWorkTests(unittest.TestCase):
             (root / "reach/natedev.json").unlink()
             # A slow answer after the connection has the longer limit and leaves no record.
             with (mac(root, "late") as calls, patch.dict(os.environ, {"SLOW": "yes"}),
-                  patch.object(main_publish, "_natedev_limit", return_value=main_publish.CommandTimeLimit(1))):
+                  patch.object(ssh_command, "_natedev_seconds", return_value=1)):
                 for _ in range(2):
                     self.assertEqual(session_work.queue(OWNER.id), session_work.QueueWork(
                         session_work.QueueSource.SILENT, error="natedev does not answer (timed out after 1 seconds)"))

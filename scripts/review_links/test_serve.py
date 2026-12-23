@@ -292,7 +292,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual([call.args[0] for call in send.call_args_list], methods)
                 for call in send.call_args_list:
                     if call.args[0] == "POST":
-                        self.assertIn((send_hold.REQUEST_HEADER, key), call.args[2])
+                        self.assertIn((send_hold.REQUEST_HEADER, key), cast(serve.Headers, call.args[2]))
                 self.assertNotIn("refused", errors.getvalue())
                 self.assertEqual(json.loads((folder / f"{key}.json").read_bytes())["state"], "released")
                 self.assertEqual([path for path in folder.rglob(f"{key}.json") if path.parent != folder], [])

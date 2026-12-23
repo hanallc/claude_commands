@@ -268,7 +268,7 @@ On the Mac, these reads run on natedev and carry the caller's session ID.
 
 Without an answer, the session start text and the stop hook show nothing. Reads 2 and 3 say `natedev does not answer` with the cause.
 They never use the old queue or the plan of the Mac.
-`main_publish.read` sends them through `peer_reach.run`. A failed connection ends after `peer.connect_seconds`.
+`ssh_command.read` sends them through `peer_reach.run`. A failed connection ends after `peer.connect_seconds`.
 Its record answers the next reads at once for `peer.not_reached_seconds`.
 `natedev_forward_seconds` limits an answer after the connection.
 The stop hook then permits the stop. It reports no anomaly.

@@ -23,7 +23,7 @@ import sys
 import time
 
 from scripts.build_queue import limits_view
-from scripts.lib import conf, live_settings, main_publish, tune, user_zone
+from scripts.lib import conf, live_settings, main_publish, ssh_command, tune, user_zone
 from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/tune"
@@ -280,8 +280,8 @@ def main(arguments: list[str] | None = None) -> int:
             if not value.strip() or "\n" in value or "\r" in value:
                 raise conf.Unusable(f"{name} must be one nonempty line")
         if platform.system() == "Darwin":
-            return main_publish.forward("review_links/console_tune.py", argv, label="tune",
-                                        ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+            return ssh_command.forward("review_links/console_tune.py", argv, label="tune",
+                                       ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         return tune.change(args)
     except SystemExit as error:
         return error.code if isinstance(error.code, int) else 2
@@ -308,8 +308,8 @@ def build_limit_main(argv: list[str]) -> int:
         if not args.local_time.strip() or len(args.local_time.splitlines()) != 1:
             raise conf.Unusable("The local time must fit on one line.")
         if platform.system() == "Darwin":
-            return main_publish.forward("review_links/console_tune.py", argv, label="tune",
-                                        ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+            return ssh_command.forward("review_links/console_tune.py", argv, label="tune",
+                                       ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         stage_build_limit(args.key, args.value, args.shown_value, args.local_time)
         return BuildSaveExit.SAVED
     except BuildLimitChanged as conflict:
