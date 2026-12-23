@@ -4075,22 +4075,56 @@ def missing_retirement_journal(identity: staff.StaffId, record: staff.StaffSnaps
     return RetirementResult.COMPLETE
 
 
-def remove_test_unit_output(output: Path) -> None:
+def report_kept_folder(folder: Path, reason: str | Exception) -> None:
+    detail = reason if isinstance(reason, str) else " ".join(str(reason).splitlines()).rstrip(".")
+    print(f"Keeping {folder}. {detail}. It stays.")
+
+
+def unit_workspace_use(folder: Path, names: tuple[build_folders.PublicationName, ...]) -> str:
+    from scripts.agents import staff_folders
+
+    if reason := build_folders.publication_removal_use(names):
+        return reason
+    resolved = folder.resolve()
+    for home in staff_folders.authority_published_folders():
+        if home.is_relative_to(folder) or home.resolve().is_relative_to(resolved):
+            return "an active staff home uses this folder"
+    return ""
+
+
+def remove_test_unit_folders(folders: tuple[Path, ...], *, kind: Literal["output", "workspace"]) -> None:
     from scripts.lib import session_move
 
-    checked = worktrees.checked_output(worktrees.RecordedWorktreeOutput(output.parent.name, output.name, output))
-    folders = (checked, checked.parent)
-    with build_folders.hold_publication_names(build_folders.publication_names(folders)):
+    names = build_folders.publication_names(folders)
+    with build_folders.hold_publication_names(names):
         for folder in folders:
             try:
-                reason = build_folders.staff_home_output_use(folder, build_folders.build_root())
+                reason = (build_folders.staff_home_output_use(folder, build_folders.build_root())
+                          if kind == "output" else unit_workspace_use(folder, names))
                 if not reason:
                     session_move.remove_retired_folder(folder.parent, folder.name, allowed=frozenset())
                     continue
             except session_move.UnexpectedEntry as error:
-                reason = " ".join(str(error).splitlines()).rstrip(".")
-            print(f"Keeping {folder}. {reason}. It stays.")
+                reason = error
+            report_kept_folder(folder, reason)
             return
+
+
+def remove_test_unit_output(output: Path) -> None:
+    checked = worktrees.checked_output(worktrees.RecordedWorktreeOutput(output.parent.name, output.name, output))
+    remove_test_unit_folders((checked, checked.parent), kind="output")
+
+
+def remove_test_unit_workspace(checkout: Path, unit: str, folder: Path) -> None:
+    try:
+        managed = build_folders.worktree_path(build_folders.repo_word(checkout), unit, worktrees.UNIT_WORKTREE_NAME).parent
+    except (OSError, ValueError) as error:
+        report_kept_folder(folder, error)
+        return
+    # The removal helper refuses a linked parent, and the workspace root can be a link.
+    managed = managed.parent.resolve() / managed.name
+    if folder.resolve() == managed:
+        remove_test_unit_folders((managed,), kind="workspace")
 
 
 def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
@@ -4141,10 +4175,12 @@ def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
             report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
             return RetirementResult.PENDING
     try:
-        if row.kind == "test_unit" and not saved.get("kept_work") and "build_output" in saved:
-            remove_test_unit_output(Path(str(saved["build_output"])))
+        if row.kind == "test_unit" and not saved.get("kept_work"):
+            if "build_output" in saved:
+                remove_test_unit_output(Path(str(saved["build_output"])))
+            remove_test_unit_workspace(Path(str(saved["checkout"])), row.name, location.path.parent)
         retirement_journal(row).unlink(missing_ok=True)
-    except (OSError, staff.StaffRefused) as error:
+    except (OSError, ValueError, staff.StaffRefused) as error:
         report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
         return RetirementResult.PENDING
     if isinstance(reason := saved.get("kept_work"), str) and reason:
