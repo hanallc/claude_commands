@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -232,7 +233,7 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
     return note
 
 
-def _review_comment(note: Note) -> None:
+def _review_comment(note: Note) -> bool:
     root = review_link.review_root()
     status = change_page.DeliveryStatus(root)
     item = review_items.read_reply_target(root, note.row, staff.snapshot())
@@ -245,20 +246,21 @@ def _review_comment(note: Note) -> None:
 
     delivery, _ = review_actions.save_action_feedback(replace(item, owner=note.producer), "feedback", note.action,
                                                        words, comment, status, revision=note.hold)
-    if isinstance(delivery, change_page.MessageDelivery):
-        if not isinstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryConfirmed):
-            raise OSError("The producer message is pending.")
+    return (not isinstance(delivery, change_page.MessageDelivery)
+            or isinstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryConfirmed))
 
 
-def finish(note: Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> dict[str, object]:
-    """Reuse the saved feedback key if a stop interrupted delivery."""
+def finish(note: Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> bool:
+    """Save the words on the item. Return whether the producer has the message. A repeat uses the same key."""
     if not note.keeper:
-        _review_comment(note)
-        return note.reply()
+        return _review_comment(note)
     feedback = the_list.save_feedback(note.keeper, note.identity, note.feedback())
     if feedback.state != "sent":
-        deliver(review_actions.ListFeedbackDelivery(note.keeper, note.identity, note.request))
+        try:
+            deliver(review_actions.ListFeedbackDelivery(note.keeper, note.identity, note.request))
+        except OSError as error:
+            print(f"review-links producer message {note.request}: {error}", file=sys.stderr)
+            return False
         item = list_records.load(note.keeper, note.identity)
-        if the_list.feedback_requests(item)[note.request].state != "sent":
-            raise OSError("The producer message is pending.")
-    return note.reply()
+        return the_list.feedback_requests(item)[note.request].state == "sent"
+    return True
