@@ -13,9 +13,9 @@ it changes, and say so in one line.
 
 ## Steps
 
-1. **Top priority at once.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/build_queue.py <position|session|folder> --words "<the user's words>"` for a waiting step of the unit.
-   The queue applies the bump on its next pass.
-   Clear the priority in step 5.
+1. **Top priority at once.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/build_move.py <position|session|folder> --place 1 --words "<the user's words>"` for a waiting step of the unit.
+   The queue moves that run on its next pass.
+   The run stays in its group. Merge test runs come first.
    Make the work the production's top priority.
    Log it in `LOG` as `bump: <unit> <what>`. Tell every other unit director in
    one line: the bumped unit's merge goes first.
@@ -33,14 +33,14 @@ it changes, and say so in one line.
 
    After the merge and push, start the demo build: the Mac run of
    <CIPoint/> on the pushed sha, or the build the production's rules name.
-   The demo build waits in the queue in its bumped place.
+   The demo build enters the build queue as a separate run.
    A merge unit dispatches the demo build through a worker under `commands/unit/merge.md`.
 4. **Full suite after.** `--bump` starts the checkpoint gate on the pushed
    tip in the background, in a detached clone. Red goes to the owning unit
    and the showrunner with the failed step, tip and log; green goes to the
    showrunner. With a merge unit, use its full run. Keep the work top priority
    until the tip is green; red fixes come as follow-up checkpoints.
-5. **Tell the user.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/build_queue.py clear --words "<the user's words>"`. Pass the user's bump request as `--words`. When the demo build is installed, tell the user what to
+5. **Tell the user.** When the demo build is installed, tell the user what to
    run and where, in one line, and send a `note` (<Notify/>). Then log
    `bump done: <unit>` once the tip is green, and return to the normal order.
 
@@ -49,4 +49,3 @@ it changes, and say so in one line.
 - A bump never skips the Change-Review line, the overlap check with other
   units, or the design check of <MergeCheckpoint/>. It skips only the full
   suite before the merge.
-- A second bump adds a unit to the priority list. Use `clear <unit>` to remove the earlier unit.
