@@ -2689,6 +2689,9 @@ That read starts after the rows load and is separate from the counts, so the ope
 The server makes the status from the row projections and keeps the Review records that it read for the next request.
 While a Closed row shows, each page refresh and each review saved on the page reads the status one time.
 A closed item in the dialog gets its status from the same read. The page reads no status while no Closed row shows.
+A closed item with an unread reply is among the open rows, and it also gets its status from this read.
+A change list that the server cannot read makes only its own rows unavailable.
+A new copy of a Closed row keeps the focus of the row that it replaces.
 A new copy of a row keeps the earlier status until the next answer. So does a row after a failed read.
 The State cell shows the parking end time or delivery condition under the saved state.
 The row shows **New answer** under the state when it is in Answered (List 1088).

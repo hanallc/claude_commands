@@ -786,6 +786,7 @@ class ListPageTests(ListPageFixture):
  await settle();
  let reads=closedReviewReads;
  const shown=closedRow();
+ shown.querySelector('.list-toggle').focus();
  refreshMarkup=refreshMarkup.replace(/data-closed-version="[^"]+"/,'data-closed-version="new"');
  closedReviewsMarkup=undefined;
  refresh();
@@ -793,6 +794,8 @@ class ListPageTests(ListPageFixture):
  await settle();
  check(shown!==closedRow() && summary()==='1 review for you',
   'A new copy of the row keeps the status until the next answer: '+summary());
+ check(document.activeElement===closedRow().querySelector('.list-toggle'),
+  'The new copy of the row keeps the focus: '+document.activeElement.outerHTML.slice(0,80));
  closedReviewsMarkup=SECOND_ANSWER;
  refresh();
  await until(()=>summary()==='Reviews done');

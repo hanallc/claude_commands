@@ -1176,8 +1176,12 @@ class ListPageTests(ListPageFixture):
 
     def test_closed_rows_wait_for_the_status_of_their_reviews(self) -> None:
         root = self.root / "reviews"
+        damaged = change_review.list_file("damaged")
+        damaged.parent.mkdir(parents=True, exist_ok=True)
+        _ = damaged.write_text("---\ntags: [change-review]\n")
         expected: dict[str, tuple[str, str]] = {}
         for key, status in ((f"proposal/{self.root / 'removed proposal.md'}", "Reviews done"),
+                            ("damaged/C1", list_page.REVIEW_UNAVAILABLE),
                             ("sdlc/C1", list_page.REVIEW_UNAVAILABLE)):
             item = self.add("Closed work")
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")

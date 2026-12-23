@@ -4182,7 +4182,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
               reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "",
-              definition: workflow.Definition, closed_row: bool = False) -> str:
+              definition: workflow.Definition) -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
@@ -4257,7 +4257,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     shows_reviews = (any(identity not in change_keys for identity in keys)
                      and not (item.state is list_records.ItemState.CLOSED
                               and the_list.projected_import(entry.keeper, item.id, facts)))
-    if closed_row:
+    if item.state is list_records.ItemState.CLOSED:
         if shows_reviews:
             attributes["closed-review-version"] = facts["review_version"]
     elif reviews is LinkedReviewRead.AFTER_RENDER and detail_keys:
@@ -6814,7 +6814,7 @@ def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Mod
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
         links=links, reply=reply, unparked_reply=reply, facts=facts, definition=definition,
-        change_keys=change_keys, closed_row=True)
+        change_keys=change_keys)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -8717,6 +8717,19 @@ async function resolveMissingRow(key){
  content.querySelector('.list-table table').append(row);
  tableView.followItemLink({inheritFilters:true});
 }
+// A new copy of a Closed row takes the focus of the row that it replaces.
+function closedRowFocus(){
+ const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
+ const key=recordFromDetail(field)?.dataset.key;
+ const link=key && field.matches('[data-list-review-card],[data-list-linked-card]') ? reviewLinkPlace(field) : null;
+ return ()=>{
+  if(!key || field.isConnected) return;
+  if(link) return restoreReviewLink(link);
+  const row=rowIn(content,key);
+  const control=field.id && document.getElementById(field.id) || row && !row.hidden && row.querySelector('.list-toggle');
+  (control || content.querySelector('#list-search')).focus({preventScroll:true});
+ };
+}
 function loadClosedRows(){
  const readFrom=content,version=readFrom.dataset.closedVersion;
  if(!readFrom.dataset.closedRowsUrl || closedRowsRead || closedRowsRetry || version===closedRowsVersion) return closedRowsRead;
@@ -8746,6 +8759,7 @@ function loadClosedRows(){
   const linked=tableView.linkedItem;
   // A link clicked before this read names a row that arrives now; the page goes to it.
   const linkedArrives=Boolean(linked && closedKeys.has(linked) && !rowIn(list,linked));
+  const restoreFocus=closedRowFocus();
   for(const row of rows.content.querySelectorAll('[data-list-item]')){
    if(row.dataset.key.includes('%')) row.dataset.key=decodeURIComponent(row.dataset.key);
    if(!closedKeys.has(row.dataset.key)) continue;
@@ -8765,7 +8779,10 @@ function loadClosedRows(){
   // A link that named a closed item before its row loaded opens the item now.
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
-  else tableView.preserveRecordRowTop(()=>tableView.apply(false));
+  else{
+   tableView.preserveRecordRowTop(()=>tableView.apply(false));
+   restoreFocus();
+  }
  })().finally(()=>{
   closedRowsRead=null;
   if(version!==content.dataset.closedVersion) loadClosedRowsWhenShown();

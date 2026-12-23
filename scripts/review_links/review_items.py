@@ -269,8 +269,6 @@ def guard_source(path: Path, sources: list[Path] | None, *,
         raise
     except Exception as error:
         source = error.path if isinstance(error, change_routing.ProductionPathUnreadable) else path
-        if isinstance(sources, LinkedReviewSourceStamps) and isinstance(error, change_review.ChangeReviewError):
-            raise
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped(source, entry, error, stage=stage, guard_path=path)
         elif change_list and isinstance(error, (change_review.ChangeReviewError, OSError, UnicodeError)):
