@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import StringIO
 import json
 from pathlib import Path
@@ -20,7 +21,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import treekey
 from scripts.copies import copies
-from scripts.lib import process_start
+from scripts.lib import conf, process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
 
@@ -34,6 +35,19 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         with fixture.gpu_settings.open('a') as config:
             _ = config.write(f'# whole: 1..\nhana_gpu_runs_per_region={runs_per_region}\n')
         return fixture
+
+    def test_cpu_caps_ignore_removed_types_and_reject_listed_gpus(self) -> None:
+        fixture = self.fixture()
+        path = fixture.root / 'caps.conf'
+        for size in ('c7a.4xlarge', 'g6.2xlarge'):
+            with self.subTest(size=size):
+                _ = path.write_text('machines=m7a.4xlarge cpu 16\ntest_machines=g6.2xlarge gpu 8 off\n'
+                                    + 'hana_cpu_spot_max_usd_per_hour={"m7a.4xlarge":0.25,"' + size + '":0.3}\n')
+                if size == 'g6.2xlarge':
+                    with self.assertRaisesRegex(ValueError, 'Unsupported Hana standard'):
+                        _ = adapter.hana_cpu_spot_caps(conf.read(path))
+                else:
+                    self.assertEqual(adapter.hana_cpu_spot_caps(conf.read(path)), {'m7a.4xlarge': Decimal('0.25')})
 
     def test_queue_keeps_the_spot_reason_until_the_claim_is_released(self) -> None:
         fixture = self.fixture()

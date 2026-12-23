@@ -49,7 +49,7 @@ LOADED_REVISION = loaded_revision.read(Path(__file__).resolve().parents[2], STAR
 from scripts.production import list_records, workflow
 from scripts.accounts import accounts, moves, next_moves
 from scripts.alerts import aws_reads
-from scripts.aws_target import aws_page, machines_page, quota_amounts
+from scripts.aws_target import aws_page, machines_page as aws_machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
 from scripts.disks import capacity, disks_page, measure, report_health, sessions
@@ -64,7 +64,7 @@ from scripts.review_links import stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, workflow_page
+from scripts.review_links import console_tune, go_ledger, machines_page, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, workflow_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
@@ -210,8 +210,8 @@ def published_console_page(root: Path, path: str) -> str:
         match leaf:
             case aws_page.PAGE_NAME:
                 page, folder = "aws", aws_page.output_folder()
-            case machines_page.PAGE_NAME:
-                page, folder = "aws_machines", machines_page.output_folder()
+            case aws_machines_page.PAGE_NAME:
+                page, folder = "aws_machines", aws_machines_page.output_folder()
             case disks_page.PAGE_NAME:
                 page, folder = "disks", disks_page.output_folder()
             case memory_files.PAGE_NAME:
@@ -232,7 +232,7 @@ CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
     settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list", for_you_page.PAGE_PATH: "review",
-    workflow_page.PAGE_PATH: "workflow",
+    workflow_page.PAGE_PATH: "workflow", machines_page.PAGE_PATH: machines_page.PAGE,
     **{path: page for path, (page, _) in POC_DOCUMENTS.items()},
 }
 
@@ -2333,6 +2333,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.html_response(503, change_page.document("<p>The Mockups page is not available.</p>"))
                 return None
             self.html_response(200, owned_document(content, "images"))
+            return None
+        if route.path == machines_page.PAGE_PATH:
+            try:
+                content = machines_page.render(machines_page.state_directory())
+            except (OSError, ValueError) as error:
+                print(f"review-links Machines: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document("<p>The Machines page is unavailable.</p>", "Machines"))
+                return None
+            self.html_response(200, owned_document(content, machines_page.PAGE))
+            return None
+        if route.path == machines_page.CATALOG_PATH:
+            refusal = self.tailscale_refusal()
+            if refusal or not self.same_origin():
+                self.json_response(403, {"reason": refusal or "Open Machines on this console."})
+            elif self.command != "GET" or route.query:
+                self.json_response(400, {"reason": "Open the search from Machines."})
+            else:
+                try:
+                    self.json_response(200, machines_page.catalog_payload(machines_page.state_directory()))
+                except (OSError, ValueError) as error:
+                    print(f"review-links Machines catalog: {error}", file=sys.stderr)
+                    self.json_response(503, {"reason": "The AWS instance catalog is unavailable."})
             return None
         if route.path == alerts_page.PAGE_PATH:
             try:
@@ -4962,18 +4984,30 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(tokens) != 1 or (not replay and not self.valid_request_token(tokens[0])):
             raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
-        builds = fields.get("page") == [console_tune.BUILDS_PAGE]
-        if builds:
+        machines = fields.get("page") == [machines_page.PAGE]
+        lane = (fields.get("page") == [console_tune.BUILDS_PAGE]
+                or (machines and any(key.startswith(("lanes.", "switch.")) for key in fields.get("key", ()))))
+        if lane:
             expected.add("shown_value")
         if set(fields) != expected or any(len(values) != 1 for values in fields.values()):
-            reason = "Send one page, key, value and displayed limit." if builds else "Send one page, key and value."
+            reason = "Send one page, key, value and displayed limit." if lane else "Send one page, key and value."
             raise ValueError(reason)
         return {name: values[0] for name, values in fields.items()}
 
     def tune_save(self, fields: dict[str, str]) -> None:
         arguments = (fields["page"], fields["key"], fields["value"])
-        outcome = (console_tune.save(*arguments, shown_value=fields["shown_value"]) if "shown_value" in fields
-                   else console_tune.save(*arguments))
+        if fields["page"] == machines_page.PAGE and fields["key"].startswith("switch."):
+            outcome = machines_page.switch_save(fields["key"][7:], fields["value"], fields["shown_value"])
+        elif "shown_value" in fields:
+            outcome = console_tune.save(*arguments, shown_value=fields["shown_value"])
+        elif fields["page"] == machines_page.PAGE:
+            try:
+                result = machines_page.save(fields["key"], fields["value"], machines_page.state_directory())
+            except (OSError, ValueError) as error:
+                result = console_tune.SaveFailed(str(error))
+            outcome = console_tune.TuneOutcome(result, conf.UnavailableValue("Refresh Machines for the current value."))
+        else:
+            outcome = console_tune.save(*arguments)
         result = outcome.result
         response: dict[str, object] = {
             "live_value": outcome.live.value if isinstance(outcome.live, conf.UsableLiveValue) else None,

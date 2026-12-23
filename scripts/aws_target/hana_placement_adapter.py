@@ -149,6 +149,10 @@ def price_caps(text: str) -> dict[str, Decimal]:
     return maximums
 
 
+def supports_hana_gpu_tests(size: str, vcpus: int) -> bool:
+    return vcpus >= 8 and re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size) is not None
+
+
 def hana_spot_policy(settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolicy:
     """Read the Hana lane that runs this step."""
     lane = 'hana-gpu.hana.gpu_tests' if gpu_tests else 'hana-gpu.hana'
@@ -156,8 +160,7 @@ def hana_spot_policy(settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolic
     if gpu_tests:
         for size in policy.types:
             machine = machines.spec(size, settings)
-            if (machine is None or machine.list_name != 'test_machines' or machine.vcpus < 8
-                    or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)):
+            if (machine is None or machine.list_name != 'test_machines' or not supports_hana_gpu_tests(size, machine.vcpus)):
                 raise ValueError(f'{size}: Hana GPU tests need a supported test machine with at least 8 vCPUs')
     return policy
 
@@ -167,6 +170,7 @@ def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
     from scripts.aws_target import ledger
 
     caps = settings.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
+    caps = {size: cap for size, cap in caps.items() if machines.spec(size, settings) is not None}
     for size in caps:
         if (ledger.spot_quota_class(size, settings) is not ledger.SpotQuotaClass.STANDARD
                 or not ledger.gate_vcpus(size, settings)):
