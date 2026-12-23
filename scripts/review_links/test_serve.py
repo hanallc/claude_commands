@@ -50,7 +50,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    for_you_page, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, refusal_answer_index, review_actions, review_page, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
@@ -95,6 +95,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 for after in (False, True):
                     with self.subTest(route=route.__name__, identified=identified, after=after):
                         route(identified, after)
+
+    def test_direct_form_without_a_valid_token_is_not_stored(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        kill = {"reference": "a" * 64, "handle": "b" * 64, "words": "", "kill_number": "1"}
+        for path, form in ((console_tune.PAGE_PATH, {"page": "aws_machines", "key": "limit", "value": "1.50"}),
+                           (for_you_page.CLEAR_PATH, {"card": "card"}), (kill_action.PATH, kill)):
+            for token in ("", "wrong", self.server.new_item_token):
+                with (self.subTest(path=path, token=token),
+                      patch.object(serve.ReviewLinksHandler, "build_kill_allowed", return_value=True),
+                      patch.object(self.server.send_holds, "direct", side_effect=OSError("The disk is busy.")) as store):
+                    status, _, reply = self.held_http("POST", path, urlencode({**form, "token": token}).encode(), headers=headers)
+                    valid = token == self.server.new_item_token
+                    self.assertEqual((status, store.call_count), (503, 1) if valid else (403, 0), reply)
 
     def check_direct_reply(self, path: str, body: bytes, identified: bool, after: bool,
                            owner: object, name: str, action: Callable[..., object]) -> None:

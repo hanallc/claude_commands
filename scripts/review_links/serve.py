@@ -6599,8 +6599,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 apply()
                 return
             token = self.json_token(body)
-            if route.path == kill_action.PATH:
-                token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
+            if route.path in (kill_action.PATH, console_tune.PAGE_PATH, for_you_page.CLEAR_PATH):
+                # The replay of these forms does not read the token again. Store no form without a valid token.
+                token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [""])[0]
             if token is not None and not self.valid_request_token(token):
                 apply()
                 return
