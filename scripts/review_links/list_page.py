@@ -9415,7 +9415,7 @@ const changeCards=key=>document.querySelectorAll('[data-studio-change="'+CSS.esc
 ''' + page_frame.DETAIL_END_SCRIPT + r'''
 const studioDetailFailure='The item could not load. Close and open it to try again.';
 // A 202 means that the server still reads. Its header continues the same read in the next request.
-async function studioFetch(url,headers,wanted,whileWaiting=()=>{}){
+async function continuedFetch(url,headers,wanted,whileWaiting=()=>{}){
  headers={...headers,'X-Studio-Refresh':'new'};
  while(true){
   const signal=listRequestSignal();
@@ -12270,7 +12270,7 @@ function loadListCounts(){
 }
 async function readListCounts(source){
  try{
-  const answer=await studioFetch(source.dataset.listCountsUrl,{},()=>!pageRefresh.pageHidden());
+  const answer=await continuedFetch(source.dataset.listCountsUrl,{},()=>!pageRefresh.pageHidden());
   if(answer?.response.ok) return await readCompleteDetail(answer.response,'The counts are unavailable.');
  }catch(_){}
  return undefined;
@@ -12454,7 +12454,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    if(current() && !pageRefresh.pageHidden()) tableView.finishDeliveryWindow(delivery);
   }
  }
- const answer=await studioFetch(location.pathname+query,headers,()=>current() && !pageRefresh.pageHidden(),applyDelivery);
+ const answer=await continuedFetch(location.pathname+query,headers,()=>current() && !pageRefresh.pageHidden(),applyDelivery);
  if(!answer) return;
  const {response,signal}=answer;
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
