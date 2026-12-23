@@ -162,6 +162,7 @@ Staff skips a previous Codex owner.
 For a legacy owner without a receipt, Staff requests recovery even if the session kept a Codex home.
 Staff checks local transcripts when it cannot identify the previous host.
 If Staff cannot save a request, it sends a notice to the pending reader.
+If the release inbox refuses all writes, the notice goes directly to the mailbox of the pending reader.
 For a remote transcript, the authority saves a forwarding request before it replies.
 Only the authority starts recovery. The caller does not repeat it after a successful reply.
 The release worker forwards the request to the previous host through Staff.
@@ -179,6 +180,7 @@ A user record, a queued command attachment, a remove or a popAll in either sessi
 A bare dequeue gives no evidence of receipt.
 The worker recovers intact messages before it reports damage.
 It sends the pending reader the file and line of each damaged enqueue that can contain a previous peer message.
+It reports an incomplete last record only after all previous processes ended.
 If the notice fails, the worker keeps the request and retries the notice.
 It keeps each remaining message in the staff mailbox and sends it to the current session.
 The mailbox follows later session changes.
