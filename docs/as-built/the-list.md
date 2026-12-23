@@ -869,7 +869,7 @@ It writes `<holder>.md` for each showrunner or producer that owns open items.
 - The Owner cell holds the name, or the path (`show/unit`) when two members have the same name.
 
 It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
-Each holder corrects its Owner and State cells. morty settles the producer rows.
+Each holder corrects its Owner and State cells. The producer of each item settles its producer row.
 
 `owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List producer.
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
@@ -878,7 +878,7 @@ Each holder corrects its Owner and State cells. morty settles the producer rows.
 - A row can only keep its state or move New or Working to Queued. It skips a Closed item.
 - A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
 - In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.
-- It changes no producer field. morty changes a producer field on a producer's word.
+- It changes no producer field. The producer of an item changes it with `the_list.py update --producer`.
 - A rerun changes nothing.
 
 ## Go requests
