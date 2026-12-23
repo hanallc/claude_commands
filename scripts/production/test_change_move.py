@@ -437,6 +437,20 @@ class ChangeMoveTests(ListPageFixture):
                     self.assertEqual(the_list.due_change_question_orders(store, members, later), [])
         self.assertEqual(shown[0], shown[1])
 
+    def test_close_cancels_the_question_of_an_investigation(self) -> None:
+        store = r.item_store(MORTY.id)
+        key = f"investigation/{OWNER.id}/261222-1"
+        prompt = exchange.Message(key + "/" + SLOT, exchange.Nate.USER, QUESTION, ASKED, recipient=OWNER.id, source_slot=SLOT)
+        item = replace(self.add("Find the cause", ItemState.WORKING), report=r.ListReport(r.ReportKind.INVESTIGATION, key, "Find the cause"),
+                       record_details={key: {"waiting_why": ""}},
+                       conversation=exchange.Conversation(exchange.ConversationOrigin.FROM_NATE, prompt.id, OWNER.id, (prompt,)))
+        with store.locked():
+            the_list.save_item(store, item)
+        self.assertEqual(list(item_changes.open_questions(r.load(MORTY.id, item.id))), [])
+        closed = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
+        assert closed.conversation is not None
+        self.assertEqual(closed.conversation.cancelled, frozenset({prompt.id}))
+
     def test_moved_question_with_no_time_or_owner_gets_its_orders(self) -> None:
         store = r.item_store(MORTY.id)
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, OWNER))):

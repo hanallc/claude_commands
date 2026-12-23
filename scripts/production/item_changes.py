@@ -167,9 +167,10 @@ def _row(item: ListItem, report: ListReport, details: ChangeDetails,
 
 
 def _waiting_prompts(item: ListItem) -> Iterator[tuple[str, ChangeDetails, list_exchange.Message]]:
+    changes = {report.evidence_key for report in list_records.item_reports(item) if report.kind is ReportKind.CHANGE}
     for message in item.conversation.waiting() if item.conversation else ():
         key = message.id.rpartition("/")[0]
-        if message.source_slot and key in item.record_details:
+        if message.source_slot and key in changes and key in item.record_details:
             yield key, cast(ChangeDetails, item.record_details[key]), message
 
 
