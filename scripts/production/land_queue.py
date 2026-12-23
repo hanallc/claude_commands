@@ -14,7 +14,7 @@ import sys
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace as replace_record
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum, StrEnum, auto
 from functools import cache, lru_cache
 from pathlib import Path
@@ -27,6 +27,7 @@ from scripts.build_queue import placement
 from scripts.lib import cancellation, conf, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
+from scripts.lib.user_zone import shown_time
 from scripts.production import land_runs, record_store, staff, list_records, waits_on
 from scripts.production.production_doc import Refusal as CheckpointRefusal
 
@@ -103,6 +104,8 @@ class LineItem(TypedDict):
     items: NotRequired[list[str]]
     # The unit whose next change for the same List item takes this place. Such a row names no commit.
     kept_for: NotRequired[str]
+    # The time when a kept place ends. The next read of the line leaves out the row.
+    kept_until: NotRequired[str]
     # How many times in sequence a group returned the changes of this place.
     returns: NotRequired[int]
 
@@ -243,13 +246,17 @@ def read_items() -> list[LineItem] | NoLine:
     except FileNotFoundError:
         return NoLine()
     rows = cast(list[object], json.loads(text))
+    now = datetime.now(timezone.utc)
+    items: list[LineItem] = []
     for saved in rows:
         if not isinstance(saved, dict):
             raise ValueError("invalid land queue row")
         row = cast(LineItem, cast(object, saved))
         if cast(dict[str, object], saved).pop("bump", False) and row.get("invocation"):
             row["invocation"] = shlex.join(_ordinary_words(row))
-    return cast(list[LineItem], cast(object, rows))
+        if (until := row.get("kept_until")) is None or now < datetime.fromisoformat(until):
+            items.append(row)
+    return items
 
 
 def _ordinary_words(row: LineItem) -> list[str]:
@@ -538,16 +545,19 @@ def _kept_place(row: LineItem) -> tuple[LineItem, ...]:
 
     A second return in sequence and a return that the line asked for keep no place (nate, Dec 23, List 408).
     """
-    settings, key = conf.read("build_admission"), "replace_after_fail.max_times"
-    # Without the key no place is kept, as in the build line.
-    limit = settings.whole(key) if settings.effective_key(key) in settings.values() else 0
+    settings = conf.read("build_admission")
+    keys = "replace_after_fail.max_times", "replace_after_fail.time_limit_minutes"
+    # Without the two keys no place is kept, as in the build line.
+    limit, minutes = (map(settings.whole, keys) if settings.values().keys() >= set(map(settings.effective_key, keys))
+                      else (0, 0))
     returns = row.get("returns", 0) + 1
     if row.get("return_requested") or returns > limit or (request := _request_row(row)) is None:
         return ()
     destination, branch, policy = _target(row)
     kept = LineItem(label=row["label"], batch="", commits=[], added=row["added"], item=row.get("item", ""),
                     items=row.get("items", []), request_id=uuid4().hex, destination=destination, branch=branch,
-                    policy=policy, kept_for=request.unit, returns=returns)
+                    policy=policy, kept_for=request.unit, returns=returns,
+                    kept_until=(datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec="seconds"))
     if moved := row.get("moved"):
         kept["moved"] = moved
     return (kept,)
@@ -2378,7 +2388,9 @@ def listing() -> str:
         for item in items:
             if unit := item.get("kept_for"):
                 names = " or ".join(sorted(_item_numbers(item))) or "the same List item"
-                rows.append(f"-. {item['label']}: kept place, the next change of {unit} for {names} takes it")
+                until = item.get("kept_until")
+                end = f" before {shown_time(datetime.fromisoformat(until), labeled=True)}" if until else ""
+                rows.append(f"-. {item['label']}: kept place, the next change of {unit} for {names} takes it{end}")
                 continue
             number += 1
             named = [f"{entry.unit} {entry.phase} {entry.commit[:9]}" for entry in batch_commits(item["batch"])]

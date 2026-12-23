@@ -14,6 +14,7 @@ import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from itertools import product
 from pathlib import Path
 from threading import Barrier
@@ -2348,7 +2349,7 @@ class LandQueueTests(unittest.TestCase):
                 places = land_queue.places()
                 assert not isinstance(places, land_queue.NoLine)
                 self.assertEqual({commit: place.number for commit, place in places.items()}, {"b" * 40: 1})
-                self.assertIn("-. alpha p1: kept place, the next change of alpha for L1 takes it", self.run_line("list")[1])
+                self.assertIn("-. alpha p1: kept place, the next change of alpha for L1 takes it before ", self.run_line("list")[1])
 
                 self._add_approved("alpha p8", "c" * 40, item="L3")
                 self._add_approved("gamma p1", "d" * 40)
@@ -2375,6 +2376,27 @@ class LandQueueTests(unittest.TestCase):
             rows.sort(key=lambda row: row["label"])
         self._return_first()
         self.assertEqual(self._rows()["alpha p1"].get("returns"), 1)
+
+    def test_a_kept_place_ends_at_the_time_limit(self) -> None:
+        self._keep_returned_places()
+        for minutes_left, order in ((1, ["alpha p1", "beta p1"]), (0, ["beta p1", "alpha p1"])):
+            with self.subTest(minutes_left=minutes_left):
+                self._add_approved("alpha p1", "a" * 40)
+                returned = datetime.now(timezone.utc).replace(microsecond=0)
+                self._return_first()
+                self._add_approved("beta p1", "b" * 40, item="L2")
+                with land_queue.edited() as rows:
+                    until = datetime.fromisoformat(rows[0].get("kept_until", ""))
+                    self.assertGreaterEqual(until, returned + timedelta(minutes=30))
+                    self.assertLess(until, returned + timedelta(minutes=35))
+                    rows[0]["kept_until"] = (datetime.now(timezone.utc) + timedelta(minutes=minutes_left)).isoformat()
+
+                self.assertEqual("kept place" in self.run_line("list")[1], minutes_left > 0)
+                self._add_approved("alpha p1", "c" * 40)
+
+                self.assertEqual(list(self._rows()), order)
+                for label in order:
+                    self.assertEqual(self.run_line("withdraw", label), (0, "", ""))
 
     def test_a_kept_place_holds_back_no_row_and_ends_at_a_withdraw(self) -> None:
         self._keep_returned_places()
