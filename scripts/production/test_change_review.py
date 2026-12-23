@@ -2056,12 +2056,86 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual([row["Change"] for row in rows], ["Ready change"])
         self.assertTrue(rows[0].get(change_review.IMAGE), "the unit line brings its picture to the same row")
 
+    def several_commits_merge(self, line: str, branch: str = "several-branch") -> tuple[str, str]:
+        """List 6034: a merge whose first commit has the unit line; repairs with no line and a none line follow it."""
+        from scripts.production import merge_records
+
+        work = the_list.add(KEEPER_ID, "Work of several commits", owner=self.unit.id, source="test", changes={})
+        trailer = f"Change-Review-Item: {work.id}"
+        _ = self.git("checkout", "-b", branch)
+        for message in (
+                pictured_review_lines(f"checkpoint({branch}): phase 1 — The page\n\n{trailer}\n{line}"),
+                f"fix(list-copy): leave the document to its own commit\n\n{trailer}",
+                f"fix(console): name the owner of the page\n\n{trailer}",
+                f"docs({branch}): record the review\n\n{trailer}\nChange-Review: none — the documents only"):
+            _ = self.git("commit", "--allow-empty", "-m", message)
+        _ = self.git("checkout", "integration")
+        _ = self.git("merge", "--no-ff", branch, "-m", f"Merge {branch} into integration")
+        _ = self.git("push", "origin", "integration")
+        merged = self.git("rev-parse", "HEAD")
+        self.record_unit_commit(self.git("rev-parse", "HEAD^2"), branch)
+        _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, self.git("rev-parse", "HEAD^2"),
+                                          f"{merged}^1", merged, "integration")
+        return work.id, merged
+
+    def merge_rows(self, merged: str) -> list[dict[str, str]]:
+        return [row for row in change_review.pending(self.listing) if merged[:change_review.SHORT] in row["Merged"]]
+
+    def test_the_line_of_an_older_commit_is_on_the_entry_before_main_moves(self) -> None:
+        """List 6034: the entry said "came with no check steps" until the scan after the push."""
+        item, merged = self.several_commits_merge("Change-Review: Ready change | Read | Ready")
+        written = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        self.assertEqual(len(written), 1, written)
+        entry, = self.merge_rows(merged)
+        self.assertEqual((entry["Change"], entry[change_review.CHECK], entry[change_review.ITEM]),
+                         ("Ready change", "Read. You see: Ready", item))
+        self.assertTrue(entry.get(change_review.IMAGE), "the line brings its picture")
+        self.promote()
+        self.assertEqual(self.ready()[0], 0)
+        rows = self.merge_rows(merged)
+        self.assertEqual(rows[0], entry, "the scan after the push does not change the filled entry")
+        self.assertEqual([row["Change"] for row in rows].count("Ready change"), 1, rows)
+
+    def test_a_line_that_waits_for_a_step_does_not_fill_the_entry_before_main_moves(self) -> None:
+        _, merged = self.several_commits_merge("Change-Review: Ready change | Read | Ready | after restart")
+        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        entry, = self.merge_rows(merged)
+        self.assertTrue(change_review.record_entry(entry[change_review.CHECK]), entry)
+
+    def test_a_failed_fill_does_not_stop_the_push(self) -> None:
+        real = change_review.publication_changes
+        failures = (change_review.ChangeReviewError("the fill failed"), staff.StaffUnreadable("the fill failed"),
+                    OSError("the fill failed"), ValueError("the fill failed"))
+        for number, failure in enumerate(failures):
+            with self.subTest(failure=type(failure).__name__):
+                item, merged = self.several_commits_merge("Change-Review: Ready change | Read | Ready", f"several-{number}")
+                calls: list[int] = []
+
+                def changes(*arguments: object, **options: object) -> object:
+                    calls.append(1)
+                    # The first call makes the entry of the record; the second one makes the fill.
+                    if len(calls) == 2:
+                        raise failure
+                    return real(*arguments, **options)  # pyright: ignore[reportArgumentType]
+
+                with mock.patch.object(change_review, "publication_changes", side_effect=changes), \
+                        redirect_stderr(io.StringIO()) as printed:
+                    _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+                self.assertIn("wait for the scan after the push: the fill failed", printed.getvalue())
+                self.assertIn((item, merged[:change_review.SHORT]), change_review.entry_keys())
+                self.promote()
+                self.assertEqual(self.ready()[0], 0)
+                rows = [row["Change"] for row in self.merge_rows(merged)]
+                self.assertEqual((rows[0], rows.count("Ready change")), ("Ready change", 1), rows)
+
     def test_add_entries_fills_a_blank_entry_of_a_merge_on_main_with_its_unit_line(self) -> None:
         """List 2607: an entry with no check steps takes the Change-Review line of its commit, once, with no new row."""
         from scripts.production import merge_records
 
         item, merged = self.recorded_merge("Work whose scan never came")
-        _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+        # An entry of a push before List 6034 has only the words of its record.
+        with mock.patch.object(change_review, "_valid_unit_commits", return_value=[]):
+            _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
         self.promote()
         _ = self.git("fetch", "origin", "main")
 

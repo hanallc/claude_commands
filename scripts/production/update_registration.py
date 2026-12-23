@@ -1228,7 +1228,7 @@ def question_link(record: QuestionRecord) -> Path:
 def list_question_paths(owner: staff.StaffId, sources: list[Path] | None = None) -> Iterator[Path]:
     if not owner:
         return
-    for link in source_paths(state_root() / "list-question-links" / owner, "Q*", sources=sources):
+    for link in source_paths(record_store.list_root() / "list-question-links" / owner, "Q*", sources=sources):
         if sources is not None:
             sources.append(link)
         keeper, _, name = link.read_text(encoding="utf-8").strip().partition("/")

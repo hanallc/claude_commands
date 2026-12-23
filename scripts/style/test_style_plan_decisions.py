@@ -120,7 +120,7 @@ class StylePlanTests(StylePlanFixture):
                         with self.assertRaisesRegex(RuntimeError, "interruption"):
                             _ = style_plan.next_phase("names", self.plan, self.repo)
                 elif boundary == "assigned":
-                    with mock.patch.object(style_plan, "write_phase", side_effect=RuntimeError("interruption")):
+                    with mock.patch.object(style_plan, "write_rust_phase", side_effect=RuntimeError("interruption")):
                         with self.assertRaisesRegex(RuntimeError, "interruption"):
                             _ = style_plan.next_phase("names", self.plan, self.repo)
                 else:
