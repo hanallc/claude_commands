@@ -19,9 +19,9 @@ from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_routing, delivery_state, investigation, list_exchange, new_records, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
     AnswerRead as AnswerRead, Direction as Direction, ExchangeAnswer as ExchangeAnswer, Nate as Nate,
     QuestionWithoutAnswer as QuestionWithoutAnswer, RecordedAnswerer as RecordedAnswerer, Source as Source,
@@ -416,7 +416,9 @@ class ExchangeVerifier:
         self.report = (source.source.record if not native and isinstance(source.source, review_items.InvestigationSource)
                        else None)
         self.legacy_bug = (self.report is not None and self.report.kind is investigation.InvestigationKind.BUG
-                           and not self.report.belongs_on_list)
+                           and (not self.report.belongs_on_list or (
+                               self.report.id.startswith("I") and self.report.purpose is investigation.InvestigationPurpose.INVESTIGATE
+                               and list_settings.is_moved(list_settings.Family.INVESTIGATIONS))))
         native_pairs = source.item.get("followups", []) if native else []
         self.prompts = _question_prompts(log)
         self.windows = _reply_windows(log, self.prompts)
@@ -1036,8 +1038,9 @@ class ExchangeVerifier:
         slot = self.slot
         history = self.history
         read_times = tuple(_read_times(log))
-        acknowledged = item.state is review_items.ReviewState.DONE
         record = self.report
+        acknowledged = item.state is review_items.ReviewState.DONE and not (
+            record is not None and record.answered_on_item and not record.read)
         if record is not None and record.read:
             read_times += (review_items.moment(record.read, zone),)
         legacy_bug = self.legacy_bug
@@ -2718,6 +2721,11 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
                 return shown
         return absent
 
+    if new_records.list_path(review_items.source_path(item)) or (
+            isinstance(source, review_items.ProposalSource) and source.record.value("record_key")):
+        # A moved record is its List item. Its history has no move event.
+        return next((entry.destination for entry in candidates
+                     if any(report.evidence_key == item.key for report in list_records.item_reports(entry.item))), absent)
     marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")
     ledger_proposal = isinstance(source, review_items.ProposalLedgerSource)
     if not marker and not ledger_proposal:
@@ -3033,7 +3041,8 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if origin is list_records.NoQuestionItem.ORDINARY and not list_records.item_reports(item):
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
                                                            list_records.native_question_origins(item.filed_exchanges))
-                    if the_list.project_question_migration(item, submission_question=origin) != item:
+                    model = list_settings.read_model(list_records.folder(entry.keeper))
+                    if the_list.project_question_migration(item, model=model, submission_question=origin) != item:
                         try:
                             the_list.migrate_question_item(entry.keeper, item.id, origin)
                         except (OSError, ValueError) as error:
