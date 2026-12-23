@@ -3424,7 +3424,7 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | --- | --- |
 | Alert accepted | A stop alert permits one later failure alert. A receipt, Retry words or a new session ends the mark. |
 | Parent has the copy | The name stays. The log says `kept` until the recipient confirms delivery. |
-| Recipient left the staff | A receipt clears the name. The words of nate go to the producer of the item, and the name stays until the producer has them. Only a complete staff read proves that a recipient left. For a Go or a start notice, or when the producer left too, the page shows the saved name and the timer alerts the showrunner once. |
+| Recipient left the staff | A receipt clears the name. The words of nate go to the producer of the item, and the name stays until the producer has them. Only a complete staff read proves that a recipient left. A start notice, or a Go without words, holds no words of nate. For these, or when the producer left too, the page shows the saved name and the timer alerts the showrunner once. |
 | New session | The sender checks receipts first. The next group starts with zero stops and can send a new alert. |
 
 The user or a showrunner sets a pause. The sender saves a RESUME mark when it accepts the words for delivery after the pause.
@@ -3594,6 +3594,8 @@ An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
 The question timer retries unsent questions separately.
+If the person who must answer a List question left the staff, the next send gives the question to the producer of the item.
+If the item has no available producer, the record keeper gets the question. Only a complete staff read proves that a person left.
 The writer refuses a saved ID with a different action or different words.
 After an unconfirmed directory sync, the writer checks the stored record under the same lock.
 If the record holds the request, the server reports that it saved the action.
@@ -3601,6 +3603,7 @@ The List sender uses the shared `change_page` retry and alert helpers.
 The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
 If a recipient of nate's words left the staff, the sender sends the words to the producer of the item with the same key.
+This rule includes the words of a Go, of an old form and of a scheduled assignee, and the note that lists the choices.
 The message to the producer names the person who left. A producer who already has the words gets no second copy.
 If the producer left the staff too, the failure stays visible. An alert goes past a producer who gets no message.
 The sender records missing recipients in each saved request.
@@ -3837,6 +3840,8 @@ An accepted click does these steps in this order:
    The Go ledger saves `reported` for this log entry. The alert file holds the stop count.
    A hard failure triggers one immediate alert attempt, even after a stop below the limit.
    If the recipient leaves the staff during a group of stops, the next retry reports a hard failure.
+   If the Go has typed words, the producer of the item gets them. If the target of the Go left, the message says that only the target could use this Go.
+   The log says “Go not delivered to <agent>” once. When the producer has the words, the server sends no more alerts.
    The alert title is “List Go needs attention” or “List answer needs attention” for a choice.
    Each recipient has one log entry. A hard failure can trigger one more alert after a stop alert.
 

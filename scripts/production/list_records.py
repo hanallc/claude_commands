@@ -486,6 +486,11 @@ class PageFeedback:
         return self.typed_words or self.carries_action_words
 
     @property
+    def goes_to_producer(self) -> bool:
+        """Tell if the message holds words of nate that the producer gets when a recipient left the staff."""
+        return self.has_user_words or self.action in ("tell", "not-applied", "moved-form", "scheduled-assignee")
+
+    @property
     def retry_after_alert(self) -> bool:
         # A record without saved failures is older than the automatic retry.
         return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)

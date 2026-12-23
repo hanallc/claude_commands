@@ -1877,7 +1877,7 @@ def notice_failures(notices: Iterable[list_records.PageFeedback]) -> dict[staff.
         for person in notice.confirmed_recipients:
             if person not in missing_words:
                 _ = missing.pop(person, None)
-        if notice.has_user_words or notice.action == "not-applied":
+        if notice.goes_to_producer:
             missing_words.update(notice.failed_recipients)
         names = dict(notice.recipient_names)
         for person in notice.failed_recipients:
@@ -2243,7 +2243,8 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
 def given_go_html(item: list_records.ListItem, ask: list_records.Ask, names: staff_names.StaffNames) -> str:
     """Show where a Go went, or that its record is lost. A later Go takes the place of a lost one."""
     if not go_lost(review_link.review_root(), ask) or not isinstance(ask.closed, datetime):
-        return go_sent_html(ask, names)
+        gone = names.members.completeness is staff.StaffCompleteness.COMPLETE and names.members.by_id(ask.target) is None
+        return "" if gone else go_sent_html(ask, names)
     closed = ask.closed
     replaced = any(later.kind is ask.kind and later.go_id and later.opened >= closed for later in item.asks)
     return "" if replaced else unapplied_saves.lost_go_html(closed)
@@ -5829,8 +5830,9 @@ def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
     return deliver_with_outcome(ListFeedbackDelivery(keeper, identity, draft.value))
 
 
-def forward_to_producer(producer: staff.StaffId, feedback: list_records.PageFeedback, text: str, key: str, members: staff.StaffSnapshot,
-                        recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure]
+def forward_to_producer(producer: staff.StaffId, text: str, key: str, members: staff.StaffSnapshot,
+                        recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure], *,
+                        confirmed: tuple[staff.StaffId, ...] = (), names: Iterable[tuple[staff.StaffId, str]] = ()
                         ) -> tuple[list[change_page.DeliveryFailure], tuple[staff.StaffId, ...]]:
     """Send nate's words to the item's producer when a recipient left the staff. Return the failures that remain.
 
@@ -5845,11 +5847,10 @@ def forward_to_producer(producer: staff.StaffId, feedback: list_records.PageFeed
         return failures, ()
     if producer in recipients:
         missed = next((failure for failure in failures if failure.recipient == producer), None)
-    elif producer in feedback.confirmed_recipients:
+    elif producer in confirmed:
         missed = None
     else:
-        names = missing_names(left, members, feedback.recipient_names)
-        note = f"Left the staff: {names}. You are the producer of this item, so the words come to you."
+        note = f"Left the staff: {missing_names(left, members, names)}. You are the producer of this item, so the words come to you."
         with unrouted_alert.saved_list_status((producer,), ()):
             missed = next(iter(send_to_recipients((producer,), text + "\n\n" + note, key, members)), None)
     if missed is None:
@@ -5925,8 +5926,11 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             else:
                 failures = send_to_recipients(recipients, message, key, members)
         forwarded: tuple[staff.StaffId, ...] = ()
-        if feedback.has_user_words or feedback.action in ("tell", "not-applied"):
-            failures, forwarded = forward_to_producer(item.producer, feedback, message, key, members, recipients, failures)
+        if feedback.goes_to_producer:
+            note = the_list.choice_feedback_note(item, delivery.keeper, item.producer, feedback.choice_ids)
+            failures, forwarded = forward_to_producer(item.producer, message + "\n\n" + note if note else message, key, members,
+                                                      recipients, failures, confirmed=feedback.confirmed_recipients,
+                                                      names=feedback.recipient_names)
         unresolved = {failure.recipient for failure in failures}
         confirmed_now = tuple(person for person in recipients if person not in unresolved and person not in forwarded)
         if forwarded and item.producer not in (*recipients, *feedback.confirmed_recipients):
@@ -6210,6 +6214,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     When the Go moved the item to Working, the producer gets one message with the next step.
     A producer that is a Go recipient gets the Go and the next step together; another producer gets the next step alone.
     A failed send alerts the item's showrunners and adds a "Go not delivered" log line for nate, once per recipient.
+    When a recipient left the staff, the item's producer gets the Go with nate's words. The producer cannot use that Go.
     """
     entry = go_ledger.read(ledger, go_id)
     found = go_ledger.closed_ask(entry, for_delivery=True)
@@ -6234,28 +6239,60 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     pending_words: set[staff.StaffId] = set()
     unconfirmed: set[staff.StaffId] = set()
     copy_fallback = entry.get("copy_fallback")
+    failures: list[change_page.DeliveryFailure] = []
+    sent: list[staff.StaffId] = []
+    left: list[staff.StaffId] = []
+
+    def forward(targets: tuple[staff.StaffId, ...], text: str, missed: list[change_page.DeliveryFailure]
+                ) -> list[change_page.DeliveryFailure]:
+        """Send nate's words to the producer for each target who left the staff."""
+        if not entry.get("feedback"):
+            return missed
+        known: list[change_page.DeliveryFailure] = []
+        if item.producer in entry["sent"] and item.producer not in targets:
+            # The producer gets the same words as a recipient of this Go.
+            known = [failure for failure in failures if failure.recipient == item.producer]
+            waits = {*unconfirmed, *pending_words, *(person for person in words_unconfirmed if person not in sent)}
+            if not known and (item.producer in waits or item.producer not in sent and not entry["sent"][item.producer]):
+                known.append(change_page.UnconfirmedDelivery(item.producer, "", held=True))
+            targets += (item.producer,)
+        target_name = entry.get("target_name", staff.NAME_UNAVAILABLE)
+        if ask.kind is not list_records.AskKind.CHOICE and ask.target not in members.rows_by_id:
+            text += f"\n\nOnly {target_name} could use this Go. Open a new ask if the work still needs a Go."
+        missed, gone = forward_to_producer(item.producer, text, key, members, targets, missed + known,
+                                           names=((ask.target, target_name),))
+        left.extend(gone)
+        return missed
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
         reported = tuple(person for person in targets if entry["reported"].get(person))
         with unrouted_alert.saved_list_status(targets, reported):
-            failures = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
-                                          pending=pending_words)
+            missed = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
+                                        pending=pending_words)
+        # A producer who gets no message gets no alert, so the alert route sees that failure too.
+        missed = forward(targets, text, missed)
         title = "List answer needs attention" if ask.kind is list_records.AskKind.CHOICE else "List Go needs attention"
         pending_results = [change_page.UnconfirmedDelivery(person, "", held=True) for person in targets if person in pending_words]
-        _, no_new_name = apply_notices(keeper, item, members, key, targets, failures + pending_results, text, title=title)
-        unconfirmed.update(failure.recipient for failure in failures
+        _, no_new_name = apply_notices(keeper, item, members, key, targets, missed + pending_results, text, title=title)
+        missed = [failure for failure in missed if failure.recipient in targets]
+        unconfirmed.update(failure.recipient for failure in missed
                            if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str)
                            and not failure.not_arrived and failure.recipient not in reported
                            and (not failure.stopped or failure.recipient in no_new_name))
-        return [failure for failure in failures if failure.recipient not in unconfirmed]
+        return [failure for failure in missed if failure.recipient not in unconfirmed]
+
+    def send_plain(targets: tuple[staff.StaffId, ...], text: str) -> None:
+        missed = send_go(targets, text) if targets else []
+        failures.extend(missed)
+        failed = {failure.recipient for failure in missed}
+        sent.extend(person for person in targets if person not in failed and person not in unconfirmed)
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
-    failures = send_go(tuple(recipient for recipient in plain if recipient != copy_fallback), message)
-    if copy_fallback is not None and copy_fallback in plain:
+    present = tuple(recipient for recipient in plain if recipient in members.rows_by_id)
+    send_plain(tuple(recipient for recipient in present if recipient != copy_fallback), message)
+    if copy_fallback is not None and copy_fallback in present:
         fallback = duty_alert.Recipient(staff.StaffId(copy_fallback), staff.Duty.GO_COPIES)
-        failures.extend(send_go((fallback.staff_id,), fallback.message(message)))
-    failed = {failure.recipient for failure in failures}
-    sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
+        send_plain((fallback.staff_id,), fallback.message(message))
     if with_next_step is not None and with_next_step in recipients:
         def send(_: list_records.ListItem, saved: list_records.PageFeedback) -> list_records.PageFeedback:
             text = message + "\n" + saved.words
@@ -6271,6 +6308,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
             _ = send(item, notice)
         else:
             the_list.deliver_feedback(keeper, item.id, next_step, send)
+    # The producer can be a recipient too, so the people who left come last.
+    send_plain(tuple(recipient for recipient in plain if recipient not in members.rows_by_id), message)
     if sent or pending_words:
         go_ledger.mark_sent(ledger, go_id, sent, pending_words)
     if pending and with_next_step is not None and with_next_step not in entry["sent"]:
@@ -6283,6 +6322,9 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         missed_people = (failure.recipient for failure in failures if isinstance(failure.recipient, str))
         reason = missing_names(missed_people, members, ((ask.target, entry.get("target_name", staff.NAME_UNAVAILABLE)),)) + ": " + reason
     reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
+    if ask.kind is not list_records.AskKind.CHOICE:
+        # The words arrived, but nobody can use the Go.
+        reported += tuple(person for person in left if not entry["reported"].get(person))
     for recipient in reported:
         _ = the_list.log_go_not_delivered(keeper, item.id, go_id, recipient)
     if reported:

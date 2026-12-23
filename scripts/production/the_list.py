@@ -12474,8 +12474,20 @@ def open_questions_back(item: ListItem) -> tuple[QuestionRequestReceipt, ...]:
 
 
 def move_question_back(store: record_store.NumberedRecords, item: ListItem, question_id: str) -> staff.StaffId:
+    """Give the open question back to the item's owner."""
+    return _give_open_question(store, item, question_id,
+                               ListQuestionRouting(staff.snapshot()).question_back_receiver(store.owner, item).identity)
+
+
+def move_left_question(store: record_store.NumberedRecords, item: ListItem, question_id: str,
+                       members: staff.StaffSnapshot) -> staff.StaffId | None:
+    """Give the open question of a person who left the staff to the producer, or to the keeper without a producer."""
+    receiver = ListQuestionRouting(members).receiver(store.owner, item.producer).identity
+    return None if receiver not in members.rows_by_id else _give_open_question(store, item, question_id, receiver)
+
+
+def _give_open_question(store: record_store.NumberedRecords, item: ListItem, question_id: str, owner: staff.StaffId) -> staff.StaffId:
     """Update the open question and its send intent under the List lock."""
-    owner = ListQuestionRouting(staff.snapshot()).question_back_receiver(store.owner, item).identity
     questions = tuple(replace(q, recipient=owner) if q.question_id == question_id else q for q in item.questions)
     conversation = item.conversation
     if conversation is not None:

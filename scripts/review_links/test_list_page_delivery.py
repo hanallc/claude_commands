@@ -2191,14 +2191,32 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 if people[0] == OWNER.id:
                     self.assertRegex(re.sub("<[^>]+>", "", list_page.render(root).decode()), r"morty has your words since \S")
                 _ = the_list.close(MORTY.id, item.id, "Done.", source="morty")
+        for action in ("tell", "moved-form", "scheduled-assignee", "start-assignment"):
+            with self.subTest(action=action):
+                item = self.add("Check the words")
+                _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id, what="Set the width.",
+                                     why="Choose the layout.", config=False, requester=MORTY.id, source="morty",
+                                     details=list_records.ChoiceDetails(("Wide", "Narrow"), "Set the width."))
+                choice, = list_records.load(MORTY.id, item.id).asks
+                _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+                    uuid4().hex, "Use the wide view.", action=action, recipient=OWNER.id, typed_words=action == "tell",
+                    choice_ids=(choice.ask_id,)))
+                with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, DWIGHT))),
+                      patch.object(change_page, "alert_delivery_failures", return_value=True),
+                      patch.object(change_page, "send_to_staff", return_value=arrived) as wire, redirect_stderr(io.StringIO())):
+                    list_page.recover_notices(root)
+                words = [cast(str, call.args[2]) for call in wire.call_args_list if call.args[0] == MORTY.id]
+                self.assertEqual(len(words), int(action != "start-assignment"), "A start notice holds no words of nate.")
+                self.assertTrue(all("Use the wide view." in text for text in words))
+                self.assertEqual([f"withdraw-ask {item.id} --ask {choice.ask_id}" in text for text in words],
+                                 [action == "tell"] * len(words), "Only typed words keep the choices that they can answer.")
+                _ = the_list.close(MORTY.id, item.id, "Done.", source="morty")
         with self.subTest("The alert goes past a producer who gets no message."):
             members = staff.StaffSnapshot((MORTY, DWIGHT))
             item = replace(self.add("Check the alert"), producer=DWIGHT.id)
-            feedback = list_records.PageFeedback(uuid4().hex, "Check this.", action="tell", recipient=OWNER.id)
             left = change_page.DeliveryFailure(OWNER.id, "Name unavailable")
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(stopped=True)):
-                failures, _ = list_page.forward_to_producer(DWIGHT.id, feedback, "Check this.", feedback.request, members,
-                                                            (OWNER.id,), [left])
+                failures, _ = list_page.forward_to_producer(DWIGHT.id, "Check this.", uuid4().hex, members, (OWNER.id,), [left])
             self.assertEqual([failure.recipient for failure in failures], [DWIGHT.id, OWNER.id])
             self.assertEqual(list_page.delivery_alert_targets(MORTY.id, item, members, failures), (MORTY.id,))
         with self.subTest("A staff read that missed a row proves no absence."):
@@ -2304,6 +2322,27 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     list_page.recover_notices(root)
                     self.assertEqual(alert.call_count, count)
                 self.assertEqual(len({call.kwargs["attempt"] for call in alert.call_args_list}), expected[-1])
+
+    def test_the_alert_for_a_reader_who_left_goes_past_a_producer_without_the_answer(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check the answer")
+        with patch.object(staff, "authority_snapshot", return_value=staff.snapshot()):
+            _ = the_list.move_open_producer(MORTY.id, item.id, MORTY.id, DWIGHT.id, source="morty")
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id, what="Set the width.",
+                             why="Choose the layout.", config=False, requester=MORTY.id, source="morty",
+                             details=list_records.ChoiceDetails(("Wide", "Narrow"), "Set the width."))
+        ask, = list_records.load(MORTY.id, item.id).asks
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+        go_id, _ = list_page.save_go(root, root, urlencode(dict(
+            keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page="/console/list.html",
+            answer="Wide", words="Use the wide view.")), "192.0.2.2")
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, DWIGHT))),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            self.assertIsInstance(list_page.deliver_go(root, go_id, retry_words=True), change_page.FailedDelivery)
+        self.assertEqual({failure.recipient for call in alert.call_args_list
+                          for failure in cast(list[change_page.DeliveryFailure], call.args[0])}, {DWIGHT.id, OWNER.id})
+        self.assertEqual({call.kwargs["recipients"] for call in alert.call_args_list}, {(MORTY.id,)})
 
     def test_go_reports_an_ended_group_once_until_the_receipt(self) -> None:
         root = self.root / "reviews"
@@ -3295,9 +3334,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                       patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
                       patch.object(change_page, "alert_delivery_failures") as alert):
                     for _ in range(2):
-                        self.assertIsInstance(list_page.deliver_go(root, go_id, retry_words=True), change_page.FailedDelivery)
-                    alert.assert_called_once()
-                self.assertIn(OWNER.name, list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id])
+                        self.assertEqual(list_page.deliver_go(root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+                    alert.assert_not_called()
+                self.assertEqual(list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id], "")
                 self.assertTrue(go_ledger.read(root, go_id)["reported"][OWNER.id])
                 log = list_records.load(MORTY.id, item.id).log
                 self.assertEqual([line.what.recipient for line in log if isinstance(line.what, list_records.GoNotDelivered)],
@@ -3312,13 +3351,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                   page="/console/list.html", words="Keep the notes."))
             go_id, _ = list_page.save_go(root, root, body, "192.0.2.2")
             with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, OTHER, DWIGHT))),
-                  patch.object(change_page, "send_to_staff") as send, patch.object(change_page, "alert_delivery_failures")):
+                  patch.object(change_page, "send_to_staff", side_effect=OSError("offline")) as send,
+                  patch.object(change_page, "alert_delivery_failures")):
                 self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.FailedDelivery)
                 self.assertEqual([call.args[0] for call in send.call_args_list], [MORTY.id])
-            self.assertFalse(go_ledger.read(root, go_id)["sent"][OWNER.id])
+            self.assertEqual(go_ledger.read(root, go_id)["sent"], {OWNER.id: False, MORTY.id: False})
             with patch.object(change_page, "send_to_staff") as retry:
                 self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed)
-                self.assertEqual([call.args[0] for call in retry.call_args_list], [OWNER.id])
+                self.assertEqual([call.args[0] for call in retry.call_args_list], [OWNER.id, MORTY.id])
 
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"

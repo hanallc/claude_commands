@@ -297,6 +297,54 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual((notice().state, go_ledger.read(self.root, go_id)["sent"]), ("sent", {unit.id: True, morty.id: True}))
         self.assertEqual(self.restart_and_recover_all(), [])
 
+    def test_list_go_words_go_to_the_producer_when_the_target_left_the_staff(self) -> None:
+        morty, unit, _item, _ask, body = self.go_fixture(waiting=True)
+        body += "&" + urlencode({"words": "Keep the notes."})
+        waits = change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt.")
+        with (patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
+              patch.object(the_list, "log_go_not_delivered", wraps=the_list.log_go_not_delivered) as log):
+            code, output, _ = self.post_go(body, send_error=lambda *_args, **_options: waits)
+            self.assertEqual(code, 200, output)
+            go_id = self.go_ledger_records()[0].stem
+            _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))))
+            with patch.object(change_page, "send_to_staff", return_value=waits):
+                self.assertIsInstance(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.FailedDelivery)
+            self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: False, morty.id: False})
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry:
+                self.assertEqual(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+            self.assertEqual(set(self.sent_messages(retry)), {morty.id})
+            text, = self.sent_messages(retry)[morty.id]
+            self.assertNotIn("could use this Go", text, "morty gets the words as a recipient of this Go.")
+            self.assertIn("Nate's words:\nKeep the notes.", text)
+            self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
+            self.assertEqual(self.restart_and_recover_all(), [])
+            self.assertEqual([call.args[3] for call in log.call_args_list].count(unit.id), 1)
+            alert.assert_not_called()
+            page = list_page.render(self.root).decode()
+            self.assertNotIn(f"Go sent to {unit.name}", re.sub("<[^>]+>", "", page))
+
+    def test_list_go_words_of_a_copy_reader_who_left_go_to_the_producer(self) -> None:
+        producer = fixture_member("producer", name="dwight")
+        morty, unit, _item, _ask, body = self.go_fixture(producer=producer)
+        body += "&" + urlencode({"words": "Keep the notes."})
+
+        def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            if recipient == unit.id:
+                return change_page.DeliveryConfirmed()
+            return change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt.")
+
+        with patch.object(change_page, "alert_delivery_failures", return_value=True):
+            code, output, _ = self.post_go(body, send_error=send)
+        self.assertEqual(code, 200, output)
+        go_id = self.go_ledger_records()[0].stem
+        self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: False})
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((unit, producer))),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry):
+            self.assertEqual(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+        text, = self.sent_messages(retry)[producer.id]
+        self.assertIn("Keep the notes.", text)
+        self.assertNotIn("could use this Go", text, "The target is on the staff and has the Go.")
+
     def test_list_go_keeps_unconfirmed_staff_delivery_pending_for_recovery(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")

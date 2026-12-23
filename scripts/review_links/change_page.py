@@ -1034,8 +1034,8 @@ def _legacy_list_question_store(listing: record_store.NumberedRecords,
     return configured
 
 
-def _open_list_question(listing: record_store.NumberedRecords,
-                        record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
+def _saved_list_question(listing: record_store.NumberedRecords,
+                         record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
     source = record.source
     path = listing.path(source.item_id)
     if path.resolve() != Path(source.path):
@@ -1054,7 +1054,12 @@ def _open_list_question(listing: record_store.NumberedRecords,
         raise ClosedQuestionSource("The List question source is Closed.")
     questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")),
                                                 list_exchange.decode_conversation(fields.get("conversation", "")))
-    question = _verify_open_question(record, questions)
+    return fields, _verify_open_question(record, questions)
+
+
+def _open_list_question(listing: record_store.NumberedRecords,
+                        record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
+    fields, question = _saved_list_question(listing, record)
     if question.recipient_id(listing.owner) != record.recipient_id:
         raise StaleQuestionAttempt("The List question has a different recipient.")
     return fields, question
@@ -1088,15 +1093,26 @@ def _lock_open_question_source(status: DeliveryStatus, delivery: VerifiedQuestio
     listing = _list_question_store(record)
     with listing.locked():
         fields, question = _open_list_question(listing, record)
+        moved: staff.StaffId | None = None
         if fields.get("owner") != record.recipient_id and not record.earlier_unconfirmed:
             item = _question_back_item(listing, fields, question.question_id)
             if item is not None:
                 from scripts.production import the_list
 
                 _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
-                owner = the_list.move_question_back(listing, item, question.question_id)
-                delivery = VerifiedQuestionAttempt(replace(record, recipient_id=owner),
-                                                   replace(delivery.saved, recipient=owner, alert_owner=owner))
+                moved = the_list.move_question_back(listing, item, question.question_id)
+        members = staff.snapshot()
+        reader = record.recipient_id if moved is None else moved
+        if members.completeness is staff.StaffCompleteness.COMPLETE and members.by_id(reader) is None:
+            # The reader left the staff, so the item's producer gets the question.
+            from scripts.production import list_records, the_list
+
+            _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
+            item = list_records.load(listing.owner, fields["id"])
+            moved = the_list.move_left_question(listing, item, question.question_id, members) or moved
+        if moved is not None:
+            delivery = VerifiedQuestionAttempt(replace(record, recipient_id=moved),
+                                               replace(delivery.saved, recipient=moved, alert_owner=moved))
         yield delivery
 
 
@@ -1237,6 +1253,22 @@ def _read_image_question_source(status: DeliveryStatus, record: QuestionAttempt)
     return image
 
 
+def _follow_moved_question(path: Path, record: QuestionAttempt) -> QuestionAttempt:
+    """Finish a move that stopped after the List save: the first reader left, and the List names the new reader."""
+    if not record.source.row.startswith("List item "):
+        return record
+    members = staff.snapshot()
+    if members.completeness is not staff.StaffCompleteness.COMPLETE or members.by_id(record.recipient_id) is not None:
+        return record
+    listing = _list_question_store(record)
+    with listing.locked():
+        reader = _saved_list_question(listing, record)[1].recipient_id(listing.owner)
+    if reader == record.recipient_id:
+        return record
+    advance_question_attempt(path, record, replace(record, recipient_id=reader))
+    return read_question_attempt(path)
+
+
 def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAttempt) -> None:
     """Send a question until its recipient has it. The saved message ID prevents a second copy."""
     if record.state in (QuestionSendState.SENT, QuestionSendState.QUEUED):
@@ -1253,7 +1285,7 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
             with ExitStack() as locks:
                 if _take_question_recovery_locks(locks, path, record) is LockResult.BUSY:
                     return
-                record = _repair_question_job_id(path, record)
+                record = _follow_moved_question(path, _repair_question_job_id(path, record))
             saved = _unsent_question_source(status, record, source_path)
             if saved is None:
                 _unsent_questions.discard(path)
