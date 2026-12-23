@@ -3722,6 +3722,14 @@ def verified_mirror_metadata(repo: Path) -> tuple[str, ...]:
     return floor_claims.MIRROR_METADATA
 
 
+def copy_record_files(repo: Path, record: copy_record.Registered) -> tuple[str, ...]:
+    """Return the names of the record files that the copy tool wrote in a registered copy."""
+    if record.fields.get("test_hana_clone") is not True:
+        return (copy_record.RECORD,)
+    with _open_review_folder(repo) as tree:
+        return (copy_record.RECORD, *verified_mirror_metadata(repo if tree is None else _descriptor_path(tree)))
+
+
 class RemoteInspection(Enum):
     """Select whether removal can ask a remote for its current tips."""
 
@@ -4065,11 +4073,7 @@ def _repo_problem(repo: Path, root: Path, *, publication: PublicationCheck,
         return RepositoryWorkKept(f"git cannot read it ({(status.stderr.strip().splitlines() or ['no message'])[0]})")
     changes = status.stdout.splitlines()
     if isinstance(record, copy_record.Registered):
-        metadata: tuple[str, ...] = (copy_record.RECORD,)
-        if record.fields.get("test_hana_clone") is True:
-            with _open_review_folder(repo) as tree:
-                metadata += verified_mirror_metadata(repo if tree is None else _descriptor_path(tree))
-        generated = {f"?? {name}" for name in metadata}
+        generated = {f"?? {name}" for name in copy_record_files(repo, record)}
         changes = [line for line in changes if line not in generated]
     if changes:
         return RepositoryWorkKept("it has uncommitted changes")

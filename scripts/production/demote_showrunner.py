@@ -1,10 +1,5 @@
-#!/usr/bin/env python3
 """Resume a child showrunner as a unit of its parent."""
 from __future__ import annotations
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
 
 import argparse
 import json
@@ -465,13 +460,12 @@ def _staff_parent(name: str, record: staff.StaffSnapshot) -> str:
     raise Refusal(f"No showrunner named {name} exists in staff. Run agents status.")
 
 
-def _main(argv: list[str], args: argparse.Namespace, parent_source: add_showrunner.Parent,
+def _main(args: argparse.Namespace, parent_source: add_showrunner.StaffParent,
           record: staff.StaffSnapshot) -> int:
-    preview = cast(bool, args.check)
+    preview = cast(bool, args.preview)
     name = cast(str, args.child)
     staff.validate_unit_name_for_write(name)
-    parent_name = parent_source.name if isinstance(parent_source, add_showrunner.StaffParent) else showrunners.own_name()
-    parent = read_production(parent_name, record=record)
+    parent = read_production(parent_source.name, record=record)
     path = record_path(parent, name)
     plan = cast(Path | unit_config.PlanDefault, args.plan)
     raw_port = cast(int | None, args.port)
@@ -513,13 +507,10 @@ def _main(argv: list[str], args: argparse.Namespace, parent_source: add_showrunn
         request = replace(request, test_config_dir=target.dir)
     port = request.port
     if preview:
-        if isinstance(parent_source, add_showrunner.StaffParent):
-            number = str(port.number) if isinstance(port, unit_config.AppPort) else "none"
-            print(f"Showrunner {name}, parent {parent.name}, unit type {request.unit_type}")
-            print(f"Plan {request.plan}, port {number}")
-            print(f"Branch {request.branch}, worktree {request.worktree}")
-            return 0
-        print(f"check: {name} can become a unit of {parent.name}")
+        number = str(port.number) if isinstance(port, unit_config.AppPort) else "none"
+        print(f"Showrunner {name}, parent {parent.name}, unit type {request.unit_type}")
+        print(f"Plan {request.plan}, port {number}")
+        print(f"Branch {request.branch}, worktree {request.worktree}")
         return 0
     if not fields:
         entry = pane_record.publication_for_session(request.native.session_id, record=record)
@@ -540,41 +531,33 @@ def _main(argv: list[str], args: argparse.Namespace, parent_source: add_showrunn
     try:
         return apply(request, path, fields, record)
     except main_publish.Refusal as error:
-        if isinstance(parent_source, add_showrunner.StaffParent):
-            detail = " ".join(str(error).splitlines())
-            raise Refusal(f"Cannot publish to origin/main: {detail}. Retry with\n{parent_source.retry}") from error
-        raise add_unit.publication_refusal(Path(__file__), argv, error) from error
+        detail = " ".join(str(error).splitlines())
+        raise Refusal(f"Cannot publish to origin/main: {detail}. Retry with\n{parent_source.retry}") from error
 
 
 @admitted
-def main(argv: list[str], *, agents: bool = False) -> int:
-    prefix = "agents demote" if agents else "demote_showrunner"
-    parser = argparse.ArgumentParser(prog=prefix if agents else None, description=__doc__)
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agents demote", description=__doc__)
     _ = parser.add_argument("child", metavar="SHOWRUNNER")
     _ = parser.add_argument("--plan", default=unit_config.PlanDefault(), type=Path, metavar="PATH")
-    _ = parser.add_argument("--dry-run" if agents else "--check", dest="check", action="store_true")
+    _ = parser.add_argument("--dry-run", dest="preview", action="store_true")
     _ = parser.add_argument("--port", type=int, metavar="N")
     _ = parser.add_argument("--unit-type", choices=staff.UNIT_TYPES)
     args = parser.parse_args(argv)
-    preview = cast(bool, args.check)
+    preview = cast(bool, args.preview)
 
     def run() -> int:
-        with (herdr.reboot_lock() if agents and not preview else nullcontext(),
+        with (nullcontext() if preview else herdr.reboot_lock(),
               nullcontext() if preview else staff.operation()):
             try:
                 record = staff.snapshot()
-                parent = (add_showrunner.StaffParent(_staff_parent(cast(str, args.child), record),
-                                                     shlex.join(["agents", "demote", *argv]))
-                          if agents else add_showrunner.CALLER)
-                return _main(argv, args, parent, record)
+                parent = add_showrunner.StaffParent(_staff_parent(cast(str, args.child), record),
+                                                    shlex.join(["agents", "demote", *argv]))
+                return _main(args, parent, record)
             except (Refusal, unit_config.ConfigRefused) as error:
-                print(f"{prefix}: {error}", file=sys.stderr)
+                print(f"agents demote: {error}", file=sys.stderr)
                 return 2
             except (OSError, ValueError, accounts.AccountsError, update_registration.RegistrationFailure, herdr_types.HerdrFailure) as error:
-                print(f"{prefix}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+                print(f"agents demote: {' '.join(str(error).splitlines())}", file=sys.stderr)
                 return 1
     return staff.cli_result(run)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
