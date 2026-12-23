@@ -483,10 +483,12 @@ def _promotion_profile(promotion: Promotion, record: staff.StaffSnapshot) -> mod
     configuration = models_registry.LaunchModelConfiguration(*models_registry.preview_snapshot())
     name = promotion.child.name
     row = record.by_current_session(promotion.native.session_id)
-    if row is None or row.kind != "test_unit" or not is_test_kind(promotion.parent.owner.kind):
+    test = row is not None and is_test_kind(row.kind)
+    if (row is None or base_kind(row.kind) != "unit" or test != is_test_kind(promotion.parent.owner.kind)
+            or not test and not staff.has_director_profile(record, (row,))):
         return add_showrunner.showrunner_profile(name, None, record, configuration)
 
-    child = replace(row, kind="test_showrunner", name=name, unit_type=staff.NotUnit(),
+    child = replace(row, kind="test_showrunner" if test else "showrunner", name=name, unit_type=staff.NotUnit(),
                     worktree=staff.WORKTREE_UNFILLED, doc=staff.LiveDoc(remote.local_machine(), promotion.child.doc.resolve()),
                     showrunner_log=promotion.child.log_binding)
     desired = replace(record, rows=tuple(child if item.id == row.id else item for item in record.rows))

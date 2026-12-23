@@ -106,6 +106,7 @@ Git must ignore the untracked production document and its untracked log.
 The document specifies the merge checkout. Give `--log` relative to the showrunner checkout.
 
 Use `--dry-run` to check the document, folder, account and showrunner profile.
+A model row of the unit moves to the showrunner, and the showrunner starts with it. Without one, it starts with the showrunner profile.
 The command stops the unit and resumes its conversation on the showrunner account.
 It removes the unit type and restores the retained workers.
 After an interruption, repeat the same command. The recovery command for a failed start includes the saved unit type.

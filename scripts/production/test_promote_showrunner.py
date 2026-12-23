@@ -500,6 +500,34 @@ class PromoteShowrunnerTests(unittest.TestCase):
             launch.assert_called_once()
             attach.assert_called_with(["attach", "child", "parent"])
 
+    def test_agents_promote_starts_a_live_unit_with_its_own_model_row(self) -> None:
+        unit = self.staff_unit()
+        registry = self.root / "models.conf"
+        backend = ClaudeBackendFixture(SESSION, self.unit_account.dir)
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
+              mock.patch.object(herdr, "start_server"), mock.patch.object(herdr, "launch_agent", side_effect=backend.launch),
+              mock.patch.object(add_unit, "prove_claude_director"),
+              mock.patch.object(add_showrunner, "showrunner_appeared", return_value=True),
+              mock.patch.object(showrunners, "current_name", return_value="child"),
+              mock.patch.object(showrunners, "main", return_value=0)):
+            roles = {"unit.demo": "claude:sonnet:medium", "showrunner": "claude:opus:high"}
+            _ = write_registry(registry, {"roles": roles | {"showrunner.child": "claude:opus:high"}})
+            code, out, err = self.agents("promote", "demo", "child")
+            self.assertEqual(code, 2, out + err)
+            self.assertIn("destination profile", err)
+            self.assert_nothing_stopped()
+            _ = write_registry(registry, {"roles": roles})
+            code, out, err = self.agents("promote", "demo", "child", "--dry-run")
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("model sonnet, effort medium", out)
+            code, out, err = self.agents("promote", "demo", "child")
+            self.assertEqual(code, 0, out + err)
+            self.assert_native_promotion(unit)
+            self.assertEqual(backend.arguments[:4], ["--model", "sonnet", "--effort", "medium"])
+            self.assertIn("showrunner.child=claude:sonnet:medium", registry.read_text())
+            self.assertNotIn("unit.demo=", registry.read_text())
+
     def test_agents_promotion_delivers_the_notice_before_demotion(self) -> None:
         unit = self.staff_unit()
         backend = ClaudeBackendFixture(SESSION, self.unit_account.dir)
