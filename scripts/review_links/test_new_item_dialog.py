@@ -20,7 +20,7 @@ from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
-from scripts.production import investigation, producer_map, record_store, staff
+from scripts.production import investigation, producer_map, record_store, staff, workflow
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -145,6 +145,24 @@ async function sendSaved() {
  check(closeToLauncher(), 'Send closes the dialog and returns focus.');
  return event;
 }
+// Send, then wait until the window shows again without an error. It sends the same draft again by itself.
+async function sendWithoutAnswer() {
+ const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+ const cancel = dialog.querySelector('[data-cancel]');
+ const waits = () => dialog.open && send.disabled && send.textContent === 'Sending…' && !cancel.disabled;
+ const shown = new Promise(resolve => {
+  const observer = new MutationObserver(() => { if (waits()) { observer.disconnect(); resolve(); } });
+  observer.observe(dialog, {attributes:true, childList:true, subtree:true});
+ });
+ send.click();
+ await shown;
+ check(error.hidden && textarea.readOnly, 'A Send without an answer keeps the words and shows no error.');
+ return {async saved() {
+  const event = await saved;
+  check(closeToLauncher(), 'The repeated Send closes the dialog and returns focus.');
+  return event;
+ }};
+}
 (async () => {
  try {
   if (__PHOTO__) {
@@ -203,17 +221,13 @@ async function sendSaved() {
    dialog.querySelector('[data-previews] button').click();
    check(dialog.querySelectorAll('[data-previews] img').length === 1, 'Remove deletes one preview.');
    await fetch('/restart', {method:'POST'});
-   const failed = untilError();
+   const firstSend = sendWithoutAnswer();
    send.click();
-   send.click();
-   await failed;
-   check(dialog.open && error.textContent === 'Fixture rejected the first send.', 'A failed send displays its reason.');
+   const unanswered = await firstSend;
    check(textarea.value === 'Check <index>\nAgain' && dialog.querySelectorAll('[data-previews] img').length === 1,
          'A failed send keeps words and images.');
-   check(document.activeElement === send, 'Focus returns to Send on failure.');
-   check(send.textContent === 'Retry' && !send.disabled && dialog.querySelector('[data-later-draft]').hidden,
-         'The failed send offers Retry without separate editing.');
-   check((await sendSaved()).detail.id === 'I1', 'The event reports the saved item ID.');
+   check(dialog.querySelector('[data-later-draft]').hidden, 'The failed send hides separate editing.');
+   check((await unanswered.saved()).detail.id === 'I1', 'The event reports the saved item ID.');
    check(error.hidden && !error.textContent, 'A successful Send shows no failure.');
 
    await open({kind:'question'});
@@ -296,7 +310,7 @@ async function sendSaved() {
     const hold = new Headers(options.headers).get('X-Undo-Request');
     if (lostHold && hold === lostHold && !options.keepalive) {
      lostHold = null;
-     return Promise.reject(new Error('The Send response was lost.'));
+     return Promise.reject(new TypeError('The Send response was lost.'));
     }
     const payload = JSON.parse(options.body);
     if (payload.discard_capture) {
@@ -333,7 +347,7 @@ async function sendSaved() {
       if (!saved.ok) return saved;
       dropPageReply = false;
       if (options.keepalive) lostHold = hold;
-      throw new Error('The Send response was lost.');
+      throw new TypeError('The Send response was lost.');
      }) : response;
     }
     return json({id:'I2', key:'saved'});
@@ -521,15 +535,13 @@ async function sendSaved() {
    type('Keep this draft and its image.');
    paste();
    await whenShown(noScreenshot);
-   await trySend();
-   check(error.textContent === 'The Send response was lost.', 'The page Send files before the response is lost.');
+   const lostReply = await sendWithoutAnswer();
    const ownerRequest = ownerPosts.findLast(post => post.request_id);
-   check(dialog.querySelector('[data-later-draft]').hidden && textarea.readOnly,
-         'Retry locks the submitted words and hides separate editing.');
-   check((await sendSaved()).detail.id === 'I2', 'Retry confirms the original item.');
+   check(dialog.querySelector('[data-later-draft]').hidden, 'The repeated Send hides separate editing.');
+   check((await lostReply.saved()).detail.id === 'I2', 'The repeated Send confirms the original item.');
    const retried = ownerPosts.findLast(post => post.request_id);
    check(JSON.stringify(retried) === JSON.stringify(ownerRequest),
-         'Retry sends the original ID, page, and pasted image.');
+         'The repeated Send uses the original ID, page, and pasted image.');
    await openOwner();
    dialog.querySelector('[name="kind"][value="investigation"]').click();
    type('Keep this draft and its image after editing.');
@@ -543,12 +555,11 @@ async function sendSaved() {
    type('The first item before replacement.');
    dropPageReply = true;
    await whenShown(noScreenshot);
-   await trySend();
-   check(error.textContent === 'The Send response was lost.', 'The first item files before the response is lost.');
+   const lostFirst = await sendWithoutAnswer();
    const firstDraft = ownerPosts.findLast(post => post.request_id);
-   check((await sendSaved()).detail.id === 'I4', 'Retry confirms the first item.');
+   check((await lostFirst.saved()).detail.id === 'I4', 'The repeated Send confirms the first item.');
    check(JSON.stringify(ownerPosts.findLast(post => post.request_id)) === JSON.stringify(firstDraft),
-         'Retry uses the original payload.');
+         'The repeated Send uses the original payload.');
    await openOwner();
    dialog.querySelector('[name="kind"][value="investigation"]').click();
    type('The replacement item.');
@@ -561,9 +572,8 @@ async function sendSaved() {
    const undoWords = 'Restore these words after the edit.';
    type(undoWords);
    dropPageReply = true;
-   await trySend();
-   check(error.textContent === 'The Send response was lost.', 'F013 files before the response is lost.');
-   check((await sendSaved()).detail.id === 'I6', 'Retry confirms the first item after the lost reply.');
+   const lostUndo = await sendWithoutAnswer();
+   check((await lostUndo.saved()).detail.id === 'I6', 'The repeated Send confirms the first item after the lost reply.');
 
    const pageTitle = main.querySelector('h1');
    pageTitle.textContent = 'First queue state';
@@ -591,13 +601,13 @@ async function sendSaved() {
     if (!checked) checkbox.click();
     type('Change the screenshot choice after a failed Send.');
     failNextSend = true;
-    await trySend();
+    const uncertain = await sendWithoutAnswer();
     const first = ownerPosts.at(-1);
-    check(checkbox.disabled && textarea.readOnly && send.textContent === 'Retry',
-          'An uncertain Send locks the submitted screenshot choice.');
-    await sendSaved();
+    check(checkbox.disabled, 'An uncertain Send locks the submitted screenshot choice.');
+    await uncertain.saved();
     const retry = ownerPosts.findLast(post => post.request_id);
-    check(JSON.stringify(retry) === JSON.stringify(first), 'Retry sends the submitted screenshot choice and kind.');
+    check(JSON.stringify(retry) === JSON.stringify(first),
+          'The repeated Send uses the submitted screenshot choice and kind.');
     await openOwner();
     await whenShown(shot);
     if (checked) checkbox.click();
@@ -610,28 +620,18 @@ async function sendSaved() {
           'The new draft sends the changed kind and evidence under a new ID.');
    }
    restartScenario = true;
-   const alreadyFiled = 'This item was already filed as “Keep these words after a restart.”. Any change after that Send was not sent.';
    {
     await openOwner();
     await whenShown(shot);
     type('Keep these words after a restart.');
     failNextSend = true;
-    await trySend();
+    const uncertain = await sendWithoutAnswer();
     const first = ownerPosts.at(-1);
-    const wordsBeforeRetry = textarea.value;
     filedReply = true;
-    await trySend();
+    check((await uncertain.saved()).detail.id === 'I9', 'An item that the server filed before counts as saved.');
     const retry = ownerPosts.findLast(post => post.request_id);
     check(retry.request_id === first.request_id && retry.capture_key === first.capture_key,
-          'The retry uses the same draft ID and capture key.');
-    check(dialog.open && textarea.value === wordsBeforeRetry &&
-          error.textContent === alreadyFiled, 'The notice keeps the draft open with its words.');
-    await whenShown(shot);
-    const renewedKey = captureKey;
-    await sendSaved();
-    const next = ownerPosts.findLast(post => post.request_id);
-    check(renewedKey !== retry.capture_key && next.capture_key === renewedKey &&
-          next.request_id !== retry.request_id, 'The next Send uses a new capture and draft ID.');
+          'The repeated Send uses the same draft ID and capture key.');
    }
    const listPosts = [];
    let listToken = 'list-token-before-restart';
@@ -657,20 +657,6 @@ async function sendSaved() {
    await whenShown(dialog.querySelector('[data-fallback]'));
    type('Keep these List words.');
    listToken = attempted[0].token;
-   await trySend();
-   check(dialog.open && textarea.value === 'Keep these List words.' && listPosts.length === 1 && !error.hidden,
-         'The List keeps the words and shows the refusal after a restart.');
-   const listForm = send.form;
-   if (listForm.getAttribute('aria-busy') === 'true') await new Promise(resolve => {
-    const observer = new MutationObserver(() => {
-     if (listForm.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
-    });
-    observer.observe(listForm, {attributes:true, attributeFilter:['aria-busy']});
-   });
-   await whenShown(dialog.querySelector('[data-fallback]'));
-   check(to().find(input => input.checked)?.value === 'fixture-list-producer' &&
-         !to().find(input => input.value === 'builds-staff')?.matches(':disabled') && !textarea.disabled,
-         'The List keeps the recipient and lets the user edit the draft.');
    const listCreated = new Promise(resolve =>
     document.addEventListener('review-item-created', resolve, {once:true}));
    send.click();
@@ -678,7 +664,7 @@ async function sendSaved() {
    check(!dialog.open && listPosts.length === 2 && listPosts[0].request_id.startsWith('r6-') &&
          listPosts[1].request_id === listPosts[0].request_id && listPosts[1].words === listPosts[0].words &&
          listPosts[1].recipient_id === listPosts[0].recipient_id && listPosts[1].token === listToken,
-         'The retry sends the same List draft and recipient with the current token.');
+         'After a restart, one press sends the same List draft and recipient with the current token.');
 
    window.fetch = (url, options) => {
     if (url === '/console/review/new-item?page=list') {
@@ -792,7 +778,7 @@ OWNER_OPTIONS_PROBE = r"""
   check(!send.disabled, 'The alternate recipient enables Send.');
   const scheduledInput = dialog.querySelector('[data-kind="scheduled"] input');
   scheduledInput.click();
-  const scheduled = dialog.querySelector('[data-scheduled-help]');
+  const scheduled = dialog.querySelector('[data-schedule]');
   const hidden = element => getComputedStyle(element).display === 'none';
   check(!hidden(send) && !send.disabled && !hidden(scheduled) && hidden(dialog.querySelector('[data-sent-details]')) &&
         hidden(dialog.querySelector('[data-saved-controls]')),
@@ -811,12 +797,21 @@ OWNER_OPTIONS_PROBE = r"""
         'An explicit selection enables Send and hides the notice.');
   if (__SEND_SCHEDULED__) {
    scheduledInput.click();
-   words.value = 'Check the queue. Start Fri Jan 15 2027 13:00. Repeat Daily.';
+   check(words.placeholder === 'Type the instruction.', 'Scheduled asks only for the instruction.');
+   words.value = 'Check the queue.';
+   const repeat = scheduled.querySelector('[data-repeat]');
+   repeat.value = 'daily';
+   repeat.dispatchEvent(new Event('change'));
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted, release, started;
+   let posted, release, started, presentZone;
    const originalWords = words.value;
-   window.fetch = (path, options) => {
+   window.fetch = async (path, options) => {
+    if (presentZone && String(path).startsWith('/console/review/new-item') && !options?.body) {
+     const response = await sendResponse(path, options);
+     const data = await response.json();
+     return Response.json({...data, zone:presentZone}, {status:response.status});
+    }
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
@@ -835,31 +830,47 @@ OWNER_OPTIONS_PROBE = r"""
     await request;
     check(!dialog.open, 'Scheduled stays closed until the reply.');
    }
-   for (const label of ['Send', 'Retry']) {
-    await press(label);
-    const finished = new Promise(resolve => {
-     const observer = new MutationObserver(() => {
-      if (send.form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
-     });
-     observer.observe(send.form, {attributes:true, attributeFilter:['aria-busy']});
-    });
-    const reason = label + ' failed.';
-    release(Response.json({error:reason}, {status:503}));
-    await finished;
-    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').textContent === reason,
-          label + ' restores the words and the reason.');
-   }
    const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
-   await press('Retry');
+   await press('Send');
+   const start = posted.start, offset = scheduled.querySelector('[data-schedule-zone]');
+   const oldOffset = offset.textContent;
+   // A zone to the west keeps the start in the future at each time of the day.
+   presentZone = 'Pacific/Marquesas';
+   release(Response.json({error:'The time zone is now Pacific/Marquesas.'}, {status:400}));
+   await new Promise((resolve, reject) => {
+    const observer = new MutationObserver(done);
+    const deadline = setTimeout(() => { observer.disconnect(); reject(new Error('The new zone did not appear.')); }, 8000);
+    function done() {
+     if (offset.textContent === oldOffset || send.disabled || send.textContent !== 'Send') return;
+     clearTimeout(deadline); observer.disconnect(); resolve();
+    }
+    observer.observe(dialog, {attributes:true, childList:true, subtree:true, characterData:true});
+    done();
+   });
+   check(dialog.open && offset.textContent === 'GMT-09:30' && !words.readOnly && words.value === originalWords &&
+         scheduled.querySelector('[data-start]').value === start &&
+         dialog.querySelector('.new-item-error').textContent === 'The time zone is now Pacific/Marquesas.',
+         'A zone refusal keeps the draft and shows the new offset.');
+   await press('Send');
+   check(posted.zone === presentZone && posted.start === start, 'The next Send uses the new zone.');
+   for (let failed = 0; failed < 2; failed++) {
+    const again = new Promise(resolve => { started = resolve; });
+    release(Response.json({error:'The Send failed.'}, {status:503}));
+    await again;
+    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').hidden &&
+          send.disabled && send.textContent === 'Sending…', 'A failed Send keeps the words and goes again by itself.');
+   }
    const receipt = 'Scheduled → cargo-liner. Producer: morty. List item 12.';
    const readback = ['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'];
    release(Response.json({id:'L12', receipt, readback}));
    await saved;
    const toast = window.top.document.querySelector('[data-report-receipt]');
    check(!dialog.open && toast?.textContent === [receipt, ...readback].join('\n') && !toast.querySelector('button'),
-         'Retry shows the receipt without a button when Undo is off.');
-   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
+         'The repeated Send shows the receipt without a button when Undo is off.');
+   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,repeat,request_id,start,token,words,zone',
          'Scheduled Send has exactly the fields for a selected recipient.');
+   check(posted?.repeat === 'FREQ=DAILY' && posted.start === scheduled.querySelector('[data-start]').value,
+         'Scheduled sends the selected start and daily rule.');
    check(posted?.recipient_id === alternate.value && posted.words === originalWords &&
          posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
@@ -895,6 +906,8 @@ RESTORED_SEND_PROBE = r"""
  const kind = '__KIND__', scenario = '__SCENARIO__';
  const selectedKind = dialog.querySelector('[name="kind"][value="' + kind + '"]');
  const recipient = id => dialog.querySelector('[name="recipient_id"][value="' + id + '"]');
+ const cancel = dialog.querySelector('[data-cancel]');
+ const sendsAgain = () => dialog.open && send.disabled && send.textContent === 'Sending…' && !cancel.disabled;
  let original = JSON.parse(sessionStorage.getItem('test-restored-send') || 'null');
  const http = window.fetch;
  let posted, expired = false;
@@ -940,13 +953,26 @@ RESTORED_SEND_PROBE = r"""
   words.value = value;
   words.dispatchEvent(new InputEvent('input', {bubbles:true}));
  }
+ const saved = new Promise(resolve => document.addEventListener(
+  warning ? 'review-item-saved' : 'review-item-created', resolve, {once:true}));
  try {
-  button.closest('[data-page-owner]').dataset.pageOwner = original && !captureChoice ? 'review' : '__FIRST_PAGE__';
-  button.click();
+  if (original && !captureChoice) {
+   // The page load sends the stored draft again.
+   await saved;
+   check(!dialog.open && JSON.stringify(posted) === JSON.stringify(original),
+         'After a reload, the page sends the original fields without the window.');
+   check(!sessionStorage.getItem('console.new-item.submitted'), 'The receipt clears the submitted draft.');
+   sessionStorage.removeItem('test-restored-send');
+   await http('/results', {method:'POST', body:JSON.stringify(failures)});
+   parent.postMessage('finished', location.origin);
+   return;
+  }
+  button.closest('[data-page-owner]').dataset.pageOwner = '__FIRST_PAGE__';
+  if (!original) button.click();
   const include = dialog.querySelector('[name="include_page"]');
   const withCapture = captureChoice || deferred;
   if (!original && !withCapture && include.checked) include.click();
-  await ready(() => !!recipient('cargo-liner') && (!original || !send.disabled));
+  await ready(() => !!recipient('cargo-liner') && (!original || dialog.open));
   if (!original) {
    selectedKind.click();
    recipient('cargo-liner').click();
@@ -960,18 +986,23 @@ RESTORED_SEND_PROBE = r"""
    }
    if (captureChoice) await ready(() => !dialog.querySelector('[data-shot]').hidden);
    if (deferred) await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
+   if (kind === 'scheduled') {
+    const repeat = dialog.querySelector('[data-repeat]');
+    repeat.value = 'daily';
+    repeat.dispatchEvent(new Event('change'));
+   }
    send.click();
-   await ready(() => posted && send.form.getAttribute('aria-busy') === 'false');
+   await ready(() => posted && sendsAgain());
    const namespace = kind === 'scheduled' ? /^s1-/ : /^r6-/;
    check(namespace.test(posted.request_id), 'The first Send uses the namespace for its kind.');
-   check(send.textContent === 'Retry' && !send.disabled && words.readOnly &&
-         recipient('cargo-liner').matches(':disabled'), 'An uncertain Send locks the submitted fields immediately.');
+   check(words.readOnly && dialog.querySelector('.new-item-error').hidden &&
+         recipient('cargo-liner').matches(':disabled'), 'An uncertain Send locks the submitted fields and shows no error.');
    if (deferred) {
     check(Boolean(posted.defer_capture), 'The uncertain Bug Send includes a deferred screenshot.');
     original = posted;
     check(dialog.querySelector('[data-later-draft]').hidden, 'A failed send hides separate editing.');
     if (scenario === 'reopen') {
-     dialog.querySelector('[data-cancel]').click();
+     cancel.click();
      button.click();
      await ready(() => !!recipient('cargo-liner') && send.textContent === 'Send');
      check(!words.value, 'Cancel opens a fresh draft.');
@@ -996,8 +1027,17 @@ RESTORED_SEND_PROBE = r"""
    check(selectedKind.checked && recipient('cargo-liner').checked && words.value === original.words,
          'New item restores the kind, recipient, and words.');
    check(words.readOnly && selectedKind.matches(':disabled') && recipient('cargo-liner').matches(':disabled') &&
-         include.disabled && include.checked === withCapture && send.textContent === 'Retry',
-         'The restored draft locks the submitted fields and displays Retry.');
+         include.disabled && include.checked === withCapture,
+         'The restored draft locks the submitted fields.');
+   if (kind === 'scheduled') {
+    const panel = dialog.querySelector('[data-schedule]');
+    check(panel.querySelector('[data-start]').value === original.start &&
+          panel.querySelector('[data-later-time]').value === original.start.slice(11) &&
+          panel.querySelector('[data-repeat]').value === 'daily' &&
+          panel.querySelector('[data-schedule-date]').matches(':disabled') &&
+          panel.querySelector('[data-later-time]').matches(':disabled') &&
+          panel.querySelector('[data-repeat]').matches(':disabled'), 'Recovery restores and locks the schedule.');
+   }
    if (kind === 'bug') {
     const attachment = dialog.querySelector('[data-previews] button');
     check(attachment?.disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
@@ -1005,18 +1045,15 @@ RESTORED_SEND_PROBE = r"""
    recipient('builds-staff').click();
    check(recipient('cargo-liner').checked, 'The submitted recipient cannot change during recovery.');
    if (captureChoice) {
-    send.click();
     const choices = dialog.querySelector('[data-replace-capture]');
     await ready(() => !choices.hidden && send.form.getAttribute('aria-busy') === 'false');
-    check(JSON.stringify(posted) === JSON.stringify(original), 'Retry first sends the original payload.');
+    check(JSON.stringify(posted) === JSON.stringify(original), 'The page load first sends the original payload.');
     check(send.disabled && words.readOnly && dialog.querySelector('[data-bug-page-state]').textContent.includes(original.page_state.url),
-          'An expired screenshot pauses Retry and keeps the submitted Bug data.');
+          'An expired screenshot pauses the Send and keeps the submitted Bug data.');
     choices.querySelector('[data-' + scenario + '-capture]').click();
     await ready(() => choices.hidden && !send.disabled);
+    send.click();
    }
-   const saved = new Promise(resolve => document.addEventListener(
-    warning ? 'review-item-saved' : 'review-item-created', resolve, {once:true}));
-   send.click();
    await saved;
    if (captureChoice) {
     const {capture_key, defer_capture, page_state, ...sent} = posted;
@@ -1035,10 +1072,10 @@ RESTORED_SEND_PROBE = r"""
      return {...payload, defer_capture:request};
     };
     check(JSON.stringify(requestFields(posted)) === JSON.stringify(requestFields(original)),
-          'Retry sends the original fields and capture key.');
+          'The repeated Send uses the original fields and capture key.');
     if (original.defer_capture) {
      check(posted.defer_capture.document_gzip === original.defer_capture.document_gzip,
-           'Retry keeps the snapshot bytes only until the dialog closes.');
+           'The repeated Send keeps the snapshot bytes.');
     }
    }
    if (warning) {
@@ -1148,10 +1185,10 @@ ROW_EVIDENCE_PROBE = r"""
   check(words().value === 'Why does this step wait?' && evidence().querySelector('h4').textContent === 'hana nextest',
         'Reopen keeps the row draft and its evidence.');
   dialog.querySelector('[name="kind"][value="investigation"]').click();
-  send().click();
-  await until(() => !error().hidden);
-  check(error().textContent === 'Fixture rejected the first send.' && words().value, 'A failed send keeps the draft.');
-  await save('I1', first);
+  const saved = save('I1', first);
+  await until(() => dialog.open && send().disabled);
+  check(error().hidden && words().value, 'A failed Send keeps the draft and goes again.');
+  await saved;
   await openRow(second, other);
   if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
@@ -1197,6 +1234,7 @@ const check = (value, description) => { if (!value) failures.push(description); 
 const wire = [], fetchHTTP = window.fetch;
 let holdCapture = __PHOTO__;
 let releaseCapture, loseSend = false, lostHold, previewPending = false, previewRequests = 0;
+let resendGate = Promise.resolve(), releaseResend;
 const saved = {id:'I1',key:'bug/owner/I1'};
 window.fetch = async (path, options) => {
  if (!String(path).startsWith('/console/review/new-item')) return fetchHTTP(path, options);
@@ -1226,8 +1264,10 @@ window.fetch = async (path, options) => {
  if (loseSend) {
   loseSend = false;
   if (options.keepalive) lostHold = hold;
+  resendGate = new Promise(resolve => { releaseResend = resolve; });
   throw new TypeError('The Send response was lost.');
  }
+ await resendGate;
  return Response.json(saved);
 };
 const dialog = document.querySelector('dialog');
@@ -1256,6 +1296,25 @@ const whenVisible = element => {
   });
   observer.observe(element, {attributes:true, attributeFilter:['hidden']});
  });
+};
+// The window shows again after a lost reply. The next Send of the same draft waits for finishResend.
+const sendWithoutAnswer = () => new Promise(resolve => {
+ const submit = dialog.querySelector('[type="submit"]'), cancel = dialog.querySelector('[data-cancel]');
+ const observer = new MutationObserver(() => {
+  if (!dialog.open || !submit.disabled || submit.textContent !== 'Sending…' || cancel.disabled) return;
+  observer.disconnect();
+  check(dialog.querySelector('.new-item-error').hidden, 'A lost reply shows no error.');
+  resolve();
+ });
+ observer.observe(dialog, {attributes:true, childList:true, subtree:true});
+ loseSend = true;
+ submit.click();
+});
+const finishResend = async () => {
+ const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+ releaseResend();
+ await created;
+ check(!dialog.open, 'The repeated Send closes the dialog.');
 };
 const send = async () => {
  const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
@@ -1353,10 +1412,8 @@ const send = async () => {
    check(!dialog.open && wire.length === 4, 'The page leaves without making an attachment request.');
 
    await open();
-   type('Retry the same Bug after the Send response is lost.');
-   loseSend = true;
-   dialog.querySelector('[type="submit"]').click();
-   await whenVisible(dialog.querySelector('.new-item-error'));
+   type('Send the same Bug again after the Send response is lost.');
+   await sendWithoutAnswer();
    const first = wire.at(-1);
    const scheduled = dialog.querySelector('[data-kind="scheduled"] input');
    scheduled.click();
@@ -1368,7 +1425,7 @@ const send = async () => {
    releaseCapture();
    await whenVisible(dialog.querySelector('[data-shot]'));
    check(previewRequests === beforePreview + 2, 'The dialog requests the preview again after a pending response.');
-   await send();
+   await finishResend();
    const retry = wire.at(-1);
    check(JSON.stringify(retry) === JSON.stringify(first),
          'A preview that arrives after a lost response leaves the retry unchanged.');
@@ -1378,24 +1435,14 @@ const send = async () => {
    check(!scheduled.disabled, 'Recovering the earlier Bug enables Scheduled.');
    dialog.querySelector('[name="kind"][value="investigation"]').click();
    type('Keep the pending screenshot after a lost List response.');
-   loseSend = true;
-   dialog.querySelector('[type="submit"]').click();
-   await whenVisible(dialog.querySelector('.new-item-error'));
-   const listSend = dialog.querySelector('[type="submit"]');
-   if (listSend.disabled) await new Promise(resolve => {
-    const observer = new MutationObserver(() => {
-     if (!listSend.disabled) { observer.disconnect(); resolve(); }
-    });
-    observer.observe(listSend, {attributes:true, attributeFilter:['disabled']});
-   });
+   await sendWithoutAnswer();
    const listFirst = wire.at(-1);
-   const started = wire.length;
-   check(words.readOnly && listSend.textContent === 'Retry' && dialog.querySelector('[data-later-draft]').hidden,
+   check(words.readOnly && dialog.querySelector('[data-later-draft]').hidden,
          'A lost List response locks the submitted fields.');
-   await send();
+   await finishResend();
    check(listFirst.request_id.startsWith('r6-') && listFirst.capture_key &&
-         JSON.stringify(wire[started]) === JSON.stringify(listFirst),
-         'The List retries with the original capture key and draft ID.');
+         JSON.stringify(wire.at(-1)) === JSON.stringify(listFirst),
+         'The List sends again with the original capture key and draft ID.');
    trigger.closest('[data-page-owner]').dataset.pageOwner = 'review';
    document.querySelector('.notice').remove();
    window.consoleScriptErrors.length = 0;
@@ -1436,234 +1483,6 @@ def bug_fixture_page(*, photo: bool = False, script: str = BUG_PROBE) -> bytes:
     if script in (BUG_PROBE, LIVE_VIEW_PROBE):
         page = page.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
     return page
-
-
-NEW_ITEM_HOLD_PROBE = r"""
-const nativeFetch = window.fetch;
-const dialog = document.querySelector('#review-new-item');
-const send = dialog.querySelector('[type=submit]'), words = dialog.querySelector('textarea');
-const launch = document.querySelector('[data-owner-new]');
-launch.closest('[data-page-owner]').dataset.pageOwner = __PAGE__;
-const posts = [], results = [];
-const scenario = __SCENARIO__, page = __PAGE__;
-const endpoint = __ENDPOINT__;
-let loseReply = false, attempts = 0;
-const check = (condition, message) => { if (!condition) throw new Error(message); };
-async function until(condition, message) {
- const limit = performance.now() + 5000;
- while (!condition()) {
-  check(performance.now() < limit, message);
-  await new Promise(resolve => setTimeout(resolve, 10));
- }
-}
-const toast = () => document.querySelector('[data-send-undo] button')?.parentElement;
-const busy = () => send.form.getAttribute('aria-busy') !== 'false';
-const errorText = () => dialog.querySelector('.new-item-error').textContent;
-const lastPost = () => posts.at(-1);
-const lastResult = () => results.at(-1);
-const resultPath = id => '/send-hold/' + id;
-
-async function release(id) {
- const response = await nativeFetch(resultPath(id) + '/send', {method:'POST'});
- check(response.ok, 'The server did not release the hold.');
- const limit = performance.now() + 5000;
- while (performance.now() < limit) {
-  const result = await nativeFetch(resultPath(id), {cache:'no-store'});
-  if (result.headers.get('X-Send-Hold') !== 'pending') return result;
-  await new Promise(resolve => setTimeout(resolve, 10));
- }
- throw new Error('The server did not complete the hold.');
-}
-
-window.fetch = async (path, options = {}) => {
- const payload = options.body && JSON.parse(options.body);
- if (payload?.page_capture) return new Promise(() => {});
- if (payload?.discard_capture) return Response.json({});
- const requestId = new Headers(options.headers).get('X-Undo-Request');
- if (requestId) attempts++;
- const response = await nativeFetch(path, options);
- if (requestId) {
-  const hold = await response.clone().json();
-  check(response.status === 202 && hold.hold === requestId, 'The server must retain the hold.');
-  posts.push({requestId, payload, seconds: hold.seconds});
-  if (loseReply && scenario === 'lost-refusal' && posts.length === 1) {
-   const refused = await release(requestId);
-   check(refused.status === 403 && (await refused.json()).code === 'stale_token',
-         'The server did not save the refusal after the lost reply.');
-  }
-  if (loseReply) throw new TypeError('The held Send response was lost.');
- } else if (String(path).startsWith('/send-hold/') && !options.method) {
-  if (response.headers.get('X-Send-Hold') !== 'pending') {
-   results.push({status:response.status, body:await response.clone().json()});
-  }
- }
- return response;
-};
-
-async function openDraft(capture) {
- launch.click();
- words.value = 'Check the Undo period for this Send.';
- words.dispatchEvent(new Event('input', {bubbles:true}));
- if (page === 'list') {
-  const recipient = () => dialog.querySelector('[name=recipient_id]');
-  await until(recipient, 'The List producer did not load.');
-  recipient().click();
- }
- const include = send.form.elements.include_page;
- if (include.checked !== capture) include.click();
- await until(() => !send.disabled, 'The first Send is unavailable.');
-}
-
-async function afterLostReply() {
- await until(() => posts.length === 2 && dialog.open && !send.disabled && send.textContent === 'Retry',
-             'The lost reply did not restore Retry.');
- check(posts.every(post => post.requestId === posts[0].requestId),
-       'The automatic network retry changed the Undo ID.');
-}
-
-async function finishUndoPeriod(id) {
- await until(toast, 'Send did not show Undo.');
- const response = await release(id);
- toast().getAnimations()[0].finish();
- return response;
-}
-
-const restart = async () => {
- const response = await nativeFetch('/probe-restart', {method:'POST'});
- check(response.ok, 'The server did not restart its hold store.');
-};
-
-function advanceBrowserClock() {
- const now = Date.now.bind(Date);
- Date.now = () => now() + 121_000;
-}
-
-async function checkRetainedHold() {
- await openDraft(true);
- loseReply = true;
- send.click();
- await afterLostReply();
- const first = posts[0];
- check(first.payload.defer_capture?.document_gzip, 'The original hold must contain the screenshot.');
- dialog.querySelector('[data-cancel]').click();
- await restart();
- loseReply = false;
- launch.click();
- await until(() => !send.disabled && send.textContent === 'Retry', 'Retry is unavailable after restart.');
- send.click();
- await until(() => posts.length === 3, 'Retry did not reach the server.');
- const retry = lastPost();
- check(retry.requestId === first.requestId && retry.seconds === first.seconds - 17,
-       'Retry must keep the Undo ID and the original remaining Undo time.');
- check(retry.payload.token !== first.payload.token && !retry.payload.defer_capture?.document_gzip,
-       'Retry must send the new token without retaining the screenshot bytes.');
- await finishUndoPeriod(retry.requestId);
- await until(() => !busy(), 'Retry did not finish.');
- check(lastResult()?.status === 200, 'Retry did not file the item.');
-}
-
-async function checkLostRefusal() {
- await openDraft(false);
- await restart();
- loseReply = true;
- send.click();
- await afterLostReply();
- loseReply = false;
- const first = posts[0];
- send.click();
- await until(() => !busy() && posts.length === 3, 'Retry of the lost refusal did not finish.');
- check(lastPost().requestId === first.requestId && lastPost().payload.token !== first.payload.token,
-       'Retry must send the new token with the original Undo ID.');
- check(lastResult()?.status === 200, 'Retry did not file the item.');
-}
-
-async function checkReceivedRefusal() {
- await openDraft(false);
- await restart();
- send.click();
- await until(() => posts.length === 1, 'The first Send did not reach the server.');
- await finishUndoPeriod(lastPost().requestId);
- await until(() => dialog.open && !busy() && !send.disabled, 'The refusal did not restore Send.');
- const first = lastPost();
- check(lastResult()?.status === 403 && lastResult().body.code === 'stale_token' && send.textContent === 'Send',
-       'The browser did not receive and finish the refused Send.');
- if (scenario === 'received-refusal-after-limit') advanceBrowserClock();
- send.click();
- await until(() => posts.length === 2, 'The next Send did not reach the server. ' + errorText());
- const next = lastPost();
- check(next.requestId !== first.requestId && next.seconds === 60,
-       'The next Send must have a new Undo ID and the full Undo time.');
- const {token:oldToken, ...oldDraft} = first.payload;
- const {token:newToken, ...newDraft} = next.payload;
- check(newToken !== oldToken && !newDraft.capture_key && JSON.stringify(newDraft) === JSON.stringify(oldDraft),
-       'The next Send must keep the same draft with screenshots disabled.');
- await until(toast, 'The next Send did not show Undo.');
- toast().querySelector('button').click();
- await until(() => dialog.open && !busy(), 'The next Send did not finish Undo.');
-}
-
-async function checkCompletedResults() {
- const options = await nativeFetch(endpoint + '?page=list', {headers:{'X-New-Item-Route':'producer'}});
- const {token, recipients} = await options.json();
- const draft = {request_id:'r6-' + crypto.randomUUID().replaceAll('-', ''),
-                kind:'investigation', recipient_id:recipients[0].id,
-                words:'Check that a result ends the Undo period.', page:'list', page_recipient:'producer',
-                evidence:{kind:'none'}, images:[]};
- const key = JSON.stringify(draft);
- for (const outcome of ['success', 'already_filed', 'undone', 'undone']) {
-  const previous = lastPost();
-  const payload = {...draft, token};
-  if (outcome !== 'success') payload.words += ' Edit after filing.';
-  const pending = heldFetch(endpoint, {method:'POST', headers:{'Content-Type':'application/json'},
-                            body:JSON.stringify(payload), retryBody:key}).catch(error => error);
-  await until(() => lastPost() !== previous, 'The next Send did not reach the server.');
-  const current = lastPost();
-  check(current.requestId !== previous?.requestId && current.seconds === 60,
-        'A completed Send must give the next Send a new Undo ID and the full Undo time.');
-  if (outcome === 'undone') {
-   await until(toast, 'Send did not show Undo.');
-   toast().querySelector('button').click();
-   check(await pending instanceof SendUndone, 'The browser did not receive successful Undo.');
-  } else {
-   await finishUndoPeriod(current.requestId);
-   const response = await pending;
-   const body = await response.json();
-   const expected = outcome === 'success' ? response.status === 200 : response.status === 409 && body.code === outcome;
-   check(expected && /^I[1-9][0-9]*$/.test(body.id),
-         'Expected ' + outcome + '. Received ' + response.status + ' ' + JSON.stringify(body));
-  }
- }
-}
-
-async function checkUnknownResult() {
- await openDraft(false);
- loseReply = true;
- send.click();
- await afterLostReply();
- loseReply = false;
- advanceBrowserClock();
- send.click();
- await until(() => dialog.open && !busy() && errorText().includes('The retry time ended'),
-             'Retry did not report the time limit.');
- check(attempts === 2 && results.length === 0 && send.textContent === 'Retry',
-       'The expired Retry must keep the unknown result without another POST.');
-}
-
-(async () => {
- const failures = [];
- try {
-  if (scenario === 'retained') await checkRetainedHold();
-  else if (scenario === 'lost-refusal') await checkLostRefusal();
-  else if (scenario === 'completed-results') await checkCompletedResults();
-  else if (scenario === 'unknown-result') await checkUnknownResult();
-  else await checkReceivedRefusal();
- } catch (error) {
-  failures.push(String(error));
- } finally {
-  await nativeFetch('/results', {method:'POST',body:JSON.stringify(failures)});
- }
-})();
-"""
 
 
 LIVE_VIEW_PROBE = CAPTURE_TEXT + r"""
@@ -1868,9 +1687,14 @@ const type = text => {
    }
   }
   if (undo || outcome === 'failure') {
-   await until(() => dialog.open && !error.hidden && !send.disabled, 'The dialog did not reopen for editing.');
-   check(error.textContent === (undo ? 'Undone. Edit and send again.' : 'The test send failed.'),
-         'The dialog shows the result above the draft.');
+   if (undo) {
+    await until(() => dialog.open && !error.hidden && !send.disabled, 'The dialog did not reopen for editing.');
+    check(error.textContent === 'Undone. Edit and send again.', 'The dialog shows the result above the draft.');
+   } else {
+    await until(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled,
+                'The dialog did not show again after the failed Send.');
+    check(error.hidden && words.readOnly, 'The failed Send shows no error and keeps the submitted words.');
+   }
    check(words.value === 'The first words.' && dialog.querySelector('[name="kind"]:checked')?.value === kind &&
          dialog.querySelector('[name="recipient_id"]:checked')?.value === 'chosen',
          'The dialog restores the type, recipient and words.');
@@ -1884,6 +1708,13 @@ const type = text => {
     launch.click();
     check(document.querySelector('dialog[open] textarea')?.value === 'Keep a separate second draft.',
           'Undo restores the first draft and keeps the second draft separate.');
+   }
+   if (outcome === 'failure') {
+    await until(() => events.length === 2, 'The failed Send did not go again by itself.');
+    check(!dialog.open && wire.length === 2 && wire[1][0].request_id === wire[0][0].request_id &&
+          wire[1][0].words === wire[0][0].words && wire[1][1] === null,
+          'The page sends the same draft again without a second Undo.');
+    return;
    }
    if (outcome !== 'undo-resend') return;
    type('The edited words.');
@@ -2011,6 +1842,10 @@ function waitFor(test) {
  });
 }
 const sendFinished = () => send.form.getAttribute('aria-busy') === 'false' && !error.hidden;
+const sendsAgain = () => dialog.open && error.hidden && words.readOnly && send.textContent === 'Sending…' &&
+ !dialog.querySelector('[data-cancel]').disabled;
+// The page load sends a stored draft again by itself.
+const sentByPageLoad = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
 function editable() {
  return dialog.open && !words.disabled && !type.matches(':disabled') && !include.disabled &&
         !dialog.querySelector('[name="recipient_id"]:checked').matches(':disabled');
@@ -2062,23 +1897,20 @@ async function checkSeparateScheduledDraft() {
   later.click();
   check(scheduled.checked && words.value === scheduleWords && !send.disabled, 'The separate draft keeps its words.');
   send.click();
-  await waitForStep(sendFinished, 'The Scheduled Send did not return the lost reply.');
+  await waitForStep(sendsAgain, 'The Scheduled Send did not wait to go again.');
   check(posts.length === 1 && /^s1-/.test(posts[0].request_id) && posts[0].words === scheduleWords,
         'The first Scheduled Send uses a fresh ID.');
   check(pending()?.id === restored.id, 'The Scheduled Send keeps the shipped pointer.');
   sessionStorage.setItem(probeKey, JSON.stringify({...restored, scheduled:posts[0]}));
  } else {
-  await waitForStep(() => send.textContent === 'Retry' && !send.disabled, 'The Scheduled Retry did not recover on reload.');
-  const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
-  send.click();
-  await created;
+  await sentByPageLoad;
   check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) && !dialog.open,
-        'Scheduled Retry uses the same Send and keeps the dialog closed.');
-  check(pending()?.id === restored.id, 'Scheduled Retry keeps the shipped pointer.');
+        'The page load sends the same Scheduled draft and keeps the dialog closed.');
+  check(pending()?.id === restored.id, 'The Scheduled Send after the reload keeps the shipped pointer.');
   launch.click();
-  await waitForStep(recipientsReady, 'The native draft did not open after Scheduled Retry.');
+  await waitForStep(recipientsReady, 'The native draft did not open after the Scheduled Send.');
   check(type.checked && words.value === 'Keep the first List Send.' &&
-        dialog.querySelectorAll('[data-previews] img').length === 1, 'Scheduled Retry preserves the native words and image.');
+        dialog.querySelectorAll('[data-previews] img').length === 1, 'The Scheduled Send preserves the native words and image.');
   if (send.disabled) throw new Error('The native Send is disabled.');
   const saved = new Promise(resolve => dialog.addEventListener('review-item-created', resolve, {once:true}));
   send.click();
@@ -2099,6 +1931,13 @@ async function checkListRetry() {
    if (shippedPointer) pasteListImage();
    const evidence = reloadAfterSend ? dialog.querySelector('[data-fallback]') : shot;
    await waitFor(() => !send.disabled && !evidence.hidden);
+  } else if (!shippedPointer) {
+   await sentByPageLoad;
+   check(!dialog.open && posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored),
+         'The page load sends the stored draft again without the window.');
+   check(sessionStorage.getItem(draftPrefix + restored.request_id) === null &&
+         sessionStorage.getItem('console.new-item.submitted') === null, 'The receipt clears the stored draft.');
+   return true;
   } else {
    const loading = dialog.querySelector('[data-recipients-loading]');
    await waitFor(() => loading.hidden);
@@ -2112,9 +1951,8 @@ async function checkListRetry() {
   }
   if (send.disabled) throw new Error('Send is disabled.');
   send.click();
-  await waitFor(sendFinished);
+  await waitFor(sendsAgain);
   if (reloadAfterSend && !failures.length) {
-   check(words.readOnly && send.textContent === 'Retry', 'The lost reply locks Retry before reload.');
    sessionStorage.setItem(probeKey, JSON.stringify(posts[0]));
    if (shippedPointer) {
     check(posts[0].images.length === 1, 'The first Send includes the pasted image.');
@@ -2126,11 +1964,9 @@ async function checkListRetry() {
    location.reload();
    return false;
   } else if (!reloadAfterSend && !failures.length) {
-   check(words.readOnly && send.textContent === 'Retry', 'The lost reply locks Retry before renewal.');
-   send.click();
    const renew = dialog.querySelector('[data-renew-capture]');
    await waitFor(() => !renew.closest('[data-replace-capture]').hidden && !renew.disabled);
-   check(words.readOnly && send.disabled, 'Retry pauses until the user chooses how to handle the expired screenshot.');
+   check(words.readOnly && send.disabled, 'The Send pauses until the user chooses how to handle the expired screenshot.');
    renew.click();
    await waitFor(() => !send.disabled);
    const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
@@ -2143,7 +1979,7 @@ async function checkListRetry() {
          'Each Send uses the same draft ID.');
    check(posts[0].capture_key === firstKey && posts[1].capture_key === firstKey &&
          posts[2].capture_key.startsWith(posts[0].request_id) && posts[2].capture_key !== firstKey &&
-         posts[2].defer_capture, 'Retry requests a new capture after the first one expires.');
+         posts[2].defer_capture, 'The Send requests a new capture after the first one expires.');
    check(!sessionStorage.getItem(draftKey), 'A successful Send clears the draft ID.');
    check(sessionStorage.getItem(draftPrefix + posts[0].request_id) === null,
          'A successful Send clears the draft slot.');
@@ -2152,7 +1988,7 @@ async function checkListRetry() {
 }
 (async () => {
  try {
-  launch.click();
+  if (!(shippedUnsent ? restored?.scheduled : restored && !shippedPointer)) launch.click();
   if (!await (shippedUnsent ? checkSeparateScheduledDraft() : checkListRetry())) return;
  } catch (error) {
   failures.push(String(error));
@@ -2226,24 +2062,24 @@ async function send(words = '', select = '') {
     return;
    }
   } else {
+   let created = 0;
+   document.addEventListener('review-item-created', () => { created++; });
    const pending = new Map(earlier.map(item => [item.request_id, item]));
-   for (const _ of earlier) {
-    const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
-    const {item, shown, toast} = await send();
-    const original = pending.get(item.request_id);
-    check(original?.recipient_id === shown, 'Reload restores the draft ID and its recipient.');
-    check(JSON.stringify(original) === JSON.stringify(item), 'Retry sends the original payload.');
-    check(toast.querySelector('span').textContent === 'Sending.', 'A retry that can recover a filing shows Sending.');
-    toast.getAnimations()[0].finish();
-    await Promise.race([created,
-     new Promise((resolve, reject) => setTimeout(() => reject(new Error('Retry did not report a saved item.')), 8000))
-    ]);
+   const toasts = () => [...window.top.document.querySelectorAll('[data-send-undo]')]
+    .filter(toast => toast.querySelector('button') && toast.getAnimations().length);
+   await waitFor(() => posts.length === earlier.length && toasts().length === earlier.length);
+   check(!document.querySelector('dialog[open]'), 'The page load sends the drafts without the window.');
+   for (const item of posts) {
+    check(JSON.stringify(pending.get(item.request_id)) === JSON.stringify(item), 'The page load sends the original payload.');
     pending.delete(item.request_id);
-    check(sessionStorage.getItem(prefix + item.request_id) === null, 'A save removes its own recovery slot.');
-    check([...pending.keys()].every(id => sessionStorage.getItem(prefix + id) !== null),
-          'A save keeps the other recovery slot.');
    }
-   check(!pending.size, 'The dialog recovers both drafts.');
+   check(!pending.size, 'The page load sends both drafts.');
+   check(toasts().every(toast => toast.querySelector('span').textContent === 'Sending.'),
+         'A repeated Send that can recover a filing shows Sending.');
+   for (const toast of toasts()) toast.getAnimations()[0].finish();
+   await waitFor(() => created === earlier.length);
+   check(earlier.every(item => sessionStorage.getItem(prefix + item.request_id) === null),
+         'Each save removes its own recovery slot.');
   }
  } catch (error) { failures.push(String(error)); }
  sessionStorage.removeItem(probeKey);
@@ -2278,7 +2114,7 @@ if (scenario === 'reload') {
      return Promise.reject(new TypeError('Send did not reach the server.'));
     }
     check(earlier.cleared ? item.request_id !== earlier.requestId : item.request_id === earlier.requestId,
-          'Retry keeps the ID after reload. A kind change creates a new ID.');
+          'The Send after a reload keeps the ID. A kind change creates a new ID.');
     if (!earlier.cleared) return Promise.resolve(Response.json({error:'The server refused this Send.'}, {status:409}));
    }
   }
@@ -2297,6 +2133,7 @@ async function open() {
  await waitFor(() => loading.hidden);
  if (include.checked) include.click();
 }
+const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled;
 function checkEmpty() {
  check(!selected() && send.disabled && !status.hidden &&
        status.textContent === 'The recipient you chose is not available. Choose a recipient.',
@@ -2304,10 +2141,12 @@ function checkEmpty() {
 }
 (async () => {
  try {
-  await open();
-  selectType('investigation');
-  words.value = 'Keep the recipient for this draft.';
-  words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+  if (!earlier || earlier.cleared) {
+   await open();
+   selectType('investigation');
+   words.value = 'Keep the recipient for this draft.';
+   words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+  }
   if (earlier?.cleared) {
    checkEmpty();
    check(!!alternate(), 'The recipient is available again after the reload.');
@@ -2321,10 +2160,10 @@ function checkEmpty() {
     }
    }
   } else if (earlier) {
-   check(selected() === 'cargo-liner' && !send.disabled, 'Reload restores the selected recipient.');
-   check(words.readOnly && send.textContent === 'Retry', 'Reload requires Retry for the submitted draft.');
-   send.click();
-   await waitFor(() => !words.readOnly && send.form.getAttribute('aria-busy') === 'false');
+   // The page load sends the draft again. The refusal shows the window.
+   await waitFor(() => dialog.open && !words.readOnly && send.form.getAttribute('aria-busy') === 'false');
+   check(selected() === 'cargo-liner' && words.value === 'Keep the recipient for this draft.',
+         'A refusal after the reload restores the selected recipient and the words.');
    selectType('proposal');
    checkEmpty();
    selectType('investigation');
@@ -2348,7 +2187,7 @@ function checkEmpty() {
    } else {
     if (scenario === 'refresh') await fetch('/restart', {method:'POST'});
     send.click();
-    await waitFor(() => send.form.getAttribute('aria-busy') === 'false');
+    await waitFor(() => scenario === 'reload' ? sendsAgain() : send.form.getAttribute('aria-busy') === 'false');
     if (scenario === 'refresh') {
      check(!alternate(), 'The refreshed options exclude the retired recipient.');
      checkEmpty();
@@ -2535,7 +2374,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                     capture_limits = new_item_dialog.LivePageCaptureLimits(1_000_000, 4_000_000, 4096, 2160)
                     capture = (new_item_dialog.read_live_page_capture(cast(object, value), limits=capture_limits).request
                                if isinstance(value, dict) and "document_gzip" in value
-                               else new_item_dialog.read_page_capture(value, limits=capture_limits))
+                               else new_item_dialog.read_page_capture(cast(object, value), limits=capture_limits))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
                 with (patch.dict(os.environ, fixture.environment()),
                       patch.object(Path, "home", return_value=fixture.root),
@@ -2577,10 +2416,12 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            if not firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", finished,
-                                          window_size=(1440, 900), timeout=75):
-                missing = [width for width, fixture in fixtures.items() if not fixture.completed]
-                raise AssertionError(f"Firefox did not report results for dialog fixtures {missing}.")
+            firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", finished,
+                                   window_size=(1440, 900), timeout=75)
+        except AssertionError as error:
+            missing = [width for width, fixture in fixtures.items() if not fixture.completed]
+            error.add_note(f"Firefox did not report results for dialog widths {missing}.")
+            raise
         finally:
             server.shutdown()
             thread.join(1)
@@ -2591,6 +2432,7 @@ class NewItemDialogTests(unittest.TestCase):
     def setUp(self) -> None:
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(configuration / "review_links.conf")
+        _ = write_config_fixture(configuration / "user_zone.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
     def test_saved_item_and_image_limits_use_the_machine_key(self) -> None:
@@ -2696,11 +2538,11 @@ class NewItemDialogTests(unittest.TestCase):
         self.check_assignee_choice("edit-cancel")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_none_assignee_survives_reload_and_retry(self) -> None:
+    def test_none_assignee_survives_a_reload_during_the_repeated_send(self) -> None:
         self.check_assignee_choice("retry")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_unfiled_submitted_draft_offers_retry_and_cancel(self) -> None:
+    def test_unfiled_submitted_draft_goes_again_until_cancel(self) -> None:
         probe = r"""
 const actualFetch = window.fetch;
 const dialog = document.querySelector('#review-new-item');
@@ -2742,19 +2584,25 @@ async function open() {
   sessionStorage.setItem(pointer, 'morty');
   sessionStorage.setItem('console.list.pending-send.state.' + requestId, 'true');
   sessionStorage.setItem(draftKey, JSON.stringify({mode:'live', payload:{
-   request_id:requestId, kind:'question', recipient_id:'morty', page:'list', words:'Keep these words for Retry.'
+   request_id:requestId, kind:'question', recipient_id:'morty', page:'list', words:'Keep these words.'
   }}));
   await open();
-  if (lookups !== 1 || button.textContent !== 'Retry' || button.disabled ||
-      !words.readOnly || words.value !== 'Keep these words for Retry.')
-   throw new Error('The unfiled draft must offer Retry with the submitted words.');
-  if (!dialog.querySelector('[data-later-draft]').hidden || !dialog.querySelector('[data-cancel]').getClientRects().length)
-   throw new Error('The failed send must offer Retry and Cancel.');
-  dialog.querySelector('[data-cancel]').click();
+  const cancel = dialog.querySelector('[data-cancel]');
+  while (posts < 2) await new Promise(resolve => setTimeout(resolve, 20));
+  if (lookups !== 1 || button.textContent !== 'Sending…' || !button.disabled || !dialog.open ||
+      !words.readOnly || words.value !== 'Keep these words.')
+   throw new Error('The unfiled draft must go again by itself with the submitted words.');
+  if (!dialog.querySelector('.new-item-error').hidden || !dialog.querySelector('[data-later-draft]').hidden ||
+      cancel.disabled || !cancel.getClientRects().length)
+   throw new Error('The window must offer Cancel and show no error.');
+  cancel.click();
+  const sent = posts;
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  if (posts !== sent) throw new Error('Cancel must end the repeated sends.');
   if (dialog.open || sessionStorage.getItem(draftKey) !== null || sessionStorage.getItem(pointer) !== null)
    throw new Error('Cancel must clear both saved draft entries.');
   await open();
-  if (button.textContent !== 'Send' || words.value || lookups !== 1 || posts !== 0)
+  if (button.textContent !== 'Send' || words.value || lookups !== 1 || posts !== sent)
    throw new Error('Reopening after Cancel must show a fresh draft without sending.');
  } catch (error) {
   failures.push(String(error));
@@ -2856,6 +2704,16 @@ const chooseChip = id => {
 (async () => {
  const failures = [];
  try {
+  if (recovering) {
+   // The page load sends the stored draft again.
+   await new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+   check(!dialog.open && posts.length === 1 && posts[0].assignee_id === null && posts[0].recipient_id === 'dwight',
+         'The repeated Send must keep None and the producer.');
+   check(posts[0].request_id === submitted.payload.request_id && posts[0].token === 'fresh',
+         'The repeated Send must keep the draft ID and use the current token.');
+   await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+   return;
+  }
   const editing = scenario.startsWith('edit-');
   const reloaded = editing && sessionStorage.getItem('reload-edit');
   if (!reloaded || scenario === 'edit-cancel') trigger.click();
@@ -2901,11 +2759,7 @@ const chooseChip = id => {
    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
    return;
   }
-  if (recovering) {
-   check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
-   check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');
-   check(routeEnd() === 'dwight assigns it', 'Recovery must show the saved route.');
-  } else {
+  {
    check(menu.hidden && assignees().every(input => !input.getClientRects().length),
          'The assignee options must start hidden.');
    change.click();
@@ -2916,6 +2770,9 @@ const chooseChip = id => {
    check(routeEnd() === builds.labels[0].textContent,
          'The route must show the page default.');
    if (scenario === 'other-menu') {
+    const style = getComputedStyle(menu);
+    check(style.borderTopWidth === '1px' && style.borderTopStyle === 'solid' && style.paddingTop === '4px',
+          'The assignee menu must have a border and padding.');
     const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
     check(labels.map(row => row.textContent).join(',') === 'None,builds,Other studio personnel',
           'The menu must show None, builds, and Other studio personnel in that order.');
@@ -3180,12 +3037,13 @@ const chooseChip = id => {
   const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
   check(!send.disabled, 'Send must be available.');
   send.click();
-  if (scenario === 'retry' && !recovering) {
-   await observe(() => send.textContent === 'Retry' && !send.disabled, 'The lost reply did not offer Retry.');
+  if (scenario === 'retry') {
+   await observe(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled,
+                 'The failed Send did not wait to go again.');
    const stored = JSON.parse(sessionStorage.getItem(draftKey));
    check(stored.payload.assignee_id === null && posts[0].assignee_id === null,
          'The saved draft and first Send must use null.');
-   check(separate.hidden && checked() === none, 'Retry must keep None and hide separate editing.');
+   check(separate.hidden && checked() === none, 'The repeated Send must keep None and hide separate editing.');
    location.reload();
    return;
   }
@@ -3206,10 +3064,6 @@ const chooseChip = id => {
         posts.every(post => post.assignee_id === ({default:'builds', 'other-selection':'release'}[scenario] ?? null)),
         'Send must use the assignee shown in the route.');
   check(posts[0].recipient_id === (scenario === 'producer' ? 'release' : 'dwight'), 'Send must use the selected producer.');
-  if (recovering) {
-   check(posts[0].request_id === submitted.payload.request_id && posts[0].token === 'fresh',
-         'Retry must keep the draft ID and use the current token.');
-  }
  } catch (error) {
   failures.push(String(error));
  }
@@ -3545,8 +3399,8 @@ window.fetch = (path, options) => {
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
             capture_dialogs({1440: fixture}, pages={1440: page})
         self.assertEqual(fixture.results, [])
-        self.assertEqual(len(fixture.posts), 1 if reload_after_send else 2)
-        if not reload_after_send:
+        self.assertEqual(len(fixture.posts), 1 if shipped_pointer else 2)
+        if not shipped_pointer:
             self.assertEqual(fixture.posts[0].request_id, fixture.posts[1].request_id)
         with patch.dict(os.environ, fixture.environment()):
             record, = investigation.records(owner.id)
@@ -3727,7 +3581,12 @@ async function sendWords() {
  const count = sends.length;
  send.click();
  await until(() => sends.length > count, 'Send did not reach the server.');
- await until(() => send.form.getAttribute('aria-busy') === 'false', 'Send did not settle.');
+ await until(() => send.form.getAttribute('aria-busy') === 'false' || sendsAgain(), 'Send did not settle.');
+}
+const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && !close.disabled;
+async function finishResend(count) {
+ await until(() => sends.length === count && send.form.getAttribute('aria-busy') === 'false',
+             'The Send did not go again by itself.');
 }
 function checkReleased() {
  const {owners, activePreview, pendingBytes} = dialog.captureStateForTest();
@@ -3755,13 +3614,12 @@ async function checkOtherPage() {
  launch.closest('[data-page-owner]').dataset.pageOwner = 'images';
  heading.textContent = 'Images';
  launch.click();
- await until(() => send.textContent === 'Retry' && !send.disabled, 'Retry did not restore the Builds draft.');
- await sendWords();
+ await finishResend(1);
  const [first] = sends.map(request => request.payload);
  check(first.request_id === earlier.request_id && first.page === 'builds' && first.words === earlier.words,
-       'Retry preserves the Builds route and the submitted words.');
+       'The repeated Send preserves the Builds route and the submitted words.');
  check(!uploads.length && !first.capture_key && !first.defer_capture && !first.page_state,
-       'The Builds retry does not capture Images.');
+       'The repeated Builds Send does not capture Images.');
 }
 (async () => {
  try {
@@ -3861,8 +3719,8 @@ async function checkOtherPage() {
    return;
   }
   if (['lost','error-close'].includes(outcome)) {
-   check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
-         'A lost response locks Retry and keeps the capture.');
+   check(dialog.open && notice.hidden && words.readOnly && !upload.signal?.aborted,
+         'A lost response locks the words, shows no error and keeps the capture.');
    if (outcome === 'error-close') {
     close.click();
     check(upload.aborted, 'Cancel after a failed Send aborts the capture.');
@@ -3871,12 +3729,12 @@ async function checkOtherPage() {
     await until(() => dialog.querySelector('[data-recipients-loading]').hidden, 'The new dialog did not load.');
     check(dialog.open && send.textContent === 'Send' && send.disabled && !words.value,
           'Reopen shows a fresh draft after Cancel.');
-    check(sends.length === 1, 'Reopen does not retry the canceled draft.');
+    check(sends.length === 1, 'Reopen does not send the canceled draft.');
     close.click();
     return;
    }
-   await sendWords();
-   check(JSON.stringify(sends[1].payload) === JSON.stringify(first), 'Retry sends the original request.');
+   await finishResend(2);
+   check(JSON.stringify(sends[1].payload) === JSON.stringify(first), 'The repeated Send uses the original request.');
   }
   if (outcome === 'continuation-compression') {
    await until(() => preparationReady && !send.disabled, 'Send did not become available during compression.');
@@ -4046,13 +3904,64 @@ window.fetch = (path, options = {}) => {
         self.assert_held_send("second-draft")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_send_goes_again_after_the_window_closes(self) -> None:
+        probe = r"""
+const failures = [], posts = [], nativeFetch = window.fetch;
+const dialog = document.querySelector('#review-new-item'), words = dialog.querySelector('textarea');
+const send = dialog.querySelector('[type="submit"]'), close = dialog.querySelector('[data-close]');
+const check = (ok, message) => { if (!ok) failures.push(message); };
+const until = async (test, message) => {
+ const end = performance.now() + 8000;
+ while (!test()) {
+  if (performance.now() > end) throw new Error(message);
+  await new Promise(resolve => setTimeout(resolve, 10));
+ }
+};
+window.fetch = async (path, options = {}) => {
+ if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
+ if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc'}]});
+ const item = JSON.parse(options.body);
+ if (!item.request_id || item.page_capture) return Response.json({}, {status:503});
+ posts.push(item);
+ return posts.length < 3 ? Response.json({error:'The server starts.'}, {status:503})
+                         : Response.json({id:'I1',key:'investigation/owner/I1'});
+};
+(async () => {
+ try {
+  const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+  document.querySelector('[data-owner-new]').click();
+  await until(() => dialog.querySelector('[name="recipient_id"]:checked'), 'The recipient did not load.');
+  dialog.querySelector('[name="kind"][value="investigation"]').click();
+  dialog.querySelector('[name="include_page"]').click();
+  words.value = 'Keep these words until the server confirms.';
+  words.dispatchEvent(new Event('input', {bubbles:true}));
+  send.click();
+  await until(() => dialog.open && send.textContent === 'Sending…' && !close.disabled, 'The window did not show again.');
+  check(posts.length === 1 && words.readOnly && dialog.querySelector('.new-item-error').hidden,
+        'The window keeps the words and shows no error.');
+  close.click();
+  check(!dialog.open, 'The window closes while the draft waits.');
+  await until(() => posts.length === 2, 'The closed draft did not go again.');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  check(!dialog.open, 'A further failure keeps the window closed.');
+  const event = await created;
+  check(event.detail.id === 'I1' && posts.length === 3 && !dialog.open &&
+        posts.every(post => JSON.stringify(post) === JSON.stringify(posts[0])), 'Each Send uses the same draft.');
+  check(sessionStorage.getItem('console.new-item.submitted') === null, 'The save clears the stored draft.');
+ } catch (error) { failures.push(String(error)); }
+ await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_recovers_two_unresolved_drafts_after_reload(self) -> None:
         page = bug_fixture_page(script=TWO_LIST_DRAFTS_PROBE).replace(
             b'data-page-owner="review"', b'data-page-owner="list"')
         self.assertEqual(firefox_probe_results(page), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_failed_held_send_reopens_the_new_item_with_the_error(self) -> None:
+    def test_failed_held_send_goes_again_by_itself(self) -> None:
         self.assert_held_send("failure")
 
     def assert_held_send(self, outcome: str) -> None:
@@ -4153,6 +4062,26 @@ window.fetch = (path, options = {}) => {
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
         self.assertIn('data-capture-slot hidden', markup)
+
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        kinds = ("bug", "enhancement", "feature", "investigation", "proposal", "question", "scheduled", "task")
+        for kind in kinds:
+            key = f"types.{kind}.shown="
+            text = text.replace(key + kind.title(), key + f'File "{kind}" & review')
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            changed = new_item_dialog.render()
+        reads.assert_called_once()
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                label = f'File &quot;{kind}&quot; &amp; review'
+                button = changed.split(f'<label class="new-item-chip" data-kind="{kind}"', 1)[1].split("</label>", 1)[0]
+                self.assertIn(f'title="{label}"', button)
+                self.assertIn(f'name="kind" value="{kind}" aria-label="{label}"', button)
+                original = markup.split(f'<label class="new-item-chip" data-kind="{kind}"', 1)[1].split("</label>", 1)[0]
+                self.assertEqual(button.split("data-button-face>", 1)[1], original.split("data-button-face>", 1)[1])
+        with self.assertRaisesRegex(new_item_dialog.ScheduledDraftRequired, 'Start a new File "scheduled" & review draft'):
+            _ = new_item_dialog.read_scheduled_draft_id(None)
 
     def test_build_step_retry_uses_a_receipt_from_before_display_text(self) -> None:
         fixture = DialogFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))

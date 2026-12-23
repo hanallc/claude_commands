@@ -70,6 +70,19 @@ elif arguments[:1] == ["doc"]:
                                  "sources": {name: Path(name).read_text(encoding="utf-8")
                                              for name in ("alpha/src/lib.rs", "beta/src/lib.rs")},
                                  "notes_present": Path("notes.md").exists()}) + "\n")
+    if "TEST_DOC_SEARCH" in os.environ:
+        import signal
+        doc = Path(os.environ["CARGO_TARGET_DIR"]) / "doc"
+        index = doc / "search.index"
+        if os.environ["TEST_DOC_SEARCH"] == "stop":
+            index.mkdir(parents=True)
+            (index / "broken").write_text("missing column")
+            (doc / "other.html").write_text("other crate")
+            os.kill(os.getpid(), signal.SIGTERM)
+        if (index / "broken").is_file():
+            sys.exit("failed to read column from disk")
+        index.mkdir(exist_ok=True)
+        (index / "entry").write_text("new column")
     if os.environ.get("TEST_EDIT_DURING_DOC"):
         with Path(os.environ["TEST_EDIT_DURING_DOC"]).open("a", encoding="utf-8") as source:
             source.write("// edited during rustdoc\n")

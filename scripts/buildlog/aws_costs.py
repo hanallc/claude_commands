@@ -199,9 +199,10 @@ def runs_by_day(state: ledger.LedgerEvidence, rows: Sequence[dict[str, object]],
     """Join launches to box lifetimes and split box time at UTC midnight."""
     launched: dict[str, dict[str, object]] = {}
     finished: dict[str, int] = {}
+    fallback: dict[str, str] = {}
     for row in rows:
         attempt = row.get("attempt")
-        if not isinstance(attempt, str) or row.get("result") not in ("launched", "finished"):
+        if not isinstance(attempt, str) or row.get("result") not in ("launched", "finished", "fallback"):
             continue
         try:
             at = int(float(str(row["time"])))
@@ -211,8 +212,10 @@ def runs_by_day(state: ledger.LedgerEvidence, rows: Sequence[dict[str, object]],
             continue
         if row["result"] == "launched":
             _ = launched.setdefault(attempt, row)
-        else:
+        elif row["result"] == "finished":
             finished[attempt] = at
+        elif (saved := recorded_job(row.get("gate_job"))) and saved.unit:
+            fallback[attempt] = recorded_unit(saved.unit)
 
     reservations = {row.attempt: row for row in state.gate_reservations}
     days: dict[str, list[Run]] = defaultdict(list)
@@ -243,7 +246,9 @@ def runs_by_day(state: ledger.LedgerEvidence, rows: Sequence[dict[str, object]],
         step = (MODE_STEPS.get(str(launch.get("mode") or "")) if "gate_job" not in launch
                 else identity.step if identity is not None else None)
         job = names.get(step) if step is not None else None
-        unit = recorded_unit(launch.get("unit")) or recorded_unit(identity.unit if identity else None) or None
+        unit = recorded_unit(launch.get("unit")) or recorded_unit(identity.unit if identity else None)
+        if not launch:
+            unit = fallback.get(attempt, "")
         first = date.fromisoformat(bill_day(start))
         last = date.fromisoformat(bill_day(max(start, end - 1)))
         for offset in range((last - first).days + 1):
@@ -252,7 +257,7 @@ def runs_by_day(state: ledger.LedgerEvidence, rows: Sequence[dict[str, object]],
             seconds = max(0, min(end, right) - max(start, left))
             transfer = (reservation.gpu_bundle_transfer if offset == 0 and reservation is not None
                         else ledger.NoGpuBundleTransfer())
-            days[day.isoformat()].append(Run(attempt, start, job, unit, zone, run_cost.FinishedGateRun(
+            days[day.isoformat()].append(Run(attempt, start, job, unit or None, zone, run_cost.FinishedGateRun(
                 size, region, mode, day.isoformat(), Decimal(0), Decimal(seconds)), transfer))
     return days
 

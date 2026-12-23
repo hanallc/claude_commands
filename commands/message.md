@@ -56,7 +56,9 @@ Send faults, blocks, and nate's own words at once.
   The roster hides closed workers by default; `--all` includes them.
 - Send to a roster address with `send.py --to <address> --from "<your session name>" --text "<message>"`.
   Omit `--from` or give your own staff name when you send as yourself.
-  Use `session:<id>` for Claude, `worker:<unit>/<short name>` for staff workers, or `codex:<thread id>` for Codex daemon sessions.
+  Use `session:<id>` for Claude.
+  Use `worker:<unit>/<short name>` for staff workers.
+  Use `codex:<thread id>` for a proved Codex pane thread or a loaded daemon thread.
   A unique name also works.
   Addresses find their machine without `--machine`.
   A `uds:<path>` always selects this machine's socket.

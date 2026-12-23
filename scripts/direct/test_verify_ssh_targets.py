@@ -18,7 +18,7 @@ from scripts.direct import verify_doc_test_support as doc_support
 from scripts.build_targets import test_ssh_eligibility as eligibility_support
 from scripts.build_targets import build_targets
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test import mac_test, claim_state
+from scripts.mac_test import mac_test, claim_state, offload_folder_record
 
 from scripts.lib import process_start as process_identity
 
@@ -179,7 +179,7 @@ class SshResultBoundaryTests(unittest.TestCase):
         offload = eligibility_support.offload
         destination = self.fixture.root / "result"
         evidence = offload.AttemptEvidence(slot=2, completion="confirmed", cleanup="unconfirmed",
-                                          unresolved_count=offload.UnresolvedLeftoverCount(), evidence_at=150.5)
+                                          unresolved_count=offload_folder_record.UnresolvedLeftoverCount(), evidence_at=150.5)
         with redirect_stdout(io.StringIO()):
             status = offload.write_result(offload.PassedOnTarget(4.5), offload.ResultFile(destination),
                                           target="linux", evidence=evidence)

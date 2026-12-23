@@ -79,6 +79,13 @@ Use `repair` to restore a lost record.
 It reads the berth mapping under the stored work name.
 It can recover a legacy reservation that the director held under the session ID.
 It confirms `active` on the board, then restores `Active` and logs and posts the repair.
+The reservation must belong to the folder in `--repo`. Repair refuses a reservation of another folder and does not change the record.
+Repair reads the folder from the berth journal, or from the board if the journal gives none.
+If neither gives a folder, repair restores the record.
+The phase keeps the folder answer in `reservation_folder.json`. The next edit reads only the later journal events.
+The edit hook does not report a lost record for the mapping of another folder.
+A phase that waits for its first edit with such a mapping takes no edit and does not hold that reservation.
+The edit uses the ad hoc work of its own folder. Berth refuses a claim of the phase there and names the way to start new work.
 Without a live mapping, repair resets an `Active` record whose reservation has board status `outstanding` or `released_after_checkpoint`.
 The new state is `enrolled_awaiting_first_touch`.
 The kept board answer and baselines stay unchanged.
@@ -195,11 +202,35 @@ Do not dispatch until this contract reaches one of its four persisted states.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
-   When the response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
+   When cargo-berth has nothing to report, the hook claims nothing for a read.
+   A newer cargo-berth then sets `berth.stop` to false with no message. An older one exits 0 and prints nothing.
+   It still applies the refusals of `check_edit` that need no claim to each new changed path.
+   One example is a path that no files list covers.
+   It reads the board. A path that another worktree blocks goes to `cargo-berth check`.
+   A path that this worktree released and then wrote again also goes there, and the check claims it.
+   This applies to a plain, a kept (`--keep-work`) and an abandoned release.
+   For the last two, the board can state the time of the last claim and not of the release.
+   A write between that claim and the release then also goes to the check.
+   The hook records the content of a released path. A `touch` or a `chmod` that Git does not record makes no claim.
+   The first check of a Codex session has no recorded content, so there the change time decides.
+   When a claim after a silent answer needs an order with another holder, the hook records no claim and no order.
+   It does not stop the worker. It names the paths and the holders, and the director decides.
+   The next shell command checks these paths again.
+   A path whose change time is not readable also gets a check at the next shell command.
+   When the board is not readable, each new changed path goes to `cargo-berth check`.
+   When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn.
+   Codex ends the hook after 30 seconds. The hook ends its steps after 25 seconds and tells the worker.
+   The next shell command does the check again.
+   At this limit, cargo-berth can hold a claim that the run state does not record.
+   That claim is valid. The next check that asks cargo-berth finds it under the work name, records it and makes no second claim.
+   When no check asks, the checkpoint finds and records it the same way.
    The shell hook needs separate registration.
 5. Use the checkpoint commands for full drift and release.
    These commands select the work name and the recorded reservation.
    Legacy work uses its original Berth key until release.
    Release removes the name from the unit's allocation list.
+6. Run a probe of phase or berth state only with
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/closed_copy.py --session-dir <run> --repo <repo> -- <program>`.
+   The probe reads the real paths. Its writes end with it and change no live run.
 </CoordinatePhaseReservation>

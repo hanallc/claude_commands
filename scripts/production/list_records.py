@@ -4,13 +4,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import stat
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field, fields as data_fields, is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from enum import Enum, StrEnum
@@ -24,8 +26,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange
+from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -35,23 +38,7 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
-class ItemState(StrEnum):
-    NEW = "New"
-    # List 1103: the item has an owner and a place in that owner's queue.
-    QUEUED = "Queued"
-    WORKING = "Working"
-    ANSWERED = "Answered"
-    SCHEDULED = "Scheduled"
-    DELIVERED = "Delivered"
-    CLOSED = "Closed"
-
-
-class ItemMark(StrEnum):
-    NEEDS_ME = "Needs me"
-    WAITING_ON_QUESTION = "Waiting on question"
-    NEW_ANSWER = "New answer"
-    BLOCKED = "Blocked"
-    PAUSED = "Paused"
+AFTER_CONDITION = "Delivered"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -77,20 +64,6 @@ class ReportKind(StrEnum):
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
     TASK = "Task"
-
-
-class ItemType(StrEnum):
-    """Item 941: each item has exactly one type."""
-
-    BUG = "Bug"
-    ENHANCEMENT = "Enhancement"
-    FEATURE = "Feature"
-    INVESTIGATION = "Investigation"
-    PROPOSAL = "Proposal"
-    QUESTION = "Question"
-    TASK = "Task"
-    PLAN = "Plan"
-    SCHEDULED = "Scheduled"
 
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
@@ -415,9 +388,11 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
-                    "start-delay", "edit-title", "edit-description", "unpause", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "start-delay", "edit-title", "edit-description", "unpause",
+                    "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -486,7 +461,8 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -502,9 +478,13 @@ class PageFeedback:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
 
     @property
+    def assignment_notice(self) -> bool:
+        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment")
+
+    @property
     def studio_save_notice(self) -> bool:
         return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
-                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+                or (self.action in ("park", "unpause", "moved-form") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -525,6 +505,7 @@ class PageFeedback:
 class AskKind(StrEnum):
     GO = "go"
     APPROVAL = "approval"
+    CHOICE = "choice"
 
 
 ASK_ID = re.compile(r"A[1-9][0-9]*")
@@ -542,6 +523,7 @@ class GoState(StrEnum):
 
 
 class NoGoDetails(Enum):
+    CHOICE = "choice ask"
     APPROVAL = "approval ask"
     LEGACY = "Go ask without team details"
 
@@ -551,6 +533,30 @@ class GoRequestDetails:
     team: staff.StaffId
     stops: str
     command: str = ""
+
+
+@dataclass(frozen=True)
+class ChoiceDetails:
+    answers: tuple[str, ...]
+    then: str
+
+    def __post_init__(self) -> None:
+        if not 2 <= len(self.answers) <= 4 or len({" ".join(a.split()) for a in self.answers}) != len(self.answers):
+            raise ListError("a choice needs 2 to 4 different answers")
+        for answer in self.answers:
+            validate_one_line(answer, "--answer")
+        validate_one_line(self.then, "--then")
+
+
+type AskDetails = GoRequestDetails | NoGoDetails | ChoiceDetails
+
+
+@dataclass(frozen=True)
+class ChoiceAnswered:
+    closed: datetime
+    go_id: str
+    answer: str
+    state: ClassVar[GoState] = GoState.GIVEN
 
 
 @dataclass(frozen=True)
@@ -608,12 +614,12 @@ class AskWithdrawnState:
     state: ClassVar[GoState] = GoState.WITHDRAWN
 
 
-type AskStatus = AskOpen | AskGiven | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
+type AskStatus = AskOpen | AskGiven | ChoiceAnswered | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
 
 
 @dataclass(frozen=True)
 class Ask:
-    """Name one action that waits for nate's Go or Approved on the List page."""
+    """Record a question, a Go request or an approval request on the List page."""
 
     ask_id: str
     kind: AskKind
@@ -622,7 +628,7 @@ class Ask:
     target: staff.StaffId
     config: bool
     opened: datetime
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.LEGACY
     status: AskStatus = AskOpen()
 
     def __post_init__(self) -> None:
@@ -635,6 +641,8 @@ class Ask:
 
     @property
     def team(self) -> staff.StaffId | NoGoDetails:
+        if isinstance(self.details, ChoiceDetails):
+            return NoGoDetails.CHOICE
         return self.details.team if isinstance(self.details, GoRequestDetails) else self.details
 
     @property
@@ -651,7 +659,7 @@ class Ask:
 
     @property
     def go_id(self) -> str:
-        return self.status.go_id if isinstance(self.status, (AskGiven, GoRunning, GoResult)) else ""
+        return self.status.go_id if isinstance(self.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)) else ""
 
     @property
     def result(self) -> str:
@@ -971,6 +979,91 @@ class NativeQuestionItem:
     source_key: str
 
 
+class FoundWorkAnswer(StrEnum):
+    ADD = "add"
+    DENY = "deny"
+    START = "start"
+    QUEUE = "queue"
+
+    @property
+    def label(self) -> str:
+        return {self.ADD: "Add it to this item", self.DENY: "Deny it",
+                self.START: "New item, work on now", self.QUEUE: "New item, add to queue"}[self]
+
+
+class WordsOnly(Enum):
+    ANSWER = "words"
+
+
+class NoNewItem(Enum):
+    ABSENT = "no new item"
+
+
+@dataclass(frozen=True)
+class WaitingWork:
+    pass
+
+
+@dataclass(frozen=True)
+class ContinuingWork:
+    pass
+
+
+@dataclass(frozen=True)
+class FoundWork:
+    title: str
+    words: str
+    done_when: str
+    item_type: ItemType
+    recommended: FoundWorkAnswer
+    reason: str
+
+
+@dataclass(frozen=True)
+class AgentQuestionOpen:
+    pass
+
+
+@dataclass(frozen=True)
+class AgentQuestionAnswer:
+    time: datetime
+    words: str
+    answer: FoundWorkAnswer | WordsOnly
+    number: int | NoNewItem = NoNewItem.ABSENT
+
+
+@dataclass(frozen=True)
+class AgentQuestionWithdrawal:
+    time: datetime
+    reason: str
+
+
+@dataclass(frozen=True)
+class AgentQuestion:
+    question_id: str
+    request: str
+    asker: staff.StaffId
+    words: str
+    opened: datetime
+    subject: WaitingWork | ContinuingWork | FoundWork
+    status: AgentQuestionOpen | AgentQuestionAnswer | AgentQuestionWithdrawal = AgentQuestionOpen()
+
+
+@dataclass(frozen=True)
+class AgentQuestionAsked:
+    question: AgentQuestion
+
+
+@dataclass(frozen=True)
+class AgentQuestionAnswered:
+    question: AgentQuestion
+
+
+@dataclass(frozen=True)
+class AgentQuestionWithdrawn:
+    question: AgentQuestion
+
+
 @dataclass(frozen=True)
 class ListItem:
     number: int
@@ -1021,6 +1114,7 @@ class ListItem:
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
     question_history: str = ""
+    record_details: new_records.RecordDetails = data_field(default_factory=dict)
     question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
@@ -1030,6 +1124,7 @@ class ListItem:
     not_before: Timestamp = NoTimestamp.UNSET
     later_reports: tuple[ListReport, ...] = ()
     proofs: tuple[ListProof, ...] = ()
+    agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
@@ -1332,7 +1427,7 @@ PageReceipt = PageRequest | QuestionRequestReceipt | UnparkNoChangeReceipt
 PageActivity = PageFeedback | PageReceipt
 
 
-ListEvent = (FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
+ListEvent = (AgentQuestionAsked | AgentQuestionAnswered | AgentQuestionWithdrawn | FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
              | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
              | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
 
@@ -1845,9 +1940,20 @@ def _validate_ask(ask: Ask) -> None:
     _ = staff_id(ask.target, "ask target")
     for moment in (ask.opened, ask.closed):
         validate_time(moment)
-    if isinstance(ask.status, (AskGiven, GoRunning, GoResult)):
+    if isinstance(ask.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)):
         if not ask.go_id or any(char.isspace() for char in ask.go_id):
             raise ListError("a grant needs a go id without spaces")
+    if ask.kind is AskKind.CHOICE:
+        if not isinstance(ask.details, ChoiceDetails):
+            raise ListError("a choice needs answers and a Then line")
+        if isinstance(ask.status, ChoiceAnswered):
+            if ask.status.answer not in ask.details.answers:
+                raise ListError("the answer must match a choice")
+        elif not isinstance(ask.status, (AskOpen, AskWithdrawnState)):
+            raise ListError("invalid choice status")
+        return
+    if isinstance(ask.status, ChoiceAnswered):
+        raise ListError("only a choice can have an answer")
     if ask.kind is AskKind.APPROVAL:
         if ask.details is not NoGoDetails.APPROVAL or not isinstance(ask.status, (AskOpen, AskGiven, AskWithdrawnState)):
             raise ListError("an approval cannot have Go request fields")
@@ -1890,9 +1996,11 @@ def _read_ask(value: object) -> Ask:
     if not isinstance(fields["config"], bool) or text["kind"] not in AskKind:
         raise ListError("invalid List ask")
     kind = AskKind(text["kind"])
+    if explicit_state and kind is AskKind.CHOICE:
+        raise ListError("a choice cannot have a Go state")
     if explicit_state and kind is not AskKind.GO:
         raise ListError("an approval cannot have Go request fields")
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
     if explicit_state and {"team", "stops", "command"} & fields.keys():
         expected.update(("team", "stops"))
         if "command" in fields:
@@ -1902,6 +2010,15 @@ def _read_ask(value: object) -> Ask:
                                    field_text(fields.get("command", ""), "command"))
     state = (GoState(field_text(fields["state"], "state")) if explicit_state else
              GoState.WITHDRAWN if withdrawn else GoState.GIVEN if text["closed"] else GoState.OPEN)
+    if kind is AskKind.CHOICE:
+        expected.update(("answers", "then"))
+        answers = fields.get("answers")
+        if not isinstance(answers, list):
+            raise ListError("a choice needs a list of answers")
+        details = ChoiceDetails(tuple(field_text(a, "answer") for a in cast(list[object], answers)),
+                                field_text(fields.get("then"), "then"))
+        if state is GoState.GIVEN:
+            expected.add("answer")
     if state in (GoState.DONE, GoState.REFUSED):
         expected.update(("result", "result_at"))
     if (fields.keys() != expected or (withdrawn and state is not GoState.WITHDRAWN)
@@ -1921,6 +2038,8 @@ def _read_ask_status(state: GoState, text: dict[str, str], fields: dict[str, obj
     closed = required_time(text["closed"])
     match state:
         case GoState.GIVEN:
+            if "answer" in fields:
+                return ChoiceAnswered(closed, text["go_id"], field_text(fields["answer"], "answer"))
             return AskGiven(closed, text["go_id"])
         case GoState.RUNNING:
             return GoRunning(closed, text["go_id"])
@@ -1943,6 +2062,99 @@ def _read_asks(text: str) -> tuple[Ask, ...]:
     asks = tuple(_read_ask(entry) for entry in cast(list[object], value))
     _validate_asks(asks)
     return asks
+
+
+FOUND_WORK_TYPES = (ItemType.BUG, ItemType.ENHANCEMENT, ItemType.FEATURE, ItemType.INVESTIGATION, ItemType.TASK)
+
+
+def validate_agent_question(q: AgentQuestion) -> None:
+    if not re.fullmatch(r"W[1-9][0-9]*", q.question_id) or not q.words.strip():
+        raise ListError("A question needs an ID and words.")
+    _ = request_id(q.request)
+    _ = staff_id(q.asker, "asker")
+    _validate_required_time(q.opened)
+    subject = q.subject
+    if isinstance(subject, FoundWork):
+        validate_one_line(subject.title, "found work title")
+        if (subject.item_type not in FOUND_WORK_TYPES or not subject.reason.strip()
+                or not subject.done_when.strip() or subject.words != q.words):
+            raise ListError("Found work needs a valid type, words, a result and a reason.")
+    status = q.status
+    if isinstance(status, AgentQuestionOpen):
+        return
+    _validate_required_time(status.time)
+    if isinstance(status, AgentQuestionWithdrawal):
+        if not status.reason.strip():
+            raise ListError("Give a reason to withdraw the question.")
+        return
+    if isinstance(subject, FoundWork) != isinstance(status.answer, FoundWorkAnswer):
+        raise ListError("Choose a valid answer for this question.")
+    if status.answer is WordsOnly.ANSWER and not status.words.strip():
+        raise ListError("Enter an answer.")
+    creates = status.answer in (FoundWorkAnswer.START, FoundWorkAnswer.QUEUE)
+    if creates != isinstance(status.number, int) or isinstance(status.number, int) and status.number < 1:
+        raise ListError("Invalid new item number for the answer.")
+
+
+def agent_question_fields(q: AgentQuestion) -> dict[str, object]:
+    fields: dict[str, object] = {"id": q.question_id, "request": q.request, "asker": q.asker,
+                                 "words": q.words, "opened": time_text(q.opened)}
+    subject = q.subject
+    if isinstance(subject, FoundWork):
+        fields.update(subject="found", title=subject.title, done_when=subject.done_when,
+                      item_type=subject.item_type, recommended=subject.recommended, reason=subject.reason)
+    else:
+        fields["subject"] = "waits" if isinstance(subject, WaitingWork) else "continues"
+    status = q.status
+    if isinstance(status, AgentQuestionOpen):
+        fields["status"] = "open"
+    elif isinstance(status, AgentQuestionWithdrawal):
+        fields.update(status="withdrawn", time=time_text(status.time), withdrawal=status.reason)
+    else:
+        fields.update(status="answered", time=time_text(status.time), reply=status.words, answer=status.answer.value)
+        if isinstance(status.number, int):
+            fields["number"] = status.number
+    return fields
+
+
+def _read_agent_question(value: object) -> AgentQuestion:
+    fields = json_fields(value)
+
+    def text(key: str) -> str:
+        return field_text(fields[key], key)
+
+    words = text("words")
+    subject: WaitingWork | ContinuingWork | FoundWork
+    match text("subject"):
+        case "waits":
+            subject = WaitingWork()
+        case "continues":
+            subject = ContinuingWork()
+        case "found":
+            subject = FoundWork(text("title"), words, text("done_when"), ItemType(text("item_type")),
+                                FoundWorkAnswer(text("recommended")), text("reason"))
+        case _:
+            raise ListError("Invalid question subject.")
+    status: AgentQuestionOpen | AgentQuestionAnswer | AgentQuestionWithdrawal
+    match text("status"):
+        case "open":
+            status = AgentQuestionOpen()
+        case "withdrawn":
+            status = AgentQuestionWithdrawal(required_time(text("time")), text("withdrawal"))
+        case "answered":
+            answer = WordsOnly.ANSWER if text("answer") == "words" else FoundWorkAnswer(text("answer"))
+            number = fields.get("number", NoNewItem.ABSENT)
+            if type(number) is not int and number is not NoNewItem.ABSENT:
+                raise ListError("Invalid found work number.")
+            status = AgentQuestionAnswer(required_time(text("time")), text("reply"), answer, number)
+        case _:
+            raise ListError("Invalid question status.")
+    question = AgentQuestion(text("id"), text("request"), staff_id(text("asker"), "asker"), words,
+                             required_time(text("opened")), subject, status)
+    validate_agent_question(question)
+    if fields.keys() != agent_question_fields(question).keys():
+        raise ListError("Invalid fields for this question.")
+    return question
 
 
 def validate_item_text(item: ListItem) -> None:
@@ -2010,9 +2222,15 @@ def validate_item(item: ListItem) -> None:
     _validate_tags(item.tags)
     validate_review_keys(item.reviews)
     _validate_asks(item.asks)
-    for report in (item.report, *item.later_reports):
-        if isinstance(report, NoListReport):
-            continue
+    seen_questions: set[str] = set()
+    for index, q in enumerate(item.agent_questions, 1):
+        validate_agent_question(q)
+        if q.question_id != f"W{index}" or q.request in seen_questions:
+            raise ListError("Invalid question number or duplicate request.")
+        seen_questions.add(q.request)
+    if item.later_reports and item.report is NoListReport.ABSENT:
+        raise ListError("later reports require a first report")
+    for report in item_reports(item):
         validate_one_line(report.evidence_key, "report evidence key")
         if report.original_evidence_key:
             validate_one_line(report.original_evidence_key, "original report evidence key")
@@ -2185,7 +2403,52 @@ def read_tags(value: object) -> tuple[Tag, ...]:
     return tags
 
 
-def shown_step(item: ListItem) -> WorkStep | NoStep:
+def item_reports(item: ListItem) -> tuple[ListReport, ...]:
+    return (item.report, *item.later_reports) if isinstance(item.report, ListReport) else ()
+
+
+def report_with_key(item: ListItem, key: str, scope: str = "") -> ListReport | NoListReport:
+    match: ListReport | NoListReport = NoListReport.ABSENT
+    for report in item_reports(item):
+        if report.evidence_key == key:
+            return report
+        if match is NoListReport.ABSENT and scope and report.submission_scope == scope:
+            match = report
+    return match
+
+
+def with_report(item: ListItem, report: ListReport) -> ListItem:
+    first = item.report
+    if isinstance(first, ListReport) and first.kind is report.kind and first.evidence_key == report.evidence_key:
+        return replace(item, report=report)
+    later = item.later_reports
+    for index, saved in enumerate(later):
+        if saved.kind is report.kind and saved.evidence_key == report.evidence_key:
+            return replace(item, later_reports=(*later[:index], report, *later[index + 1:]))
+    if isinstance(first, NoListReport):
+        return replace(item, report=report)
+    return replace(item, later_reports=(*item.later_reports, report))
+
+
+def map_reports(item: ListItem, change: Callable[[ListReport], ListReport]) -> ListItem:
+    first = change(item.report) if isinstance(item.report, ListReport) else item.report
+    return replace(item, report=first, later_reports=tuple(map(change, item.later_reports)))
+
+
+def with_proof(item: ListItem, proof: ListProof) -> ListItem:
+    if any(saved.id == proof.id for saved in item.proofs):
+        return item
+    return replace(item, proofs=(*item.proofs, proof))
+
+
+def change_verdicts(item: ListItem, key: str) -> tuple[ChangeVerdict, ...]:
+    return tuple(entry.what for entry in item.log
+                 if isinstance(entry.what, ChangeVerdict) and entry.what.evidence_key == key)
+
+
+def shown_step(item: ListItem | ListSummary) -> WorkStep | NoStep:
+    if isinstance(item, ListSummary):
+        return item.step
     if item.state is not ItemState.WORKING:
         return NoStep.ABSENT
     seen: set[str] = set()
@@ -2541,12 +2804,14 @@ def _read_tag_note(note: str) -> TagsChanged | str:
 # A known action must pass its existing checks after we separate extra keys.
 # Keep an unrecognized action or shape intact when its time and source are valid.
 _ACTION_KEYS = {
+    "Agent asked": {"question"}, "Agent answered": {"question"}, "Agent withdrew": {"question"},
     "Added": {"fields"}, "Updated": {"fields", "owner_update"}, "Parked": {"fields", "request"},
     "Closed": {"fields"}, "Answered": {"question_id"}, "Does not work": {"evidence_key", "words"},
     "Returned answer": {"source_key", "exchange_id", "words"}, "Question closed with item": {"question"},
     "Marked read": {"first_unseen", "through"}, "Reopened": set[str](),
     "Unparked": {"delivered_change", "delivered_item"}, "Linked reviews": {"keys"}, "Unlinked reviews": {"keys"},
     "Removed Evidence copy": {"copy"}, "Ask opened": {"ask"}, "Ask withdrawn": {"ask", "reason"},
+    "Choice answered": {"ask"}, "Answer not delivered": {"ask", "recipient"},
     "Go given": {"ask"}, "Go state changed": {"ask"}, "Go not delivered": {"ask", "recipient"},
     "Step started": {"event_id", "working_count", "tool", "worker", "step", "started"},
     "Not before passed": {"not_before"}, "Queue done": {"row"}, "Plan approved": {"revision", "button"},
@@ -2642,6 +2907,16 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 content = ReviewLinksChanged(action, keys)
             case {"action": "Removed Evidence copy", "copy": copy} if len(fields) == 2 and copy in ("checkins.json", "the List row"):
                 content = EvidenceCopyRemoved(copy)
+            case {"action": "Agent asked" | "Agent answered" | "Agent withdrew", "question": value}:
+                agent = _read_agent_question(value)
+                if fields["action"] == "Agent asked" and isinstance(agent.status, AgentQuestionOpen):
+                    content = AgentQuestionAsked(agent)
+                elif fields["action"] == "Agent answered" and isinstance(agent.status, AgentQuestionAnswer):
+                    content = AgentQuestionAnswered(agent)
+                elif fields["action"] == "Agent withdrew" and isinstance(agent.status, AgentQuestionWithdrawal):
+                    content = AgentQuestionWithdrawn(agent)
+                else:
+                    raise ListError("Invalid question event.")
             case {"action": "Ask opened", "ask": value} if len(fields) == 2:
                 ask = _read_ask(value)
                 if not ask.is_open:
@@ -2653,9 +2928,9 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                     raise ListError("an ask withdrawal needs a withdrawn ask")
                 validate_one_line(reason, "withdrawal reason")
                 content = AskWithdrawn(ask, reason)
-            case {"action": "Go given", "ask": value} if len(fields) == 2:
+            case {"action": "Go given" | "Choice answered", "ask": value} if len(fields) == 2:
                 ask = _read_ask(value)
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Choice answered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("a Go needs a closed ask with a go id")
                 content = GoGiven(ask)
             case {"action": "Go state changed", "ask": value} if len(fields) == 2:
@@ -2663,10 +2938,10 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
                     raise ListError("invalid Go state change")
                 content = GoStateChanged(ask)
-            case {"action": "Go not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
+            case {"action": "Go not delivered" | "Answer not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Answer not delivered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("an undelivered Go needs a closed ask with a go id")
                 content = GoNotDelivered(ask, staff.StaffId(recipient))
             case {"feedback": feedback} if len(fields) == 1:
@@ -2713,27 +2988,29 @@ def _detail_cache_limit() -> int:
     return conf.read_or_repository("the_list").value("detail_cache_bytes", conf.positive_whole)
 
 
+def _unseen_size(value: object, seen: set[int]) -> int:
+    if isinstance(value, Enum) or id(value) in seen:
+        return 0
+    seen.add(id(value))
+    total = sys.getsizeof(value)
+    if isinstance(value, (tuple, list, frozenset, set)):
+        return total + sum(_unseen_size(child, seen) for child in cast(Iterable[object], value))
+    if isinstance(value, dict):
+        return total + sum(_unseen_size(key, seen) + _unseen_size(child, seen)
+                           for key, child in cast(dict[object, object], value).items())
+    if is_dataclass(value) and not isinstance(value, type):
+        attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
+        if attributes is not None:
+            return total + _unseen_size(attributes, seen)
+        return total + sum(_unseen_size(cast(object, getattr(value, descriptor.name)), seen)
+                           for descriptor in data_fields(value))
+    return total
+
+
 def _decoded_size(text: str, item: ListItem) -> int:
     """Count the item data and the original text once per entry."""
     seen: set[int] = set()
-
-    def size(value: object) -> int:
-        if isinstance(value, Enum) or id(value) in seen:
-            return 0
-        seen.add(id(value))
-        total = sys.getsizeof(value)
-        if isinstance(value, (tuple, list, frozenset, set)):
-            return total + sum(size(child) for child in cast(Iterable[object], value))
-        if isinstance(value, dict):
-            return total + sum(size(key) + size(child) for key, child in cast(dict[object, object], value).items())
-        if is_dataclass(value) and not isinstance(value, type):
-            attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
-            if attributes is not None:
-                return total + size(attributes)
-            return total + sum(size(cast(object, getattr(value, descriptor.name))) for descriptor in data_fields(value))
-        return total
-
-    return size(text) + size(item)
+    return _unseen_size(text, seen) + _unseen_size(item, seen)
 
 
 def _forget_decoded_item(path: Path) -> None:
@@ -2755,6 +3032,50 @@ def _keep_decoded_item(path: Path, item: _DecodedItem, limit: int) -> None:
             _decoded_items[path] = item
             _decoded_items_bytes += item.size
         _trim_decoded_items(limit)
+
+
+@dataclass(frozen=True)
+class _HeldItem:
+    """An item with the file state and the user zone that it was read in."""
+    stamp: tuple[int, ...]
+    zone: ZoneInfo
+    item: ListItem
+
+
+_held_items: ContextVar[dict[str, _HeldItem] | None] = ContextVar("held List items", default=None)
+
+
+@contextmanager
+def held_list_items() -> Generator[None]:
+    """Read each List item once in this context, and again only when its file changed.
+
+    Each read still looks at the file, so a change by another process is always seen. The detail cache keeps a
+    part of the List only; a push that adds many entries reads the whole List several times for each entry.
+    """
+    if _held_items.get() is not None:
+        yield
+        return
+    token = _held_items.set({})
+    try:
+        yield
+    finally:
+        _held_items.reset(token)
+
+
+def _held_item(held: Mapping[str, _HeldItem], path: str, zone: ZoneInfo | None) -> ListItem | None:
+    """The held item, or None when the scan did not read it or its file or the user zone changed."""
+    if (saved := held.get(path)) is not None and saved.zone == zone and saved.stamp == _file_stamp(path):
+        return saved.item
+    return None
+
+
+def _file_stamp(path: str) -> tuple[int, ...] | None:
+    """The state of a file, or None when it cannot be read; the item read then gives the error."""
+    try:
+        state = os.stat(path)
+    except OSError:
+        return None
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
 
 
 def forget_deleted_items(seen: set[Path]) -> None:
@@ -2796,6 +3117,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
                     sources: list[Path] | None = None, retain: bool = True) -> ListItem:
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
+    held = _held_items.get()
+    if held is not None and (saved := _held_item(held, str(path), zone)) is not None:
+        if sources is not None:
+            sources.append(path)
+        return saved
+    # The state comes before the text: a write between them leaves an old state, so the next read reads the file.
+    stamp = _file_stamp(str(path)) if held is not None else None
     try:
         text = store.text(identity, sources=sources, path=path)
     except ListError:
@@ -2803,6 +3131,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
             with _list_cache_lock:
                 _forget_decoded_item(path)
         raise
+    if held is not None:
+        fields, body = store.parse_text(identity, text)
+        allowance = AllowanceRead()
+        item = read_item(store, identity, fields, body, allowance=allowance)
+        if stamp is not None and zone is not None and not allowance.read:
+            held[str(path)] = _HeldItem(stamp, zone, item)
+        return item
     limit = _detail_cache_limit() if retain or path in _decoded_items else None
     with _list_cache_lock:
         kept = _decoded_items.get(path)
@@ -2886,9 +3221,9 @@ KNOWN_HEADERS = frozenset("""
     id number title owner producer unit state next_check eta eta_kind unread_since parked_until blocked_by
     related_to reviews tags marks requested_by opened updated closed closing_words closed_by eta_move_request
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
-    question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
-    asks item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
-    latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports
+    record_details question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
+    asks agent_questions item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
+    latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
 """.split())
 
@@ -2900,10 +3235,19 @@ def _array(text: str, name: str) -> list[object]:
     return cast(list[object], raw)
 
 
-def _later_reports(text: str) -> tuple[ListReport, ...]:
+def read_later_reports(fields: dict[str, str]) -> tuple[ListReport, ...]:
+    if "later_reports" not in fields and "later_report_review_keys" not in fields:
+        return ()
+    rows = _array(fields.get("later_reports", "[]"), "later_reports")
+    if rows and not fields.get("report"):
+        raise ListError("later reports require a first report")
+    keys = (_array(fields["later_report_review_keys"], "later_report_review_keys")
+            if "later_report_review_keys" in fields else [""] * len(rows))
+    if len(keys) != len(rows):
+        raise ListError("each later report needs one review key slot")
     reports: list[ListReport] = []
-    for row in _array(text, "later_reports"):
-        report = read_report(json.dumps(row))
+    for row, key in zip(rows, keys):
+        report = read_report(json.dumps(row), field_text(key, "later report review key"))
         if not isinstance(report, ListReport):
             raise ListError("missing later report")
         reports.append(report)
@@ -3011,14 +3355,17 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
                     question_history=fields.get("question_history", ""),
+                    record_details=new_records.decode(fields.get("record_details", "")),
                     question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")),
                     part_of=_part_of(int(fields["part_of"]), number) if "part_of" in fields else NoPlan.ABSENT,
                     design=_read_design(cast(object, json.loads(fields["design"]))) if "design" in fields else NoDesign.ABSENT,
                     working_count=_working_count(int(fields.get("working_count", "0"))),
                     not_before=required_time(fields["not_before"]) if "not_before" in fields else NoTimestamp.UNSET,
-                    later_reports=_later_reports(fields["later_reports"]) if "later_reports" in fields else (),
+                    later_reports=read_later_reports(fields),
                     proofs=tuple(_proof(row) for row in _array(fields["proofs"], "proofs")) if "proofs" in fields else (),
+                    agent_questions=tuple(_read_agent_question(row) for row in _array(fields["agent_questions"], "agent_questions"))
+                    if "agent_questions" in fields else (),
                     unknown_fields=tuple((key, value) for key, value in fields.items() if key not in KNOWN_HEADERS
                                          and not ("question_registration" in fields and key in record_store.QUESTION_PUSH_HEADERS)),
                     unknown_sections=sections)
@@ -3106,6 +3453,11 @@ class ListSummary:
     news_time: Timestamp
     blocked_by: tuple[ItemDependency, ...]
     start_delay_hours: int
+    step: WorkStep | NoStep
+    part_of: int | NoPlan
+    # True only if the item names a Plan and reached Delivered at least once.
+    delivered_in_plan: bool
+    plan_approved: bool
 
     @property
     def id(self) -> str:
@@ -3116,19 +3468,31 @@ class ListSummary:
         return f"{self.keeper}/{self.id}"
 
 
+# The saved text of these keys is the key itself.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    With naming, decode only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row. A row with no
+    valid header still raises an error, because the scan cannot tell which keys the row held.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
+    wanted = naming if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
-    path = record_store.state_root()
+    path = record_store.list_root()
     seen: set[Path] = set()
+    held = _held_items.get()
+    zone = kept_zone() if held is not None else None
     location = str(path)
     try:
         if not require_root and not record_store.saved_path_exists(path):
@@ -3147,17 +3511,24 @@ def scan_list_records(*, require_root: bool = False,
             if physical in seen:
                 continue
             seen.add(physical)
-            for row in sorted(path.iterdir()):
-                if (row.suffix != ".md" or not store.valid_id(row.stem)
-                        or only_items is not AllItems.INCLUDED and row.stem not in only_items):
+            for name in sorted(os.listdir(path)):
+                stem, suffix = os.path.splitext(name)
+                if (suffix != ".md" or not store.valid_id(stem)
+                        or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
-                location = f"{keeper}/{row.stem}"
+                location = f"{keeper}/{stem}"
                 try:
-                    rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
+                    if wanted:
+                        text = store.text(stem)
+                        _ = store.parse_text(stem, text)
+                        if not any(key in text for key in wanted):
+                            continue
+                    item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
+                    rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))
                 except (OSError, ListError, RecursionError) as error:
                     if isinstance(error, RecursionError) and not skip_recursive_rows:
                         raise
-                    if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
+                    if skip_unreadable is None or not skip_unreadable(keeper, stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)
@@ -3399,9 +3770,10 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
-                          "start-delay", "edit-title", "edit-description", "unpause"):
+                          "start-delay", "edit-title", "edit-description", "unpause",
+                          "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom"):
             raise ListError("invalid List request receipt")
-        if action not in ("read", ReportVerdict.WORKS) and not words.strip():
+        if action not in ("read", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
         received = PageRequest(request, ReportVerdict.WORKS if action == "works" else action,
                                words, form_words, parked_until)
@@ -3419,7 +3791,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")

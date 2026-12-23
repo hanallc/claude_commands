@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import textwrap
-from typing import cast
+from typing import ClassVar, cast, override
 import unittest
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.lib.checkout_test_support import copy_runtime
@@ -213,16 +213,33 @@ def run_child() -> subprocess.CompletedProcess[str]:
 
 
 class CoverageOverlapFixture(unittest.TestCase):
+    template: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.template = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        copy_runtime(cls.template, configuration=False)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        # Each hard link changes the inode's ctime. The file keeps its contents and mtime.
+        for args in (("init", "--quiet"), ("config", "core.trustctime", "false"), ("add", "--", ".")):
+            _ = subprocess.run(["git", *args], cwd=cls.template, env=env, capture_output=True,
+                               check=True, timeout=TEST_HANG_GUARD_SECS)
+
     @contextmanager
     def fixture_command(self, sources: dict[str, str], *, macos: bool = False
                         ) -> Generator[tuple[subprocess.CompletedProcess[str], Path]]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            # Git can write its files in place. Give each test a private index and object store.
+            for flags, name in (("-al", "scripts"), ("-a", ".git")):
+                _ = subprocess.run(["cp", flags, self.template / name, root], check=True, timeout=TEST_HANG_GUARD_SECS)
             folder = root / "scripts" / "fixture"
             folder.mkdir(parents=True)
             tooling = root / "scripts" / "test_times"
             library = root / "scripts" / "lib"
-            copy_runtime(root, configuration=False)
             _ = write_config_fixture(root / "config" / "test_times.conf",
                                      "coverage_leaf_programs=git\n# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n"
                                      + DIRECT_TEST_LIMIT)
@@ -235,6 +252,7 @@ class CoverageOverlapFixture(unittest.TestCase):
             for relative, source in sources.items():
                 destination = root / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.unlink(missing_ok=True)
                 _ = destination.write_text(textwrap.dedent(source).replace(
                     "from product import", "from scripts.fixture.product import"), encoding="utf-8")
             output = root / "coverage.json"
@@ -244,10 +262,6 @@ class CoverageOverlapFixture(unittest.TestCase):
                    "BUILDLOG_DIR": str(root / "buildlog"), "PYTHONDONTWRITEBYTECODE": "1",
                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                    "COVERAGE_OUT": str(output)})
-            _ = subprocess.run(
-                ["git", "init", "--quiet", str(root)], env=env, capture_output=True,
-                check=True, timeout=TEST_HANG_GUARD_SECS,
-            )
             _ = commit_repository(root, "Create coverage fixtures", env=env)
             patterns = sorted(Path(name).name for name in sources
                               if Path(name).name.startswith("test_") and Path(name).suffix == ".py")

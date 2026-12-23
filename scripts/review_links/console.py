@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import staff
+from scripts.production import list_records, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
@@ -46,7 +46,7 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug", "workflow"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -644,17 +644,24 @@ class NewsItemCache:
         self._root: Path = root
         self._lock: Lock = Lock()
         self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+        self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
                read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
-        with self._lock:
+        def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+            view = record_store.list_view()
+            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
-                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+                interval = NewsItemInterval(pages, monotonic(), item_sets)
+            return view, interval
+
+        with self._lock:
+            self._view, self._interval = record_store.stable_list_read(collect)
+            interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
             return _record_news(self._root, pages, opened, interval.item_sets)
 
@@ -832,46 +839,43 @@ class UnavailableForYouPayload(TypedDict):
 type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
 
 
-def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
-    """Send the count from current stores and the native status line fields."""
-    status = snapshot.status_line_actions()
-    count = snapshot.count_with_current_stores()
-    payload: dict[str, object] = {"available": isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable,
-                                  "rebuild_machines": status.rebuild_machines}
-    if isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable:
-        payload["count"] = count.value
-    if status.rebuild_reasons:
-        payload["rebuild_reasons"] = dict(status.rebuild_reasons)
-    if isinstance(status.other_count, int):
-        payload["other_count"] = status.other_count
-    if status.partial:
-        payload["partial"] = True
-    return payload
-
-
-def for_you_payload() -> ForYouPayload:
+def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
     """Read the cards and count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
-    snapshot = for_you.read_for_console()
+    snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
     unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
     if isinstance(count, for_you.UnavailableOpenCount):
         if unavailable:
             return {"available": False, "unavailable": unavailable}
         return {"available": False}
+    # Use every open row for the count. The preview shows only the first two.
+    actions = snapshot.open_rows
+    questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
+    studio = the_list.studio_count(count.value, questions, snapshot.members)
+    total = studio.total
+    missing: list[for_you.ForYouCountPart] = []
+    if "staff" in unavailable:
+        missing.append(for_you.ForYouCountPart.STAFF)
+    if studio.incomplete_list:
+        missing.append(for_you.ForYouCountPart.LIST)
+    if missing:
+        previous = count.affected_parts if isinstance(count, for_you.PartialOpenCount) else (
+            count.kept_parts if isinstance(count, for_you.StaleOpenCount) else ())
+        count = for_you.PartialOpenCount(total, (*previous, *missing))
     entries: list[ForYouEntry] = []
-    for row in snapshot.open_rows[:2]:
+    for row in actions[:2]:
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
                         "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
     payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
     if isinstance(count, for_you.PartialOpenCount):
-        payload = {"available": True, "count": count.value, "stale": True, "partial": True,
+        payload = {"available": True, "count": total, "stale": True, "partial": True,
                    "kept_parts": count.affected_parts, "entries": entries}
     elif isinstance(count, for_you.StaleOpenCount):
-        payload = {"available": True, "count": count.value, "stale": True, "kept_parts": count.kept_parts,
+        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts,
                    "entries": entries}
     else:
-        payload = {"available": True, "count": count.value, "entries": entries}
+        payload = {"available": True, "count": total, "entries": entries}
     if unavailable:
         payload["unavailable"] = unavailable
     return payload
@@ -901,7 +905,7 @@ def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.Staf
     return PageOwnerControl(shown, recipient)
 
 
-def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
+def _unavailable_owner_controls(pages: tuple[str, ...], definition: workflow.Definition) -> str:
     """Use the configured owners in the console's unavailable view."""
     if not pages:
         return ""
@@ -924,7 +928,7 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     if not controls:
         return ""
     try:
-        dialog = new_item_dialog.render_unavailable_page() if show_dialog else ""
+        dialog = new_item_dialog.render_unavailable_page(definition) if show_dialog else ""
     except conf.Unusable as error:
         print(f"review-links New item limits: {error}", file=sys.stderr)
         return ""
@@ -933,12 +937,13 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
 
 def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
     """Render the navigation entries and page frames, with the version of the menu."""
-    menu = _menu_document(pages, rebuilds)
+    definition = workflow.read()
+    menu = _menu_document(pages, rebuilds, definition)
     content = menu.replace(MENU_VERSION, _document_version(menu), 1)
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
         unavailable += ("rebuilds",)
-    controls = _unavailable_owner_controls(unavailable)
+    controls = _unavailable_owner_controls(unavailable, definition)
     content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
     if controls:
         content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
@@ -947,14 +952,15 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
 
 def menu_version(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
     """Name the menu that the server shows now. An open console with another version loads again."""
-    return _document_version(_menu_document(pages, rebuilds))
+    return _document_version(_menu_document(pages, rebuilds, workflow.read()))
 
 
 def _document_version(menu: str) -> str:
     return hashlib.sha256(menu.encode("utf-8")).hexdigest()[:16]
 
 
-def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
+def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage,
+                   definition: workflow.Definition) -> str:
     """Render the menu without the owner names, which can change while the menu stays the same."""
     entries: list[str] = []
     new_mark = icon_svg("sparkle")
@@ -1007,7 +1013,8 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
-    return content.replace("/* Phone query */", PHONE_QUERY)
+    content = content.replace("/* Phone query */", PHONE_QUERY)
+    return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
 
 
 NAV_BADGES_SCRIPT = r'''
@@ -1057,10 +1064,9 @@ function createNavBadges(showNavLabel){
    const response=await fetch('/console/for-you.json'+(quota || alertMark ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
-   const parts=[value?.count,value?.go_count,value?.needs_me_count];
-   if(!response.ok || value?.available!==true || !parts.every(part=>Number.isSafeInteger(part) && part>=0))
+   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0)
     throw Error('Invalid count.');
-   count=parts.reduce((sum,part)=>sum+part,0);
+   count=value.count;
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
    stale=(value.stale===true || value.partial===true) && !comparisonOnly;
@@ -1208,7 +1214,7 @@ border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
 aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
 <a class="mobile-needs-me" href="<!-- NEEDS ME -->" data-mobile-page="studio" hidden>
-<span>Needs me</span><b data-studio-count></b></a></header>
+<span><!-- NEEDS ME LABEL --></span><b data-studio-count></b></a></header>
 <aside class="sidebar"><div class="brand"><h1>Hana console</h1>
 <button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
 <span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>

@@ -1,5 +1,6 @@
 """Test worktrees landed."""
 from __future__ import annotations
+import io
 import fcntl
 import json
 import os
@@ -9,15 +10,16 @@ import shutil
 import sys
 import socket
 import subprocess
+from types import SimpleNamespace
 from typing import cast, override
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
 from dataclasses import replace
 from scripts.direct import phase_reservation, plan_history
 from unittest.mock import patch
 from uuid import uuid4
-from scripts.agents import remote
-from scripts.lib import build_folder_lock, build_folders, finished_output, removal_guard, scratch
+from scripts.agents import pane_record, remote
+from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, process_start, removal_guard, scratch
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -203,7 +205,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             return run_git(repo, *arguments, check=check, input_text=input_text)
 
         with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
-            results = worktrees.end_landed(self.repository, "integration", present=False)
+            results = worktrees.end_landed(self.repository, "integration")
 
         self.assertCountEqual(
             [(type(result).__name__, result.path) for result in results],
@@ -350,6 +352,77 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
                                                 + f"branch {name} here and on origin\n")
                 self.assert_ended(tree, name)
+
+    def test_finish_rechecks_the_checkout_after_the_move_lock_wait(self) -> None:
+        for case in ("free", "dirty", "busy", "timeout", "automatic", "branch", "output"):
+            with self.subTest(case=case):
+                if case != "free":
+                    self.setUp()
+                config = Path(self.environment["CONF_DIR"])
+                _ = write_config_fixture(config / "lint.conf", "disk_cleanup.lock_wait_seconds=11\ndisk_cleanup.lock_retry_seconds=3\n")
+                _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={self.trees}\n")
+                if case == "output":
+                    tree, branch, output = self.landed_with_output()
+                else:
+                    tree = self.trees / case
+                    branch = case
+                    self.make(tree, branch)
+                    output = tree
+                if case in ("automatic", "branch", "output"):
+                    _ = self.git(self.repository, "worktree", "remove", str(tree))
+                notes = tree / "notes.txt"
+                if case == "busy":
+                    _ = notes.write_text("unsaved")
+                waits: list[float] = []
+                clock = SimpleNamespace(monotonic=lambda: sum(waits))
+                with (patch.dict(os.environ, self.environment, clear=True),
+                      patch.object(build_folder_lock, "time", clock),
+                      patch.object(finished_worktrees, "time", clock),
+                      patch.object(checkout_safety, "process_directories") as scan,
+                      patch.object(finished_worktrees, "program_name", return_value="editor")):
+                    scan.return_value = checkout_safety.ProcessDirectoriesRead(())
+                    folder = worktrees.move_folder()
+                    folder.mkdir(parents=True, exist_ok=True)
+                    with (folder / "move.lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+
+                        def release(seconds: float) -> None:
+                            waits.append(seconds)
+                            if case != "timeout" and case != "output":
+                                fcntl.flock(lock, fcntl.LOCK_UN)
+                            if case == "busy":
+                                scan.return_value = checkout_safety.ProcessDirectoriesRead((
+                                    checkout_safety.ProcessDirectory(os.getpid(), tree),))
+                            if case == "dirty":
+                                _ = notes.write_text("unsaved")
+
+                        clock.sleep = release
+                        if case == "automatic":
+                            result_row, = worktrees.end_landed(self.repository, "integration")
+                            self.assertEqual(result_row, worktrees.Kept(tree, "another worktree move is in progress"))
+                            self.assertEqual(waits, [])
+                            continue
+                        stdout, stderr = io.StringIO(), io.StringIO()
+                        with redirect_stdout(stdout), redirect_stderr(stderr):
+                            code = finished_worktrees.finish_command(tree, discard=case == "busy")
+                        result = subprocess.CompletedProcess(["finish"], code, stdout.getvalue(), stderr.getvalue())
+                notice = f"{tree}: waits for another worktree command, at most 11 seconds"
+                self.assertEqual(result.stdout.splitlines().count(notice), 1, result.stdout + result.stderr)
+                if case in ("timeout", "output"):
+                    self.assertEqual(waits, [3, 3, 3, 2])
+                    prefix = "the checkout is removed; its build output stays: " if case == "output" else ""
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"{output} kept: {prefix}another worktree command held the move lock for 11 seconds", result.stdout)
+                    self.assertTrue(output.is_dir())
+                elif case in ("dirty", "busy"):
+                    self.assertEqual(result.returncode, 4 if case == "dirty" else 1, result.stdout + result.stderr)
+                    self.assertEqual(notes.read_text(), "unsaved")
+                    if case == "busy":
+                        self.assertIn(f"your own session (editor, pid {os.getpid()}) in {tree}", result.stdout)
+                else:
+                    self.assertEqual(waits, [3])
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assert_ended(tree, branch)
 
     def test_finish_releases_checkout_reservations(self) -> None:
         for recorded in (False, True):
@@ -603,7 +676,9 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     _ = (tree / "notes.txt").write_text("unsaved\n")
                 before = self.repository_state()
 
-                result = self.finish_worktree(tree, directories=(tree / "src",) if case == "in-use" else ())
+                with (patch.object(finished_worktrees, "program_name", return_value="vim"),
+                      patch.object(finished_worktrees, "session_processes", return_value=set())):
+                    result = self.finish_worktree(tree, directories=(tree / "src",) if case == "in-use" else ())
 
                 expected = {
                     "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. The producer and the showrunner decide; "
@@ -611,7 +686,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     "pushed": (3, f"{tree} kept: the branch is on origin and not on main: "
                                   + f"{case}: work has not reached main (local, origin): {tip}. {NO_HOLDER_LINE}"),
                     "local": (1, f"{tree} kept: {case}: work has not reached main (local): {tip}"),
-                    "in-use": (1, f"{tree} kept: a process works in the checkout"),
+                    "in-use": (1, f"{tree} kept: a process works in the checkout: vim (pid 42) in {tree / 'src'}"),
                 }[case]
                 # The fixture staff record holds no kept-branches duty, so the line names the showrunner and the cause.
                 self.assertEqual((result.returncode, result.stdout.removesuffix("\n")), expected, result.stderr)
@@ -867,9 +942,12 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         _ = (tree / "notes.txt").write_text("unsaved\n")
         before = self.repository_state()
 
-        result = self.finish_worktree(tree, directories=(tree,), discard=True)
+        with (patch.object(finished_worktrees, "program_name", return_value="codex"),
+              patch.object(finished_worktrees, "session_processes", return_value={42})):
+            result = self.finish_worktree(tree, directories=(tree,), discard=True)
 
-        self.assertEqual((result.returncode, result.stdout), (1, f"{tree} kept: a process works in the checkout\n"),
+        expected = f"{tree} kept: a process works in the checkout: your own session (codex, pid 42) in {tree}\n"
+        self.assertEqual((result.returncode, result.stdout), (1, expected),
                          result.stderr)
         self.assertEqual(self.repository_state(), before)
         self.assertTrue((tree / "notes.txt").is_file())
@@ -1124,6 +1202,44 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 if push_origin is not None:
                     self.assertEqual(self.git(push_origin, "rev-parse", f"refs/heads/{branch}"), push_tip)
 
+
+
+class CheckoutProcessTests(unittest.TestCase):
+    def test_finish_prefers_the_nearest_agents_processes_and_counts_each_pid_once(self) -> None:
+        tree = Path("/fixture")
+        scan = checkout_safety.ProcessDirectoriesRead((
+            checkout_safety.ProcessDirectory(11, tree / "other"),
+            checkout_safety.ProcessDirectory(12, Path("/fixture (deleted)")),
+            checkout_safety.ProcessDirectory(12, tree),
+            checkout_safety.ProcessDirectory(13, tree / "one\ntwo"),
+        ))
+        for agent, expected in (
+            ("codex", "your own session (my editor, pid 13) in /fixture/one two"),
+            ("claude", "your own session (my editor, pid 13) in /fixture/one two"),
+            ("shell", "a program (pid 11) in /fixture/other"),
+        ):
+            def arguments(pid: int) -> list[str]:
+                if pid == 23 and agent != "shell":
+                    return ["claude"]
+                return [agent if pid == 22 else "sh"]
+
+            with (self.subTest(agent=agent),
+                  patch.object(checkout_safety, "process_directories", return_value=scan),
+                  patch.object(process_start, "running_ancestor_starts", return_value={21: "1", 22: "1", 23: "1"}),
+                  patch.object(pane_record, "process_arguments", side_effect=arguments),
+                  patch.object(subprocess, "check_output", side_effect=["13 24\n24 22\n22 23\n11 23\n23 1\n", "my\neditor\n"]
+                               if agent != "shell" else ProcessLookupError()) as ps):
+                self.assertEqual(finished_worktrees.checkout_process_reason(tree),
+                                 f"a process works in the checkout: {expected}, and 2 more")
+                self.assertEqual(ps.call_count, 1 if agent == "shell" else 2)
+
+    def test_finish_keeps_a_checkout_that_a_sealed_program_mounts(self) -> None:
+        tree = Path("/fixture")
+        scan = checkout_safety.ProcessDirectoriesRead(
+            (checkout_safety.ProcessDirectory(11, Path("/box")),), sealed_folders=(tree / "home",))
+        with patch.object(checkout_safety, "process_directories", return_value=scan):
+            self.assertEqual(finished_worktrees.checkout_process_reason(tree), "a process works in the checkout")
+            self.assertEqual(finished_worktrees.checkout_process_reason(Path("/other")), "")
 
 
 class KeptBranchReceiverTests(unittest.TestCase):

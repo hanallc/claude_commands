@@ -423,7 +423,7 @@ class StudioSources(the_list.ListProjectionSources):
     def __init__(self) -> None:
         super().__init__()
         self.inputs: StudioInputs | None = None
-        self.root: Path = record_store.state_root()
+        self.root: Path = record_store.list_root()
         self.folders: ListFolders | None = None
         self.reviews: Callable[[Mapping[str, ReviewItem]], bool] | None = None
 
@@ -479,6 +479,7 @@ def recorded_reads(inputs: StudioInputs | None = None) -> Generator[StudioSource
     stamps.inputs = inputs
     _reads.stamps = stamps
     try:
+        _ = record_store.current_list_view()
         yield stamps
     finally:
         _reads.stamps = None
@@ -516,7 +517,7 @@ class StudioInputs:
     @cached_property
     def folders(self) -> ListFolders | None:
         try:
-            return ListFolders.read(record_store.state_root())
+            return ListFolders.read(record_store.list_root())
         except OSError:
             return None
 
@@ -719,6 +720,11 @@ class StudioPage:
                 and all(stamp(path) == saved for path, saved in self.stamps.items()
                         if self.folders is None or path != self.folders.root))
 
+    def shows_saves(self, inputs: StudioInputs) -> bool:
+        """Check the saves that reach the page through its inputs: Undo holds and answers on Review copies."""
+        return (self.inputs.revision == inputs.revision and not any(revision.rejected() for revision in self.pending)
+                and (self.reviews is None or inputs.publication is not None and self.reviews(inputs.publication)))
+
     @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
         """Prepare the change from the preceding render."""
@@ -742,6 +748,12 @@ class StudioPage:
             payload["order"] = order
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         return StudioDelta(body, gzip.compress(body, compresslevel=1, mtime=0))
+
+
+@dataclass(frozen=True)
+class OldStudioPage:
+    """A kept page with every save from the browser. Its sources have a newer version."""
+    page: StudioPage
 
 
 @dataclass
@@ -839,6 +851,8 @@ class StudioPageCache:
     _thread: threading.Thread = field(init=False)
     _start_tried: float = field(default=-math.inf, init=False)
     _next_warm: float = field(default=math.inf, init=False)
+    _saves: int = field(default=0, init=False)
+    _saved_at: float = field(default=-math.inf, init=False)
 
     def __post_init__(self) -> None:
         self._thread = threading.Thread(target=self._warm, name='studio-page', daemon=True)
@@ -862,6 +876,46 @@ class StudioPageCache:
         page = self._page(query, slot, "read")
         assert page is not None
         return page
+
+    @contextmanager
+    def saving(self) -> Generator[None]:
+        """Mark a save from the browser. A page load does not get a page that is older than the end of the save."""
+        with self._lock:
+            self._saves += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._saves -= 1
+                self._saved_at = time.monotonic()
+
+    def load(self, query: str) -> StudioPage | OldStudioPage:
+        """Return the kept page at once for a page load, also when its sources changed.
+
+        The load waits for a current page when there is no kept page or when the kept page can miss a save.
+        """
+        query = self.normalize_query(query)
+        with self._lock:
+            slot = self._read_slot(query)
+            kept = slot.page if self._saves == 0 else None
+            saved_at = self._saved_at
+        if kept is not None and kept.rendered_at > saved_at:
+            inputs = self.inputs()
+            if kept.matches(inputs, record_store.file_stamp):
+                return kept
+            if kept.shows_saves(inputs):
+                self.wake_worker()
+                return OldStudioPage(kept)
+        page = self._page(query, slot, "read")
+        assert page is not None
+        return page
+
+    def kept_version(self, etag: str) -> StudioPage | None:
+        """Find the kept page that a tab shows, so the tab can load its other rows."""
+        with self._lock:
+            page = next((slot.page for slot in self._slots.values()
+                         if slot.page is not None and slot.page.etag == etag), None)
+        return page if page is not None and page.inputs.revision == self.inputs().revision else None
 
     def _read_slot(self, query: str) -> _QuerySlot:
         """Record a read while the caller holds the lock."""
@@ -1012,10 +1066,14 @@ class StudioPageCache:
         slots: int | None = None
         try:
             slots, limit = query_slots(), render_byte_limit()
-            inputs = self.inputs()
+            # The start time comes before the first input read. A save that ended before it is on the page.
             started, cpu = time.monotonic(), time.thread_time()
-            with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
-                body = self.build(query)
+            def render() -> tuple[StudioInputs, StudioSources, bytes]:
+                inputs = self.inputs()
+                with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
+                    return inputs, stamps, self.build(query)
+
+            inputs, stamps, body = record_store.stable_list_read(render)
             body = settings_page.with_theme(body, inputs.theme)
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'

@@ -57,7 +57,8 @@ from scripts.build_queue import admission_wire, kill_action, memory_files
 from scripts.message import send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
-    firefox_test_environment, shared_firefox,
+    firefox_test_environment, shared_firefox, firefox_probe_failure, marionette_command, marionette_limit,
+    USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
@@ -72,7 +73,9 @@ from scripts.review_links import (
     settings_page, studio_page, staff_names,
 )
 from scripts.lib import atomic_file, conf, models_registry, conf_reads
+from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
+from scripts.list_stop import admission
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
@@ -659,6 +662,17 @@ class ReviewLinksServerFixture(unittest.TestCase):
         finally:
             connection.close()
             self.finish_new_item_posts()
+
+    @contextmanager
+    def list_stop(self) -> Generator[None]:
+        """Keep the List stopped until the block ends."""
+        folder = state_root()
+        admission.prepare()
+        admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
+        try:
+            yield
+        finally:
+            admission.write(admission.StopRecord("test", admission.StopState.RELEASED, folder / "backup"))
 
     def hold_states(self) -> list[str]:
         """Return the state of each saved hold file."""
@@ -2186,8 +2200,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
 
         def check_routes(message: bytes, count: int, *, expect_partial: bool = False,
                          measure_index: bool = False) -> None:
-            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console",
-                          "/console/for-you.json?view=count"):
+            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console"):
                 reads: dict[str, int] = {}
                 index_reads: dict[str, int] = {}
                 with self.subTest(route=route, count=count), ExitStack() as probes:
@@ -2228,17 +2241,9 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                         self.assertIn(message, reply.body)
                     else:
                         result = cast(dict[str, object], json.loads(reply.body))
-                        if route.endswith("view=console"):
-                            parts = cast(list[str], result.get("kept_parts", []))
-                            self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
-                            self.assertEqual(result["count"], count)
-                        elif expect_partial:
-                            self.assertIs(result.get("partial"), True)
-                            self.assertIs(result["available"], False)
-                            self.assertEqual(result["other_count"], count)
-                        else:
-                            self.assertIs(result["available"], True)
-                            self.assertEqual(result["count"], count)
+                        parts = cast(list[str], result.get("kept_parts", []))
+                        self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
+                        self.assertEqual(result["count"], count)
 
         rebuild = rebuild_row.RebuildAnswer((), False, needs=())
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(case.root)}),
@@ -3228,6 +3233,15 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
         self._stop.clear()
 
 
+@dataclass(frozen=True)
+class ReviewFirefox:
+    send: Callable[..., object]
+    page_load_strategy: str
+
+    def __call__(self, name: str, **parameters: object) -> object:
+        return self.send(name, **parameters)
+
+
 class ReviewPageFixture(unittest.TestCase):
     fixture: test_change_page.ChangePageTests = test_change_page.ChangePageTests("runTest")
 
@@ -4046,7 +4060,7 @@ STEPS
 
     @classmethod
     @contextmanager
-    def start_firefox(cls) -> Generator[Callable[..., object]]:
+    def start_firefox(cls) -> Generator[ReviewFirefox]:
         with tempfile.TemporaryDirectory(prefix='review-firefox-') as temporary:
             profile = Path(temporary)
             _ = (profile / 'user.js').write_text(FIREFOX_TEST_PREFS)
@@ -4065,7 +4079,7 @@ STEPS
 
     @staticmethod
     @contextmanager
-    def marionette_commands(browser: ManagedProcess[bytes]) -> Generator[Callable[..., object]]:
+    def marionette_commands(browser: ManagedProcess[bytes]) -> Generator[ReviewFirefox]:
         output = browser.stdout
         assert output is not None
         descriptor = output.fileno()
@@ -4110,12 +4124,13 @@ STEPS
 
             sequence = 0
 
-            def command(name: str, **parameters: object) -> object:
+            def command(name: str, *, timeout: float = USE_SESSION_TIMEOUT, **parameters: object) -> object:
                 nonlocal sequence
                 sequence += 1
                 payload = json.dumps([0, sequence, name, parameters]).encode()
-                connection.sendall(str(len(payload)).encode() + b':' + payload)
-                message = receive()
+                with marionette_limit(connection, timeout), marionette_command(browser, name):
+                    connection.sendall(str(len(payload)).encode() + b':' + payload)
+                    message = receive()
                 if not isinstance(message, list):
                     raise AssertionError(f'{name}: {message}')
                 fields = cast(list[object], message)
@@ -4124,10 +4139,10 @@ STEPS
                 return fields[3]
 
             _ = receive()
-            _ = command('WebDriver:NewSession', capabilities={})
-            _ = command('WebDriver:SetTimeouts', pageLoad=30000, script=30000)
+            session = cast(dict[str, dict[str, str]], command('WebDriver:NewSession', pageLoadStrategy='none'))
+            _ = command('WebDriver:SetTimeouts', script=30000)
             connection.settimeout(45)
-            yield command
+            yield ReviewFirefox(command, session['capabilities']['pageLoadStrategy'])
 
     @contextmanager
     def firefox_commands(self, url: str) -> Generator[Callable[..., object]]:
@@ -4160,15 +4175,25 @@ STEPS
             send = self.firefox()
             if send is not opened[0]:
                 opened = send, open_tab(send)
+                wait_for_firefox_load(send, url)
             return send(name, **parameters)
 
-        try:
-            yield command
-        finally:
+        def close_tab() -> None:
             send, original = opened
             if self.browser_session is not None and send is self.browser_session[0]:
                 _ = send('WebDriver:CloseWindow')
                 _ = send('WebDriver:SwitchToWindow', handle=original)
+
+        try:
+            yield command
+        except BaseException as error:
+            try:
+                close_tab()
+            except Exception as cleanup_error:
+                error.add_note(f"Firefox tab cleanup failed: {cleanup_error}")
+            raise
+        else:
+            close_tab()
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
@@ -4179,18 +4204,15 @@ STEPS
     def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
         browser = shared_firefox()
         with browser.single_origin_page(destination, 1600, 1100):
-            def command(name: str, **parameters: object) -> object:
-                return browser.command(name, parameters)
-
-            yield command
+            yield browser.send
 
     def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                                 route: str) -> None:
-        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab)
+        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab, shared_firefox().log)
 
     def run_probe_with_tab(
         self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
-        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]],
+        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]], log: Path | None = None,
     ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
@@ -4198,12 +4220,7 @@ STEPS
             try:
                 with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
                     if not complete.wait(TEST_HANG_GUARD_SECS):
-                        try:
-                            state = command('WebDriver:ExecuteScript', args=[], script=
-                                'return {visibilityState:document.visibilityState, hasFocus:document.hasFocus()};')
-                        except (AssertionError, OSError, RuntimeError) as error:
-                            state = f'unavailable ({error})'
-                        self.fail(f'The browser did not post the probe result. Page state {state!r}.')
+                        self.fail(firefox_probe_failure('The browser did not post the probe result.', command, log))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)

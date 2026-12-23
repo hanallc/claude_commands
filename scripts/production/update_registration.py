@@ -38,6 +38,7 @@ if __name__ == "__main__":
     # The CLI and its readers must use the same QuestionRecord class.
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination, list_records
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
@@ -1227,7 +1228,7 @@ def question_link(record: QuestionRecord) -> Path:
 def list_question_paths(owner: staff.StaffId, sources: list[Path] | None = None) -> Iterator[Path]:
     if not owner:
         return
-    for link in source_paths(state_root() / "list-question-links" / owner, "Q*", sources=sources):
+    for link in source_paths(record_store.list_root() / "list-question-links" / owner, "Q*", sources=sources):
         if sources is not None:
             sources.append(link)
         keeper, _, name = link.read_text(encoding="utf-8").strip().partition("/")
@@ -4263,6 +4264,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
 ASK_DESCRIPTION = "File a question for the user. Write its parts as ~/.claude/docs/question_template.md says."
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)

@@ -901,6 +901,17 @@ class MoveRegistryTests(unittest.TestCase):
         member_times = {moves.MoveStep.ROW_LOCK: 0.015625, moves.MoveStep.CLAIM: 0.03125,
                         moves.MoveStep.SOURCE_READ: 0.0625, moves.MoveStep.FIRST_SIGNAL: 0.5,
                         moves.MoveStep.CONFIRMED_EXIT: 0.0}
+        timing = moves.member_step_times.set(member_times)
+        try:
+            with patch("time.monotonic", side_effect=[1.0, 1.25, 2.0, 2.5]):
+                for _ in range(2):
+                    with moves.time_step(moves.MoveStep.REGISTRY_READ):
+                        pass
+        finally:
+            moves.member_step_times.reset(timing)
+        member_times.update({moves.MoveStep.EXIT_TO_SUBMIT: 3.25, moves.MoveStep.RESUME_SETUP: 0.25,
+                             moves.MoveStep.PANE_OPEN: 1.0, moves.MoveStep.COMMAND_BUILD: 0.75,
+                             moves.MoveStep.EXIT_TO_SUBMIT_GAP: 0.5})
         timed = replace(legacy, progress=replace(progress, step_times=batch_times,
                         members=(replace(row, step_times=member_times),)))
         moves.write_move_progress(timed)
@@ -909,7 +920,9 @@ class MoveRegistryTests(unittest.TestCase):
                                             "owner_lookup": 0.125})
         member_data, = cast(list[dict[str, object]], data["members"])
         self.assertEqual(member_data["step_times"], {"row_lock": 0.015625, "claim": 0.03125,
-            "source_read": 0.0625, "first_signal": 0.5, "confirmed_exit": 0.0})
+            "source_read": 0.0625, "first_signal": 0.5, "confirmed_exit": 0.0,
+            "registry_read": 0.75, "exit_to_submit": 3.25, "resume_setup": 0.25,
+            "pane_open": 1.0, "command_build": 0.75, "exit_to_submit_gap": 0.5})
         self.assertEqual(moves.read_tracked_move(batch), timed)
 
     def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:
@@ -1936,6 +1949,7 @@ class WorkerGroupPendingTests(StaffTestCase):
             home, {"XDG_STATE_HOME": str(home / "state"), "CODEX_HOME": str(home / ".codex")}, clear=False))
         Path(os.environ["NOTIFIER_SESSIONS_DIR"]).mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
         set_test_account("claude1")
         _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
         create_claude_account("claude1", "claude@example.invalid")
@@ -1967,6 +1981,11 @@ class WorkerGroupPendingTests(StaffTestCase):
         _ = self.enterContext(patch.object(accounts, "SCRIPTS", self.root / "no-launchers"))
         _ = self.enterContext(patch.object(herdr, "Herdr", autospec=True))
         _ = self.enterContext(patch.object(worker_panes, "observe", side_effect=self.stopped_workers))
+        _ = self.enterContext(patch.object(worker_panes, "observe_parents", side_effect=self.stopped_parents))
+
+    def stopped_parents(self, parents: Sequence[staff.StaffRow], record: staff.StaffSnapshot
+                        ) -> dict[staff.StaffId, list[worker_panes.WorkerPane]]:
+        return {parent.id: self.stopped_workers(parent.id, record) for parent in parents}
 
     @staticmethod
     def stopped_workers(parent: staff.StaffId, record: staff.StaffSnapshot) -> list[worker_panes.WorkerPane]:
@@ -3278,6 +3297,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 (staff, "publish_switch_owner", publish_destination),
             ):
                 _ = stack.enter_context(patch.object(module, method, side_effect=callback))
+            _ = stack.enter_context(patch.object(worker_panes, "codex_start_session"))
             _ = stack.enter_context(patch.object(models_registry, "claude_model", return_value="claude-opus-4-8"))
             _ = cast(object, stack.enter_context(patch.object(stop_resume.ProfileSwitchJournal, "save", new=save_then_exit)))
             preview = accounts.preview_move(profile_scope, desired, request)

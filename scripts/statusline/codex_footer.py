@@ -1,7 +1,7 @@
 """Serve the shared status line as a Codex MCP resource.
 
-The server holds only the standard library and render_cache.py. It reuses the saved session rows itself and runs
-statusline.sh to format them, or to read and save them when they are out of date.
+The server holds only the standard library. It runs statusline.sh, which reads the shared rows of all sessions, and
+reuses its last footer for a few seconds.
 """
 from __future__ import annotations
 
@@ -13,10 +13,9 @@ import sys
 import threading
 import time
 
-from scripts.statusline import render_cache
-
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import TypedDict, cast
 
     class FooterPayload(TypedDict):
@@ -28,7 +27,9 @@ if TYPE_CHECKING:
         rate_limits: dict[str, dict[str, object]]
 else:
     FooterPayload = dict
-    cast = render_cache.cast
+
+    def cast(kind: object, value: object) -> object:
+        return value
 
 STATUSLINE = os.path.dirname(os.path.abspath(__file__))
 SERVER = "local-statusline"
@@ -43,10 +44,10 @@ RETRY_DELAY_KEY = "codex.retry_delay"
 UNAVAILABLE: dict[str, object] = {"type": "text", "children": ["Status line unavailable"]}
 # L5670: a footer older than its minute ends its first row with a gray age, such as "| 3 min old".
 AGE_COLOR = "#808080"
-# The row key that statusline.sh gives for each session and folder; the shell alone forms the key.
-SAVED_KEYS: dict[tuple[str, str], str] = {}
-# The last footer of each session and folder, with the inputs that made it. A read with the same inputs reuses it.
-LAST_FOOTERS: dict[tuple[str, str], tuple[str, dict[str, object]]] = {}
+# The last footer of the current session and folder, with its inputs and its monotonic time.
+LAST_FOOTERS: dict[tuple[str, str], tuple[str, float, dict[str, object]]] = {}
+# A read with the same inputs reuses the last footer for this many seconds, so no shell starts (List 2924).
+REUSE_SECONDS = 5
 # The footer shows times to the minute, and statusline.jq compares stored quota times with the clock.
 # The minute is an input, so a reused footer is never older than its minute.
 FOOTER_SECONDS = 60
@@ -206,15 +207,14 @@ class Finished:
         self.stdout: str = stdout
 
 
-def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: int) -> Finished:
-    """Run statusline.sh in the folder, with the key pipe open in the shell.
+def run_status_line(folder: str, env: dict[str, str], payload: str) -> Finished:
+    """Run statusline.sh in the folder.
 
     List 2924: os.posix_spawnp and select replace the subprocess module, which costs about 1 MB in the provider.
     """
     deadline = time.monotonic() + render_timeout()
     stdin_read, stdin_write = os.pipe()
     stdout_read, stdout_write = os.pipe()
-    os.set_inheritable(key_write, True)
     try:
         pid = os.posix_spawnp("sh", [
             "sh", "-c", 'cd "$2" || exit; statusline=$1; . "$statusline/statusline.sh"', "sh", STATUSLINE, folder,
@@ -223,7 +223,6 @@ def run_status_line(folder: str, env: dict[str, str], payload: str, key_write: i
             (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
         ])
     finally:
-        os.set_inheritable(key_write, False)
         os.close(stdin_read)
         os.close(stdout_write)
     try:
@@ -253,45 +252,25 @@ def footer_reader(payload: FooterPayload) -> tuple[str, str]:
 
 
 def render(state: dict[str, object]) -> dict[str, object]:
-    """Reuse the saved rows when they hold; else statusline.sh reads and saves them, as for the Claude footer."""
+    """Reuse the last footer while it is new and its inputs hold; else run statusline.sh, as for the Claude footer."""
     payload = footer_payload(state)
-    account_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
     reader = footer_reader(payload)
+    inputs = json.dumps([payload, int(time.time()) // FOOTER_SECONDS])
+    last = LAST_FOOTERS.get(reader)
+    if last is not None and last[0] == inputs and time.monotonic() - last[1] < REUSE_SECONDS:
+        return last[2]
     folder = reader[1]
-    env = {name: value for name, value in os.environ.items()
-           if name not in ("CONF_READ_LOG", "STATUSLINE_FIELDS", "STATUSLINE_KEY_FD")}
-    env.update(STATUSLINE_CODEX_HOME=account_home, PWD=folder)
-    if reader not in SAVED_KEYS:
-        SAVED_KEYS.clear()
-        LAST_FOOTERS.clear()
-        render_cache.clear_rows()
-    rows_file = render_cache.cache_path(payload["session_id"]) if payload["session_id"] else None
-    saved = render_cache.fresh_rows(rows_file) if rows_file is not None and reader in SAVED_KEYS else None
-    inputs = ""
-    if saved is not None and saved.key == SAVED_KEYS[reader]:
-        env["STATUSLINE_FIELDS"] = json.dumps(saved.fields)
-        # List 2924: the same payload, rows and minute give the same footer, so no shell starts.
-        inputs = json.dumps([payload, saved.key, saved.fields, int(time.time()) // FOOTER_SECONDS])
-        last = LAST_FOOTERS.get(reader)
-        if last is not None and last[0] == inputs:
-            return last[1]
-    key_read, key_write = os.pipe()
-    env["STATUSLINE_KEY_FD"] = str(key_write)
-    try:
-        result = run_status_line(folder, env, json.dumps(payload), key_write)
-    finally:
-        os.close(key_write)
-        with os.fdopen(key_read, encoding="utf-8") as told:
-            key = told.readline().rstrip("\n")
-    if key:
-        SAVED_KEYS[reader] = key
+    env = {name: value for name, value in os.environ.items() if name != "CONF_READ_LOG"}
+    env.update(STATUSLINE_CODEX_HOME=os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), PWD=folder)
+    started = time.monotonic()
+    result = run_status_line(folder, env, json.dumps(payload))
     if result.returncode:
         raise RenderFailed(result.returncode)
     tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [
         styled_row(row) for row in result.stdout.rstrip("\n").split("\n")
     ]}
-    if inputs:
-        LAST_FOOTERS[reader] = (inputs, tree)
+    LAST_FOOTERS.clear()
+    LAST_FOOTERS[reader] = (inputs, started, tree)
     return tree
 
 
@@ -321,7 +300,8 @@ class FooterRefresh:
     render must not hold the reply. A read gets the newest footer of its reader; a failed render keeps that footer.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, render: Callable[[dict[str, object]], dict[str, object]]) -> None:
+        self.render: Callable[[dict[str, object]], dict[str, object]] = render
         self.changed: threading.Condition = threading.Condition()
         self.pending: tuple[int, dict[str, object], Waits] | None = None
         self.asked: int = 0
@@ -368,7 +348,7 @@ class FooterRefresh:
         while True:
             ticket, state, waits = self.next_state()
             try:
-                tree: dict[str, object] | None = render(state)
+                tree: dict[str, object] | None = self.render(state)
             except (OSError, ValueError, RenderFailed):
                 tree = None
             with self.changed:
@@ -381,7 +361,7 @@ class FooterRefresh:
                 self.changed.notify_all()
 
 
-FOOTERS = FooterRefresh()
+FOOTERS = FooterRefresh(render)
 
 
 def respond(method: str, params: dict[str, object]) -> dict[str, object]:

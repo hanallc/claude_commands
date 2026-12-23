@@ -28,7 +28,7 @@ from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import pane_reader, herdr
 from scripts.agents import member_launch, pane_record, remote
-from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, models_registry, registry_rows
+from scripts.lib import autocompact, build_folders, codex_models_cache, conf, git_exclude, land_main, main_publish, models_registry, registry_rows
 from scripts.worktree import worktree_records, worktrees
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -264,10 +264,13 @@ def require_merge_branch(production: Production) -> None:
 def relative_plan(production: Production, raw: str) -> Path:
     path = Path(raw).expanduser()
     resolved = (path if path.is_absolute() else production.checkout / path).resolve()
-    try:
+    if resolved.is_relative_to(production.checkout):
         return resolved.relative_to(production.checkout)
-    except ValueError as error:
-        raise Refusal("the plan must be inside the production checkout") from error
+    if not path.is_absolute():
+        raise Refusal("the plan must be inside the production checkout")
+    if not path.is_file():
+        raise Refusal(f"Missing plan file: {path}")
+    return path
 
 
 def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
@@ -1315,7 +1318,8 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
                        f"refs/heads/{request.branch}", check=False).returncode == 0
     if not has_worktree and ((local_branch and not pending) or remote_head(production, request.branch)):
         raise Refusal(f"branch {request.branch} already exists")
-    if isinstance(launch.plan, PlanGiven) and isinstance(plan_context, ProductionPlanRequired):
+    if (isinstance(launch.plan, PlanGiven) and not launch.plan.path.is_absolute()
+            and isinstance(plan_context, ProductionPlanRequired)):
         result = git(production, "show", f"{production.merge_branch}:{launch.plan.path.as_posix()}", check=False)
         valid_plan = result.returncode == 0 or _is_excluded_standing_plan(production, launch.plan.path)
         if not valid_plan:
@@ -1412,14 +1416,15 @@ def remote_head(production: Production, branch: str) -> str:
 
 
 def commit_paths(production: Production, paths: list[Path], message: str, *, allow_empty: bool = False) -> bool:
-    """Commit `paths` on the merge branch and push nothing of it.
-
-    The commit goes out with the showrunner's next merge push: a push here would carry every
-    unpushed merge with it and start CI where pushes to the merge branch do (user, 2026-10-08).
-    """
+    """Publish on main. A separate merge branch keeps the commit until its next merge."""
     relative_paths = [str(path.relative_to(production.checkout) if path.is_absolute() else path)
                       for path in paths]
-    status = git(production, "status", "--porcelain", "--", *relative_paths).stdout
+    if production.merge_branch == "main":
+        try:
+            return main_publish.publish_paths(production.checkout, relative_paths, message, allow_empty=allow_empty)
+        except (land_main.LandError, OSError) as error:
+            raise main_publish.Refusal(str(error)) from error
+    status = git(production, "status", "--porcelain", "--", *relative_paths).stdout if relative_paths else ""
     if status:
         _ = git(production, "add", "--", *relative_paths)
         _ = git(production, "commit", "--only", "-m", message, "--", *relative_paths)
@@ -1437,7 +1442,12 @@ def commit_unit(request: UnitLaunch,
     if isinstance(request.plan, BriefGiven):
         _ = commit_paths(request.production, [request.production.checkout / request.plan.stub], message)
     elif isinstance(plan_transition, BriefToPlanTransition):
-        _ = git(request.production, "commit", "--allow-empty", "--only", "-m", message)
+        _ = commit_paths(request.production, [], message, allow_empty=True)
+
+
+def admission_ref(production: Production) -> str:
+    """Keep unpublished settings commits out of unit branches."""
+    return "origin/main" if production.merge_branch == "main" else production.merge_branch
 
 
 def ensure_worktree(request: UnitLaunch) -> None:
@@ -1453,12 +1463,12 @@ def ensure_worktree(request: UnitLaunch) -> None:
     layout = worktrees.unit_checkout_output(worktree, word, request.identity.unit)
     try:
         _ = worktrees.create_checkout(
-            worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, production.merge_branch),
+            worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, admission_ref(production)),
             layout, owner=request.identity.unit, merge_branch=production.merge_branch,
             allow_existing=True, record_adoption=True)
     except (worktree_records.Refused, worktrees.UnknownRepoWord) as error:
         raise Refusal(str(error)) from error
-    if isinstance(request.plan, PlanGiven):
+    if isinstance(request.plan, PlanGiven) and not request.plan.path.is_absolute():
         destination = worktree / request.plan.path
         if not destination.exists():
             if _is_excluded_standing_plan(production, request.plan.path):
@@ -2736,7 +2746,8 @@ def publish_unit(ready: ReadyToLaunch, *,
                  record: staff.StaffSnapshot | None = None) -> UnitAdmissionPending | UnitMembershipPublished:
     """Admit the actual worktree before committing its stub plan."""
     request = ready.launch
-    before = git(request.production, "rev-parse", request.production.merge_branch).stdout.strip()
+    ref = admission_ref(request.production)
+    before = git(request.production, "rev-parse", ref).stdout.strip()
     pending = _unit_state_folder(request.production, "add-unit-admissions", request.unit_kind) / f"{request.unit_id}.base"
     publication = admit_unit(request, record=record)
     if (not pending.exists()
@@ -2751,7 +2762,7 @@ def publish_unit(ready: ReadyToLaunch, *,
     # Keep the original base until the worktree includes its admission commit.
     if pending.exists():
         base = pending.read_text(encoding="utf-8").strip()
-        target = git(request.production, "rev-parse", request.production.merge_branch).stdout.strip()
+        target = git(request.production, "rev-parse", ref).stdout.strip()
         head = git(request.production, "-C", str(request.worktree), "rev-parse", "HEAD").stdout.strip()
         if head == base:
             _ = git(request.production, "-C", str(request.worktree), "merge", "--ff-only", target)
@@ -2857,7 +2868,24 @@ def _retry_drop_intent(production: str) -> str:
                        "--production", production, "TEST_UNIT", "--drop-launch-intent"])
 
 
+def publication_refusal(script: Path, argv: list[str], error: main_publish.Refusal) -> Refusal:
+    retry = shlex.join([str(SCRIPTS / "lib/py"), str(script.resolve()), *argv])
+    detail = " ".join(str(error).splitlines())
+    return Refusal(f"Cannot publish to origin/main: {detail}. Run {retry} to retry.")
+
+
 def _main(argv: list[str]) -> int:
+    def publish(ready: ReadyToLaunch, record: staff.StaffSnapshot) -> None:
+        try:
+            _ = publish_unit(ready, record=record)
+        except main_publish.Refusal as error:
+            retry = argv
+            if isinstance(handoff, StoppedSessionHandoff):
+                retry = ["--resume" if arg == "--attach" else
+                         f"--resume={handoff.session_id}" if arg == f"--attach={handoff.session_id}" else arg
+                         for arg in argv]
+            raise publication_refusal(Path(__file__), retry, error) from error
+
     parser = argparse.ArgumentParser()
     _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--unit-type", choices=staff.UNIT_TYPES)
@@ -3055,7 +3083,7 @@ def _main(argv: list[str]) -> int:
             if isinstance(unit_account, accounts.CodexWorkersAccount):
                 assert isinstance(intent, member_launch.UnitLaunchIntent)
                 reservation = reserve_admission(request, identity_record, publication_scope)
-                _ = publish_unit(ready, record=identity_record)
+                publish(ready, identity_record)
                 try:
                     recovered_codex = recover_codex_unit(request, intent)
                     outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
@@ -3106,7 +3134,7 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"unit {request.identity.unit} runs its brief in session {labeled_session.unit.place.session}; "
                                   + f"end that session, then run {retry}")
             reservation = reserve_admission(request, identity_record, publication_scope)
-            _ = publish_unit(ready, record=identity_record)
+            publish(ready, identity_record)
             if isinstance(stopped_tab, LabeledSessionFound):
                 place = stopped_tab.unit.place
                 try:

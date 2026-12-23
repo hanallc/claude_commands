@@ -77,14 +77,25 @@ def read_registry(path: Path) -> list[Hold]:
     return [_record(entry) for entry in cast(list[object], entries)]
 
 
-def in_force(now: datetime) -> list[Hold]:
-    """Read the holds that apply at the given time."""
+@dataclass(frozen=True)
+class RegistryReadError:
+    """The registry could not supply the active holds."""
+
+
+def read_in_force(now: datetime) -> list[Hold] | RegistryReadError:
+    """Read the active holds or report that the registry is unreadable."""
     path = registry_path()
     try:
         return [hold for hold in read_registry(path) if hold.start <= now < hold.end]
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         print(f"warning: cannot read {path}: {error}", file=sys.stderr)
-        return []
+        return RegistryReadError()
+
+
+def in_force(now: datetime) -> list[Hold]:
+    """Treat an unreadable registry as an empty list for worker starts."""
+    active = read_in_force(now)
+    return [] if isinstance(active, RegistryReadError) else active
 
 
 def blocking(kind: str, account: str, now: datetime) -> Hold | None:

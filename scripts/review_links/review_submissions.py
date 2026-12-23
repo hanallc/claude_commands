@@ -24,7 +24,8 @@ from functools import cache
 from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, cast
 
-from scripts.production import list_destination
+from scripts.list_stop.admission import admitted
+from scripts.production import list_destination, list_records, workflow
 from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
@@ -2654,7 +2655,8 @@ def refuse_scheduled_draft_reuse(
             raise DraftAlreadyFiled(filing.destination.id)
         if isinstance(filing, ClaimedDraft) and isinstance(filing.destination, ListItemDestination):
             raise DraftPending()
-        raise SubmissionConflict("This draft ID is for Scheduled. Start a new draft for this item type.")
+        label = workflow.read().word(list_records.ItemType.SCHEDULED)
+        raise SubmissionConflict(f"This draft ID is for {label}. Start a new draft for this item type.")
 
 
 def submit(
@@ -2890,7 +2892,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     initial_delivery.list_assignee, author.id if isinstance(author, staff.StaffRow) else author),
                     recipient, current, notice)
             if kind is SubmissionKind.PROPOSAL and isinstance(route, ListFilingUnavailable):
-                raise SubmissionError(f"Cannot file the Proposal on the List: {route.reason}")
+                label = workflow.read().word(list_records.ItemType.PROPOSAL)
+                raise SubmissionError(f"Cannot file the {label} on the List: {route.reason}")
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()
@@ -3453,6 +3456,7 @@ def _move_reply_proofs(discovery: staff.StaffSnapshot | LocalProofMove,
     return tuple(refusals)
 
 
+@admitted
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m scripts.review_links.review_submissions")
     commands = parser.add_subparsers(required=True)

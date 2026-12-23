@@ -124,13 +124,17 @@ def guard(event, arguments):
         if program == "busctl" and command[-2:] == ["RuntimeMaxUSec", "KillSignal"]:
             queries.append(command)
             return
+    # The write guard reads the session root here: this child has no inherited value.
+    if event == "open" and str(arguments[0]).endswith("/config/build_folders.conf"):
+        return
     if event == "subprocess.Popen" or event == "open" and str(arguments[0]).endswith(".conf"):
         raise AssertionError(f"Unexpected setup: {event} {arguments[0]}")
 
 sys.addaudithook(guard)
 unittest.defaultTestLoader.loadTestsFromTestCase(unittest.TestCase)
 assert len(queries) == int(sys.argv[2] == "direct")
-assert "PYTHONPATH" not in os.environ
+assert os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] == "1"
+assert os.environ["PYTHONPATH"] == sys.modules["_devtools_python_startup"].startup_pythonpath("")
 assert os.environ["TMPDIR"] == sys.argv[1]
 """
 NESTED_FIXTURE = """

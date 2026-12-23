@@ -46,7 +46,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, Ty
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.console_text import check as console_text
 from scripts.notify.review import ConsoleDraft
@@ -226,6 +227,7 @@ def _test_path(name: str) -> bool:
     *folders, filename = name.split("/")
     return ((filename.startswith("test_") and filename.endswith(".py"))
             or filename.endswith(("_test_support.py", ".fixture"))
+            or (filename.endswith(".rs") and "tests" in folders)
             or any(folder in ("fixtures", "test_fixtures", "testdata") for folder in folders))
 
 
@@ -1741,6 +1743,7 @@ def _join_paths(folder: Path, old: str, new: str) -> tuple[Path, Path]:
     return folder / f"{PREFIX}{old}.md", folder / f"{PREFIX}{new}.md"
 
 
+@admitted
 def rename_list(old: str, new: str, rename: Callable[[], Result]) -> Result:
     """Carry a showrunner's list in the same operation as its staff rename."""
     folder = change_routing.lists_directory_if_configured()
@@ -2097,7 +2100,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         for index in _fill_order(changes, existing, repo):
             change = changes[index]
             if isinstance(change, PublicationChange) and change.entry_fill:
-                # add-entries: the line fills the entry of its item that has no check steps, else it does nothing.
+                # The line fills the entry of its item that has no check steps, else it does nothing.
                 try:
                     fill = _enrich_entry(path, lines, change.item, merged)
                 except ChangeReviewError as error:
@@ -2982,7 +2985,7 @@ class PublicationChange:
     unit_name: str
     # List 2467 rule 1: the source commit of a pair text entry. Only a row with its own words covers it.
     pair_source: str = ""
-    # add-entries: the line only fills the entry of its item that has no check steps; it never adds a row.
+    # The line only fills the entry of its item that has no check steps; it never adds a row.
     entry_fill: bool = False
 
 
@@ -3447,7 +3450,7 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
         check, see = delivery_store.entry_words(saved)
         # The entry is text only: no code path of the merge or the publisher makes a picture for it.
         line = SEPARATOR.join((_record_cell(change), check, see, f"item {saved.item}", RECORD_CELL))
-        # Only the entry line: the unit's own lines on the carrier come to the same row later, by enrichment.
+        # Only the entry line: the unit's own lines fill the same row in a second write (List 6034).
         found.append(replace(carrier, message=f"{carrier.subject}\n\n{TRAILER}: {line}\n"))
     return found
 
@@ -3469,7 +3472,12 @@ def _fill_order(changes: Sequence[Visible | PublicationChange], rows: list[dict[
 def _entry_fills(merge: str, fills: Sequence[tuple[str, str, str]], commits: Sequence[Commit]) -> list[Commit]:
     """The commits of a merge whose valid unit lines fill its entries; add-entries names them for a merge on main."""
     wanted = {sha for filled, _, sha in fills if filled == merge}
-    return [commit for commit in review_commits([commit for commit in commits if commit.sha in wanted])
+    return _valid_unit_commits([commit for commit in commits if commit.sha in wanted])
+
+
+def _valid_unit_commits(commits: list[Commit]) -> list[Commit]:
+    """The commits of a merge whose own review lines are valid and that no later checkpoint replaces."""
+    return [commit for commit in review_commits(commits)
             if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
 
 
@@ -3557,6 +3565,7 @@ def unadded_merges(repo: Path, tip: str) -> list[str]:
             if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
 
 
+@admitted
 def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
                 record: staff.StaffSnapshot | None = None) -> list[str]:
     """List 2607: before main moves, add the change of each merge in origin/main..tip to its item.
@@ -3585,13 +3594,15 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
                if not entry_added(have, saved.item, sha)]
     if missing:
         raise ChangeReviewError("the change is not added to its item: " + ", ".join(missing) + "; main did not move")
-    return [row.markdown for row in written]
+    # A filled entry replaces the text that its add wrote, so each entry counts once.
+    return list({(row.list_path, row_id(row.markdown)): row.markdown for row in written}.values())
 
 
 # List 2649: the Review log names this closer, so a row that the backfill closed never reads as nate's verdict.
 BACKFILL_CLOSER = "List 2649 backfill"
 
 
+@admitted
 def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
                              write: bool = True, folder: Path | None = None) -> list[str]:
     """Move matching open entries to Reviewed as the backfill tool.
@@ -3639,16 +3650,19 @@ def _backfill_close(path: Path, row: str, keys: Collection[tuple[str, str]], ver
     return write
 
 
+@admitted
 def remove_changes(merge: str, production: Path) -> list[str]:
-    """List 2607: a merge that never reaches main takes back the entries it added before its push."""
+    """List 2607: a merge that never reaches main takes back the entries it added before its push.
+
+    Only the add before the push writes a row for such a merge, so an entry with the unit's own words goes too.
+    """
     folder = lists_directory()
     short = merge[:SHORT]
     removed: list[str] = []
     for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
         for row in review_snapshot(path).pending:
             found = _HASH.search(row.get("Merged", ""))
-            if (found is None or not (found[0].startswith(short) or short.startswith(found[0]))
-                    or not record_entry(row.get(CHECK, ""))):
+            if found is None or not (found[0].startswith(short) or short.startswith(found[0])):
                 continue
             if withdraw_row(path, row["#"], "The change did not reach main, so it is taken off its item",
                             datetime.now(UTC), production, off_item=True):
@@ -3656,6 +3670,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
     return removed
 
 
+@admitted
 def take_back_changes(merges: Iterable[str], production: Path) -> list[str]:
     """List 2607 (Opus read point 3): merges that are undone before main has them take back their entries.
 
@@ -6641,8 +6656,8 @@ class CompletedStep:
 class AddBeforePush:
     """List 2607: add the change of each named merge to its item before main moves; a failure stops the push.
 
-    fills names (merge, item, commit) for a merge that main already has: the unit line of that commit fills the
-    entry of that item, because no later push brings it (add-entries).
+    The unit lines of a merge fill its entries. fills names (merge, item, commit) for a merge that main already
+    has: only the unit line of that commit fills the entry of that item (add-entries).
     """
 
     merges: tuple[str, ...]
@@ -6915,6 +6930,7 @@ def list_ready(repo: Path, production: Path, merge_branch: str, *,
                                                    record=record, selection=selection, known_producer=known_producer)]
 
 
+@admitted
 def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                     review_list: Path | None = None, record: staff.StaffSnapshot | None = None,
                     selection: ReadinessScan | CompletedStep | AddBeforePush = _READINESS_SCAN,
@@ -6931,8 +6947,14 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
     scanned = (_ScannedMerges(production, merge_branch)
                if isinstance(selection, ReadinessScan) and review_list is None and rehearsal is None else None)
     try:
-        rows = _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer, commits,
-                                rehearsal, scanned, limit if scanned is not None else None)
+        # List 6000: each entry reads the whole List under its locks, so all entries of the scan share one read.
+        with list_records.held_list_items():
+            if isinstance(selection, AddBeforePush):
+                # Read before the first lock. An error here comes back from the read under the locks.
+                with suppress(ChangeReviewError, OSError, ValueError):
+                    _ = _list_items_api().change_backfill_records()
+            rows = _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer,
+                                    commits, rehearsal, scanned, limit if scanned is not None else None)
     finally:
         commits.commit()
         commits.report()
@@ -7085,11 +7107,10 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
         ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
         checkpoint_items = _checkpoint_work_items(repo, merge, ancestry, checkpoints)
         if adding:
-            # Before the push only the entries from the records go on the items; the unit's own lines come after.
+            # The entries from the records go on the items first; the unit's own lines then fill them.
             valid_commits = record_commits(merge, write_commits)
         else:
-            valid_commits = [commit for commit in review_commits(write_commits)
-                             if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
+            valid_commits = _valid_unit_commits(write_commits)
             valid_commits.extend(record_commits(merge, write_commits, _covered_items(valid_commits, checkpoint_items)))
         commits_by_sha = {commit.sha: commit for commit in commits}
         noted: set[str] = set()
@@ -7189,7 +7210,17 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                                        recorded_producers=producers, checkpoint_items=checkpoint_items)
 
         settled = write_changes(changes_of(valid_commits))
-        if isinstance(selection, AddBeforePush) and (fills := _entry_fills(merge, selection.fills, write_commits)):
+        if isinstance(selection, AddBeforePush) and not any(filled == merge for filled, _, _ in selection.fills):
+            # List 6034: the entry shows the words of its unit before main moves. A line that waits for a step or
+            # for its image stays for the scan after the push. So does each line after a failed fill: the entry is
+            # on its item already, so the push goes on.
+            try:
+                own = [replace(change, entry_fill=True) for change in changes_of(_valid_unit_commits(write_commits))
+                       if isinstance(change.item.readiness, ReadyNow)]
+                settled.extend(write_changes(own))
+            except (ChangeReviewError, OSError, ValueError) as error:
+                print(f"change review: {short}: the unit's lines wait for the scan after the push: {error}", file=sys.stderr)
+        elif isinstance(selection, AddBeforePush) and (fills := _entry_fills(merge, selection.fills, write_commits)):
             # The entries are on their items now, so the unit's lines fill them in a second write.
             filling = changes_of(fills)
             items = {sha: item for filled, item, sha in selection.fills if filled == merge}
@@ -7948,6 +7979,7 @@ def _run(options: CommandLine) -> int:
     return 0
 
 
+@admitted
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("action", choices=("check", "list-ready", "add-changes", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",

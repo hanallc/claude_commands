@@ -13,10 +13,27 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 3. When cargo-berth sets `berth.stop` (an incursion into a path of another unit, for example), the hook
    stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
    context, and the turn continues.
-4. When the answer does not state `berth.stop` (an older cargo-berth, a silent answer or no answer), the
-   hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
+4. When cargo-berth exits 0 and has nothing to report, the hook claims nothing for a read. An older cargo-berth prints
+   nothing. A newer one answers `berth.stop` false with no message. The hook gives the new changed paths to the
+   earlier check, which keeps each refusal that needs no claim (a path in no files list, a lost record, a bound role).
+   It reads the board, which claims no path. Two kinds of path go to `cargo-berth check`: a path that a reservation
+   of another worktree blocks, whose refusal stops the worker's turn, and a path that this worktree released
+   and then wrote again, which the check claims. A released path with no later write is not claimed.
+   The release can be a plain, a kept (`--keep-work`) or an abandoned one. For the last two, a cargo-berth that
+   does not state the release time states the last claim, so a write between that claim and the release also counts.
+   With no readable board, the hook gives all new changed paths to the earlier check, as in step 5.
+   When a claim of this step needs an order with another holder, the hook records no claim and no order. It does not stop
+   the worker. It gives a notice that names the paths and the holders, and the director decides. The next shell command
+   checks these paths again.
+5. When the answer does not state `berth.stop` (an older cargo-berth, a failed call or output that is not
+   readable), the hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
    checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
-   The checked paths are recorded in a file in the worktree's git directory.
+   The checked paths are recorded in a file in the worktree's git directory. A released path is recorded with its
+   change time and its content, so a later write makes the hook check it again. A `touch`, a `chmod` that Git does
+   not record, or a change of another file in the folder of a deleted path does not.
+6. The hook has one time limit for all its steps, a little shorter than the limit of Codex. At this limit it stops its
+   steps and tells the worker. It records no path, so the next shell command does the check again.
+   cargo-berth can then hold a claim that the run state does not record. docs/direct/phase_reservation.md states what follows.
 
 The hook adds no new refusal of its own: a fail-open status allows the command.
 """
@@ -36,17 +53,36 @@ TYPE_CHECKING = False
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from subprocess import CompletedProcess
 
+    from scripts.hooks.berth_edit_check import Overlap
+
+    # The recorded change time and content key of a released path.
+    type Released = tuple[int, str]
+    # The asked, the released and the unknown paths of a check after a silent answer.
+    type BoardPaths = tuple[list[str], dict[str, Released], set[str]]
+    type Answer = dict[str, object]
+
+# The record of a path that needs no second check in this Codex session.
+CHECKED = 0
+# The time that stays for the last answer, and for a slow start, before Codex ends the hook.
+ANSWER_SECONDS = 5
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
+
+
+class OutOfTime(BaseException):
+    """The time limit of the hook ended. No `except Exception` of a check can hide it."""
 
 
 def _git(cwd: str, *arguments: str) -> str | None:
     import subprocess
 
     try:
-        result = subprocess.run(["git", "-C", cwd, *arguments], capture_output=True, check=False, text=True)
+        # A file name can have bytes that are not UTF-8. Python gives the same bytes back to the file system.
+        result = subprocess.run(["git", "-C", cwd, *arguments], capture_output=True, check=False, text=True,
+                                encoding="utf-8", errors="surrogateescape")
     except OSError:
         return None
     return result.stdout if result.returncode == 0 else None
@@ -89,79 +125,236 @@ def checked_record(git_dir: str, session: str) -> Path:
     return Path(git_dir) / (CHECKED_PREFIX + hashlib.sha256(session.encode()).hexdigest()[:16] + ".json")
 
 
-def read_checked(record: Path) -> set[str]:
+def read_checked(record: Path) -> dict[str, int | Released]:
+    """Read the checked paths, each with CHECKED or the change time and content key of a released path."""
     import json
     from typing import cast
 
     try:
         value = cast(object, json.loads(record.read_text(encoding="utf-8")))
     except (OSError, ValueError):
-        return set()
-    return {path for path in cast(list[object], value) if isinstance(path, str)} if isinstance(value, list) else set()
+        return {}
+    if isinstance(value, list):  # The record of an earlier hook has the paths only.
+        return {path: CHECKED for path in cast(list[object], value) if isinstance(path, str)}
+    if not isinstance(value, dict):
+        return {}
+    checked: dict[str, int | Released] = {}
+    for path, state in cast(dict[str, object], value).items():
+        if state == CHECKED:
+            checked[path] = CHECKED
+        elif isinstance(state, list):
+            match cast(list[object], state):
+                case [int(time), str(content)]:
+                    checked[path] = (time, content)
+                case _:
+                    pass
+    return checked
 
 
-def _legacy_stop(reason: str) -> None:
-    import json
+def change_time(root: str, path: str) -> int | None:
+    """The time in ns of the last change of the path; for a deleted path, of the nearest folder that exists.
 
+    None when the system does not let this process read the time.
+    """
+    place = os.path.join(root, path)
+    while True:
+        try:
+            return os.lstat(place).st_ctime_ns
+        except (FileNotFoundError, NotADirectoryError):
+            place = os.path.dirname(place)
+        except OSError:
+            return None
+
+
+def content_key(root: str, path: str) -> str:
+    """Name what Git records for the path: its content and its execute bit; "" when it is not a readable file."""
+    import hashlib
+    import stat
+
+    place = os.path.join(root, path)
+    try:
+        mode = os.lstat(place).st_mode
+        if stat.S_ISLNK(mode):
+            return "link:" + os.readlink(place)
+        if not stat.S_ISREG(mode):
+            return ""
+        with open(place, "rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+    except (FileNotFoundError, NotADirectoryError):
+        return "deleted"
+    except OSError:
+        return ""
+    return ("program:" if mode & stat.S_IXUSR else "file:") + digest
+
+
+def released_state(root: str, path: str) -> Released | None:
+    """Read the change time and the content key; None without a readable time.
+
+    A change during the read gives no key, so the next check sees it.
+    """
+    changed = change_time(root, path)
+    if changed is None:
+        return None
+    content = content_key(root, path)
+    return changed, content if change_time(root, path) == changed else ""
+
+
+def _is_unchanged(root: str, path: str, state: int | Released) -> bool:
+    """Tell if a recorded path needs no new check. Its content is read only when its change time is different."""
+    if isinstance(state, int):
+        return True
+    changed, content = state
+    now = change_time(root, path)
+    return now is not None and (now == changed or bool(content) and content_key(root, path) == content)
+
+
+def _stop_answer(text: str) -> Answer:
+    return {"continue": False, "stopReason": text, "decision": "block", "reason": text}
+
+
+def _notice(summary: str, text: str) -> Answer:
+    return {"systemMessage": summary, "hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": text}}
+
+
+def _overlap_notice(overlaps: tuple[Overlap, ...]) -> Answer:
+    """Name the paths and the holders. The worker continues, and the director decides."""
+    found = " ".join(f"{', '.join(overlap.paths)}: {overlap.holders}" for overlap in overlaps)
+    text = (f"Another reservation overlaps files that this worktree changed. {found} No claim and no order was recorded. "
+            + "Tell your unit director, who decides the order. The next shell command checks these files again.")
+    return _notice(text, text)
+
+
+def _legacy_stop(reason: str) -> Answer:
     text = (f"cargo-berth refused the files that this shell command changed: {reason} Do not retry around it; "
             + "tell your unit director, who answers berth overlaps.")
-    print(json.dumps({"continue": False, "stopReason": text, "decision": "block", "reason": text}))
+    return _stop_answer(text)
 
 
-def _legacy_check(fields: dict[str, object], cwd: str) -> None:
-    """Today's check, for a cargo-berth that states no `berth.stop`: refuse new changed paths by `check_edit`."""
+def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPaths | None:
+    """Read the board, which claims no path, and find the paths that cargo-berth must check.
+
+    `asked` has the paths that a reservation of another worktree blocks, and the paths that this worktree
+    released and then wrote again. `rewritten` has the paths whose content changed after this hook recorded them
+    as released. For any other path, a change time after the release shows the write.
+    `released` has the state of each released path with no known later write. `unknown` has each released path
+    whose change time is not readable. None without a board.
+    """
+    from pathlib import Path
+
+    from scripts.lib import berth_board
+
+    board = berth_board.read_board(Path(root))
+    if isinstance(board, berth_board.BoardUnavailable):
+        return None
+    home = Path(root).resolve()
+    own: list[berth_board.Reservation] = []
+    foreign: list[berth_board.Reservation] = []
+    for entry in board.reservations():
+        (own if entry.holder_worktree_root.resolve() == home else foreign).append(entry)
+    asked: list[str] = []
+    released: dict[str, Released] = {}
+    unknown: set[str] = set()
+    for path in paths:
+        if any(entry.blocks_foreign(path) for entry in foreign):
+            asked.append(path)
+            continue
+        holders = [entry for entry in own if entry.covers(path)]
+        if not holders or any(entry.lifecycle == "active" for entry in holders):
+            continue
+        state = released_state(root, path)
+        if state is None:
+            unknown.add(path)
+            continue
+        releases = [entry.last_activity_ns for entry in holders if entry.last_activity_ns is not None]
+        if path in rewritten or releases and state[0] > max(releases):
+            asked.append(path)
+        else:
+            released[path] = state
+    return asked, released, unknown
+
+
+def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) -> Answer | None:
+    """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
+
+    `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
+    `_paths_to_check` go to cargo-berth, and every path gets the other refusals. With `silent`, a claim that
+    needs an order with another holder records nothing and gives a notice.
+    """
     import json
     from pathlib import Path
 
     session = fields.get("session_id")
     if not isinstance(session, str) or not session:
-        return
+        return None
     places = repository(cwd)
     if places is None:
-        return
+        return None
     root, git_dir = places
     changed = changed_paths(root)
     record = checked_record(git_dir, session)
-    checked = read_checked(record) & changed
-    new = sorted(changed - checked)
+    recorded = {path: state for path, state in read_checked(record).items() if path in changed}
+    checked = {path: state for path, state in recorded.items() if _is_unchanged(root, path, state)}
+    new = sorted(changed - checked.keys())
     if not new:
-        return
+        return None
     from scripts.hooks import berth_edit_check
     from scripts.lib.atomic_file import write_text_atomic
 
-    answer = berth_edit_check.check_edit(fields, root, [str(Path(root) / path) for path in new])
+    def absolute(paths: list[str]) -> list[str]:
+        return [str(Path(root) / path) for path in paths]
+
+    found = _paths_to_check(root, new, recorded.keys() - checked.keys()) if silent else None
+    asked, released, unknown = found or (None, dict[str, "Released"](), set[str]())
+    answer = berth_edit_check.check_edit(fields, root, absolute(new),
+                                         asked=None if asked is None else absolute(asked), may_order=not silent)
     if answer.reason:
-        _legacy_stop(answer.reason)
-        return
+        return _legacy_stop(answer.reason)
+    notice = _overlap_notice(answer.overlaps) if answer.overlaps else None
     if answer.ledger_unread:
-        return
+        return notice
+    # The next command checks these paths again. An earlier record stays, because it shows the later write.
+    again = {path for overlap in answer.overlaps for path in overlap.paths} | unknown
+    kept = {path: state for path, state in recorded.items() if path in again}
+    done = dict.fromkeys((path for path in new if path not in again), CHECKED)
     try:
-        write_text_atomic(record, json.dumps(sorted(checked | set(new))))
+        write_text_atomic(record, json.dumps({**checked, **kept, **done, **released}, sort_keys=True))
     except OSError:
         pass
+    return notice
 
 
-
-
-def _berth_answer(payload: dict[str, object], cwd: str) -> dict[str, object] | None:
-    """Run the cargo-berth hook on the payload and read its one response object."""
+def _run_berth_hook(payload: dict[str, object], cwd: str) -> CompletedProcess[str] | None:
+    """Give the payload to the cargo-berth hook; None when it does not start."""
     import json
     import subprocess
-    from typing import cast
 
     try:
-        result = subprocess.run(BERTH_HOOK, input=json.dumps(payload), capture_output=True, check=False,
-                                text=True, cwd=cwd)
+        return subprocess.run(BERTH_HOOK, input=json.dumps(payload), capture_output=True, check=False,
+                              text=True, cwd=cwd)
     except OSError:
+        return None
+
+
+def _found_no_change(result: CompletedProcess[str] | None) -> bool:
+    """Tell if cargo-berth ended well and said nothing, the answer of an older one with nothing to report."""
+    return result is not None and result.returncode == 0 and not result.stdout.strip()
+
+
+def _berth_answer(result: CompletedProcess[str] | None) -> Answer | None:
+    """Read the one response object of the cargo-berth hook."""
+    import json
+    from typing import cast
+
+    if result is None:
         return None
     try:
         answer = cast(object, json.loads(result.stdout))
     except ValueError:
         return None
-    return cast(dict[str, object], answer) if isinstance(answer, dict) else None
+    return cast("Answer", answer) if isinstance(answer, dict) else None
 
 
-def _stated_stop(answer: dict[str, object] | None) -> bool | None:
+def _stated_stop(answer: Answer | None) -> bool | None:
     """Read `hookSpecificOutput.berth.stop`; None when the answer does not state it (an older cargo-berth)."""
     from typing import cast
 
@@ -173,9 +366,8 @@ def _stated_stop(answer: dict[str, object] | None) -> bool | None:
     return stop if isinstance(stop, bool) else None
 
 
-def _respond(answer: dict[str, object], stop: bool) -> None:
+def _response(answer: Answer, stop: bool) -> Answer | None:
     """Stop the worker's turn when cargo-berth says stop; else give its notice to the worker."""
-    import json
     from typing import cast
 
     message = answer.get("systemMessage")
@@ -185,14 +377,50 @@ def _respond(answer: dict[str, object], stop: bool) -> None:
     summary = message if isinstance(message, str) else ""
     text = context if isinstance(context, str) and context else summary
     if not text:
-        return
+        return None
     if stop:
         reason = (f"cargo-berth stopped this shell command's change: {text} Do not retry around it; "
                   + "tell your unit director, who answers berth overlaps.")
-        print(json.dumps({"continue": False, "stopReason": reason, "decision": "block", "reason": reason}))
-        return
-    print(json.dumps({"systemMessage": summary or text,
-                      "hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": text}}))
+        return _stop_answer(reason)
+    return _notice(summary or text, text)
+
+
+def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
+    """Give the command to cargo-berth, then do the earlier check when its answer asks for it."""
+    identity = os.environ.get(BERTH_SESSION_ENV)
+    result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd)
+    if _found_no_change(result):
+        return _legacy_check(fields, cwd, silent=True)
+    answer = _berth_answer(result)
+    stop = _stated_stop(answer)
+    if answer is not None and stop is not None:
+        response = _response(answer, stop)
+        if response is None and not stop:
+            return _legacy_check(fields, cwd, silent=True)
+        return response
+    return _legacy_check(fields, cwd)
+
+
+def _within(seconds: float, fields: dict[str, object], cwd: str) -> Answer | None:
+    """Check the command. After this time, stop the running step and its process, and tell the worker."""
+    import signal
+
+    def end(_signal: int, _frame: object) -> None:
+        raise OutOfTime
+
+    previous = signal.signal(signal.SIGALRM, end)
+    try:
+        _ = signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            return _check_command(fields, cwd)
+        finally:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0)
+    except OutOfTime:
+        text = (f"The check of the changed files did not finish in {seconds:g} seconds. "
+                + "The next shell command does this check again.")
+        return _notice(text, text)
+    finally:
+        _ = signal.signal(signal.SIGALRM, previous)
 
 
 def decide(raw: str) -> int:
@@ -212,13 +440,9 @@ def decide(raw: str) -> int:
     if fields.get("tool_target_is_remote") is True:
         # Codex says the command ran on another filesystem, so a local fingerprint would read the wrong files.
         return 0
-    identity = os.environ.get(BERTH_SESSION_ENV)
-    answer = _berth_answer({**fields, "session_id": identity} if identity else fields, cwd)
-    stop = _stated_stop(answer)
-    if answer is not None and stop is not None:
-        _respond(answer, stop)
-    else:
-        _legacy_check(fields, cwd)
+    answer = _within(berth_bound.SHELL_HOOK_SECONDS - ANSWER_SECONDS, fields, cwd)
+    if answer is not None:
+        print(json.dumps(answer))
     return 0
 
 

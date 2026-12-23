@@ -30,6 +30,7 @@ from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
+from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, real_review_question
 from scripts.lib import conf, file_lock, main_publish, prompt_ledger, transcripts
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -37,7 +38,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.notify.test_review import FakeReviewer, question_batch, question_request, verdict
 from scripts.notify.user_action import NoActionRequired
-from scripts.production import investigation, record_store, staff, the_list
+from scripts.production import investigation, record_store, staff, the_list, workflow
 from scripts.production.staff_test_support import fixture_member
 from scripts.production.test_prompt_record import absorbed_row, queued_row, typed_row
 from scripts.review_links import (
@@ -114,6 +115,36 @@ class SilentConnection:
 
     def getresponse(self) -> NoReturn:
         raise TimeoutError("timed out")
+
+    def close(self) -> None:
+        pass
+
+
+class HeldReply:
+    """Give one reply of a scripted held send."""
+
+    def __init__(self, status: int, fields: dict[str, object]) -> None:
+        self.status: int = status
+        self.body: bytes = json.dumps(fields).encode()
+
+    def read(self) -> bytes:
+        return self.body
+
+
+class HeldConnection:
+    """Hold a POST, answer one read with pending and the next read with the result."""
+
+    requests: list[tuple[str, str]] = []
+    replies: list[HeldReply] = []
+
+    def __init__(self, *_arguments: object, **_options: object) -> None:
+        pass
+
+    def request(self, method: str, target: str, *_arguments: object, **_options: object) -> None:
+        HeldConnection.requests.append((method, target))
+
+    def getresponse(self) -> HeldReply:
+        return HeldConnection.replies.pop(0)
 
     def close(self) -> None:
         pass
@@ -739,6 +770,19 @@ class NewItemTests(ServerFixture):
                 with self.subTest(method=method), self.assertRaises(new_item.ServerUnavailable) as caught:
                     _ = EXCHANGE(ADDRESS, method, review_page.NEW_ITEM_PATH, b"{}")
                 self.assertEqual(new_item.MAY_BE_FILED in str(caught.exception), expected)
+
+    def test_a_held_post_waits_for_the_result_of_its_hold(self) -> None:
+        HeldConnection.requests = []
+        HeldConnection.replies = [HeldReply(202, {"hold": "h1", "reason": "held"}), HeldReply(202, {"pending": True}),
+                                  HeldReply(201, {"id": "L5"})]
+        # The fixture replaces exchange, and the reads of the hold go through it.
+        with (mock.patch("scripts.review_links.new_item.HTTPConnection", new=HeldConnection),
+              mock.patch.object(new_item, "exchange", new=EXCHANGE), redirect_stderr(io.StringIO()) as shown):
+            reply = EXCHANGE(ADDRESS, "POST", review_page.NEW_ITEM_PATH, b"{}")
+        self.assertEqual(reply, new_item.ServerReply(201, {"id": "L5"}))
+        held = f"{send_hold.HOLD_PATH}/h1"
+        self.assertEqual(HeldConnection.requests, [("POST", review_page.NEW_ITEM_PATH), ("GET", held), ("GET", held)])
+        self.assertIn("waits for the result", shown.getvalue())
 
     def test_the_mac_forwards_the_command_and_its_session_to_natedev(self) -> None:
         arguments = ["bug", "models", "Fix the chart.", "Today.", "--session", "draft-session"]
@@ -1367,10 +1411,13 @@ class NewItemServerTests(unittest.TestCase):
             before = {item.id for item in the_list.records(keeper.id)}
             errors = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(errors):
-                refused = new_item.main(["task", bob.name, "Check the layout ".ljust(201, "x") + body])
+                refused = new_item.main(["task", bob.name, "Check the layout ".ljust(201, "x") + body + " Read /tmp/proof.txt."])
             self.assertEqual(refused, new_item.Outcome.FAILED, errors.getvalue())
             self.assertIn("The limit is 200.", errors.getvalue())
             self.assertIn("Name the screenshot.", errors.getvalue())
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors.getvalue())
+            self.assertIn("Keep the length limits: --title 200 characters.", errors.getvalue())
+            self.assertEqual(errors.getvalue().count(console_text.FIXED_RULES), 1)
             self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
             errors = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(errors):
@@ -2344,7 +2391,8 @@ function storedRecipient(id) {
                     names = staff_names.StaffNames(staff.snapshot())
                     names.colors["role.showrunner"] = "#86aacc"
                     self.assertIn("<span", names.html(builds.id))
-                    self.assertEqual(label, list_page.field_html("requested_by", item.requested_by, datetime.now(UTC), names))
+                    self.assertEqual(label, list_page.field_html("requested_by", item.requested_by, datetime.now(UTC), names,
+                                                                   definition=workflow.FIXED))
                     assert isinstance(item.report, list_records.ListReport)
                     expected = (f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
                                 if requester is list_records.RequestedBy.NATE else words)

@@ -194,6 +194,10 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([call["verb"] for call in self.call_records("pass-calls.jsonl")],
                          ["start-pass", "finish-pass"])
+        self.assertIn("task=worker.review", (session / "review_agent_contract").read_text().splitlines())
+        review, = [event for event in self.pass_events(session.name)
+                   if event["event_type"] == "pass_finished" and event["pass_kind"] == "review"]
+        self.assertEqual(review["called_task"], "worker.review")
 
 
     def test_plain_review_preserves_existing_turn_records_from_the_same_second(self) -> None:

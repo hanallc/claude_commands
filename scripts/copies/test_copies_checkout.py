@@ -1,6 +1,6 @@
 """Test copies checkout."""
 from __future__ import annotations
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 import json
 import os
@@ -20,6 +20,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.copies import remote_copy_records
+from scripts.copies.copy_run_state import CopyRunWait
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_hold.owning_session import NoOwningSession
@@ -30,7 +31,7 @@ from scripts.build_queue import admission_wire as wire
 from scripts.lib.build_steps import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import (
-    build_folders, copy_record, git_files, process_start, scratch, session_folder, folder_publication,
+    build_copies, build_folders, copy_record, git_files, process_start, scratch, session_folder, folder_publication,
 )
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from textwrap import dedent
@@ -131,6 +132,44 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual(len(launched), 2)
         self.assertEqual(published, [launched[0], launched[1] / "source"])
 
+    def test_run_holds_the_source_name_through_the_code_copy_and_releases_it_before_wait(self) -> None:
+        hold = build_folders.hold_path_changes
+        contested: list[Path] = []
+
+        @contextmanager
+        def compete(changes: Iterable[Path], *, extra: Iterable[build_folders.PublicationName] = ()
+                    ) -> Generator[build_folders.PublicationHold]:
+            paths = tuple(changes)
+            with ExitStack() as attempt:
+                if len(paths) == 1 and paths[0].name == "run-code":
+                    folder = paths[0].parent
+                    state = folder_publication.publication_state((folder.parent,), paths=(folder,))
+                    key = folder_publication.PublicationKey(folder.parent, (folder.name,))
+                    lock = folder_publication.publication_lock_path(state, key)
+                    try:
+                        _ = attempt.enter_context(folder_publication.publication_lock(
+                            state, lock, exclusive=True, wait=False, busy=folder_publication.PublicationNameHeld(key)))
+                    except folder_publication.PublicationNameHeld:
+                        contested.append(folder)
+                with hold(paths, extra=extra) as held:
+                    yield held
+
+        def start_wait(state: CopyRunWait) -> None:
+            folder = state.pin.parent.parent
+            self.assertEqual(contested, [folder])
+            for relative in ("scripts/copies/copies.py", "config/copies.conf"):
+                self.assertEqual((state.pin.parent / relative).read_bytes(),
+                                 (state.original.parents[2] / relative).read_bytes())
+            with build_folders.independent_publications(), hold((folder,)):
+                self.assertEqual(Path.cwd(), folder / "source")
+            raise SystemExit(0)
+
+        args = copies.CopyArguments(repo=str(self.source), item="L2887")
+        with (mock.patch.object(build_folders, "hold_path_changes", compete),
+              mock.patch.object(copies, "start_copy_wait", start_wait), self.assertRaises(SystemExit) as stopped):
+            _ = copies.run_copy(args, ("true",), copies.CommittedSource(self.head), copies.NO_MERGE, wait_args=())
+        self.assertEqual(stopped.exception.code, 0)
+
     def test_requested_source_puts_the_snapshot_in_the_build_root(self) -> None:
         with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:
             self.assertEqual(snapshot.parent.parent, build_folders.build_root())
@@ -147,6 +186,18 @@ class StandingTests(StandingCopyFixture):
                 environment = {**os.environ, "COPIES_STEP_SOURCE": str(snapshot), "COPIES_STEP_POOL": str(self.source)}
                 result = copies.launch_command(command, cwd=snapshot, pass_fds=(), env=environment, text=True)
                 self.assertEqual(result.returncode, 0)
+
+    def test_scratch_recorder_reuses_head_in_a_held_numbered_copy(self) -> None:
+        with build_copies.take_copy(self.source, self.head, showrunner="builds", unit="queue",
+                                    work="doc", purpose="test", hold_command=True) as copy:
+            tree = self.git(copy.path, "rev-parse", "HEAD^{tree}")
+            command = [sys.executable, str(Path(copies.__file__).resolve()), "hold", "--scratch",
+                       "--repo", str(copy.path), "--tree", tree, "--", "git", "rev-parse", "HEAD"]
+            environment = {key: value for key, value in os.environ.items() if key != "COPIES_STEP_SOURCE"}
+            result = subprocess.run(command, cwd=copy.path, env=environment, capture_output=True,
+                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), self.head)
 
     def test_copy_retries_its_own_busy_name_on_a_case_insensitive_volume(self) -> None:
         _ = staff.rename(staff.StaffId(self.owner_id), "MixedCase")
@@ -1329,6 +1380,84 @@ class StandingTests(StandingCopyFixture):
                         result = invoke_cli(copies, lambda: copies.main(options), options, dict(os.environ),
                                             tree if holder == "protected checkout" else self.base)
                         self.assertIn("a name is letters, digits, - and _", result.stderr)
+
+    def test_clone_cli_registers_the_source_repository_for_retirement(self) -> None:
+        options = ("--owner", self.owner_id, "--session", "setup", "--task", "gate:retirement")
+        origin = self.base / "origin.git"
+        _ = self.git(origin, "remote", "set-url", "origin", "~missing-home-l6032/upstream.git")
+        for source in (self.base / "missing", self.source):
+            with self.subTest(source=source):
+                before = list(self.base.glob("build/clone-*"))
+                refused = self.cli("clone", str(source), *options)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("--repository", refused.stderr)
+                self.assertNotIn("Traceback", refused.stderr)
+                self.assertEqual(list(self.base.glob("build/clone-*")), before)
+        _ = self.git(origin, "remote", "set-url", "origin", "https://example.invalid/upstream.git")
+        for extra, name in (((), "upstream"), (("--repository", "selected"), "selected")):
+            with self.subTest(repository=name):
+                result = self.cli("clone", str(self.source), *options, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                tree = Path(result.stdout.strip())
+                record = floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD)
+                self.assertEqual(record["repo"], name)
+                mirror = copies.local_clone_registration(tree, self.owner_id)
+                self.assertEqual(mirror.repository.name, name)
+                self.assertIn(mirror, copies.owned_remote_mirrors(self.owner_id, copies.SelectedRepository(name)))
+                with mock.patch.object(floor_claims, "claim_reader_reply", return_value={"repositories": [], "mirrors": []}):
+                    removed = self.cli("mirror-remove", "--host", "localhost", "--path", mirror.path,
+                                       "--owner", mirror.owner, "--repository", name, "--session", mirror.session)
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                self.assertFalse(tree.exists())
+                copies.unregister_remote(mirror.host, mirror.path)
+
+    def test_local_clone_removal_matches_the_worktree_of_each_claim(self) -> None:
+        other = {"path": str(self.source), "session": "first", "what": "test"}
+        unknown = {"session": "unknown", "what": "test"}
+        for repository, scope in (("hana", "hana"), ("claude_commands", ".claude")):
+            tree = copies.clone(self.source, "gate:claims", owner=self.owner_id, repository=repository, session="fixture")
+            record = tree / floor_claims.MIRROR_RECORD
+            before = record.read_bytes()
+            exact = {"path": str(tree), "session": "exact", "what": "test"}
+            cases: list[tuple[str, list[dict[str, str]], str]] = []
+            if repository == "hana":
+                link = self.base / "alias"
+                link.symlink_to(tree, target_is_directory=True)
+                loop = self.base / "loop"
+                loop.symlink_to(loop)
+                inside = {"path": str(tree / ".git"), "session": "second", "what": "build"}
+                cases.extend([
+                    ("same", [{"path": str(tree)}], "a live claim"),
+                    ("child", [inside], "session second (build)"),
+                    ("second", [other, inside], "session second (build)"),
+                    ("alias", [{"path": str(link / "missing")}], "a live claim"),
+                    ("unreadable", [{"path": str(loop)}], "a live claim"),
+                    ("unknown", [other, {}], "a live claim"),
+                    ("old reply", [], "a live claim"),
+                    ("all", [], "claim evidence unavailable"),
+                    ("unknown first", [unknown, exact], "session exact (test)"),
+                    ("unknown last", [exact, unknown], "session exact (test)"),
+                    ("invalid after unknown", [unknown, {"path": "relative"}], "claim evidence unavailable"),
+                ])
+            else:
+                cases.append(("different names", [exact], "session exact (test)"))
+            cases.append(("unrelated", [other], ""))
+            for case, worktrees, reason in cases:
+                reply: dict[str, object] = {"repositories": ["*" if case == "all" else scope], "mirrors": []}
+                if worktrees:
+                    reply["worktrees"] = worktrees
+                with (self.subTest(repository=repository, case=case),
+                      mock.patch.object(floor_claims, "claim_reader_reply", return_value=reply)):
+                    result = self.cli("mirror-remove", "--host", "localhost", "--path", str(tree),
+                                      "--owner", self.owner_id, "--repository", repository, "--session", "fixture")
+                    if reason:
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn(reason, result.stderr)
+                        self.assertEqual(record.read_bytes(), before)
+                        self.assertEqual((tree / "tracked.txt").read_text(), "source HEAD\n")
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertFalse(tree.exists())
 
     def test_owner_remove_uses_the_local_clone_marker_and_lease(self) -> None:
         remove_cases = ("no registry", "no task record", "ended lease holder", "stopped after move")

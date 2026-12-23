@@ -64,6 +64,13 @@ fi
 if [[ -z "${CARGO_MAKEFLAGS:-}" && -c /dev/steve && -r /dev/steve && -w /dev/steve ]]; then
     export CARGO_MAKEFLAGS="--jobserver-auth=fifo:/dev/steve"
 fi
+# Runs that share a pool also share memory. One full Hana test build started 87
+# mold processes at the same time, and they held 12 GiB. With MOLD_JOBS=1 each
+# mold waits for the lock file in XDG_RUNTIME_DIR, so one program links at a time.
+# The lock ends with the process that holds it.
+if [[ "${CARGO_MAKEFLAGS:-}" == *--jobserver-auth=fifo:* ]]; then
+    export MOLD_JOBS=1
+fi
 
 # The build log (~/.claude/scripts/buildlog): every step run() runs leaves one
 # record — what ran, where, for whom, how long, its exit status, and from the
@@ -486,6 +493,11 @@ without_progress_frames() {
 }
 
 buildlog_exec_with_progress() {
+    # Keep the original command for placement and logs. Only the admitted copy
+    # runs the helper, with the environment prefix from invoke_doc.
+    if [[ "${1:-}" == env && "${9:-}" == cargo && "${10:-}" == doc ]]; then
+        set -- "${@:1:8}" "$BUILD_HELPER_ROOT/lib/py" "$BUILD_HELPER_ROOT/lint/doc_index.py" "${@:9}"
+    fi
     CARGO_TERM_PROGRESS_WHEN=always \
         CARGO_TERM_PROGRESS_WIDTH=${CARGO_TERM_PROGRESS_WIDTH:-${COLUMNS:-80}} \
         buildlog_exec "$@"

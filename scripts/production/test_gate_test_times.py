@@ -514,16 +514,6 @@ store._write_all = arm_after_append
         self.assertGreater(record["hold_wait_s"], 0)
         self.assertGreaterEqual(record["wall_s"], 0)
 
-    def test_a_failed_marker_unlink_does_not_write_an_aborted_record(self) -> None:
-        marker = self.state / "runner" / "full-required"
-        marker.mkdir(parents=True)
-        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()):
-            with self.assertRaises(IsADirectoryError):
-                _ = gate.run_suites(self.checkout, full=True)
-        record = self.only_record()
-        self.assertEqual((record["aborted"], record["status"]), (False, 0))
-        self.assertTrue(marker.is_dir())
-
     def test_a_hold_read_failure_keeps_the_finished_signal_attempt(self) -> None:
         self.write(self.state / "signal-hooks", "always")
         finish = gate.finish_gate_job

@@ -1,6 +1,6 @@
 {
  "L101": {
-  "version": 6,
+  "version": 8,
   "zone": "America/New_York",
   "fields": {
    "number": "101",
@@ -21,6 +21,12 @@
    "related_to": "[]",
    "start_delay_hours": "0",
    "tags": "[]"
+  },
+  "work": {
+   "step": null,
+   "part_of": null,
+   "delivered_in_plan": false,
+   "plan_approved": false
   },
   "has_unread_reply": false,
   "news_time": "2026-11-16T18:00:00+00:00",
@@ -71,7 +77,7 @@
   }
  },
  "L102": {
-  "version": 6,
+  "version": 8,
   "zone": "America/New_York",
   "fields": {
    "number": "102",
@@ -92,6 +98,12 @@
    "related_to": "[]",
    "start_delay_hours": "0",
    "tags": "[]"
+  },
+  "work": {
+   "step": null,
+   "part_of": null,
+   "delivered_in_plan": false,
+   "plan_approved": false
   },
   "has_unread_reply": false,
   "news_time": "2026-11-16T18:00:00+00:00",
@@ -142,7 +154,7 @@
   }
  },
  "L103": {
-  "version": 6,
+  "version": 8,
   "zone": "America/New_York",
   "fields": {
    "number": "103",
@@ -163,6 +175,12 @@
    "related_to": "[]",
    "start_delay_hours": "0",
    "tags": "[]"
+  },
+  "work": {
+   "step": null,
+   "part_of": null,
+   "delivered_in_plan": false,
+   "plan_approved": false
   },
   "has_unread_reply": false,
   "news_time": "",

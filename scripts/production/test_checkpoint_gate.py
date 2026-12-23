@@ -34,6 +34,7 @@ from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
+from scripts.mac_test import nextest_log
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process,
@@ -43,7 +44,7 @@ from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_private_build_roots
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
-from scripts.production import checkpoint_gate, gate, merge_checkpoint
+from scripts.production import checkpoint_gate, gate, merge_bisect, merge_checkpoint, staff
 from scripts.production.gate_suites_test_support import GateSuitesFixture
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -510,9 +511,9 @@ class PackageStepFixture:
             '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\nexclude = ["crates/solo", "vendor/wesl"]\n')
         self.paths = tuple(self.write_package(f"crates/{name}") for name in ("alpha", "beta", "gamma"))
         self.steps = self.select_steps()
-        self.joined = ["bash", self.verify, "test", "alpha", "+", "test", "beta", "+", "test", "gamma"]
+        self.joined = ["bash", self.verify, "test", "alpha,beta,gamma"]
         self.beta_red = subprocess.CompletedProcess(self.joined, 1, "  FAIL [  0.1s] (1/1) beta unit_red\n",
-            "verify.sh: step result: test alpha exit=0\nverify.sh: step result: test beta exit=1\n")
+            "  Summary [ 0.1s] 3 tests run: 2 passed, 1 failed\nerror: test run failed\n")
 
     def write_package(self, path: str) -> str:
         folder = self.production.checkout / path
@@ -674,7 +675,7 @@ class CheckpointPackageTests(unittest.TestCase):
                     _ = checkpoint_gate.run_test_steps(fixture.production, fixture.steps, frozenset(), frozenset(), fixture.log)
 
                 self.assertEqual(run.call_args_list, [
-                    mock.call(["bash", fixture.verify, "test", "alpha", "+", "test", "gamma"], cwd=root,
+                    mock.call(["bash", fixture.verify, "test", "alpha,gamma"], cwd=root,
                               capture_output=True, text=True, check=False, pass_fds=()),
                     mock.call(["bash", fixture.verify, "test", "beta"], cwd=beta, capture_output=True, text=True,
                               check=False, pass_fds=()),
@@ -871,6 +872,156 @@ class CheckpointPackageTests(unittest.TestCase):
         self.assertIn("Package tests passed for solo", output)
         self.assertIn(f"Example failed in {package}", output)
 
+    def test_filtered_retry_requires_all_failure_names(self) -> None:
+        fixture = PackageStepFixture(self)
+        step = fixture.steps[0]
+        known = "        FAIL [   0.010s] (1/2) alpha known\n"
+        one = "     Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 0 skipped\n"
+        two = "     Summary [   0.100s] 2 tests run: 0 passed, 2 failed, 0 skipped\n"
+        recovered = "  FLAKY 2/2 [   0.010s] alpha crash\n"
+        end = "error: test run failed\n"
+        first = recovered + known.replace("FAIL", "SIGKILL") + one + known.replace("FAIL", "SIGKILL") + end
+        restart = "killed for memory: cargo nextest run; retrying once\n    Starting 2 tests across 1 binary\n"
+        partial = "     Summary [   1.000s] 3/10 tests run: 2 passed, 1 failed, 0 skipped\n"
+        leak = " FAIL + LEAK [   0.020s] (2/2) alpha leak\n"
+        wire = io.BytesIO()
+        nextest_log.replay_log(io.BytesIO((known + one + known + end).encode()), Path("nextest.fixture"), 100,
+                                nextest_log.NextestOutputLimits(1024, 1024), wire)
+        for case, status, output, filtered in (
+            ("leak", 100, known + " FAIL + LEAK [   0.020s] (2/2) alpha leak\n" + two, False),
+            ("second run", 100, recovered + known + " SIGSEGV [   0.020s] (2/2) alpha crash\n" + two, False),
+            ("cut", 137, known, False),
+            ("missing", 100, known + two, False),
+            ("same name", 100, known.replace("alpha ", "alpha::first ")
+             + " SIGSEGV [   0.020s] (2/2) alpha::second known\n" + two, False),
+            ("two summaries", 100, known + one + known + one, False),
+            ("known", 100, known + one + known + end, True),
+            ("unfinished restart", 137, first + restart + " SIGSEGV [   0.020s] (1/2) alpha crash\n", False),
+            ("partial", 100, known + partial + known + end, False),
+            ("captured", 100, leak + "  stdout ───\n    " + known + one + leak + end, False),
+            ("captured summary", 137, known.replace("known", "broken") + "  stdout ───\n    "
+             + one.replace("2 tests run: 1 passed", "1 test run: 0 passed") + known.replace("1/2", "1/1"), False),
+            ("Mac tail", 100, wire.getvalue().decode(), True),
+        ):
+            with self.subTest(case=case), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+                subprocess.CompletedProcess([], status, output, ""), subprocess.CompletedProcess([], 0, "", ""),
+            ]) as run:
+                _ = checkpoint_gate.run_test_steps(fixture.production, [step], frozenset({"alpha"}),
+                                                   frozenset({"known"}), fixture.log)
+                expected = [*step.command, "--filter", "known"] if filtered else step.command
+                self.assertEqual(run.call_args_list[-1].args[0], expected)
+
+    def test_joined_retry_checks_the_shared_summary_before_the_split(self) -> None:
+        fixture = PackageStepFixture(self)
+        steps = fixture.steps[:2]
+        rows = " FAIL [   0.010s] (1/2) alpha known\n FAIL [   0.020s] (2/2) beta other\n"
+        passed = subprocess.CompletedProcess([], 0, "", "")
+        for failures in (2, 3):
+            summary = f" Summary [   0.100s] {failures} tests run: 0 passed, {failures} failed, 0 skipped\n"
+            with self.subTest(failures=failures), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+                subprocess.CompletedProcess([], 100, rows, summary + rows + "error: test run failed\n"), passed, passed,
+            ]) as run:
+                _ = checkpoint_gate.run_test_steps(fixture.production, steps, frozenset({"alpha", "beta"}),
+                                                   frozenset({"known", "other"}), fixture.log)
+                self.assertEqual([call.args[0] for call in run.call_args_list[1:]],
+                                 [[*step.command, "--filter", name] if failures == 2 else step.command
+                                  for step, name in zip(steps, ("known", "other"), strict=True)])
+
+    def test_only_known_final_failures_allow_a_filtered_retry(self) -> None:
+        fixture = PackageStepFixture(self)
+        step = fixture.steps[0]
+        known = "  FAIL [ 0.1s] (1/2) alpha known\n"
+        recovered = ("  TRY 1 FAIL [ 0.1s] (---) alpha recovered\n"
+                     + "  TRY 2 PASS [ 0.1s] (2/2) alpha recovered\n  SLOW [> 1.0s] alpha slow\n")
+        for case, extra, whole in (
+            ("signal", "  SIGABRT [ 0.1s] (2/2) alpha crash\n", True),
+            ("timeout", "  TIMEOUT [ 1.0s] (2/2) alpha timeout\n", True),
+            ("retry", recovered, False),
+            ("known", "", False),
+            ("repeated", "  TRY 2 FAIL [ 0.1s] (2/2) alpha other\n  FAIL [ 0.1s] alpha other\n", True),
+        ):
+            summary = (" Summary [   1.100s] 2 tests run: 0 passed, 2 failed, 0 skipped\n" if whole else
+                       " Summary [   1.100s] 2 tests run: 1 passed, 1 failed, 0 skipped\n")
+            with self.subTest(case=case), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+                subprocess.CompletedProcess([], 1, known + extra + summary + known + (extra if whole else ""), ""),
+                subprocess.CompletedProcess([], 0, "", ""),
+            ]) as run:
+                def check() -> str:
+                    return checkpoint_gate.run_test_steps(fixture.production, [step], frozenset(),
+                                                          frozenset({"known"}), fixture.log)
+
+                if whole:
+                    with self.assertRaises(checkpoint_gate.RedCheckpointTests) as red:
+                        _ = check()
+                    self.assertEqual(red.exception.red[0].names, {"known", extra.splitlines()[0].split()[-1]})
+                else:
+                    self.assertEqual(check(), step.label)
+                retry = step.command if whole else [*step.command, "--filter", "known"]
+                self.assertEqual([call.args[0] for call in run.call_args_list], [step.command, retry])
+
+    def test_joined_reds_keep_each_crates_tests_and_status(self) -> None:
+        fixture = PackageStepFixture(self)
+        root = fixture.production.checkout
+        steps = [checkpoint_gate.CheckpointTestStep(f"package {name}", ["bash", fixture.verify, "test", name], root)
+                 for name in ("tui_pane", "tui_pane_extra", "gamma")]
+        result = subprocess.CompletedProcess([], 101, "  FAIL [ 1.0s] (1/3) tui_pane_extra::bin/tool second\n",
+                                             "  FAIL [ 1.0s] (2/3) tui_pane::tests first\n  Summary [ 1.0s] 3 tests run: 2 failed\n")
+        with mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+            result, subprocess.CompletedProcess([], 0, "", ""),
+        ]) as run:
+            rows = list(checkpoint_gate.package_test_results(steps, root, fixture.log))
+        self.assertEqual([step for step, _ in rows], steps)
+        self.assertEqual([answer.returncode for _, answer in rows], [101, 101, 0])
+        self.assertEqual([checkpoint_gate.failed_tests(answer.stdout + answer.stderr) for _, answer in rows],
+                         [{"first"}, {"second"}, set()])
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["tui_pane,tui_pane_extra,gamma", "gamma"])
+
+    def test_joined_red_requires_a_result_for_remaining_packages(self) -> None:
+        fixture = PackageStepFixture(self)
+        red = "  FAIL [ 1.0s] (1/3) alpha known\n"
+        partial = "  Summary [ 1.0s] 3/10 tests run: 1 failed\n"
+        memory = ("  FLAKY 2/2 [ 0.1s] beta crash\nkilled for memory: cargo nextest run; retrying once\n"
+                  + red + "  FAIL [ 1.0s] (2/3) beta crash\n  Summary [ 1.0s] 3 tests run: 2 failed\n")
+        for case, output, remaining in (
+            ("slow", "  SLOW [> 0.030s] beta slow\n  PASS [ 0.040s] beta slow\n  FAIL [ 0.010s] (2/2) alpha known\n", "beta,gamma"),
+            ("partial", red + partial, "beta,gamma"),
+            ("signal", red + "  SIGSEGV [ 1.0s] (2/3) beta crash\n", "gamma"),
+            ("unknown", red + "  FAIL [ 1.0s] (2/3) other unknown\n", "beta,gamma"),
+            ("memory", memory, "beta,gamma"),
+        ):
+            with self.subTest(case=case):
+                error = subprocess.CompletedProcess([], 1, output, "")
+                passed = subprocess.CompletedProcess([], 0, "", "")
+                with mock.patch.object(checkpoint_gate, "run_test_command",
+                                       side_effect=[error, passed, passed, passed]) as run:
+                    rows = list(checkpoint_gate.package_test_results(fixture.steps, fixture.production.checkout, fixture.log))
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [fixture.joined, ["bash", fixture.verify, "test", remaining]])
+                self.assertEqual([step for step, _ in rows], fixture.steps)
+                self.assertEqual([answer.returncode for _, answer in rows], [1, int(case == "signal"), 0])
+                self.assertEqual([checkpoint_gate.failed_tests(answer.stdout) for _, answer in rows],
+                                 [{"known"}, {"crash"} if case == "signal" else set(), set()])
+
+    def test_batch_names_both_red_packages(self) -> None:
+        fixture = PackageStepFixture(self)
+        output = "  FAIL [ 1.0s] (1/2) alpha one\n  FAIL [ 1.0s] (2/2) beta two\n  Summary [ 1.0s] 2 tests run: 2 failed\n"
+        with (mock.patch.object(checkpoint_gate, "run_test_command", return_value=subprocess.CompletedProcess([], 1, output, "")),
+              self.assertRaises(checkpoint_gate.RedCheckpointTests) as red):
+            _ = checkpoint_gate.run_test_steps(fixture.production, fixture.steps[:2], frozenset(), frozenset(), fixture.log,
+                                               retry_failed_steps=False)
+        self.assertEqual(red.exception.red, (checkpoint_gate.RedStep(fixture.steps[0], frozenset({"one"})),
+                                             checkpoint_gate.RedStep(fixture.steps[1], frozenset({"two"}))))
+
+    def test_joined_build_error_runs_each_package_alone(self) -> None:
+        fixture = PackageStepFixture(self)
+        error = subprocess.CompletedProcess([], 101, "", "error[E0001]: build error\n")
+        passed = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[error, passed, error, passed]) as run:
+            rows = list(checkpoint_gate.package_test_results(fixture.steps, fixture.production.checkout, fixture.log))
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [fixture.joined, *(step.command for step in fixture.steps)])
+        self.assertEqual(rows, list(zip(fixture.steps, (passed, error, passed), strict=True)))
+
     def test_red_step_list_names_the_failed_package(self) -> None:
         fixture = PackageStepFixture(self)
         with (mock.patch.object(subprocess, "run", return_value=fixture.beta_red) as run,
@@ -883,14 +1034,14 @@ class CheckpointPackageTests(unittest.TestCase):
 
     def test_step_list_runs_remaining_packages_and_retries_the_flake(self) -> None:
         fixture = PackageStepFixture(self)
-        beta, gamma = fixture.steps[1].command, fixture.steps[2].command
+        beta = fixture.steps[1].command
         with mock.patch.object(subprocess, "run", side_effect=[
-            fixture.beta_red, subprocess.CompletedProcess(gamma, 0, "", ""), subprocess.CompletedProcess(beta, 0, "", ""),
+            fixture.beta_red, subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess(beta, 0, "", ""),
         ]) as run:
             result = checkpoint_gate.run_test_steps(fixture.production, fixture.steps, frozenset({"beta"}),
                                                     frozenset(), fixture.log)
         self.assertEqual([call.args[0] for call in run.call_args_list],
-                         [fixture.joined, gamma, beta])
+                         [fixture.joined, [*beta[:-1], "alpha,gamma"], beta])
         self.assertEqual([call.kwargs["cwd"] for call in run.call_args_list],
                          [fixture.production.checkout, fixture.production.checkout, fixture.steps[1].folder])
         self.assertEqual(result, "package alpha, package beta, package gamma")
@@ -901,7 +1052,9 @@ COMMAND = ["python3", "gate.py", "--tests-only"]
 
 
 REASON = "mac_linux_no_answer"
-RED_OUTPUT = "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructure.py exit=1 ---\n"
+RED_OUTPUT = ("  FAIL [  0.1s] (1/1) check known_flake\n"
+              + " Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped\n"
+              + "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructure.py exit=1 ---\n")
 
 
 class BatchProbeTests(GateSuitesFixture):
@@ -1089,6 +1242,60 @@ class BatchProbeTests(GateSuitesFixture):
         gate_run = merge_checkpoint.BatchGateRun(production, self.base, self.base, self.base, record)
         failure = checkpoint_gate.RedCheckpointTests("red fixture", "red fixture", (red,))
         return merge_checkpoint.BatchRed(failure, (), gate_run, pinned_main, log, {})
+
+    def test_merge_children_receive_the_main_gate_mark(self) -> None:
+        observed = self.state / "gate-origins"
+        self.write(self.checkout / GATE[1], dedent(f"""\
+            import os, sys
+            from pathlib import Path
+            observed = Path({str(observed)!r})
+            with observed.open("a") as output:
+                print(os.getenv({checkpoint_gate.MAIN_GATE_ENV!r}, "unmarked"), file=output)
+            if os.getenv("RETRY_FIXTURE") and "--module" not in sys.argv:
+                print({RED_OUTPUT.replace("known_flake", "hooks/test_first.py")!r})
+                raise SystemExit(1)
+            """))
+        tip = self.commit(self.checkout, "gate fixture")
+        log = self.state / "merge.log"
+        production = ProductionDocument(self.quiet_production, "quiet", "integration", self.checkout,
+                                        self.state / "production.log", ZoneInfo("UTC"))
+        command = ("env", "RETRY_FIXTURE=1", *GATE)
+        step = checkpoint_gate.CheckpointTestStep("merge test 1", list(GATE), self.checkout)
+        red = checkpoint_gate.RedStep(step, frozenset({"hooks/test_first.py"}))
+        with mock.patch.dict(os.environ, self.probe_environment(), clear=True):
+            _ = os.environ.pop(checkpoint_gate.MAIN_GATE_ENV, None)
+            for case in ("checkpoint and retry", "base", "batch", "group", "pinned main", "batch probe"):
+                with self.subTest(case=case):
+                    self.write(observed, "")
+                    if case == "checkpoint and retry":
+                        _ = merge_checkpoint.run_checkpoint_tests(
+                            production, (), (command,), frozenset(), red.names, log, tip, self.base,
+                            checkpoint=tip, base_tip="")
+                    elif case == "base":
+                        failure = checkpoint_gate.RedCheckpointTests("fixture", "fixture", (red,))
+                        _ = merge_checkpoint.base_red_check(production, failure, log, tip, (), (GATE,), None,
+                                                            checkpoint=tip, tested_tip=tip)
+                    elif case == "batch":
+                        owner = next(row for row in staff.find(kind="showrunner") if row.name == "probe-owner")
+                        unit = merge_checkpoint.Unit("fixture", self.root / "plan", self.unit, "unit-phase", owner.id)
+                        request = merge_checkpoint.MergeRequest._make([None] * len(merge_checkpoint.MergeRequest._fields))
+                        request = request._replace(production=production.for_owner(owner), unit=unit, phase="l1",
+                            commit=tip, staff_parent=merge_checkpoint.StaffParentIsDestination(), list_item="L1",
+                            merge_tests=(GATE,), flakes=frozenset(), flaky_tests=frozenset())
+                        record = merge_checkpoint.BatchResumeRecord(self.state / "batch", (), ())
+                        rollback = merge_checkpoint.BatchGateRun(production, self.base, tip, self.base, record)
+                        _ = merge_checkpoint.run_batch_tests(request, (), (request,), lambda row: (), log, rollback)
+                    elif case == "batch probe":
+                        batch = self.make_probe_batch(red, tip)
+                        probe, = merge_checkpoint.run_batch_probes(batch, ("",))
+                        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+                    else:
+                        run = (merge_bisect.Run(merge_bisect.Purpose.MAIN, tip, ()) if case == "pinned main"
+                               else merge_bisect.Run(merge_bisect.Purpose.BISECT, tip, (self.checkpoint,)))
+                        result = merge_checkpoint.run_tree(run, frozenset(), self.checkout, merge_tests=(GATE,), log=log)
+                        self.assertIsInstance(result, merge_bisect.GateResult)
+                    self.assertEqual(observed.read_text().splitlines(),
+                                     ["1", "1"] if case == "checkpoint and retry" else ["1"], log.read_text())
 
     def test_parent_only_interrupt_reaps_the_probe_gate_and_releases_the_copy(self) -> None:
         pid_file = self.state / "probe-gate-pid"

@@ -447,7 +447,7 @@ class PushoverTests(unittest.TestCase):
             self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
             queued = send.queue_path(send.USER)
             queued.parent.mkdir(parents=True)
-            row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+            row = {"time": "now", "turn_order": 1, "from": push["source"], "to": send.USER, "key": push["key"],
                    "summary": "", "text": "Details", "reason": "fixture copy", "reference": reference}
             unrelated = {**row, "from": "different sender"}
             _ = queued.write_text(json.dumps(row) + "\n" + json.dumps(unrelated) + "\n")
@@ -469,7 +469,7 @@ class PushoverTests(unittest.TestCase):
         source = escalate.JOB
         queue = send.queue_path(send.USER)
         queue.parent.mkdir(parents=True)
-        old_row = {"time": "now", "from": source, "to": send.USER, "key": key, "summary": "", "text": "Details",
+        old_row = {"time": "now", "turn_order": 1, "from": source, "to": send.USER, "key": key, "summary": "", "text": "Details",
                    "reason": "fixture", "reference": old}
         new_row = {**old_row, "reference": new}
         unbound_row = {field: value for field, value in old_row.items() if field != "reference"}
@@ -803,7 +803,7 @@ class PushoverTests(unittest.TestCase):
         other_opening: silence.KeptPush = {**push, "reference": {**reference, "since": "earlier"}}
         queue = send.queue_path(send.USER)
         queue.parent.mkdir(parents=True)
-        row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+        row = {"time": "now", "turn_order": 1, "from": push["source"], "to": send.USER, "key": push["key"],
                "summary": "", "text": "Details", "reason": "fixture"}
         bound_row = {**row, "reference": reference}
         self.silence_on()
@@ -1262,12 +1262,13 @@ class PushoverTests(unittest.TestCase):
                         self.assertEqual(form["title"], [title])
                         self.assertEqual(form["priority"], [posted_priority])
 
-    def test_another_nixos_template_sends_with_both_alerts_off(self) -> None:
+    def test_another_template_sends_with_both_alerts_off(self) -> None:
         _ = write_config_fixture(self.keys.parent / "alerts.conf", "off=6 7\n")
         with redirect_stdout(io.StringIO()):
-            code, form = self.run_send(["--text-id", "nixos.disk_low", "--value", "free=149", "--value", "shortfall=1"])
+            code, form = self.run_send(["--text-id", "nightly.not_run", "--value", "branch=main", "--value", "time=02:17 EDT",
+                                         "--value", "reason=GitHub credentials are cold", "--value", "action="])
         self.assertEqual(code, 0)
-        self.assertEqual(form["title"], ["Builds need more disk space"])
+        self.assertEqual(form["title"], ["Nightly check did not run"])
 
     def test_no_action_send_with_session_posts_session_and_body(self) -> None:
         code, form = self.run_send(["--no-action", "Owner is ready", "Session: Owner\nThe check passed."])

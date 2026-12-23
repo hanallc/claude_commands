@@ -25,6 +25,7 @@ It verifies that the checkout belongs to the recorded repository.
 It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
+A merge runs this scan after main moves, because the scan can take minutes. A failed promotion runs no scan.
 It keeps the record until the checkout, its Git registration and its assigned build output are gone.
 If the output remains, `end_landed` keeps both branches and prints the command to retry `finish` with the checkout path.
 A present tree with no work of its own stays, because a unit can use it before its first commit.
@@ -92,6 +93,17 @@ Before it removes the checkout, it checks these conditions.
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
 
+If a process works in the checkout, the command reports `<path> kept: a process works in the checkout: <program> (pid N) in <folder>`.
+If the name is unavailable, it says `a program`.
+It reports your session first as `your own session (<program>, pid N) in <folder>`.
+It adds `, and N more` for other processes.
+
+Only the finish command waits for the move lock. It releases the lock before it repeats all checks.
+The command prints `<path>: waits for another worktree command, at most 600 seconds` once.
+In `lint.conf`, `disk_cleanup.lock_wait_seconds` sets one limit for the command. `disk_cleanup.lock_retry_seconds` sets the retry interval.
+At the limit, the command reports `<path> kept: another worktree command held the move lock for 600 seconds`.
+If only the output removal is blocked, the reason starts with `the checkout is removed; its build output stays: `.
+
 Before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
 This includes reservations that only the Berth board lists.
 A release error keeps the checkout and its branches. The refusal names the reservation and gives the Berth message.
@@ -136,6 +148,45 @@ This checkout's HEAD reflog must show `checkout: moving from <recorded branch> t
 If the local tip does not hold the origin tip, the origin branch stays and the command says so.
 Open case: a direct switch in this checkout to another worker's published round branch passes these checks.
 The exact-path approval for each discard and the `discarded.log` line cover this case.
+
+### Discard a branch without a work folder
+
+Get approval from the producer and the showrunner for each branch. The command does not check these approvals.
+
+Run `worktrees.py finish --discard --repo <word> --branch <name> --tip <commit>`.
+Give the full commit ID. Repeat `--tip` when the local branch and the origin branch have different tips.
+Give no path. The command refuses an unapproved tip.
+
+The following branches stay in the repository.
+
+- `main` and the default branch of origin.
+- A branch that a registered worktree, a worktree record or a Git operation holds.
+- A present or parked branch of a unit or test unit on either machine.
+- A protected production branch.
+- A branch that a rebase reserves with `--update-refs`.
+- A branch of a unit in an unfinished merge group.
+- A branch whose local or origin tip matches a commit in an unfinished merge group.
+
+A worktree record holds the branch in any of these cases.
+
+- Something exists at the recorded path, including a broken symbolic link.
+- Git still registers the path in this repository, even on another branch or with a detached HEAD.
+- The record has the stage `MAKING`.
+
+An old record for a missing folder does not hold the branch if Git no longer registers the path and the stage is `DONE`.
+The command leaves the record unchanged.
+
+The command stops if it cannot check staff or the merge group.
+It refuses a shallow repository or a repository that uses an alternate object store.
+It fetches missing commits by ID. It saves each distinct tip in the main repository on this machine.
+The hidden ref is `refs/rescue/discarded/<branch>/<first 12 characters of the commit ID>`.
+The command checks each ref and its objects before it writes the tips to `discarded.log`.
+It deletes the origin branch with a lease. It then deletes the local branch and its settings.
+If the local branch appears again, the command keeps its settings.
+After an interruption, repeat the command with the same tips.
+If both branches are absent, the command requires a verified rescue ref for each approved tip in this repository.
+
+To restore a tip, run the printed command `git push origin <id>:refs/heads/<branch>`.
 
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
 An idle worktree is on the local `origin/main` history, clean and free of processes.

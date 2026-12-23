@@ -118,7 +118,8 @@ class NotUnit:
 
 WorkerRole = Literal["impl", "test", "review", "fix", "astra-designer", "astra-reviewer"]
 DocumentJobRole = Literal["designer", "reviewer"]
-WORKER_ROLES: tuple[WorkerRole, ...] = ("impl", "test", "review", "fix", "astra-designer", "astra-reviewer")
+ORDINARY_WORKER_ROLES: tuple[WorkerRole, ...] = ("impl", "test", "review", "fix")
+WORKER_ROLES: tuple[WorkerRole, ...] = (*ORDINARY_WORKER_ROLES, "astra-designer", "astra-reviewer")
 
 
 @dataclass(frozen=True)
@@ -1497,6 +1498,36 @@ class StaffSnapshot:
     def by_current_session(self, session_id: str) -> StaffRow | None:
         return self.rows_by_current_session.get(session_id)
 
+    def session_member(self, reference: str) -> StaffRow | None:
+        """Give an exact conversation priority over a member alias."""
+        return self.by_current_session(reference) or self.session_alias(reference)
+
+    def session_alias(self, reference: str) -> StaffRow | None:
+        """Return a member only when the address does not select an exact conversation."""
+        if not reference or self.by_current_session(reference) is not None:
+            return None
+        if any(reference in (row.id, row.current_session) for row in self.retired_producers):
+            return None
+        row = self.rows_by_id.get(StaffId(reference))
+        if row is None:
+            if len(reference) < 8:
+                return None
+            candidates = [member for member in self.rows if _current_staff_row(member)
+                          and (member.id.startswith(reference) or member.current_session.startswith(reference))]
+            if len(candidates) != 1:
+                return None
+            row = candidates[0]
+        if not _current_staff_row(row):
+            return None
+        if self.running_sessions is None:
+            from scripts.message import session_records
+
+            if any(record["sessionId"] == reference for record in session_records.running_sessions()):
+                return None
+        elif reference in self.running_sessions:
+            return None
+        return row
+
     def by_member_reference(self, reference: str) -> StaffRow | None:
         """Resolve a persisted fixed member id or its current conversation."""
         row = self.rows_by_id.get(StaffId(reference)) or self.by_current_session(reference)
@@ -2766,9 +2797,6 @@ def _retirement_receipts_json(receipts: Mapping[StaffId, RetirementCleanupReceip
             for identity, receipt in receipts.items()}
 
 
-_SESSION_WRITES = ("owner-write", "ensure", "ensure-worker", "transfer-producer", "update-current-session")
-
-
 def _remote(arguments: list[str], *, input_text: str | None = None, machine: str = OWNER_MACHINE) -> object:
     # Direct worker writers run inside the caller's membership lock. Match the
     # local API's row transaction without entering the outer lifecycle operation.
@@ -2831,15 +2859,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         except ValueError as error:
             raise StaffUnreadable(f"{machine}: {error}") from error
     try:
-        result = _decode(reply)
-        if isinstance(result, dict):
-            fields = cast(dict[str, object], result)
-            match fields.pop("unread_session", None):
-                case [str(host), str(previous)]:
-                    identity = fields.get("id")
-                    if isinstance(identity, str) and _valid_id(identity) and _valid_id(previous):
-                        _request_unread(StaffId(identity), StaffId(previous), host)
-        return result
+        return _decode(reply)
     except StaffUnreadable as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -3044,7 +3064,8 @@ def current_session_target(target: str) -> str:
     """Resolve a retained member address when delivering to its live conversation."""
     if not target.startswith("session:"):
         return target
-    row = initial_snapshot().rows_by_id.get(StaffId(target[8:]))
+    membership = initial_snapshot()
+    row = membership.rows_by_id.get(StaffId(target[8:])) or membership.session_alias(target[8:])
     return "session:" + row.current_session if row is not None else target
 
 
@@ -3255,32 +3276,26 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
 _NO_KEYS: frozenset[str] = frozenset()
 
 
-# Return the old host and session with the row only when the authority cannot read the transcript.
-_unread_sessions: ContextVar[dict[StaffId, tuple[str, StaffId]]] = ContextVar("unread_sessions")
-
-
-def _write_reply(row: StaffRow) -> dict[str, object]:
-    fields = row.to_json()
-    if previous := _unread_sessions.get({}).get(row.id):
-        fields["unread_session"] = previous
-    return fields
-
-
 def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
     try:
         from scripts.agents import remote
 
         if not host:
-            print(f"Cannot request unread messages for {identity}: the previous host is unknown.", file=sys.stderr)
-        elif same_worktree_host(host, remote.local_machine()):
+            print(f"The previous host is unknown for {identity}. Check local transcripts.", file=sys.stderr)
+        if not host or same_worktree_host(host, remote.local_machine()):
             _pause_storage().request_unread_delivery(identity, previous)
-        elif is_owner() and (reply := _unread_sessions.get(None)) is not None:
-            reply[identity] = host, previous
         else:
+            # The authority must keep a request if SSH loses the reply.
             _pause_storage().request_unread_delivery(identity, previous, worktree_host(host))
     except (Exception, SystemExit) as error:
         # The staff handoff already committed.
-        print(f"Cannot request unread messages for {identity}: {error}", file=sys.stderr)
+        try:
+            from scripts.message import send
+
+            send.report_unread_failure(send.staff_queue_key(identity), previous, f"Cannot save the request. {error}")
+        except (Exception, SystemExit) as failure:
+            print(f"Cannot request unread messages for {identity} from {previous}: {error}. "
+                  + f"Cannot complete the notice: {failure}", file=sys.stderr)
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
@@ -6891,13 +6906,7 @@ def settle_priority_request(key: PriorityRequestKey,
 
 
 def forget_retired_producer_state(row: StaffRow) -> None:
-    """Remove the retired producer's render cache and idle locks."""
-    render_cache_file = cast(Callable[[str], Path | None],
-                             import_module("scripts.statusline.assignment").render_cache_file)
-    for identity in dict.fromkeys((row.id, row.current_session)):
-        cache = render_cache_file(identity)
-        if cache is not None:
-            cache.unlink(missing_ok=True)
+    """Remove the retired producer's idle locks."""
     for key in (row.id, "producer-first-" + row.name, "producer-marker-" + row.name.casefold()):
         _prune_slot_file(key)
 
@@ -8347,7 +8356,7 @@ def _main(arguments: _Arguments) -> int:
         return 0
     if arguments.verb == "owner-write":
         changed = _owner_write(arguments.value, _decode(sys.stdin.read()))
-        print(json.dumps(_write_reply(changed) if isinstance(changed, StaffRow) else changed, sort_keys=True))
+        print(json.dumps(changed.to_json() if isinstance(changed, StaffRow) else changed, sort_keys=True))
         return 0
     if arguments.verb == "publication-unmanaged":
         from scripts.agents import remote
@@ -8538,7 +8547,7 @@ def _main(arguments: _Arguments) -> int:
                 _print_row(row, paths[row.id])
         return 0
     if arguments.json:
-        print(json.dumps(None if result is None else _write_reply(result), sort_keys=True))
+        print(json.dumps(None if result is None else result.to_json(), sort_keys=True))
     elif result is not None:
         print(f"{result.id}  {result.kind:<10}  {result.name}")
     return 0
@@ -8562,10 +8571,4 @@ def cli_result(action: Callable[[], int]) -> int:
 def main(argv: list[str] | None = None) -> int:
     arguments = _Arguments()
     _ = _parser().parse_args(argv, namespace=arguments)
-    if not arguments.json or arguments.verb not in _SESSION_WRITES:
-        return cli_result(lambda: _main(arguments))
-    token = _unread_sessions.set({})
-    try:
-        return cli_result(lambda: _main(arguments))
-    finally:
-        _unread_sessions.reset(token)
+    return cli_result(lambda: _main(arguments))

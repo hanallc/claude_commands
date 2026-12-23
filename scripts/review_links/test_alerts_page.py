@@ -22,7 +22,6 @@ from scripts.review_links.setting_controls_test_support import assert_shared_swi
 REPOSITORY = Path(__file__).resolve().parents[2]
 SPEND = active.ActiveAlert("AWS spend reached the daily limit: $21 of $20.", 1_000.0, "New AWS work drains to natedev.",
                            "AWS daily limit reached.", "builds", "The day ends.", until=10_000.0)
-DEGRADED = tuple(alert.number for alert in registry.alerts() if isinstance(alert.sender, registry.Missing))
 
 
 def member(name: str, kind: staff.Kind) -> staff.StaffRow:
@@ -59,6 +58,7 @@ class AlertsPageTests(unittest.TestCase):
         _ = write_config_fixture(config / "production_backup.conf", "failure_alert_recipient=backup-alerts\n")
         _ = write_config_fixture(config / "prompt_ledger.conf", "alert_to=prompt-ledger-alerts\n")
         _ = write_config_fixture(config / "settings.conf", "local_key_notice_to=settings-key-notices\n")
+        _ = write_config_fixture(config / "showrunners.conf", "always=quota-notices\nfaults_to=showrunner-faults\n")
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "XDG_STATE_HOME": str(self.root / "state"), "USER_ZONE": "America/New_York",
@@ -69,7 +69,14 @@ class AlertsPageTests(unittest.TestCase):
         assert found is not None, number
         return found.group(0)
 
-    def test_rows_show_active_degraded_and_working_states(self) -> None:
+    def test_rows_show_active_and_working_states(self) -> None:
+        quiet = alerts_page.render(5_000.0).decode()
+        self.assertNotIn('data-state="yellow"', quiet)
+        self.assertNotIn('class="dot yellow"', quiet)
+        for name in ("NixOS disk low", "Self-edit watch", "Mac floor wait"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, quiet)
+
         active.record(21, SPEND)
         active.record(73, replace(SPEND, happened="A paid Cost Explorer read failed.", sent_to=""))
         body = alerts_page.render(5_000.0).decode()
@@ -78,18 +85,12 @@ class AlertsPageTests(unittest.TestCase):
         detail = re.search(r'<tr class="detail" data-detail="73"[^>]*>.*?</tr>', body)
         assert detail is not None
         self.assertIn('<dt>Sent to</dt><dd>—</dd>', detail.group(0))
-        for number in DEGRADED:
-            with self.subTest(number=number):
-                self.assertIn('data-state="yellow"', self.row(body, number))
-                self.assertIn(f'data-open="{number}"', self.row(body, number))
-                self.assertIn(f'>{registry.Switch.LOCKED.value}</span>', self.row(body, number))
-        self.assertEqual(body.count("Locked until a sender exists."), len(DEGRADED))
         self.assertIn('data-state="green"', self.row(body, 22))
         self.assertNotIn("data-open=", self.row(body, 22))
         self.assertNotIn('data-detail="22"', body)
         self.assertRegex(body, r'<details class="alerts-group" id="alerts-aws" data-section open>')
         self.assertRegex(body, r'<details class="alerts-group" id="alerts-disk" data-section>')
-        self.assertEqual(body.count('class="chip"'), 3)
+        self.assertEqual(body.count('class="chip"'), 2)
         self.assertEqual(body.count("<table class=\"alerts\">"), len(registry.SECTIONS))
 
     def test_an_ended_record_shows_the_row_as_working(self) -> None:
@@ -162,7 +163,7 @@ class AlertsPageTests(unittest.TestCase):
                     self.assertIn('aria-checked="true"', self.row(alerts_page.render().decode(), number))
 
     def test_the_navigation_mark_names_the_worst_state(self) -> None:
-        self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "warning", "name": f"{len(DEGRADED)} alerts degraded"})
+        self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "none", "name": ""})
         active.record(21, SPEND)
         self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "urgent", "name": "1 alert active"})
 
@@ -203,34 +204,61 @@ class AlertsPageTests(unittest.TestCase):
         self.assertIn('>No duty holder</span>', row)
         self.assertIn('data-recipient="builds"', body)
 
-    def test_every_receiver_matches_the_route_before_the_alerts_control(self) -> None:
+    def test_every_receiver_shows_the_holder_of_the_duty_that_its_sender_uses(self) -> None:
         record = staff.StaffSnapshot((
             replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,)),
             replace(member("bob", "producer"), duties=(staff.Duty.AWS_COST_CHANGES,)),
             replace(member("linus", "showrunner"), duties=(staff.Duty.UNROUTED_ALERTS, staff.Duty.BACKUP_ALERTS)),
             replace(member("sdlc", "showrunner"), duties=(staff.Duty.PROMPT_LEDGER_ALERTS,)),
-            member("natedev", "showrunner"),
+            replace(member("natedev", "showrunner"), duties=(staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.DISK_FLOOR_ALERTS)),
         ))
-        sender_duties = {21: staff.Duty.AWS_NOTICES, 25: staff.Duty.AWS_COST_CHANGES, 26: staff.Duty.AWS_COST_CHANGES,
-                         42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
-                         44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES,
-                         69: staff.Duty.AWS_NOTICES, 70: staff.Duty.AWS_NOTICES,
-                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES,
-                         77: staff.Duty.AWS_NOTICES}
+        sender_duties = {number: duties for duties, numbers in (
+            ((staff.Duty.MACHINE_OUTAGE_ALERTS,), (1, 66, 76)),
+            ((staff.Duty.BUILD_QUEUE_ALERTS,), (2, 3, 15, 16, 56, 57, 58, 59)),
+            ((staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.DISK_FLOOR_ALERTS), (10, 52)),
+            ((staff.Duty.DISK_FLOOR_ALERTS,), (11, 50, 51)),
+            ((staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.UNROUTED_ALERTS), (60,)),
+            ((staff.Duty.BUILD_READING_ALERTS,), (55,)), ((staff.Duty.GATE_ALERTS,), (61,)),
+            ((staff.Duty.BUILD_FOLDER_SWEEP_ALERTS,), (63,)), ((staff.Duty.AWS_GATE_FAULTS,), (68,)),
+            ((staff.Duty.AWS_NOTICES,), (21, 69, 70, 73, 74, 77)), ((staff.Duty.AWS_COST_CHANGES,), (24, 25, 26)),
+            ((staff.Duty.QUOTA_NOTICES,), (33,)), ((staff.Duty.SHOWRUNNER_FAULTS,), (36,)),
+            ((staff.Duty.ACCOUNT_FAULTS,), (75,)), ((staff.Duty.UNROUTED_ALERTS,), (42, 71)),
+            ((staff.Duty.BACKUP_ALERTS,), (43,)), ((staff.Duty.PROMPT_LEDGER_ALERTS,), (44,)),
+            ((staff.Duty.SETTINGS_KEY_NOTICES,), (45,)), ((staff.Duty.CHANGE_RECORD_ALERTS,), (72,)),
+            ((staff.Duty.VAULT_SAVE_ALERTS,), (78,)), ((staff.Duty.SAVE_FAULTS,), (79,)),
+        ) for number in numbers}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
-        configs = registry.Configs()
         for alert in registry.alerts():
             with self.subTest(alert=alert.number):
                 row = self.row(body, alert.number)
-                if alert.number in sender_duties:
-                    recipient = duty_alert.recipient(sender_duties[alert.number], record)
-                    self.assertIn(f'data-current="{recipient.staff_id}"', row)
-                    self.assertEqual('data-no-holder>' in row, recipient.missing_duty is not None)
-                else:
-                    assert not isinstance(alert.goes_to, registry.DutyRoute)
-                    label = registry.row_text(alert.goes_to, configs).casefold()
-                    self.assertIn(f'data-sort-to="{label}"', row)
+                duties = sender_duties.get(alert.number, ())
+                self.assertEqual(re.findall(r'data-duty="([^"]+)"', row), list(duties))
+                recipients = [duty_alert.recipient(duty, record) for duty in duties]
+                self.assertEqual(re.findall(r'data-current="([^"]+)"', row), [recipient.staff_id for recipient in recipients])
+                self.assertEqual(row.count("data-no-holder>"), sum(recipient.missing_duty is not None for recipient in recipients))
+                for part in alert.receivers:
+                    if isinstance(part, str):
+                        self.assertIn(f"<span data-receiver-name>{part}</span>", row)
+
+    def test_a_row_with_two_duties_and_a_phone_shows_and_moves_each_receiver(self) -> None:
+        record = staff.StaffSnapshot((
+            replace(member("builds", "showrunner"), duties=(staff.Duty.MACHINE_OUTAGE_ALERTS,)),
+            replace(member("bob", "producer"), duties=(staff.Duty.DISK_FLOOR_ALERTS,))))
+        with patch.object(staff, "snapshot", return_value=record):
+            row = self.row(alerts_page.render().decode(), 10)
+        self.assertIn('data-sort-to="builds · bob · phone"', row)
+        self.assertIn('data-receiver-tip="builds holds the duty machine-outage-alerts"', row)
+        self.assertIn('data-receiver-tip="bob holds the duty disk-floor-alerts"', row)
+        self.assertEqual(row.count('class="receiver-line"'), 3)
+        for duty in (staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.DISK_FLOOR_ALERTS):
+            self.assertIn(f'id="alert-receiver-failure-10-{duty}"', row)
+            with patch.object(staff, "move_duty", return_value=staff.DutyMove("builds", "bob")) as move:
+                _ = alerts_page.move_receiver("10", duty, "bob")
+            move.assert_called_once_with(duty, "bob")
+        for number, duty in (("10", staff.Duty.GATE_ALERTS), ("5", staff.Duty.GATE_ALERTS)):
+            with self.subTest(alert=number), self.assertRaises(staff.StaffRefused):
+                _ = alerts_page.move_receiver(number, duty, "bob")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_receiver_menu_searches_marks_the_holder_and_keeps_the_refusal_reason(self) -> None:
@@ -277,7 +305,7 @@ class AlertsPageTests(unittest.TestCase):
   check(menu.hidden && document.activeElement===button,'Escape restores focus to the receiver.');
   button.click();
   check(counts()==='1,1,1','Reopen with an empty search.');
-  const status=q('#alert-receiver-failure-21');
+  const status=q('#alert-receiver-failure-21-aws-notices');
   check(status?.parentElement===button.parentElement && status.classList.contains('action-failure'),
    'Put the error beside the receiver control.');
   const refusal=changed(status,()=>!status.hidden);
@@ -295,6 +323,16 @@ class AlertsPageTests(unittest.TestCase):
   check(button.querySelector('[data-receiver-name]').textContent==='bob','Show the saved receiver.');
   check(status.hidden && requests.length===2 && requests.every(request=>
    request.alert==='21' && request.duty==='aws-notices' && request.recipient==='bob'),'Save only the selected duty move.');
+  q('#alerts-disk').open=true;
+  const floor=q('[data-receiver="10"][data-duty="disk-floor-alerts"]'),check10=q('[data-receiver="10"][data-duty="machine-outage-alerts"]');
+  floor.click();
+  const moved=changed(floor,()=>requests.length===3);
+  q('[data-recipient="bob"]').click();
+  await moved;
+  check(requests[2].alert==='10' && requests[2].duty==='disk-floor-alerts','Save the duty of the pressed control.');
+  check(check10.querySelector('[data-receiver-name]').textContent==='builds','Keep the other receiver of the row.');
+  check(floor.closest('tr').dataset.sortTo==='builds · bob · phone','Sort by each receiver of the row.');
+  check(q('[data-receiver="11"] [data-receiver-name]').textContent==='bob','Move each row of the duty.');
   const turn=q('[data-alert-switch]'),before=turn.getAttribute('aria-checked'),pageFailure=q('#alert-action-failure');
   const held=changed(pageFailure,()=>!pageFailure.hidden);
   turn.click();
@@ -326,11 +364,11 @@ class AlertsPageTests(unittest.TestCase):
  });
  try{
   check(q('#alerts-aws').open && !q('#alerts-disk').open,'open only the section with an active alert');
-  q('[data-filter="yellow"]').click();
-  check(shownRows().length===DEGRADED && shownRows().every(row=>row.dataset.state==='yellow'),'show only the degraded rows');
+  q('[data-filter="red"]').click();
+  check(shownRows().length===1 && shownRows().every(row=>row.dataset.state==='red'),'show only the active rows');
   check(all('[data-section]').filter(section=>!section.hidden).every(section=>section.open),'open each section with a shown row');
   check(q('#alerts-sessions').hidden,'hide a section with no shown row');
-  q('[data-filter="yellow"]').click();
+  q('[data-filter="red"]').click();
   check(shownRows().length===all('tr[data-state]').length && !q('#alerts-disk').open && q('#alerts-aws').open,
    'restore the rows and the open sections');
   q('#alerts-aws th[data-sort="name"] .sort').click();
@@ -359,7 +397,7 @@ class AlertsPageTests(unittest.TestCase):
   check(q('#alerts-disk').open,'a section link opens its section');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>""".replace("DEGRADED", str(len(DEGRADED)))
+})();</script>"""
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
 

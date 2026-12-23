@@ -76,18 +76,48 @@ In the legacy layout, the command replaces a trailing `-<old name>` in the folde
 An unmatched legacy folder name stays unchanged and prints one `anomaly:` line.
 
 A rename never stops or restarts the director, its workers, or their commands.
-It sends the director and each worker one message with the new director name.
+The Claude project and session temp folders that the live director uses keep their old paths.
+The next resume moves its conversation to the new checkout's project folder.
+The idle shell of the director's saved pane does not delay the move.
+Before the move, the pending rename record saves whether the director runs.
+If the director runs, the command prints this line as soon as the folder moves, before the branch push.
+
+```text
+<name>: the folder moved while its session runs; when it is idle, run agents restart --all --only <staff id>
+```
+
+If the push fails, the caller still sees the restart line.
+A retry of an unfinished rename can print the line again.
+An incomplete or unreadable session list does not cancel the saved restart request.
+The retry cancels the request only if it proves that the director stopped or started again in the new folder.
+A completed rename prints no restart line on a retry.
+If both paths have real project or temp folders, a unit rename keeps both folders in place.
+If the move fails or the command defers it before the folder moves, each member gets the new name.
+The name message tells each member to continue the current work.
+When the folder moves with a live director, the director and each worker get one move message.
+They get it even if they already received the name message.
+The move message gives the new name and both paths.
+Use the new path for each command and each file.
+Do not create the old folder again.
+The message tells each member to continue its work in the new folder.
+Only the director needs a restart, and the message gives its command.
+The agent that ran the rename runs that command once, while the director is idle.
+The message says that a director whose session already started in the new folder needs no restart.
+Without `--all`, `agents restart --only` leaves a live director running and returns a nonzero status.
+No member restarts its own session.
+If the director ran the rename, it asks its showrunner to run the command.
+It also asks its showrunner if no restart came when its current work ends.
 The command uses the shared send path and stable staff IDs.
 The sender is `agents rename`.
-A separate notice file keeps a delivery key and pending recipient IDs.
-Messages use the current staff name at delivery.
+The name and move messages use different delivery keys.
+The notice file keeps the move message, its key, and the pending recipient IDs for each retry.
 A second name change prepares all members again with a new delivery key.
 Each member receives the final name, including members that received an earlier name.
 The command removes this file when no message or folder move remains.
 Document moves use current staff, files, and Git evidence.
 The command ignores legacy rename journals.
 One message timeout prints one anomaly line and keeps that recipient pending.
-Other recipients and the folder move still run.
+The command still sends the message to the other recipients.
 The send path can queue a message for a stopped member.
 A message key prevents duplicate delivery if the command stops before it saves the delivery result.
 
@@ -103,7 +133,8 @@ The folder and branch move while copies run or wait in the build queue.
 A copies run releases the source checkout after it saves its snapshot.
 The rename uses the release record for detached copies.
 The command keeps the folder and branch while a copy takes its snapshot.
-Other live processes and detached runs still defer the move.
+The live director and its child processes do not delay the move.
+Other active processes and detached runs still defer the move.
 The command verifies the supervisor for each detached run that it checks.
 It prints one line when it defers the move.
 The pending move remains saved.

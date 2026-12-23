@@ -15,6 +15,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from textwrap import wrap
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import pane_reader, herdr, herdr_types
-from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer
+from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_models_registry import write_registry
@@ -489,7 +490,7 @@ unit.director=flex
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, "brain: unconfirmed\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/model gpt-6.2-sol --reasoning=high")])
 
-    def test_account_preview_proves_the_codex_profile_in_a_cut_footer(self) -> None:
+    def test_account_preview_proves_the_codex_profile_without_a_shown_model(self) -> None:
         pane = "i1716-pilot-director"
         identity = f"native-{pane}"
         fixture = FakePane("codex", "• ready")
@@ -506,10 +507,10 @@ unit.director=flex
 
         payload = codex_footer.footer_payload(snapshot)
         rendered = subprocess.run(
-            ["jq", "-nr", "--argjson", "payload", json.dumps(payload), "--arg", "pwd", payload["cwd"],
+            ["jq", "-r", "--arg", "pwd", payload["cwd"],
              "--arg", "account", "codex2", *(argument for name, value in fields.items() for argument in ("--arg", name, value)),
              "-f", str(Path(codex_footer.__file__).with_name("statusline.jq"))],
-            env={**os.environ, "TZ": "America/New_York"}, capture_output=True, text=True, check=True,
+            env={**os.environ, "TZ": "America/New_York"}, input=json.dumps(payload), capture_output=True, text=True, check=True,
         )
         lines = [line for row in rendered.stdout.rstrip("\n").split("\n") for line in wrap(codex_footer.SGR.sub("", row), 68)]
         self.assertGreater(len(lines), 3)
@@ -541,8 +542,8 @@ unit.director=flex
                 ("settings", (settings_row,), cut_footer, True),
                 ("turn", (current_turn,), cut_footer, True),
                 ("stale", (), cut_footer, False),
-                ("unmarked footer", (current_turn,), "long assignment", False),
-                ("no footer", (current_turn,), "", False),
+                ("unmarked footer", (current_turn,), "long assignment", True),
+                ("no footer", (current_turn,), "", True),
             ):
                 with self.subTest(evidence=label):
                     fixture.status = status
@@ -562,19 +563,19 @@ unit.director=flex
                         self.assertIn("the Codex profile is unproved", error)
         self.assertEqual(FakeHerdr.calls, [])
 
-    def test_codex_receipt_confirms_the_change_when_the_footer_is_cut(self) -> None:
-        pane = self.row("brain", FakePane("codex", "Fixture history", status="gpt-6.1-sol medium",
-                                          final_status="long assignment | long folder…"))
+    def test_codex_receipt_confirms_the_change_when_the_footer_shows_no_model(self) -> None:
         profile = {session_footer.ScreenModel("gpt-6.2-sol", "high")}
-        with patch.object(accounts, "codex_pane_models", return_value=profile) as model:
-            self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
-        model.assert_called_once()
+        for footer in ("long assignment | long folder…", "Status line unavailable", ""):
+            pane = self.row("brain", FakePane("codex", "Fixture history", status="gpt-6.1-sol medium", final_status=footer))
+            with (self.subTest(footer=footer),
+                  patch.object(accounts, "codex_pane_models", return_value=profile) as model):
+                self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
+                model.assert_called_once()
 
     def test_codex_receipt_requires_the_new_footer_before_the_pane_deadline(self) -> None:
         command_footer = FakeHerdr.command_footer
         mismatch = "the footer did not confirm the model and effort"
         for footer, read_reaches_deadline, problem in (
-            ("", False, mismatch),
             ("gpt-6.1-sol high", False, mismatch),
             ("gpt-6.2-sol medium", False, mismatch),
             ("gpt-6.2-sol high", True, "unconfirmed"),
@@ -1361,6 +1362,155 @@ unit.director=flex
         assert isinstance(owner, staff.StaffOwner), owner
         self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, "claude", 2))
         self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "claude:fable:high")
+
+    def test_rollback_restores_a_producer_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("producer")
+
+    def test_rollback_restores_a_showrunner_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("showrunner")
+
+    def test_rollback_restores_a_unit_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("unit")
+
+    def test_rollback_restores_a_worker_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("worker")
+
+    def check_rollback_source_start(self, role: str) -> None:
+        """Run the Accounts start check for a source of each family, then for a second try after a failed start."""
+        for family in ("claude", "codex"):
+            with self.subTest(source=family), ExitStack() as scope:
+                self.check_rollback_source_family(role, family, scope)
+
+    def profile_switch_member(self, role: str, stack: ExitStack) -> tuple[test_stop_resume.StopResumeTests, staff.StaffRow]:
+        """Publish a test member of this role. A worker shares its folder with its unit."""
+        from scripts.direct import pass_record
+        from scripts.lib import unit_runs
+
+        fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
+        _ = stack.enter_context(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
+        _ = set_up_fixture(stack.callback, fixture)
+        machine = remote.local_machine()
+        place = staff.PresentWorktree(machine, fixture.root)
+        document = fixture.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        _ = subprocess.run(["git", "init", "-q", str(fixture.root)], check=True, capture_output=True)
+        fresh = lambda: str(uuid4())
+        if role == "producer":
+            member = fixture_member("test_producer", name="i1716-rollback-producer", worktree=place, runtime_id=fresh())
+        else:
+            member = fixture_member("test_showrunner", name="i1716-rollback-showrunner",
+                                    doc=staff.LiveDoc(machine, document), runtime_id=fresh())
+        if role in ("unit", "worker"):
+            member = fixture_member("test_unit", name="i1716-rollback-director", parent=member.id, worktree=place,
+                                    runtime_id=fresh())
+        if role == "worker":
+            run = fixture.root / "rollback-run"
+            run.mkdir()
+            pass_record.write_state(run, {unit_runs.OWNER_FIELD: member.id, "open_phases": []})
+            _ = staff.set_run(member.id, staff.OpenRun(run))
+            member = fixture_member("test_worker", name="i1716-rollback-worker", parent=member.id, runtime_id=fresh())
+            member = staff.set_worker_role(member.id, staff.KnownWorkerRole("fix"))
+        return fixture, member
+
+    def check_rollback_source_family(self, role: str, family: staff.NativeFamily, stack: ExitStack) -> None:
+        fixture, member = self.profile_switch_member(role, stack)
+        machine = remote.local_machine()
+        homes = {"claude": fixture.root / ".claude3", "codex": fixture.root / ".codex1"}
+        labels = {"claude": "claude3", "codex": "codex1"}
+        profiles = {"claude": ("opus", "high"), "codex": ("sol", "high")}
+        other: staff.NativeFamily = "codex" if family == "claude" else "claude"
+        member = staff.set_home(member.id, staff.SessionHome(homes[family]))
+        member = staff.publish_owner(member, member.current_session, family, machine, started_at=datetime.now(timezone.utc))
+        key = models_registry.resolve_profile_owner(role, member.id, staff.authority_snapshot()).key.removesuffix(".model")
+        source_row = f"{family}:{':'.join(profiles[family])}"
+        _ = write_registry(self.registry, {"roles": {key: source_row}},
+                           base_text=REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES)
+        original = registry_rows.rows(self.registry.read_text())
+        fixture.select_launch_account("workers", "codex1")
+        set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
+        starts: list[str] = []
+
+        def check_account(tool: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+            self.assertEqual(label, labels[tool])
+            return accounts.CodexWorkersAccount(label, homes[tool]) if tool == "codex" else accounts.NamedAccount(label, homes[tool])
+
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            if launch.settings.kind == other:
+                raise restart.ProfileDestinationNotStarted("Fixture destination did not start.")
+            with patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute, self.assertRaises(SystemExit):
+                _ = accounts.exec_prepared_agent(launch.settings.kind, launch.settings.kind, list(launch.arguments),
+                                                 {**os.environ, **launch.environment, "STAFF_ID": member.id})
+            execute.assert_called_once()
+            starts.append(launch.settings.kind)
+            if len(starts) == 1:
+                raise restart.ProfileDestinationNotStarted("Fixture source did not start.")
+            proof = staff.NativeOwnerStart(launch.settings.kind, machine, started_at)
+            return restart.ProvedSwitchDestination(member.current_session, pane, proof)
+
+        for patcher in (
+                patch.object(accounts, "check_profile_switch_account", side_effect=check_account),
+                patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)),
+                patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                patch.object(state_backup_peer, "preflight_for_switch", return_value=None),
+                patch.object(state_backup_peer, "export_for_switch", return_value=None),
+                patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+                patch.object(fixture.client, "command_terminal", side_effect="terminal-{}".format),
+                patch.object(restart, "start_profile_destination", new=start),
+                patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
+            _ = stack.enter_context(patcher)
+        scope = set_model.ProfileMoveScope(role, member=member.id)
+        target = set_model.ProfileMoveTarget(*profiles[other], labels[other])
+        request = member.name + "-request"
+        preview = accounts.preview_move(scope, target, request)
+        self.assertTrue(preview["eligible"], preview)
+        results = [accounts.apply_move(preview["preview_id"], request, scope=scope, target=target) for _ in range(2)]
+        self.assertEqual([result.report.get("status") for result in results], ["pending", "rolled back"],
+                         [result.report for result in results])
+        self.assertIn("Fixture source did not start.", results[0].report.get("reason", ""))
+        self.assertEqual(starts, [family, family])
+        owner = staff.resolve_owner(staff.authority_snapshot(), member.id)
+        assert isinstance(owner, staff.StaffOwner), owner
+        self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, family, 2))
+        self.assertEqual(registry_rows.rows(self.registry.read_text()), original)
+
+    def test_a_claude_switch_start_finds_the_worker_in_a_folder_of_its_unit(self) -> None:
+        start_agent = herdr.Herdr.start_agent  # The client of the fixture replaces it.
+        stack = self.enterContext(ExitStack())
+        fixture, member = self.profile_switch_member("worker", stack)
+        machine = remote.local_machine()
+        unit = staff.authority_snapshot().unit_by_worktree(machine, fixture.root)
+        assert unit is not None
+        self.assertEqual(member.parent, staff.ReportsTo(unit.id))
+        _ = write_registry(self.registry, {"roles": {f"unit.{unit.name}": "codex:sol:high", f"worker.{member.id}": "claude:opus:high"}},
+                           base_text=REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES)
+        set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
+        session = str(uuid4())
+        configured = member_launch.configured_launch(member.id, worker_family="claude")
+        commands: list[list[str]] = []
+
+        def start(_name: str, _pane: str, _kind: str, _terminal: str, command: list[str], *_: object) -> None:
+            commands.append(command)
+
+        client = fixture.client
+        place = herdr.ProfileSwitchPaneLaunch("w1:p2", "terminal-w1:p2")
+        missing = herdr_types.HerdrFailure("no agent", "agent_not_found")
+        with (patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(client, "start_agent", new=partial(start_agent, client)), patch.object(client, "run_in_pane"),
+              patch.object(client, "result", side_effect=missing),
+              patch.object(client, "_start_in_shell", side_effect=start)):
+            launched = herdr.launch_prepared_agent(client.session, place, herdr.PreparedAgentEnvironment(fixture.root, {}), "claude",
+                ["--session-id", session], herdr.NoOpeningPrompt(), 1000, agent=member.id, client=client, configured=configured)
+        self.assertEqual(len(commands), 1, launched)
+        command = commands[0][1:]
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(fixture.root)
+        with patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute, self.assertRaises(SystemExit):
+            _ = nix_env.main(command)
+        arguments = cast(list[str], execute.call_args.args[1])
+        self.assertEqual(arguments[arguments.index("--session-id") + 1], session)
+        self.assertEqual(arguments[arguments.index("--model") + 1], configured.model)
 
     def test_next_set_model_completes_the_switch_claim_after_host_loss(self) -> None:
         fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())

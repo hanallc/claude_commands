@@ -16,9 +16,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context, ContextVar
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -44,12 +45,13 @@ from scripts.herdr import pane_reader, launch_records, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import review_hold, sessions, session_records
+from scripts.message import review_hold, send, sessions, session_records
 from scripts.production.staff_test_support import (
     CHECKOUT, STAFF_SCRIPT, SharedStaffOwner, StaffTestCase, foreign_hostname, isolated_staff_file, previous_main_show,
     previous_main_staff_store,
 )
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.python_startup.message_guard_test_support import check_failures, private_report, protect_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 
@@ -58,12 +60,459 @@ MISSING_ID = staff.StaffId("s00000000000")
 
 
 class UnreadRequestIsolationTests(unittest.TestCase):
+    @cached_property
+    def private(self) -> Path:
+        return Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    @cached_property
+    def outside(self) -> Path:
+        return Path(self.enterContext(tempfile.TemporaryDirectory())) / "outside"
+
+    def test_inherited_home_cannot_receive_a_kept_marker(self) -> None:
+        environment = {"HOME": str(self.outside)}
+        with (mock.patch.dict(os.environ, environment),
+              isolated_staff_file(self.private / "staff.json", environment)):
+            identity = staff.StaffId("fixture")
+            review_hold.mark_kept(identity)
+            self.assertTrue(review_hold.kept_marker(identity).is_relative_to(self.private))
+            self.assertEqual(Path(environment["HOME"]), Path.home())
+        self.assertFalse(self.outside.exists())
+
+    def test_staff_keeps_messages_private_without_a_report(self) -> None:
+        environment = {"HOME": str(self.outside)}
+        path = self.private / "staff.json"
+        with (private_report(str(self.outside)), mock.patch.dict(os.environ),
+              mock.patch.object(tempfile, "tempdir", str(self.outside))):
+            del os.environ["DEVTOOLS_TEST_MESSAGE_REPORT"]
+            with isolated_staff_file(path, environment):
+                self.assertEqual(Path(environment["HOME"]), self.private.resolve())
+                self.assertTrue(review_hold.message_state_directory().is_relative_to(self.private.resolve()))
+
+    def test_relative_state_stays_private_after_a_child_changes_directory(self) -> None:
+        link = self.private / "alias"
+        link.symlink_to(self.private, target_is_directory=True)
+        environment = dict(os.environ, HOME="alias", XDG_STATE_HOME="alias/state")
+        with (chdir(self.private), isolated_staff_file(self.private / "staff.json", environment)):
+            for child in (environment, dict(os.environ)):
+                values = subprocess.check_output([sys.executable, "-c",
+                    "import os; print(os.environ['HOME']); print(os.environ['XDG_STATE_HOME'])"],
+                    env=child, cwd=self.outside.parent, text=True)
+                self.assertEqual(values.splitlines(), [str(self.private.resolve()), str(self.private.resolve() / "state")])
+
+    def check_child_write(self, program: str, path: Path) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment(inherit=False)
+        environment["PYTHONPATH"] = str(Path(environment["PYTHONPATH"]).resolve())
+        environment.update(HOME=str(self.private), XDG_STATE_HOME=str(self.private / "state"),
+                           DEVTOOLS_TEST_MESSAGE_ROOT=str(self.outside))
+        with private_report():
+            result = subprocess.run([sys.executable, "-c", program, str(path)], env=environment,
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Unsafe", result.stderr)
+            self.assertIn(str(self.outside), result.stderr)
+            self.assertIn("caller", result.stderr)
+            with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+                check_failures()
+
+    def test_importing_send_keeps_the_guard_for_a_grandchild(self) -> None:
+        self.check_child_write("""import os, sys
+from scripts.message import send
+os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
+""", self.outside)
+        self.assertFalse(self.outside.exists())
+
+    def test_folder_only_child_keeps_the_guard_for_a_grandchild(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment({"DEVTOOLS_TEST_RUN_FOLDER": str(self.private),
+                                           "DEVTOOLS_TEST_MESSAGE_ROOT": str(self.outside)}, inherit=False)
+        environment["PYTHONPATH"] = str(Path(environment["PYTHONPATH"]).resolve())
+        marked = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
+        del marked["PYTHONPATH"]
+        replaced = dict(marked, PYTHONPATH=str(self.private))
+        for child in (environment, marked, replaced):
+            with (self.subTest(marker=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")),
+                  protect_fixture(str(self.outside)), private_report()):
+                result = subprocess.run([sys.executable, "-c", """import os, sys
+os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
+""", str(self.outside)], env=child, capture_output=True, text=True)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertFalse(self.outside.exists())
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+                    check_failures()
+
+    def test_python_replacements_preserve_the_active_guard(self) -> None:
+        target = self.outside
+        _ = target.write_text("original")
+        program = """import os, sys
+command = [sys.executable, "-I", "-S", "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[2]]
+if sys.argv[1] == "exec":
+    os.execve(sys.executable, command, {})
+if sys.argv[1] == "keywords":
+    os.execve(path=sys.executable, argv=command, env={})
+pid = os.posix_spawn(sys.executable, command, {})
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"""
+        for operation in ("exec", "keywords", "spawn"):
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(target)):
+                    result = subprocess.run([sys.executable, "-c", program, operation, str(target)],
+                                            env={}, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(target.read_text(), "original")
+
+    def test_isolated_commands_keep_the_parent_guard(self) -> None:
+        _ = self.outside.write_text("original")
+        for flags, container in ((["-I"], list), (["-S"], list), (["-I", "-S"], list), (["-I", "-S"], deque)):
+            with self.subTest(flags=flags, container=container):
+                command = container([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
+                                     str(self.outside)])
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
+                    result = subprocess.run(command, cwd=self.private if container is deque else None, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outside.read_text(), "original")
+
+    def test_old_checkout_runs_a_case_without_a_guard_module(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        library = self.private / "scripts/lib"
+        library.mkdir(parents=True)
+        (library.parent / "__init__.py").touch()
+        (library / "py").touch()
+        result = subprocess.run([sys.executable, "-c", """import unittest
+class Example(unittest.TestCase):
+    def test_sample(self):
+        print("ran sample")
+unittest.main()
+"""], cwd=self.private, env=startup_environment(inherit=False), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ran sample", result.stdout)
+
+    def test_first_class_setup_reports_a_caught_child_refusal(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment(inherit=False)
+        environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
+        program = """import os, subprocess, sys, unittest
+class Example(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run([sys.executable, "-c", '''import os
+try:
+    open(os.environ["DEVTOOLS_TEST_MESSAGE_ROOT"], "w").close()
+except AssertionError:
+    print("caught")
+'''], check=True)
+    def test_sample(self):
+        pass
+unittest.main()
+"""
+        for phase in ("setUpClass", "tearDownClass", "load_tests"):
+            with self.subTest(phase=phase), private_report():
+                source = program.replace("setUpClass", phase)
+                if phase == "load_tests":
+                    source = source.replace("unittest.main()", """def load_tests(loader, tests, pattern):
+    Example.load_tests()
+    return tests
+unittest.main()""")
+                result = subprocess.run([sys.executable, "-c", source],
+                                        env=environment, capture_output=True, text=True)
+                self.assertIn("caught", result.stdout)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_configured_message_state_stays_protected_after_test_setup(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment({"XDG_STATE_HOME": str(self.outside), "HOME": str(self.private),
+                                           "TMPDIR": str(self.private)}, inherit=False)
+        self.outside.mkdir()
+        home = dict(environment, HOME=str(self.private))
+        del home["XDG_STATE_HOME"]
+        default = self.private / ".local/state"
+        default.mkdir(parents=True)
+        review = default / "adhoc_review"
+        for child, folder in ((environment, self.outside), (home, default), (dict(environment, PAUSE="1"), review)):
+            if "PAUSE" in child:
+                review.mkdir()
+            with self.subTest(folder=folder), private_report():
+                result = subprocess.run([sys.executable, "-c", """import os, sys, unittest
+from pathlib import Path
+from scripts.message.review_hold import message_state_directory, _pause_root
+live = _pause_root() if "PAUSE" in os.environ else message_state_directory()
+class Example(unittest.TestCase):
+    def test_write(self):
+        os.environ["XDG_STATE_HOME"] = os.environ["HOME"]
+        live.mkdir()
+unittest.main()
+"""], env=child, capture_output=True, text=True)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(folder.iterdir()), [])
+
+        shim = Path(__file__).parents[1] / "lib/py"
+        isolated = """import subprocess, sys
+subprocess.run([sys.argv[1], "-c", "import os, sys; os.mkdir(sys.argv[1])", sys.argv[2]],
+               env={"DEVTOOLS_TEST_MESSAGE_GUARD": "1", "HOME": sys.argv[3], "CLAUDE_PYTHON": sys.executable}, check=True)
+"""
+        for target in (self.outside / "message", review / ".pause-holds"):
+            with self.subTest(target=target), private_report():
+                child = dict(os.environ, DEVTOOLS_TEST_LIVE_STATE=str(self.outside),
+                             DEVTOOLS_TEST_LIVE_PAUSE=str(review / ".pause-holds"))
+                result = subprocess.run([str(shim), "-c", """import subprocess, sys
+subprocess.run([sys.executable, "-I", "-c", *sys.argv[1:]], env={}, check=True)
+""", isolated, str(shim), str(target), str(self.private)], env=child, capture_output=True, text=True)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertFalse(target.exists())
+
+    def test_child_cannot_change_live_file_attributes(self) -> None:
+        if not hasattr(os, "setxattr"):
+            self.skipTest("This platform has no os.setxattr")
+        self.outside.touch()
+        key = "user.message"
+        os.setxattr(self.outside, key, b"original")
+        for operation in ("setxattr(sys.argv[1], 'user.message', b'changed')",
+                          "removexattr(sys.argv[1], 'user.message')"):
+            with self.subTest(operation=operation):
+                self.check_child_write("import os, sys; os." + operation, self.outside)
+                self.assertEqual(os.getxattr(self.outside, key), b"original")
+
+    def test_child_cannot_create_a_socket_or_database_in_live_state(self) -> None:
+        self.outside.mkdir()
+        for name, command in (("socket", "import socket; socket.socket(socket.AF_UNIX).bind('socket')"),
+                              ("database", "import sqlite3; sqlite3.connect('database').close()")):
+            with self.subTest(name=name):
+                self.check_child_write("import os, sys; os.chdir(sys.argv[1]); " + command, self.outside)
+                self.assertFalse((self.outside / name).exists())
+
+    def test_remove_and_rename_check_the_link_location(self) -> None:
+        self.outside.mkdir()
+        target = self.private / "target"
+        target.touch()
+        for operation in ("unlink", "rename", "utime", "link", "chown", "lchown"):
+            with self.subTest(operation=operation):
+                private = self.private / operation
+                live = self.outside / operation
+                live.symlink_to(target)
+                private.symlink_to(self.outside / "protected")
+                if operation in ("utime", "link", "chown", "lchown"):
+                    def change(link: Path) -> None:
+                        if operation == "chown":
+                            os.chown(link, os.getuid(), os.getgid(), follow_symlinks=False)
+                        elif operation == "lchown":
+                            os.lchown(link, os.getuid(), os.getgid())
+                        elif operation == "utime":
+                            os.utime(link, ns=(0, 0), follow_symlinks=False)
+                        else:
+                            os.link(link, self.private / (link.parent.name + "-copy"), follow_symlinks=False)
+
+                    with protect_fixture(str(self.outside)):
+                        change(private)
+                    with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+                          protect_fixture(str(self.outside))):
+                        change(live)
+                    continue
+                with protect_fixture(str(self.outside)):
+                    if operation == "rename":
+                        _ = private.rename(self.private / "moved")
+                    else:
+                        private.unlink()
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"), protect_fixture(str(self.outside)):
+                    if operation == "rename":
+                        _ = live.rename(private)
+                    else:
+                        live.unlink()
+                self.assertTrue(live.is_symlink())
+                self.assertFalse(private.is_symlink())
+
+    def test_child_cannot_create_a_fifo_or_node_in_live_state(self) -> None:
+        self.outside.mkdir()
+        for operation in ("mkfifo", "mknod"):
+            if hasattr(os, operation):
+                with self.subTest(operation=operation):
+                    path = self.outside / operation
+                    self.check_child_write(f"import os, sys; os.{operation}(sys.argv[1])", path)
+                    self.assertFalse(path.exists())
+
+    def test_parent_reports_a_refusal_that_a_child_catches(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment()
+        environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
+        missing = environment.copy()
+        _ = missing.pop("DEVTOOLS_TEST_MESSAGE_REPORT", None)
+        replacement = self.private / "report"
+        _ = replacement.write_text("private")
+        for child in (environment, missing, dict(environment, DEVTOOLS_TEST_MESSAGE_REPORT=str(replacement))):
+            with self.subTest(report=child.get("DEVTOOLS_TEST_MESSAGE_REPORT")), private_report():
+                result = subprocess.run([sys.executable, "-c", """import sys
+try:
+    open(sys.argv[1], "w").close()
+except AssertionError:
+    print("caught")
+""", str(self.outside)], env=child, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "caught")
+                self.assertFalse(self.outside.exists())
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+                    check_failures()
+
+        shim = Path(__file__).parents[1] / "lib/py"
+        for case in ("missing", "exhausted"):
+            with self.subTest(case=case), private_report():
+                child = startup_environment()
+                child["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
+                if case == "missing":
+                    del child["DEVTOOLS_TEST_MESSAGE_REPORT"]
+                result = subprocess.run([str(shim), "-c", """import resource, sys
+if sys.argv[2] == "exhausted":
+    resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+try:
+    open(sys.argv[1], "w").close()
+except (AssertionError, OSError):
+    print("caught")
+""", str(self.outside), case], env=child, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), "caught", result.stderr)
+                self.assertFalse(self.outside.exists())
+
+        self.assertEqual(replacement.read_text(), "private")
+
+    def test_failed_direct_release_cannot_append_to_the_live_log(self) -> None:
+        self.check_child_write("""import sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.message import review_hold
+from scripts.production import staff
+with patch.object(review_hold, "release_log_directory", return_value=Path(sys.argv[1])), \
+     patch.object(review_hold, "release_request", side_effect=OSError("fixture")):
+    review_hold.start_kept_delivery(staff.StaffId("fixture"))
+""", self.outside)
+        self.assertFalse(self.outside.exists())
+
+    def test_message_locks_and_wake_refuse_links_to_live_state(self) -> None:
+        self.outside.mkdir()
+        for name in (".lock", "releases/wake", "releases/owner"):
+            with self.subTest(name=name):
+                path = self.private / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(self.outside / path.name)
+                self.check_child_write("import sys; open(sys.argv[1], 'ab').close()", path)
+                self.assertFalse(path.exists())
+
+    def test_child_cannot_create_a_relative_file_in_a_live_directory(self) -> None:
+        self.outside.mkdir()
+        self.check_child_write("""import os, sys
+directory = os.open(sys.argv[1], os.O_RDONLY)
+os.close(os.open("relative", os.O_CREAT | os.O_WRONLY, dir_fd=directory))
+""", self.outside)
+        self.assertFalse((self.outside / "relative").exists())
+
+    def test_child_cannot_publish_or_link_into_live_state(self) -> None:
+        self.outside.mkdir()
+        for operation in ("rename", "link", "symlink"):
+            with self.subTest(operation=operation):
+                source = self.private / operation
+                source.touch()
+                self.check_child_write(f"import os, sys; os.{operation}({str(source)!r}, sys.argv[1])",
+                                       self.outside / operation)
+                self.assertTrue(source.exists())
+                self.assertFalse((self.outside / operation).exists())
+
+    def test_direct_release_refuses_a_redirect(self) -> None:
+        for protection in (protect_fixture(str(self.outside)), nullcontext()):
+            with self.subTest(protection=type(protection).__name__):
+                with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+                      protection,
+                      isolated_staff_file(self.private / "staff.json", {}),
+                      mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
+                    _ = review_hold.release_request(["python", "send.py", "deliver-kept", "fixture"])
+                self.assertFalse(self.outside.exists())
+
+    def test_failed_notice_refuses_a_redirect(self) -> None:
+        for protection in (protect_fixture(str(self.outside)), nullcontext()):
+            with self.subTest(protection=type(protection).__name__):
+                with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+                      protection,
+                      isolated_staff_file(self.private / "staff.json", {}),
+                      mock.patch.object(send, "STATE", self.outside),
+                      mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
+                    _ = send.save_failed_message("target", "sender", "body", "reason", "receipt")
+                self.assertFalse(self.outside.exists())
+
+    def test_child_inherits_the_private_state(self) -> None:
+        environment = dict(os.environ, XDG_STATE_HOME=str(self.outside))
+        with (mock.patch.dict(os.environ, environment),
+              isolated_staff_file(self.private / "staff.json", environment)):
+            for child in (environment, dict(os.environ)):
+                folder = subprocess.check_output(
+                    [sys.executable, "-c", "import os; print(os.environ['XDG_STATE_HOME'])"], env=child, text=True)
+                self.assertTrue(Path(folder.strip()).is_relative_to(self.private))
+
+    def test_director_notice_refuses_a_redirect_before_enqueue(self) -> None:
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
+              isolated_staff_file(self.private / "staff.json", {})):
+            director = fixture_member("showrunner", name="director")
+            with (mock.patch.object(send, "STATE", self.outside),
+                  mock.patch.object(review_hold, "request_kept_delivery"),
+                  mock.patch.object(fcntl, "flock", side_effect=AssertionError("Reached queue lock"))):
+                _ = send.queue_reader_notice(director, staff.initial_snapshot(), "missing-recipient:director:r",
+                                             "target", "sender", "reason", "body")
+        self.assertFalse(self.outside.exists())
+
+    def test_nested_staff_uses_its_own_inbox(self) -> None:
+        case = StaffTestCase()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        outer = review_hold.release_inbox()
+        with (isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.private / "state")})):
+            self.assertTrue(review_hold.release_inbox().is_relative_to(self.private))
+        self.assertEqual(review_hold.release_inbox(), outer)
+
+    def test_failed_notice_refuses_an_archive_link(self) -> None:
+        archive = self.private / "state/message/undelivered-messages"
+        archive.parent.mkdir(parents=True)
+        self.outside.mkdir()
+        archive.symlink_to(self.outside, target_is_directory=True)
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
+              isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.object(send, "STATE", archive.parent),
+              mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
+            _ = send.save_failed_message("target", "sender", "body", "reason", "receipt")
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_guard_reports_a_caught_failure_when_the_body_raises(self) -> None:
+        identity = staff.StaffId("fixture")
+        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(self.outside)),
+              isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
+            with self.assertRaises(AssertionError):
+                review_hold.request_unread_delivery(identity, identity)
+            raise ValueError("body failed")
+
+    def test_each_fixture_uses_the_current_notice_writer(self) -> None:
+        case = StaffTestCase()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        for detail in ("first", "second"):
+            with mock.patch.object(send, "save_failed_message", return_value=send.Result("kept", detail)) as writer:
+                case.bind_message_state()
+                result = send.save_failed_message("target", "sender", "body", "reason", "receipt")
+                self.assertEqual(result, send.Result("kept", detail))
+                writer.assert_called_once()
+
     def test_isolated_staff_keeps_requests_private_and_reports_a_late_redirect(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         outside = root / "outside"
         private = root / "private"
         with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(outside)}),
-              self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+              self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+              protect_fixture(str(outside)),
               isolated_staff_file(private / "staff.json", {})):
             owner = fixture_member("showrunner", name="style-owner")
             unit = fixture_member("unit", name="names", parent=owner.id,
@@ -3745,6 +4194,15 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(identity), clone)
 
     def test_mac_keeps_the_request_for_its_previous_session_after_a_remote_write(self) -> None:
+        authority = review_hold.release_inbox()
+
+        def forward_to_mac() -> None:
+            for request in authority.glob("*.json"):
+                args = cast(list[str], json.loads(request.read_text()))
+                if args[-1] == "mac":
+                    self.assertEqual(staff.main(["request-unread", args[1], args[3], "--json"]), 0)
+                    request.unlink()
+
         producer = fixture_member("producer", name="planner", doc=staff.LiveDoc("mac", self.root / "plan.md"))
         session = staff.native_id(fixture_runtime_id("planner-successor"))
         with (self.machine("mac"),
@@ -3752,6 +4210,7 @@ class StaffTests(StaffCommandTestCase):
               (review_hold.release_inbox() / "owner").open("a") as lock):
             fcntl.flock(lock, fcntl.LOCK_EX)
             changed = staff.update_current_session(producer.current_session, session)
+            forward_to_mac()
             request, payload = review_hold.release_request(
                 [*review_hold.kept_command(producer.id), "--unread", producer.current_session])
             self.assertEqual(request.read_text(), payload)
@@ -3771,6 +4230,7 @@ class StaffTests(StaffCommandTestCase):
               (review_hold.release_inbox() / "owner").open("a") as lock):
             fcntl.flock(lock, fcntl.LOCK_EX)
             _ = staff.update_current_session(worker.current_session, staff.native_id(fixture_runtime_id("next-worker")))
+            forward_to_mac()
             request, payload = review_hold.release_request(
                 [*review_hold.kept_command(worker.id), "--unread", worker.current_session])
             self.assertEqual(request.read_text(), payload)
@@ -3784,6 +4244,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(moved.current_session, successor)
             self.assertTrue(any(command[0] == "--publication" and command[2] == "transfer-producer"
                                 for command in self.ssh_commands()))
+            forward_to_mac()
             request, payload = review_hold.release_request(
                 [*review_hold.kept_command(producer.id), "--unread", session])
             self.assertEqual(request.read_text(), payload)

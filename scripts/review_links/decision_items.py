@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text import check as console_text
@@ -219,16 +220,18 @@ def closed_proposals(read: set[str]) -> list[tuple[list_destination.ListDestinat
     """Find each open List item of a proposal that the Review page no longer reads because it is not open."""
     found: list[tuple[list_destination.ListDestination, str]] = []
     for entry in list_records.scan_list_records():
-        report = entry.item.report
-        if (entry.item.state is list_records.ItemState.CLOSED
-                or not isinstance(report, list_records.ListReport) or report.kind is not list_records.ReportKind.PROPOSAL
-                or report.evidence_key in read or not report.evidence_key.startswith("proposal/")
-                or report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY)):
+        if entry.item.state is list_records.ItemState.CLOSED:
             continue
-        path = Path(report.evidence_key.removeprefix("proposal/"))
-        fields = issues.frontmatter(path)
-        if fields and (issue := Issue(path, fields)).value("status") != "open":
-            found.append((list_destination.ListDestination(entry.keeper, entry.item.number), proposal_words(issue)))
+        for report in list_records.item_reports(entry.item):
+            if (report.kind is not list_records.ReportKind.PROPOSAL or report.evidence_key in read
+                    or not report.evidence_key.startswith("proposal/")
+                    or report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY)):
+                continue
+            path = Path(report.evidence_key.removeprefix("proposal/"))
+            fields = issues.frontmatter(path)
+            if fields and (issue := Issue(path, fields)).value("status") != "open":
+                found.append((entry.destination, proposal_words(issue)))
+                break
     return found
 
 
@@ -349,6 +352,7 @@ def close_ledger_line(ledger: Path, index: int, save: Callable[[], tuple[bool, s
     return changed, line
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["move", kind] if kind in DECISIONS:

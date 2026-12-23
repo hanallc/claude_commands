@@ -475,7 +475,13 @@ def observe(plan: Plan, action: Run | GateToRun, result: GateResult | MergeConfl
         raise ValueError("The result does not match the next run.")
     gate = result if isinstance(result, GateResult) else None
     if isinstance(action, GateToRun):
-        if gate is None or (gate.commit, gate.tree, gate.selected) != (action.commit, action.tree, action.selected):
+        if gate is None or (gate.commit, gate.tree) != (action.commit, action.tree):
+            raise ValueError("The result must match the authorized gate.")
+        # A failed group can stop early. Keep only the commands that ran, in authorized order.
+        if gate.selected != action.selected and not (
+            any(isinstance(result, Failed) for result in gate.results.values())
+            and gate.selected == tuple(command for command in action.selected if command in gate.results)
+        ):
             raise ValueError("The result must match the authorized gate.")
     elif gate is not None and gate.commit and gate.tree:
         checked = prepare_gate(plan, run, gate.commit, gate.tree, gate.selected)
@@ -533,6 +539,8 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
 
     unmerged names the commits of pending rows that do not merge on the new base by themselves. Each such row
     goes back at once, before any gate runs (List 2467: a main check has no rows, so it finds no conflict).
+    When no run was red and the rows were green together, or wait for their whole run, they run whole on the new
+    base. They split only after a red run (List 5961).
     """
     if base_commit is None:
         base_commit = plan.base_commit if main_commit == plan.main_commit else main_commit
@@ -544,6 +552,13 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
         return replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None, action=None,
                        pinned_rows=pinned_rows, recheck_tree=None)
     pending = tuple(row for row in plan.rows if row in _pending(plan))
+    whole = plan.stage is _Stage.WHOLE or isinstance(plan.action, Publish) and _pending(plan) <= set(plan.action.rows)
+    if whole and all(observation.gate.green for observation in plan.gates):
+        return _advance(replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None,
+                                pinned_rows=pinned_rows, stage=_Stage.WHOLE, parts=(), candidates=(), implied=(),
+                                remaining=(), search=Search(runs_used=plan.search.runs_used),
+                                action=None, recheck_tree=None, sequential=False, level=(), carry=(), joint=None,
+                                confirms=()))
     moved = (base, main_commit) != (plan.base_commit, plan.main_commit)
     if moved:
         # The split parts stay, so a main that moves often cannot hold a row in the group for ever (group 7, Dec 11).
@@ -561,6 +576,17 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
                             action=None, recheck_tree=None, sequential=False, level=(), carry=(), joint=None,
                             confirms=()))
 
+
+
+def tested_whole(plan: Plan, run: Run) -> tuple[str, str] | None:
+    """The base and the tested tip of the last whole test of the rows of run, when it was green on another base."""
+    if plan.stage is not _Stage.WHOLE:
+        return None
+    last = next((observation for observation in reversed(plan.gates)
+                 if observation.run.rows == run.rows and observation.gate.selected), None)
+    if last is None or not last.gate.green or last.run.base_commit == run.base_commit:
+        return None
+    return last.run.base_commit, last.gate.commit
 
 
 def resume_search(plan: Plan, base_commit: str, main_commit: str) -> Plan:
@@ -694,8 +720,11 @@ def _row_decision(plan: Plan, history: _History, row: str, run: Run,
             other != row and other not in merged for other in run.rows):
         return None
     main = history.complete.get((plan.main_commit, (), plan.scope))
+    main_trees = {obs.gate.tree for obs in plan.gates
+                  if obs.run.base_commit == plan.main_commit and not obs.run.rows}
     evidence = frozenset((command, name) for command, name in _stable(history, gate.gate)
-                         if main is None or command not in main.gate.selected or history.passed(main.gate.tree, command))
+                         if (main is not None and main.gate.green)
+                         or any(history.passed(tree, command) for tree in main_trees))
     if not evidence:
         return None
     return RowResult(row, Outcome.SENT_BACK, frozenset(name for _, name in evidence), evidence=evidence)
