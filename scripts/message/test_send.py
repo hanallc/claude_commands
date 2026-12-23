@@ -3583,6 +3583,36 @@ class SendTests(SendFixture):
         self.assertEqual(send.read_queue(archive)[0]["text"], "Busy reply")
 
     def test_offline_reply_waits_for_the_retry_deadline_without_a_timer_service(self) -> None:
+        with self.subTest(case="an active result timer lets the next reply start"):
+            at = send.now()
+            mailboxes: dict[str, staff.StaffId] = {}
+            for name in ("mixed", "later"):
+                self.session(name, name)
+                member = self.staff_rows[name].id
+                owner_key = send.staff_queue_key(member)
+                mailboxes[send.queue_path(owner_key).name] = member
+                send.enqueue(send.Message(owner_key, "fixture", "Reply", name, name, socket_reply=True), "busy", at,
+                             recipient=send.StableRecipient(owner_key), kept_after_busy=True)
+            markers = send.STATE / "socket-reply-queues"
+            first, second = [mailboxes[path.name] for path in markers.glob("*.jsonl")]
+            times: dict[staff.StaffId, float] = {}
+            with mock.patch.object(send, "now", return_value=at):
+                send.queue_run_result(first, "mixed", "Detached run: mixed")
+                with mock.patch.object(send, "send_kept", return_value=send.Result("retry", "offline")):
+                    send.release_kept(first, times)
+                self.assertEqual(times[first], at.timestamp() + 30)
+
+                def active(target: staff.StaffId, due: float) -> bool:
+                    return target == first and due == times[first]
+
+                with (mock.patch.object(review_hold, "kept_timer_active", active),
+                      mock.patch.object(review_hold, "start_kept_delivery") as start):
+                    send.check_reply_timers()
+                start.assert_called_once_with(second, timer=True)
+            for member in (first, second):
+                send._rewrite_queue(send.queue_path(send.staff_queue_key(member)), [])
+                review_hold.clear_kept_mark(member)
+
         address = self.relay_record(42, "verify")
         folder = review_hold.release_inbox()
         identity = staff.StaffId("session:original")
