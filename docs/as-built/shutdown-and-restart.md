@@ -629,6 +629,11 @@ For producer retirement, `--to PRODUCER` selects the recipient of open List item
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+Retirement removes the account pins and model rows of the selected live members.
+If neither the live registry nor local main has a row for them, retirement skips registry publication.
+If cleanup fails, run `agents retire STAFF_ID` with the ID in the error message.
+For an individual worker or an old unit without a journal, the command reads the saved cleanup rows on the same machine.
+
 When staff removes a test unit, it records the model keys for the unit's current and former names.
 `agents prune-test-state` checks current owners and pilot reservations before it removes those overrides.
 Prune keeps a named unit override when its only test evidence is a name prefix.
