@@ -989,6 +989,7 @@ Release recalculates the priority of a kept decision.
 - After a resume, the timer retries the retained result for one more period. Cancellation before submission does not confirm delivery.
 - Before a retry, the sender checks the director transcript for the earlier handoff. A matching receipt confirms delivery.
 - The director queue owns the retry while it holds the result. Director acceptance cancels a pending duty notice.
+- A new Codex handoff uses the director staff queue. The sender also checks older thread queues for the same source and director.
 - At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.

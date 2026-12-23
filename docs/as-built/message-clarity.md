@@ -375,7 +375,8 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
-Send checks the key, recipient and text of a saved copy in a queue or batch.
+For ordinary messages, Send checks the key, recipient and text of a saved copy in a queue or batch.
+For a detached result, Send matches the source ID and the director staff ID across queue files.
 During a pause, Send checks only the latest saved text for that key and recipient in the current pause.
 For a match, even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
 The first sender still owns an active send. A retry returns `PENDING` with exit 5.
@@ -417,7 +418,8 @@ For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
 Send checks the saved receipts before it submits another copy.
 If Send cannot read a kept receipt, it retries in the same turn when it owns the claim or the previous owner released it.
 The recipient can receive a duplicate. A readable confirmation prevents another submission.
-The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
+For the first director copy, Send builds the Sent line from the queue timestamp.
+The receipt uses the relay start time to search the transcript. Each retry has its own start time.
 Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
 After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
 Each delay doubles up to four minutes or the batch interval, whichever is shorter.
@@ -960,9 +962,11 @@ New escalate holds retain their registered template and values.
 
 ### Repeated machine messages
 
-`repeat_guard` counts new sends to a resolved recipient.
-A director handoff for a saved detached run result retries the same row and skips the guard.
-This also applies to rows that the old guard held. Other director handoffs still count.
+`repeat_guard` counts a new send once per resolved recipient across `send.py` and the detached result routes.
+An ordinary director fallback counts when the message reaches the director route.
+A director handoff for a saved detached result skips the guard, even if the old guard held the row.
+An updated peer recognizes the handoff from the result context. An older peer can still count the handoff.
+A producer needs no separate repeat key.
 The guard passes the first two exact copies and holds later copies to the same receiver.
 It compares all text literally, including times, timestamps, PIDs, socket paths, message IDs and placeholders.
 Counter identity version 2 retires the old masked counters and keeps unfinished notices.
