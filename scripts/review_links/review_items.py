@@ -1874,7 +1874,8 @@ def submission_review_key(saved: review_submissions.SavedSubmission) -> str:
     if isinstance(record, update_registration.QuestionRecord):
         return question_record_key(record)
     if isinstance(record, Issue):
-        return proposal_key(record)
+        # The saved path has no symbolic link in its folder, as the scanned record.
+        return proposal_key(Issue(saved.path, record.fields))
     return investigation_record_key(record)
 
 

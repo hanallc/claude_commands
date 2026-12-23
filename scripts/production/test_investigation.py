@@ -16,11 +16,11 @@ from typing import TextIO, cast, override
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.production import family_move, list_destination, list_records, list_settings
+from scripts.production import family_move, list_destination, list_records
 from scripts.console_text.test_support import accepting_console_text, real_review_question, rewriting_reader
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import investigation, list_exchange, staff, the_list
+from scripts.production import investigation, list_exchange, list_settings, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.review_links import change_page, new_item_dialog, reply_tokens, review_page, test_review_page
 
@@ -488,7 +488,9 @@ class InvestigationTests(unittest.TestCase):
         sources: list[Path] = []
         self.assertEqual(investigation.records(OWNER.id, sources=sources), [])
         folder = investigation.folder(OWNER.id)
-        watched = [folder, folder / "archive", folder.parent / "archive"]
+        # A move of the investigations changes the records, so the reader watches the routes file.
+        routes = list_records.folder(staff.list_keeper_id()) / list_settings.ROUTES_FILE
+        watched = [routes, folder, folder / "archive", folder.parent / "archive"]
         self.assertEqual(sources, watched)
         item = investigation.write_record(OWNER.id, "Cause", "Why?", waiting_why='The owner must complete the investigation.')
         sources.clear()
