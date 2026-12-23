@@ -3511,7 +3511,7 @@ exit 143
         damaged = path.with_name("a-damaged.json")
         _ = damaged.write_text("{", encoding="utf-8")
         damaged.with_suffix(detached_runs.COMMAND_ACTIVE_SUFFIX).touch()
-        child = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
+        child = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         guard = LauncherHangGuard("command without its waiter")
         self.addCleanup(child.wait, timeout=guard.remaining())
         self.addCleanup(child.kill)
@@ -3519,8 +3519,7 @@ exit 143
         self.addCleanup(child.stdin.close)
         started = process_start.process_start(child.pid)
         assert isinstance(started, process_start.Started)
-        self.update_record(path, pid=DEAD_PID, command_pid=child.pid, command_group=child.pid,
-                           command_started=started.start)
+        self.update_record(path, pid=DEAD_PID, command_pid=child.pid, command_started=started.start)
         with (patch.object(send, "send", return_value=send.Result("sent", "fixture")) as sender,
               contextlib.redirect_stderr(io.StringIO()) as errors):
             for _ in range(2):
