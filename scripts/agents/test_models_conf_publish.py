@@ -264,14 +264,14 @@ done
         sections = registry_rows.parse_registry(self.committed("config/models.conf"))
         self.assertEqual(sections["service_tiers"]["worker"], "flex")
 
-    def test_default_models_model_sweep_keeps_migrated_director_profiles(self) -> None:
+    def test_default_models_model_sweep_changes_the_director_profiles(self) -> None:
         result = self.default_models("gpt-b")
         self.assert_ok(result)
-        self.assertIn("task=unit family=claude agent=opus effort=high", result.stdout)
-        self.assertIn("task=showrunner family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=unit family=codex agent=gpt-b effort=high", result.stdout)
+        self.assertIn("task=showrunner family=codex agent=gpt-b effort=high", result.stdout)
         self.assertIn("task=worker.implement family=codex agent=gpt-b effort=high", result.stdout)
-        self.assertEqual(self.value("roles", "unit"), "claude:opus:high")
-        self.assertEqual(self.value("roles", "showrunner"), "claude:opus:high")
+        self.assertEqual(self.value("roles", "unit"), "codex:gpt-b:high, claude:opus:high")
+        self.assertEqual(self.value("roles", "showrunner"), "codex:gpt-b:high, claude:opus:high")
         self.assertEqual(self.value("roles", "designer"), "codex:gpt-b:high")
         self.assertEqual(self.value("roles", "design_reviewer"), "codex:gpt-b:high")
 
