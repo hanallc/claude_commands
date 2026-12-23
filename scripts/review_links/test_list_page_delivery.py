@@ -20,7 +20,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import list_records, list_settings
@@ -38,7 +38,7 @@ from scripts.production import (
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
 from scripts.review_links import answer_sources, change_page, decision_items, question_answers, question_record
-from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold
+from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold, serve
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, DELIVERED_SEEN_FETCH_STUB, without_scripts,
@@ -3324,6 +3324,64 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             with patch.object(change_page, "send_to_staff") as retry:
                 self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed)
                 self.assertEqual([call.args[0] for call in retry.call_args_list], [OWNER.id])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_reload_follows_the_words_of_a_go(self) -> None:
+        for number, refusal in ((1, ""), (2, "The test refuses this Go.")):
+            with self.subTest(refusal=refusal):
+                self.check_go_reload(number, refusal)
+
+    def check_go_reload(self, number: int, refusal: str) -> None:
+        words = "Check the date too."
+        item = self.add("Run the check", number=number)
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run it.",
+                               why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+        started, release = threading.Event(), threading.Event()
+        go_post, save_go = serve.ReviewLinksHandler.go_post, list_page.save_go
+        saves: list[str] = []
+
+        def wait_then_go(handler: serve.ReviewLinksHandler) -> None:
+            started.set()
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            go_post(handler)
+
+        def save(root: Path, store: Path, body: str, client: str, *, go_id: str,
+                 review_records: list_page.ImmediateReviewRecords) -> tuple[str, list_page.SavedActionState | None]:
+            saves.append(body)
+            if refusal:
+                raise ValueError(refusal)
+            return save_go(root, store, body, client, go_id=go_id, review_records=review_records)
+
+        with (patch.object(serve.ReviewLinksHandler, "go_post", wait_then_go),
+              patch.object(list_page, "save_go", side_effect=save),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            try:
+                self.open_studio_review_fixture(origin, "?show=all#show=all")
+                self.studio_review_check("""
+ const detail=await openRow(row(NUMBER)),field=detail.querySelector('[data-feedback-form]').elements.words;
+ field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
+ detail.querySelector('[data-go-form] button').click();
+""".replace("NUMBER", str(number)).replace("WORDS", json.dumps(words)))
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                self.reload_studio()
+                empty = """
+ const detail=await openRow(row(NUMBER));
+ check(detail.querySelector('[data-feedback-form]').elements.words.value==='','The box shows no sent words.');
+""".replace("NUMBER", str(number))
+                self.studio_review_check(empty)
+                release.set()
+                if refusal:
+                    self.studio_wait("""recordDetails(document.querySelector('[data-list-item][data-number="NUMBER"]'))
+ .querySelector('[data-feedback-form]').elements.words.value===WORDS""".replace("NUMBER", str(number)).replace("WORDS", json.dumps(words)))
+                else:
+                    self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                    self.studio_review_check(empty)
+                saved, = list_records.load(MORTY.id, item.id).asks
+                self.assertIs(saved.is_open, bool(refusal))
+                self.assertEqual([parse_qs(body)["ask"] for body in saves], [[ask.ask_id]])
+            finally:
+                release.set()
 
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"
