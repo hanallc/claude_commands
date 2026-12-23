@@ -117,14 +117,15 @@ class RegistryTests(unittest.TestCase):
         accounts = next(section for section in registry.SECTIONS if section.title == "Accounts and keys")
         alert, = (alert for alert in accounts.alerts if alert.number == 75)
         config = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(config / "accounts.conf", "fault_bug.after_minutes=12\nfault_bug.repeat_minutes=45\n")
+        _ = write_config_fixture(config / "accounts.conf",
+                                 "fault_bug.after_minutes=12\nfault_bug.repeat_minutes=45\nfault_bug.clean_reads_to_close=4\n")
         configs = registry.Configs()
         self.assertEqual(alert.name, "Accounts fault")
         self.assertEqual(alert.goes_to, registry.CodeDuty(Duty.ACCOUNT_FAULTS))
         self.assertEqual(registry.parts_text(alert.threshold, configs), "12 min")
         self.assertEqual(registry.parts_source(alert.repeats), "accounts.conf fault_bug.repeat_minutes")
         self.assertEqual(registry.parts_text(alert.repeats, configs), "Every 45 min while the fault stays")
-        self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
+        self.assertEqual(registry.row_text(alert.clears, configs), "After 4 account reads with no fault")
         self.assertIs(alert.switch, registry.Switch.ON)
 
     def test_save_fault_has_no_hold_and_uses_its_own_repeat(self) -> None:
@@ -142,6 +143,15 @@ class RegistryTests(unittest.TestCase):
         alert, = (alert for alert in machines.alerts if alert.number == 76)
         self.assertEqual(alert.name, "Mac available with build queue turned off")
         self.assertEqual(alert.starts, "The Mac answers again while its switch is off")
+
+    def test_no_row_shows_a_config_key(self) -> None:
+        configs = registry.Configs()
+        for alert in registry.alerts():
+            texts = (alert.name, registry.row_text(alert.starts, configs), registry.parts_text(alert.threshold, configs),
+                     registry.parts_text(alert.repeats, configs), registry.row_text(alert.clears, configs))
+            for text in texts:
+                with self.subTest(alert=alert.number, text=text):
+                    self.assertNotRegex(text, r"\w_\w")
 
     def test_no_row_names_a_duty_only_as_text(self) -> None:
         # A duty in a text gives the page no holder and no control: use DutyRoute or CodeDuty.

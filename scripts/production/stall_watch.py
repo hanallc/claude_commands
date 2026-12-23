@@ -79,7 +79,7 @@ if TYPE_CHECKING:
 STATE_DIR = stall_watch_state_dir()
 PROJECTS_DIR = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude/projects")
 SESSIONS = Path(os.environ.get("STALL_WATCH_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
-SEND = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
+SEND = session_send.sender_override("STALL_WATCH_SEND")
 PS = os.environ.get("STALL_WATCH_PS") or "ps"
 WAITING_KINDS = ("done", "blocked", "gate", "decision")
 COMPACTION_WAKE_KIND = "blocked"
