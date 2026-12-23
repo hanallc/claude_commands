@@ -1231,6 +1231,7 @@ class RetireUnitTests(RetireUnitFixture):
                 if case == "screen":
                     _ = changes.enter_context(mock.patch.object(world, "read", side_effect=herdr_types.HerdrFailure("offline")))
                 _ = changes.enter_context(mock.patch.object(unit_move, "processes_inside", return_value=inside))
+                _ = changes.enter_context(mock.patch.object(shutdown, "retirement_process_ended", return_value=False))
                 code, output = self.retire()
                 _ = world.foreground.pop("w1:p3", None)
                 self.assertEqual(code, 1, output)
@@ -1393,6 +1394,7 @@ class RetireUnitTests(RetireUnitFixture):
                     with (mock.patch.object(unit_move, "processes_inside", side_effect=inside),
                           mock.patch.object(shutdown, "retirement_process_session", return_value=""),
                           mock.patch.object(shutdown, "retirement_proc_start", return_value="TEST-start"),
+                          mock.patch.object(shutdown, "retirement_process_ended", return_value=False),
                           mock.patch.object(shutdown, "retirement_remove", side_effect=remove_worktree),
                           mock.patch.object(case.pane_world, "close_retained_pane", side_effect=close_last),
                           mock.patch.object(process_group, "send_process_group") as send):
