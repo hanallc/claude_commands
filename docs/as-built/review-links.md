@@ -5403,6 +5403,8 @@ The server answers 202 with `X-Send-Hold: pending` until the send ends.
 It then gives the saved response, so each page shows its normal result.
 A read that loses its connection tries again each second. After 30 failed reads, the page shows the error.
 The server checks the address, page token and size before it stores a held request.
+If the server cannot read the signature key, it stores the List request and retries until it can check the signature.
+The server applies the action only if the signature is correct.
 It syncs the file and its folder before it answers 202.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.

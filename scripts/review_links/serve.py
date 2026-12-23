@@ -1088,6 +1088,22 @@ class ServerMode(Enum):
     LIST_FIXTURE = "List fixture"
 
 
+class ListSignature(Enum):
+    NOT_REQUIRED = "not required"
+    CHECKED = "checked"
+    DEFERRED = "check on replay"
+
+    @classmethod
+    def check(cls, root: Path, fields: dict[str, list[str]], *, all_fields: bool = False) -> ListSignature:
+        if not all_fields:
+            fields = {key: fields[key] for key in ("keeper", "id", "request", "token") if key in fields}
+        try:
+            _ = list_page.ListActionRequest.read(root, fields)
+        except OSError:
+            return cls.DEFERRED
+        return cls.CHECKED
+
+
 class ReviewSaveAttemptState(StrEnum):
     MISSING = "missing"
     PENDING = "pending"
@@ -5836,14 +5852,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.hold_admission_refusal(route.path, 400, "The send has no valid request ID.")
             return
         try:
-            _ = list_page.ListActionRequest.read(server.root, parse_qs(body, keep_blank_values=True))
+            signature = ListSignature.check(server.root, parse_qs(body, keep_blank_values=True), all_fields=True)
             with server.send_holds.answering(), server.send_holds.admission_lock:
                 original = body.encode()
                 key = server.send_holds.request_key(request_ids[0], route.path, original)
                 data = original if key == request_ids[0] else self.distinct_action(route.path, original, key)
                 held = server.send_holds.hold(
                     route.path, dict(self.headers.items()), data, 0, request_id=key,
-                    accepted_list=True, identity=original)
+                    accepted_list=signature is ListSignature.CHECKED, identity=original)
                 self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
         except ValueError as error:
             self.hold_admission_refusal(route.path, 400, str(error))
@@ -6518,6 +6534,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if token is not None and not self.valid_request_token(token):
                 apply()
                 return
+            signature = ListSignature.NOT_REQUIRED
             if route.path in LIST_ACTION_PATHS and not route.query:
                 fields = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
                 if (fields.get("action") == [list_records.ReportVerdict.NOT_FIXED]
@@ -6526,8 +6543,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return
                 if "request" in fields:
                     try:
-                        _ = list_page.ListActionRequest.read(server.root, {
-                            name: fields[name] for name in ("keeper", "id", "request", "token") if name in fields})
+                        signature = ListSignature.check(server.root, fields)
                     except ValueError:
                         apply()
                         return
@@ -6553,8 +6569,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             body = self.distinct_action(route.path, body, key)
                             self.rfile = BytesIO(body)
                             self.headers.replace_header("Content-Length", str(len(body)))
-                        direct = work.enter_context(holds.direct(self.path, dict(self.headers.items()), body, key,
-                                                               token_checked=token is not None, identity=original_body))
+                        headers = dict(self.headers.items())
+                        if signature is ListSignature.DEFERRED:
+                            direct = holds.hold(self.path, headers, body, 0, request_id=key, immediate=True,
+                                                token_checked=token is not None, identity=original_body)
+                        else:
+                            direct = work.enter_context(holds.direct(self.path, headers, body, key,
+                                                                   token_checked=token is not None, identity=original_body))
                         if request and route.path in CARD_SAVE_PATHS and (attempt := self.review_save_attempt()):
                             server.review_attempts.link_direct(attempt, key, first=isinstance(direct, send_hold.DirectSave))
                 except OSError:
@@ -6736,14 +6757,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise ValueError("invalid List request size")
             return original.decode("utf-8")
 
-        def check_signature(signed: dict[str, list[str]]) -> None:
-            try:
-                with server.list_store_access(wait=True):
-                    _ = list_page.ListActionRequest.read(server.root, {
-                        key: signed[key] for key in ("keeper", "id", "request", "token") if key in signed})
-            except OSError as error:
-                raise send_hold.StoreError(str(error)) from error
-
+        signature = ListSignature.NOT_REQUIRED
         try:
             if (route.path in LIST_ACTION_PATHS and not allow_direct and request_id and not review_attempt
                     and server.send_holds.has_hold(request_id)
@@ -6752,18 +6766,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                                request_id=request_id, accepted_list=True),
                                    hold=send_hold.HoldHeader.HELD)
                 return
-            if route.path in LIST_ACTION_PATHS and not allow_direct:
-                signed = parse_qs(list_body(), keep_blank_values=True)
-                if "request" not in signed and request_id:
-                    signed["request"] = [send_hold.action_id(request_id)]
-                check_signature(signed)
-                if not picture_delete and signed.get("action") == ["delete-picture"]:
-                    raise ValueError("Use the picture delete button in the Links box.")
             unlink = (route.path in LIST_ACTION_PATHS and not picture_delete
                       and parse_qs(list_body()).get("action") == ["sequence-unlink"])
-            if unlink and allow_direct:
+            if route.path in LIST_ACTION_PATHS and (not allow_direct or unlink):
                 signed = parse_qs(list_body(), keep_blank_values=True)
-                check_signature(signed)
+                if "request" not in signed and request_id and not allow_direct:
+                    signed["request"] = [send_hold.action_id(request_id)]
+                try:
+                    with server.list_store_access(wait=True):
+                        signature = ListSignature.check(server.root, signed)
+                except OSError as error:
+                    raise send_hold.StoreError(str(error)) from error
+                if not picture_delete and signed.get("action") == ["delete-picture"]:
+                    raise ValueError("Use the picture delete button in the Links box.")
             if picture_delete or unlink:
                 if not self.same_origin(required=True):
                     self.hold_admission_refusal(route.path, 403, "Send from the console page.")
@@ -6791,14 +6806,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         def submit(hold_id: str) -> send_hold.HeldFields:
             headers = dict(self.headers.items())
             # Only a matching active removal needs a join. Replay handles invalid words.
-            if picture_delete and server.send_holds.picture_deletes():
+            accepted = signature is ListSignature.CHECKED
+            if accepted and picture_delete and server.send_holds.picture_deletes():
                 try:
                     delete = list_page.validate_held_picture_delete(server.root, list_body())
+                except OSError:
+                    accepted = False
+                    delete = None
                 except ValueError:
                     delete = None
                 if delete is not None:
                     return server.send_holds.hold_picture_delete(delete, route.path, headers, body, seconds, hold_id)
-            if unlink and server.send_holds.sequence_unlinks():
+            if accepted and unlink and server.send_holds.sequence_unlinks():
                 try:
                     target = list_page.SequenceUnlinkTarget.read(list_body())
                 except ValueError:
@@ -6806,7 +6825,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if target is not None:
                     return server.send_holds.hold_sequence(target, route.path, headers, body, seconds, hold_id)
             return server.send_holds.hold(route.path, headers, body, seconds, request_id=hold_id,
-                accepted_list=route.path in LIST_ACTION_PATHS,
+                accepted_list=accepted,
                 token_checked=token is not None, identity=original)
 
         with ExitStack() as answer:
