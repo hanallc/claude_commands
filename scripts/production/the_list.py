@@ -3413,7 +3413,7 @@ def change_task(title: str, owner: staff.StaffId, requester: staff.StaffId | lis
         item = attach(item)
         _require_active_producers((item.producer,), members)
         if not preview:
-            store.reserve_number(number)
+            _reserve_number(store, number)
             _save(store, item)
         return ScannedListRow(route.keeper, item)
 
@@ -5142,7 +5142,7 @@ def reserve_record_number(keeper: staff.StaffId, reservation: Path) -> list_dest
         if isinstance(current, list_destination.ListDestination):
             return current
         number = store.next_number()
-        store.reserve_number(number)
+        _reserve_number(store, number)
         reservation.parent.mkdir(parents=True, exist_ok=True)
         return _save_review_reservation(reservation, list_destination.ListDestination(keeper, number))
 
@@ -10538,7 +10538,7 @@ def prepare_efficiency_item(keeper: staff.StaffId, owner: staff.StaffId, report:
 
     def save() -> None:
         with store.locked():
-            store.reserve_number(number)
+            _reserve_number(store, number)
             store.write(item.id, encoded.fields, encoded.body)
 
     return item.id, encoded, save
