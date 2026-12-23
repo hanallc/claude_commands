@@ -2409,12 +2409,11 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
         if (reply.get("verb") == "release" and reply.get("reservations") == [reservation]
                 and payload.get("kind") == "release" and data.get("reservation_id") == reservation):
             disposition = _object(data.get("disposition"))
-            if outcome is berth_release.ReleaseResult.ENDED and status != "released":
-                return False
-            if outcome is berth_release.ReleaseResult.ENDED and data.get("status") in ("released", "already_settled"):
+            if outcome is berth_release.ReleaseResult.ENDED:
+                # The envelope status of an earlier release describes its evidence, not its disposition.
                 if disposition.get("kind") == "abandoned":
                     return True
-                if disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
+                if status != "released" or disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
                     return False
             if (outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options
                     and _pending_integration(data)):

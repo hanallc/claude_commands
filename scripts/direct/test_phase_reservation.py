@@ -1309,6 +1309,15 @@ echo "$*" >> {shlex.quote(str(calls))}
                 self.assertEqual(calls.read_text().splitlines(), [
                     "release fixture-claim --json", "release --abandon --why drop fixture-claim --json"])
 
+    def test_a_claim_abandoned_before_counts_as_abandoned_for_each_evidence_status(self) -> None:
+        for status in ("outstanding", "integrated", "object_unknown", "released"):
+            for kind, abandoned in (("abandoned", True), ("kept_on_branch", False)):
+                with self.subTest(status=status, kind=kind):
+                    settled: dict[str, object] = {"status": "already_settled", "disposition": {"kind": kind}}
+                    _ = self.berth_answers((0, self.release_answer(status, settled, version=7, state="already_ended")))
+                    release = phase_reservation._release_holder  # pyright: ignore[reportPrivateUsage]
+                    self.assertIs(release(self.second, "fixture-claim", "drop"), abandoned)
+
     def test_discard_keeps_each_claim_that_berth_did_not_report_open_with_pending_paths(self) -> None:
         pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
         rewritten: dict[str, object] = {"status": "evidence_revalidated"}
