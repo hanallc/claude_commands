@@ -431,7 +431,7 @@ def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob 
 
 def write_launch_row(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> bool:
     """Write a launch row. Return False for a duplicate Spot interruption."""
-    journal = 'cpu-gate-trial-launches.jsonl' if row.get('mode') == CPU_TRIAL_MODE else 'cloud-gate-launches.jsonl'
+    journal = ledger.CPU_JOURNAL if row.get('mode') == CPU_TRIAL_MODE else launch_watch.JOURNAL
     path = directory / journal
     directory.mkdir(parents=True, exist_ok=True)
     with ledger_writer(directory), exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
@@ -1559,6 +1559,9 @@ class GateWorker:
             'vcpus': self.size_vcpus, 'result': result,
             'mode': CPU_TRIAL_MODE if self.cpu_trial_type else str(request['mode']), 'region': self.box_region,
             **saved_pin(request).fields()}
+        if request.get('unit'):
+            from scripts.buildlog.aws_costs import recorded_unit
+            row['unit'] = recorded_unit(request['unit'])
         if result != 'finished' and self.price_read_evidence:
             row['spot_price_reads'] = self.price_read_evidence
         if result == 'finished':

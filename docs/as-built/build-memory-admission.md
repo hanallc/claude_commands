@@ -6,7 +6,7 @@ Build admission keeps CI and session builds within available memory on natedev.
 The target is a normal working day without an earlyoom kill.
 
 The queue counts each Cargo grant or live claim once against the four slots in `lanes.cargo-aws.cargo-liner`.
-Only cargo-liner merge tests can use these slots. The switch `enabled.cargo-aws` defaults to off.
+Only cargo-liner unit and merge tests can use these slots. The switch `enabled.cargo-aws` defaults to off.
 A full lane, a Spot price above 0.157 USD per hour or a missing verdict lets the next target take the step.
 The queue retains each pending claim until the worker ends and the ledger confirms cleanup.
 On 2026-10-04, 58 earlyoom SIGTERMs failed build steps and CI jobs.
@@ -728,6 +728,7 @@ These readings never reduce a promise from history.
 
 Waiting steps follow priority, first run arrival, step arrival, and PID order.
 A step that waits for memory holds back all later local steps, also a later step that fits in the room.
+A step that also waits for a GPU test slot holds back only its repository.
 The first step starts without sufficient room only when its need is above total memory less the safety reserve and nothing else runs.
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
 New starts have five seconds of spacing through `recovery_start_seconds`.
@@ -918,6 +919,7 @@ The status line under the free amount names one cause, in this order:
 Use `/build:page` for the queue view and admission evidence.
 Use `/build:bump <position|session|folder>` to set a waiting unit's priority.
 Use `/build:bump clear [unit]` to remove priority.
+Use `/build:move <position|session|folder> [--place <n>]` to move one waiting run to a named place with nate's approval.
 `queue_evidence.py` formats the recorded memory amounts for the Builds page and memory reports.
 Admission and release calculations remain in `memory_admit.py`.
 The codec supplies an inactive legacy `QueueInputs.override` field for pinned clients.
@@ -936,7 +938,7 @@ An expired estimate requires a client refresh through the service.
 `/build:bump` selects a waiting step by position, session, or folder.
 A numeric selector uses the published queue view and includes kept positions.
 A session or folder selector also requires the complete published view. Without it, the command refuses the bump.
-A selector that matches a GPU floor wait refuses, because that step has no place to bump.
+A selector that matches a GPU floor wait refuses, because that step has no place in line.
 Set and clear append to `admission/person_actions.jsonl` under a file lock.
 Each record contains an id, actor, time, and reason.
 A set also contains the selected step's queue key and position.
@@ -978,7 +980,46 @@ An applied record leaves the list of pending records.
 The priority tooltip shows the units in order and one `Bump` line for each entry.
 Each entry shows the unit, the actor's name, and the user's words.
 The service saves an applied move with the admission episode and the journal offset.
-The Builds page tables have no Moved column, and the feed rows carry no move (nate, 11-30, List 919).
+The Builds page tables have no Moved column, and the feed rows carry no bump or drag (nate, 11-30, List 919).
+
+### Approved moves (List 408)
+
+`/build:move` selects one waiting run or one kept place by position, session, or folder.
+Each selector needs the complete published queue view.
+The command appends one record to `admission/queue_moves.jsonl` under a file lock, syncs it, and prints its id.
+The command uses no service socket.
+
+A record is one of three actions in `approved_moves.py`:
+
+1. `MoveRun`: the run's queue key, its place when recorded, the approval, and `to_place` (`--place`, default 1).
+2. `GrantMoves`: a staff id, its units, a start, an end or a count, and nate's words.
+3. `RevokeGrant`: the grant id and nate's words.
+
+A move's approval is nate's words (`--words`) or a grant in force (`--grant`).
+A plain shell without words stores `typed by nate in a plain shell`.
+
+Each pass reads new records in file order after the bump records and before it orders the waiters.
+It saves the byte offset, the applied moves, the refusals, and the grants in `state.json` (`moves`).
+A restart resumes at that offset, so no record applies twice.
+An applied move pins the run with the same drop and pin as a page drag to that place.
+`to_place` counts the numbered rows of the Builds page. A place past the end puts the run last.
+A move stays in the group of its run: merge test runs come first, and all other runs come after them (List 1670).
+Before the first published line after a restart, the count uses each run that has not started.
+A new move of the same run replaces its earlier move.
+The move ends when its run starts, is cancelled, or exits.
+Other runs of the same unit keep their places.
+The service refuses a record with a reason and keeps the refusal:
+
+- the run left the queue;
+- the run lost its start and keeps its place at the head;
+- the move has no words of nate;
+- the grant is unknown, revoked, ended, not started, out of moves, or names another agent or unit.
+
+A grant with a count debits one move in the same state write that applies the move.
+The Builds page shows the saved time of each pending record and the reason for each refusal.
+A refusal leaves the page when a later record of the same actor applies.
+An applied move shows on its row as `moved to place <to> from place <from>`.
+The hover adds the time, the agent, and nate's words. The note leaves when the move ends.
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.
@@ -1010,6 +1051,7 @@ Each provider evidence key includes the session, destination, scope, command pol
 Each background reader publishes immutable evidence through the service wake path.
 A reading that repeats the refusal before it, with only a new observation time, does not wake the loop.
 The next due pass reads it. A changed answer, an allowed host, a dispatch reading or a Mac Linux guest reading still wakes the loop at once.
+A natedev reading lives two `waiting_pass_seconds`, so it does not expire before the next reading arrives. Each pass also reads the natedev holds itself.
 An AWS availability reading keeps the last run history of its thread while the launch journal version and the rows in the run window stay the same.
 The loop takes no provider lock and performs no remote probe.
 Evidence expires after the existing waiting poll interval plus the target probe timeout.
@@ -1080,11 +1122,15 @@ There is no admission lock.
 Importing `build_hold` or `build_targets` does not load the admission service.
 `admission_state.py` defines `ServiceState` and `read_state`.
 The service imports `argparse` inside `main()` and the reading alert message helpers inside `deliver_reading_alert()`.
-After each pass, the service publishes `admission/queue.json` atomically through `scripts/build_queue/queue_snapshot.py`.
-Each publication of the view also replaces `admission/view.json` atomically.
+The service publishes `admission/queue.json` and `admission/view.json` atomically through `scripts/build_queue/queue_snapshot.py`.
+`SnapshotFile` writes each file at most one time in each `waiting_pass_seconds`.
+A state that comes sooner waits for the end of that time, and only the last waiting state is written.
+A stop or a reload writes a waiting state at once.
+No program decides a start or a release from the contents of these two files.
 The pass stores the current input event count with its placement waits before it replaces the view file.
 The file holds the publication time, `fresh_until`, and the encoded socket reply.
-`fresh_until` adds the longest configured pass interval or minimum pass gap to the publication time.
+`fresh_until` adds the longest configured pass interval or minimum pass gap, and one `waiting_pass_seconds`, to the publication time.
+The service makes the text of the view only for a file write or for a socket request.
 A socket `ViewRequest` returns the last published view without starting a pass.
 Consuming a Mac Linux permission advances the input event count and marks the pass stale.
 The next eligible pass publishes the guest row.
@@ -1140,14 +1186,14 @@ The first queued row is often a step that waits for its repository run limit.
 
 `passed` is a `PassedRows` object. It counts the earlier rows that the step went past, by cause.
 `passed_rows` reads the walk of the pass that admitted the step.
-The walk records the `run_limit` cause on each row as `HeldByRunLimit`, so `passed_rows` does not repeat rule 8.
+The walk records on each row that its own repository holds it, as `HeldByRunLimit` or `HeldByGpuSlot`, so `passed_rows` does not repeat rule 8.
 A row that the same pass admits is not a passed row.
 Each passed row has one cause. The first cause in this list that applies is the cause:
 
 1. `run_limit`: the row waits for its repository run limit, or waits behind such a row (rule 8).
 2. `cargo_token`: the row left to wait for the Cargo token.
 3. `other_machine`: the row is not routed to natedev, or a remote start is pending for it.
-4. `gpu`: the row waits for a GPU test slot.
+4. `gpu`: the row waits for a GPU test slot, or waits behind a row that waits for that slot (List 5996).
 5. `folder`: the row waits for a busy Cargo folder.
 6. `memory`: any other held local row.
 
@@ -2124,6 +2170,11 @@ Every present holder file remains in force, including when the cycle has `releas
 There is no releasing state.
 Only removal ends the holder's hold.
 
+Clear and drain require a future end time on natedev, mac and mac-linux.
+The limit of 2 hours starts at the command and includes the time for started runs to finish.
+The same holder can repeat the command before expiry to renew without a gap.
+Each renewal starts a new limit of 2 hours.
+
 **Drain.** `build_hold.py drain --for '<why>' --release-eta HH:MM --zone IANA` keeps the natedev runs that work until they finish.
 It captures outermost gates that work, CI `Runner.Worker` processes, and builds that the enforcer could stop.
 A gate works when it has a cargo child, an admission reservation, or a Mac or AWS claim.
@@ -2153,9 +2204,9 @@ If release removes the holder file during discovery, the command ends without re
 Each keep entry has a PID and a start time.
 The enforcer and the admission service use this same keep list for descendants.
 The lineage reader uses process identity files without reading private environments or command lines.
-New natedev runs wait for explicit release.
+New natedev runs wait for release or expiry.
 The command stops no process and adds no stored state field.
-It accepts `--keep`, requires `--release-eta` and `--zone`, and refuses Mac and SSH targets.
+It accepts `--keep` and requires `--release-eta` and `--zone` on each target.
 Each 60 seconds, it prints `draining: N runs remain`.
 Completion prints `drained; natedev stays held until release` and returns 0.
 Ctrl-C returns 130 and retains the hold.
@@ -2223,7 +2274,9 @@ A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits for its repository limit holds back no step of another repository.
 This also applies when the run does not fit in memory or waits for a GPU test slot, and to each step of its repository behind it.
-A step that has its run place and waits for a GPU test slot or for memory holds back all later steps.
+A step that has its run place and waits for a GPU test slot also holds back only the later steps of its repository.
+This also applies when the step does not fit in memory.
+A step that waits for memory while a GPU test slot is free, or that needs no slot, holds back all later steps.
 The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
@@ -2238,7 +2291,33 @@ The Builds page shows the count, limit, repository, and machine for a run-limit 
 The snapshot codec writes the gate wait as `BehindHead` with a `_run_limit` field, and current readers restore it.
 An existing CI reservation continues when the enforcer cannot stop its account.
 No process permission changes support these checks.
-**Clear.** `build_hold.py clear --for '<why>' --release-eta HH:MM --zone IANA` stops queued gates and running work outside the hold's allow rules.
+Only nate can order a clear, including a renewal.
+Agents must give his exact words with `--words`, the tab with `--tab`, and the time with `--time`.
+Use `HH:MM` or `YYYY-MM-DDTHH:MM` in the zone of `--zone`.
+A time without a date means the most recent occurrence.
+The command refuses a future date and time.
+A user terminal needs no quote. An unproved caller needs all three values.
+The process chain must reach init, and the command must read each process's stat file.
+At least one process must have a terminal. No process can have an agent session or run Claude or Codex.
+The command must read its own environment. It checks every readable environment for agent markers.
+An unreadable parent environment adds no marker. SSH and systemd terminals use the same rule.
+The command cannot prove that the words are real.
+Each clear starts the enforcer before it notifies the producer of the member with the `BUILD_QUEUE_ALERTS` duty.
+A delivery failure leaves the clear in force.
+
+The holder, a producer, or nate at a user terminal can end the hold.
+`--holder` selects the hold. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
+
+**Clear.** `build_hold.py clear --words QUOTE --tab TAB --time HH:MM --for '<why>' --release-eta HH:MM --zone IANA` stops queued gates and running work outside the hold's allow rules.
+The command checks the end against `block_max_hours` in `config/mac_test.conf` before it creates a hold.
 It retains explicit keep entries and their children.
 The command leaves the target held until release.
 `clear` and `drain` accept an optional positional target before their options.
@@ -2251,9 +2330,19 @@ A clear on an SSH target stops a Mac step that `verify.sh` runs through `offload
 The run asks the queue for the stopped step again, and the step waits until the release.
 On `mac-linux`, the gate process holds the launch, so a clear stops the whole gate. A direct `offload.py` call also stops as a whole. Both get the restart notice.
 A runner that ignores TERM gets one KILL after `TERM_GRACE_SECONDS` plus `leftover_timeout_s`.
-A drain on an SSH target keeps the run of each started step there, by `BUILDLOG_RUN`. All steps and `verify.sh` calls of a kept run finish, as on natedev.
+An SSH drain keeps runs that started a step on that target.
+A Mac block covers both the Mac and its Linux guest.
+Each block and renewal requires `--hours N` within the same limit.
+The queue can use the Mac after expiry or release even if the watcher must retry the CI switch.
+Both checks use the saved launch permission and the live run identity, including between steps.
+A direct claim keeps its owner's run. A queue assignment without launch permission does not qualify.
+The queue checks the submitting process and its ancestors against the saved PID and start time.
+Each kept run finishes all its steps. Other work waits unless it belongs to the holder.
+The block watcher waits for the kept runs and CI Mac jobs before it sends the free message.
+Only on nate’s order, use `/build:hold clear mac` to stop Mac steps that the queue started.
+Only on nate’s order, use `/build:hold clear mac-linux` to stop guest gates that the queue started.
 The queue never waits for the release lock when it gives a launch permission. A busy lock answers `build hold changing`, and the runner asks again.
-Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance block.
+Use `/build:mac block <why> hours N` and `/build:mac unblock` for a Mac maintenance block.
 
 ### Step state publication
 
@@ -2384,12 +2473,12 @@ Those workers may build.
 
 | Command | Behavior |
 | --- | --- |
-| `clear [target] [--holder N] --for TEXT [--keep PID]... --release-eta HH:MM --zone IANA` | Default natedev. A missing ETA returns exit 2 without changes. Use `HH:MM` for later today or `YYYY-MM-DDTHH:MM` for a later date. Starts the enforcer and prints its notice, keep list, and audit. Stops every test and build outside the allow rules. Registers each stopped session for release. Repeated holds add kept PID/start pairs and reset release fields. Other targets return exit 2 without changes. |
-| `drain [target] [--holder N] --for TEXT [--keep PID]... --release-eta HH:MM --zone IANA` | Requires the same future ETA as clear. Keeps existing work and holds new work until explicit release. |
+| `clear [target] [--holder N] --words QUOTE --tab TAB --time HH:MM --for TEXT [--keep PID]... --release-eta HH:MM --zone IANA` | The default target is natedev. A missing end or an end over 2 hours away returns exit 2 without changes. Use `HH:MM` for today or `YYYY-MM-DDTHH:MM` for a later date. Clear starts the enforcer, prints the notice and audit, and stops work outside the allow rules. It registers stopped sessions for release. Renewals retain kept processes. |
+| `drain [target] [--holder N] --for TEXT [--keep PID]... --release-eta HH:MM --zone IANA` | Drain requires the same end time as clear. It keeps started runs and holds new work until release or expiry. |
 | `quiet [--max-wait 600]` | Waits for remaining builds; busy while any user's `cargo`, `rustc` or `cargo-nextest` run; counts each command by user (`your builds still running: 7 cargo, 5 rustc; ci-runner: 2 rustc`). Exit 1 when busy. Load does not delay it. Exit 0 prints `builds are quiet: no build runs. 1-minute load <load> is other work: <five heaviest processes>`, with user, command and current CPU percent over about one second, or `none visible`. Only success takes the CPU window: two reads of `/proc/<pid>/stat` user and system ticks divided by elapsed clock ticks; processes that end or use no CPU in the window are skipped. |
 | `wait` | Returns at once through the shared local hold check. Exit 0 permits a build only when no other session’s holder file exists. The sole holder may build. Exit 10 refuses and registers the session for release notice; exit 12 means unreadable state. Cycle release fields never grant permission. Start only on 0; after 10, wait for release and check again. |
 | `record-recipient --session-id --name` | Written by `top_level.py`. |
-| `release [target] [--holder N]` / `release --resume` | Removes its holder file first, then records released_at and release_started_at; notices follow after the last file is gone. Other holder files keep the hold in force. One notice per recipient; the memory gate orders builds. `--resume` refuses while any holder file exists. Other targets return exit 2 without changes. |
+| `release [target] [--holder N] [--words ANSWER]` / `release --resume` | Removes its holder file first, then records released_at and release_started_at; notices follow after the last file is gone. Other holder files keep the hold in force. One notice per recipient; the memory gate orders builds. `--resume` refuses while any holder file exists. Other targets return exit 2 without changes. |
 | `status` | One line per holder with since, reason and ETA, its keep list, cycle delivery rows, and the audit with `--keep <pid>` for each run that would stop; or `no build hold`. Then `release pending:` lines name unfinished releases and their unsent recipients, using the release drain's reader, and `/build:hold release` to finish them, even with no holder file. A damaged record or cycle is named with its path, error and the command that sets it aside. Status changes no file. Present files stay held despite cycle release fields. |
 | `audit` | Reads running build processes from `/proc`. Prints session-owned builds by class. Records other_session and no_session builds when a hold is in force. |
 
@@ -2489,7 +2578,7 @@ The shared target reader supplies configured names and `default_target`.
 natedev and each configured SSH target act. `configured_hold_target` reads the name.
 An unknown name, AWS, and `all` print one unknown-target line and return 2 without changing state.
 The parser rejects `--target` and the trailing `target <name>` form.
-`/build:mac block` and `/build:mac unblock` retain the Mac maintenance workflow.
+`/build:mac block <why> hours N` and `/build:mac unblock` retain the Mac maintenance workflow.
 
 **No-cycle release.** With no cycle, `release` calls `release_hold` under the lock; the last holder's line becomes `released, builds may resume. No hold cycle: broadcast this release to every session.`, and the command doc has the holder broadcast it with `/notify_top_level --here`. A cycle release's final line never carries that clause.
 
@@ -2556,7 +2645,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   `tmp_sweep.log_max_mib` sets the log size limit in MiB. The default is 16.
   A change review keeps its folder until the verdict.
   The temporary roots include `/tmp`, `$TMPDIR`, and the Mac's `CS_DARWIN_USER_TEMP_DIR`.
-  In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check idle entries for Git worktrees down to three folder levels. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane, session, shutdown, or ownership records keep the affected runs. The sweep keeps a running session's folder and checks entries of at least `tmp_sweep.session_entry_min_mib` MiB inside its scratchpad and tasks folders. The default is 1,024 MiB. The sweep also keeps entries when it cannot read their session record or the entries themselves. It keeps all entries when neither `/proc` nor `lsof` can show process use. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. A listed session folder entry idle for `lint.conf` `tmp_sweep.task_idle_seconds` names its List 748 tier and session id in its row reason: tier A is the folder of an ended session, tier B is an entry of a live session's `scratchpad/`, and a clone row has Git inside (the git check already found all its work on a remote). Tier B rows need nate's separate yes. The rows stay review only until `removal_guard.py` has a scratchpad row kind. The sweep prints one line per entry and a summary. History: it replaced `remove_session_scratch` (2026-10-21: ended sessions only, 24 h idle) on 2026-10-25. That day /tmp/claude held 122 GiB and /tmp/claude-1000 held 86 GiB, and a one-time cleanup had deleted both `active/` folders. The first dry run used the 1 GiB limit and found 1,891 candidates (20.4 GiB) in about 4 s. The rest stayed because processes used the entries (a 70 GiB target) or because running sessions and unit runs held them.
+  In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check every folder level of idle entries for Git worktrees. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane, session, shutdown, or ownership records keep the affected runs. The sweep keeps a running session's folder and checks entries of at least `tmp_sweep.session_entry_min_mib` MiB inside its scratchpad and tasks folders. The default is 1,024 MiB. The sweep also keeps entries when it cannot read their session record or the entries themselves. It keeps all entries when neither `/proc` nor `lsof` can show process use. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. A listed session folder entry idle for `lint.conf` `tmp_sweep.task_idle_seconds` names its List 748 tier and session id in its row reason: tier A is the folder of an ended session, tier B is an entry of a live session's `scratchpad/`, and a clone row has Git inside (the git check already found all its work on a remote). Tier B rows need nate's separate yes. The rows stay review only until `removal_guard.py` has a scratchpad row kind. The sweep prints one line per entry and a summary. History: it replaced `remove_session_scratch` (2026-10-21: ended sessions only, 24 h idle) on 2026-10-25. That day /tmp/claude held 122 GiB and /tmp/claude-1000 held 86 GiB, and a one-time cleanup had deleted both `active/` folders. The first dry run used the 1 GiB limit and found 1,891 candidates (20.4 GiB) in about 4 s. The rest stayed because processes used the entries (a 70 GiB target) or because running sessions and unit runs held them.
 - **Use stamp.** `sweep_workspace()` sets the mtime of `.lint-sweep-used` (`USE_STAMP`) in every root `cargo_roots()` returns, before `lock_trees`, so a step that compiled nothing, or whose sweep was skipped because a build held a lock, still counts as use. A dry run and `--target-dir` (CI) write none; a write failure is ignored.
 - **Target last use.** `target_last_use(root, groups)` is the newest of the stamp's mtime and the target's build units' `last_used`.
 - **Order.** `shrink()` and `choose()` take a `RemovalOrder`, a sort key over `Group`; the smallest key goes first. The workspace budget sweep passes `unit_age` (most whole days unused, then oldest compile). For the floor's target order, see [Build output retained by the sweep](build-targets.md#build-output-retained-by-the-sweep). A scratch target a build holds is left like any held target. Orphaned files (`Scan.orphans`, one group per build tree) go first from any idle target, whatever the order.
@@ -3093,6 +3182,10 @@ The reader applies no reservation policy.
 A reading does not find the build run or the account of each process.
 The pass finds them for the owners it checks, from the same process table.
 One pass reads the build target list once, through `target_config.command_configuration()`.
+It resolves each settings path, source folder and AWS gate path once.
+It reads the claims of each Mac target at most once, only when a waiting run can start there.
+`SampleReader` keeps the progress and memory samples of a run until their file has a new inode, change time or size.
+`ProfileHistory` lists the profile folders again only when the change time of their root folder changed.
 The loop combines the latest reading with its current reservations and waiters.
 A reading can be one pass cadence old.
 The reader uses `waiting_pass_seconds` while steps wait and `running_pass_seconds` otherwise.
@@ -3257,9 +3350,10 @@ The first two minutes use the same formula. Use and kept bytes never count the n
 The first eligible step follows queue priority, first run arrival, step arrival, and PID.
 The walk reads the steps in that order. Each step that starts reduces the room for the later steps.
 A step that waits for memory holds back all later local steps, also a later step that fits in the room.
-Two cases differ:
+Three cases differ:
 
 - The step of a process that holds a live Hana GPU claim does not wait in this line (List 1142).
+- A step that also waits for a GPU test slot holds back only the later steps of its repository (List 5996).
 - A step whose queue client stopped keeps its place but holds back no later step (List 1188).
 
 Pressure or unreadable pressure holds new starts and extra memory only while it lasts.

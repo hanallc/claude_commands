@@ -107,17 +107,23 @@ def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = N
     return sorted(directories), first_error
 
 
-def codex_transcript_homes(extra_homes: Iterable[Path] = ()) -> list[Path]:
+def codex_transcript_homes(extra_homes: Iterable[Path] = (), *, check_deadline: Callable[[], None] | None = None) -> list[Path]:
     """List transcript homes with the configured home first, without login filtering."""
     root = Path.home()
-    numbered = sorted((home for home in root.glob(".codex*")
-                       if re.fullmatch(r"\.codex[0-9]+", home.name) and home.is_dir()),
-                      key=lambda home: int(home.name.removeprefix(".codex")))
+    numbered: list[Path] = []
+    for home in root.glob(".codex*"):
+        if check_deadline:
+            check_deadline()
+        if re.fullmatch(r"\.codex[0-9]+", home.name) and home.is_dir():
+            numbered.append(home)
+    numbered.sort(key=lambda home: int(home.name.removeprefix(".codex")))
     homes = [Path(configured).expanduser()] if (configured := os.environ.get("CODEX_HOME")) else []
     homes.extend(home.expanduser() for home in extra_homes)
     homes.extend((root / ".codex", *numbered))
     distinct: dict[Path, Path] = {}
     for home in homes:
+        if check_deadline:
+            check_deadline()
         _ = distinct.setdefault(home.resolve(), home)
     return list(distinct.values())
 
@@ -164,10 +170,12 @@ def _first_rollout_day(thread_id: str) -> str:
     return (day - timedelta(days=1)).strftime("%Y/%m/%d")
 
 
-def _rollout_files(root: Path, threads: frozenset[str]) -> Generator[tuple[str, str]]:
+def _rollout_files(root: Path, threads: frozenset[str], check_deadline: Callable[[], None] | None = None) -> Generator[tuple[str, str]]:
     """Skip date folders that precede all requested threads."""
     first = min((_first_rollout_day(key) for key in threads), default="")
     for folder, children, names in os.walk(root):
+        if check_deadline:
+            check_deadline()
         if first and children:
             parts = Path(folder).relative_to(root).parts
             if len(parts) < 3:
@@ -176,6 +184,8 @@ def _rollout_files(root: Path, threads: frozenset[str]) -> Generator[tuple[str, 
                 children[:] = [child for child in children if len(child) != width or not child.isdigit()
                                or first[:length] <= "/".join((*parts, child))]
         for name in names:
+            if check_deadline:
+                check_deadline()
             logical = name.removesuffix(".zst")
             if logical.endswith(".jsonl") and (not threads or logical.removesuffix(".jsonl")[-36:] in threads):
                 yield folder, name
@@ -190,12 +200,17 @@ def transcript_stems(root: Path, threads: frozenset[str] = _ALL_THREADS) -> list
                               for _, name in _rollout_files(root, threads)))
 
 
-def codex_rollouts(root: Path, thread_id: str) -> Generator[Path]:
+def codex_rollouts(root: Path, thread_id: str, *, check_deadline: Callable[[], None] | None = None) -> Generator[Path]:
     """Prefer the plain copy of each matching rollout."""
-    if len(thread_id) != 36:
+    if check_deadline:
+        check_deadline()
+    if len(thread_id) != 36 and not check_deadline:
         yield from transcript_paths(root, f"**/*{thread_id}.jsonl")
         return
-    for folder, name in _rollout_files(root, frozenset((thread_id,))):
+    threads = frozenset((thread_id,)) if len(thread_id) == 36 else _ALL_THREADS
+    for folder, name in _rollout_files(root, threads, check_deadline):
+        if not threads and not name.removesuffix(".zst").endswith(f"{thread_id}.jsonl"):
+            continue
         path = Path(folder) / name
         if path.suffix != ".zst" or not uncompressed_path(path).exists():
             yield path
@@ -314,16 +329,25 @@ def compressed_transcript_lines(path: Path) -> Generator[bytes]:
             raise subprocess.CalledProcessError(status, command)
 
 
-def transcript_lines(path: Path) -> Generator[bytes]:
+def transcript_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
     """Yield plain or compressed transcript lines without writing a file."""
     source = transcript_source(path)
     if source.suffix == ".zst":
         try:
-            yield from compressed_transcript_lines(source)
+            for line in compressed_transcript_lines(source):
+                if offset:
+                    from scripts.lib import operation_deadline
+
+                    operation_deadline.check()
+                    offset -= len(line)
+                else:
+                    yield line
         except subprocess.CalledProcessError as error:
             raise OSError(f"Cannot decompress transcript {source}: {error}") from error
         return
     with source.open("rb") as stream:
+        if offset:
+            _ = stream.seek(offset)
         yield from stream
 
 

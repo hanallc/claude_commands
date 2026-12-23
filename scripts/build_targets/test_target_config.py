@@ -36,6 +36,30 @@ class StepFactTests(unittest.TestCase):
             self.assertEqual(target_config.macos_target(registry), "studio")
 
 
+class SettingsPathTests(unittest.TestCase):
+    def test_one_command_resolves_a_settings_path_once_and_the_next_command_resolves_it_again(self) -> None:
+        with TemporaryDirectory() as raw:
+            folder = Path(raw).resolve()
+            path, link = folder / "build_targets.conf", folder / "studio.conf"
+            for name in ("first", "second"):
+                _ = (folder / name).write_text("")
+            _ = path.write_text("targets=studio\nkind.studio=ssh\nplatform.studio=macos\nsettings.studio=studio.conf\n")
+
+            def settings() -> Path:
+                target, = target_config.read_registered_targets(path)
+                assert isinstance(target, target_config.SshTarget), target
+                return target.settings
+
+            link.symlink_to(folder / "first")
+            with target_config.command_configuration():
+                self.assertEqual(settings(), folder / "first")
+                link.unlink()
+                link.symlink_to(folder / "second")
+                self.assertEqual(settings(), folder / "first")
+            for _ in range(2):
+                self.assertEqual(settings(), folder / "second")
+
+
 class LaneConfigurationTests(unittest.TestCase):
     def test_missing_guest_switch_cannot_recover_an_on_value(self) -> None:
         with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):

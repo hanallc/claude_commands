@@ -10,14 +10,13 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
-from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_records
@@ -141,33 +140,12 @@ def _open_count(actions: CountPartRead[int], requests: CountPartRead[frozenset[s
     return StaleOpenCount(value, affected) if affected else KnownOpenCount(value)
 
 
-class OtherActionCountUnavailable(StrEnum):
-    UNAVAILABLE = "unavailable"
-
-
-@dataclass(frozen=True)
-class StatusLineActions:
-    """The waiting rebuilds and the count of other open actions."""
-
-    rebuild_machines: tuple[str, ...] = ()
-    other_count: int | OtherActionCountUnavailable = OtherActionCountUnavailable.UNAVAILABLE
-    partial: bool = False
-    rebuild_reasons: Mapping[str, str] = field(default_factory=dict[str, str])
-
-    def rebuild_text(self) -> str:
-        return rebuild_row.rebuild_names(self.rebuild_machines, self.rebuild_reasons)
-
-
 @dataclass(frozen=True)
 class ForYouSnapshot:
     """The rows, staff names, and source failures from one read."""
 
     rows: tuple[ForYouRow, ...]
     unavailable: tuple[UnavailableSource, ...]
-    rebuild_machines: tuple[str, ...] = ()
-    comparison_refresh_due: bool = False
-    comparison_deadline: int = 0
-    rebuild_reasons: Mapping[str, str] = field(default_factory=dict[str, str])
     count: ForYouOpenCount | CountFromRows = CountFromRows()
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
     uses_retained_store_count: bool = False
@@ -200,13 +178,6 @@ class ForYouSnapshot:
                                                     or allow_partial and not self.uses_retained_store_count):
             return KnownOpenCount(count.value)
         return UnavailableOpenCount()
-
-    def status_line_actions(self) -> StatusLineActions:
-        if any(not source.partial for source in self.unavailable):
-            return StatusLineActions(self.rebuild_machines, rebuild_reasons=self.rebuild_reasons)
-        count = sum(row.kind == "action" and row.status == "open" for row in self.rows)
-        return StatusLineActions(self.rebuild_machines, count, partial=bool(self.unavailable),
-                                 rebuild_reasons=self.rebuild_reasons)
 
 
 def _request(value: Mapping[str, object], names: Mapping[str, str], waiting_work: Callable[[str], str]) -> RebuildRequest:
@@ -383,7 +354,7 @@ def action_source_paths() -> tuple[Path, Path, Path]:
 
 def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSource]) -> list[Path]:
     paths: list[Path] = []
-    root = record_store.state_root()
+    root = record_store.list_root()
     sources.append(root)
     sources.append(root / ".list-exchanges")
     try:
@@ -571,22 +542,6 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
         return paths
 
 
-def status_rebuild_reasons(answer: rebuild_row.RebuildAnswer,
-                           changes: Mapping[str, rebuild_row.ComparedChanges]) -> dict[str, str]:
-    """Read short reasons from the needs and the matched comparison."""
-    reasons: dict[str, str] = {}
-    for summary in answer.needs:
-        for record in reversed(summary.records):
-            if words := rebuild_row.short_reason(record["reason"]):
-                reasons[record["machine"]] = words
-                break
-    for machine in answer.compared:
-        if machine not in reasons:
-            reasons[machine] = rebuild_row.comparison_reason(
-                changes.get(machine), configured_subject=answer.configured_subject, compact=True)
-    return reasons
-
-
 _actions_lock = Lock()
 _confirmed_open_actions: dict[Path, int] = {}
 _requests_lock = Lock()
@@ -766,7 +721,7 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
 
 def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
-         include_running_revision: bool = True, include_status_reasons: bool = False,
+         include_running_revision: bool = True,
          skipped_action: Callable[[Path, Exception], None] | None = None, for_console: bool = False,
          delivery_status: DeliveryStatus | None = None,
          read_only: bool = False,
@@ -879,16 +834,14 @@ def read(config: Path | None = None, *,
     machines -= cleared
     compared = compared - cleared
     changes: dict[str, rebuild_row.ComparedChanges] = {}
-    if (include_running_revision and machines) or (include_status_reasons and compared):
+    if include_running_revision and machines:
         try:
             changes = dict(rebuild_row.read_compared_changes(config, answer))
         except (OSError, ValueError, KeyError, TypeError) as error:
             unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
-    visible_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in machines)
     compared_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in compared)
     visible_needs = tuple(summary for summary in needs if summary.newest["machine"] in machines)
     visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
-    rebuild_reasons = status_rebuild_reasons(visible_answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
         occurrence = occurrences.get(machine, RebuildOccurrence(""))
         active = tuple(sorted((request for request in pending if request.machine == machine),
@@ -916,8 +869,7 @@ def read(config: Path | None = None, *,
             parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
                 count.kept_parts if isinstance(count, StaleOpenCount) else ())
             count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))
-    return ForYouSnapshot(tuple(rows), tuple(unavailable), visible_machines, answer.refresh_due,
-                          answer.comparison_deadline, rebuild_reasons, count, members=members,
+    return ForYouSnapshot(tuple(rows), tuple(unavailable), count, members=members,
                           uses_retained_store_count=uses_retained_store_count)
 
 
@@ -925,33 +877,6 @@ def read_for_console(*, include_running_revision: bool = False,
                      delivery_status: DeliveryStatus | None = None) -> ForYouSnapshot:
     """Read the cards and count for the console. Skip unreadable action records."""
     return read(include_running_revision=include_running_revision, for_console=True, delivery_status=delivery_status)
-
-
-def read_for_status_line(config: Path | None = None, *,
-                         rebuild: rebuild_row.RebuildAnswer | None = None, include_reasons: bool = False,
-                         members: staff.StaffSnapshot | None = None,
-                         read_only: bool = False) -> ForYouSnapshot:
-    """Keep rebuild reasons when the action count is unavailable."""
-    config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
-    try:
-        return read(config, rebuild=rebuild, members=members, include_running_revision=False,
-                    include_status_reasons=include_reasons, read_only=read_only)
-    except RecursionError as error:
-        answer = rebuild if rebuild is not None else rebuild_row.read(config, read_only=read_only)
-        changes = rebuild_row.read_compared_changes(config, answer) if include_reasons and answer.compared else {}
-        reasons = status_rebuild_reasons(answer, changes) if include_reasons else {}
-        return ForYouSnapshot((), (UnavailableSource("For you", str(error)),), answer.machines, answer.refresh_due,
-                              answer.comparison_deadline, reasons)
-
-
-def global_action_count(rebuild: rebuild_row.RebuildAnswer | None = None) -> str:
-    """Return a complete action count or an explicit unavailable result."""
-    try:
-        snapshot = read(rebuild=rebuild, include_running_revision=False)
-        count = snapshot.count_with_current_stores()
-    except (OSError, ValueError):
-        return "unavailable"
-    return str(count.value) if isinstance(count, KnownOpenCount) else "unavailable"
 
 
 @dataclass(frozen=True)
@@ -969,58 +894,3 @@ def console_address() -> ConsoleAddress:
             tailscale.argv("ip", "-4", peer), text=True, stderr=subprocess.DEVNULL, timeout=2)
         host = str(IPv4Address(address.strip()))
     return ConsoleAddress(host, conf.read_or_repository("review_links").whole("server_port"))
-
-
-def _console_count_payload() -> dict[str, object]:
-    """Read the count view from the console host."""
-    try:
-        address = console_address()
-        connection = HTTPConnection(address.host, address.port, timeout=2)
-        try:
-            connection.request("GET", "/console/for-you.json?view=count")
-            response = connection.getresponse()
-            if response.status != 200:
-                return {}
-            payload = cast(object, json.loads(response.read()))
-        finally:
-            connection.close()
-    except (HTTPException, OSError, ValueError, subprocess.SubprocessError):
-        return {}
-    return cast(dict[str, object], payload) if isinstance(payload, dict) else {}
-
-
-def console_action_count() -> str:
-    """Read the global count from the console host."""
-    fields = _console_count_payload()
-    count = fields.get("count")
-    return str(count) if fields.get("available") is True and type(count) is int and count >= 0 else "unavailable"
-
-
-def console_status_line_actions() -> StatusLineActions:
-    """Read the rebuild machines, reasons, and other count from the console host."""
-    fields = _console_count_payload()
-    machines = fields.get("rebuild_machines")
-    supplied = cast(list[object], machines) if isinstance(machines, list) else []
-    rebuilds = tuple(machine for machine in rebuild_row.MACHINES if machine in supplied)
-    reasons: dict[str, str] = {}
-    supplied_reasons = fields.get("rebuild_reasons")
-    if isinstance(supplied_reasons, dict):
-        recorded = cast(dict[str, object], supplied_reasons)
-        for machine in rebuilds:
-            reason = recorded.get(machine)
-            if isinstance(reason, str) and reason.strip():
-                reasons[machine] = rebuild_row.short_reason(reason)
-    partial = fields.get("partial") is True
-    if fields.get("available") is True or partial:
-        if "other_count" not in fields and "rebuild_machines" not in fields:
-            count = fields.get("count")
-        else:
-            count = fields.get("other_count")
-        if type(count) is int and count >= 0:
-            return StatusLineActions(rebuilds, count, partial=partial, rebuild_reasons=reasons)
-    return StatusLineActions(rebuilds, rebuild_reasons=reasons)
-
-
-def action_count(source: str, rebuild: rebuild_row.RebuildAnswer | None = None) -> str:
-    """Read the action count from its selected source."""
-    return console_action_count() if source == "--for-you-console" else global_action_count(rebuild)

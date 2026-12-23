@@ -39,6 +39,7 @@ import sys
 import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
+from scripts.agents.detached_run_record import stop_committed
 from scripts.agents import detached_runs, pane_record, remote, shutdown_record, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
@@ -708,7 +709,7 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
             own = [item for item in live if item.get("pane_dispatch_id", instance) == instance]
             if instance and own:
                 can_park = not stopped and all(item.get("pane_dispatch_id") == instance
-                    and not item.get("stop_pass_requested") for item in live)
+                    and not stop_committed(item) for item in live)
                 return DispatchWaitingForRuns(tuple(sorted(item["run_id"] for item in own)), True, reply, can_park=can_park)
     return reply
 

@@ -30,7 +30,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, override
 from importlib import import_module
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
@@ -61,6 +61,12 @@ class StopReadArguments(TypedDict, total=False):
     """Forward shared observations only when the caller supplies them."""
 
     codex: herdr.CodexConversations | None
+
+
+class StopTargetArguments(StopReadArguments, total=False):
+    """A named restart can receive the target generation before the signal."""
+
+    on_target: Callable[[staff.SessionProcessGeneration], None]
 
 
 class AgentLookupArguments(TypedDict):
@@ -281,6 +287,13 @@ def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, pu
         shutdown_record.update(started=[], pending=[published.id])
 
 
+def profile_session_id(operation: str, member: staff.StaffId, *, resume_source: bool) -> UUID:
+    """Make the session ID that this switch gives to a new Claude conversation."""
+    # A repeat of the switch must give the same ID. The staff record keeps UUID version 5 for fixtures.
+    source = uuid5(NAMESPACE_URL, f"account-profile-switch:{operation}:{member}:{resume_source}")
+    return UUID(bytes=source.bytes, version=4)
+
+
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
                            resume_source: bool = False,
@@ -344,7 +357,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                              "--settings", '{"disableAgentView": true}']
             if resume_source:
                 arguments = ["--resume", identity, *arguments]
-    operation_member = uuid5(NAMESPACE_URL, f"account-profile-switch:{operation}:{row.id}:{resume_source}")
+    operation_member = profile_session_id(operation, row.id, resume_source=resume_source)
     if settings.kind == "claude" and not resume_source:
         arguments = ["--session-id", str(operation_member), *arguments]
     environment = configuration.environment(environment)
@@ -443,6 +456,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
                               started_at: datetime) -> ProvedSwitchDestination:
     """Bind a new launch or verify the native ID saved for this pane."""
     from scripts.agents import remote
+    from scripts.herdr import worker_panes
 
     start = launch.start
     if isinstance(start, UnreservedProfileStart) or start.pane.pane != pane:
@@ -478,6 +492,10 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
             raise ValueError(started.outcome.reason)
         if started.pane != pane:
             raise ValueError("the launch pane does not match the saved switch")
+    if isinstance(start, NewProfileDestination) and launch.settings.kind == "codex":
+        # A fresh Codex reports its native ID only at its first turn.
+        start.pane.verify(client)
+        _ = worker_panes.codex_start_session(client, pane)
     expected = "" if isinstance(start, NewProfileDestination) else start.native
     native = start.pane.observe(client, launch.settings.kind, native=expected)
     identity = staff.native_id(native.process.current_identity)
@@ -635,6 +653,7 @@ class LiveWorkerRecovery(Enum):
 class RestartDisposition(Enum):
     STARTED = "this attempt launched the row"
     RESTORED = "the row needs no new launch"
+    DID_NOT_STOP = "the original session still runs"
     HELD = "the row stays stopped"
     REMOVED = "the row no longer exists, so its id left the restart record"
 
@@ -886,6 +905,15 @@ class RestartPlanSource(Enum):
     DISCOVER = "discover the stop and restore rows"
 
 
+class NamedSessionState(Enum):
+    LOCAL = "runs here"
+    STOPPED = "does not run"
+    REMOTE = "on another computer"
+    EXCLUDED = "outside the selected account"
+    UNKNOWN = "cannot read the session state"
+    MISSING = "no staff row"
+
+
 class LogWriter(Enum):
     LOCAL = "this process owns the report"
     CHILD = "the child claimed the report"
@@ -915,6 +943,9 @@ class BulkReport:
     rows: dict[str, staff.StaffRow] = field(default_factory=dict)
     launch_accounts: dict[str, str] = field(default_factory=dict)
     row_status: dict[str, str] = field(default_factory=dict)
+    named_restart: bool = False
+    discovery: dict[str, NamedSessionState] = field(default_factory=dict)
+    stop_targets: dict[staff.StaffId, staff.SessionProcessGeneration] = field(default_factory=dict)
     timing: dict[str, list[tuple[str, float]]] = field(default_factory=dict)
     notice_keys: dict[str, str] = field(default_factory=dict)
     on_finish: Callable[[str, int, int], None] | None = None
@@ -931,6 +962,37 @@ class BulkReport:
     @property
     def reports_restart(self) -> bool:
         return self.command == "agents restart" and not self.reboot
+
+    def stopped_target(self, row: staff.StaffRow, record: staff.StaffSnapshot,
+                       resolver: session_staff.RowResolver) -> None:
+        from scripts.agents import remote
+
+        try:
+            machine, _folder = shutdown_record.launch_folder(row, record, resolver=resolver)
+        except (OSError, ValueError) as error:
+            self.named_target(row, NamedSessionState.STOPPED, _error_reason(error).removeprefix(f"{row.name}: "))
+            return
+        if machine != remote.local_machine():
+            self.named_target(row, NamedSessionState.REMOTE, f"The session is on {machine}")
+            return
+        if isinstance(row.exited, staff.Exited):
+            reason = "The session has an exit hold"
+        elif isinstance(row.paused, staff.Paused):
+            reason = "The session has a pause hold"
+        else:
+            reason = f"The session does not run. Run agents restart --only {row.id} to start it"
+        self.named_target(row, NamedSessionState.STOPPED, reason)
+
+    def named_target(self, row: staff.StaffRow, state: NamedSessionState, reason: str = "") -> None:
+        self.discovery[row.id] = state
+        if reason and row.id not in self.issues:
+            self.targets[row.id] = row.name
+            self.failure(row.id, row.name, reason)
+
+    def exit_status(self, code: int) -> int:
+        if self.named_restart and (self.issues or self.targets.keys() - self.completed):
+            return code or 1
+        return code
 
     def step_time(self, key: str, step: str, began: float) -> None:
         self.record_time(key, step, time.monotonic() - began)
@@ -1251,7 +1313,7 @@ def run_command(action: Callable[[], int], command: BulkCommand) -> int:
                 print(f"Could not finish writing the log at {path}. {_error_reason(error)}",
                       file=sys.stderr, flush=True)
         print(result, end="", flush=True)
-        return code
+        return code if command.dry_run else report.exit_status(code)
 
 
 @dataclass
@@ -1445,7 +1507,8 @@ class MemberLifecycle(Protocol):
                log_fd: int | None = None) -> Path: ...
     def notify_ready(self, ready_fd: int | None, *, systemd: bool) -> None: ...
     def stop(self, session: str, kind: str = "", *, deadline: float = math.inf,
-             codex: herdr.CodexConversations | None = None, idle_restart: herdr.IdleRestartSource = ...) -> StopResult: ...
+             codex: herdr.CodexConversations | None = None, idle_restart: herdr.IdleRestartSource = ...,
+             on_target: Callable[[staff.SessionProcessGeneration], None] | None = None) -> StopResult: ...
     def stop_unit_workers(self, unit: staff.StaffId, record: staff.StaffSnapshot, *,
                           codex: herdr.CodexConversations | None = None,
                           keep_running: frozenset[staff.StaffId] = ...,
@@ -1536,7 +1599,10 @@ def stop_row(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float = math
         except (herdr_types.HerdrFailure, OSError, ValueError) as error:
             _anomaly(row, error)
             return False
-        shared: StopReadArguments = {"codex": codex} if codex is not None else {}
+        shared: StopTargetArguments = {"codex": codex} if codex is not None else {}
+        report = _BULK_REPORT.get()
+        if report is not None and report.named_restart:
+            shared["on_target"] = partial(report.stop_targets.__setitem__, row.id)
         result = stop_resume.stop(str(row.current_session), deadline=deadline, **shared)
         if isinstance(result, (Stopped, NotRunning)):
             return True
@@ -1926,6 +1992,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         live = (idle_restart if isinstance(idle_restart, IdleAgentRestart) else
                 herdr.read_conversation(str(row.current_session)) if observed is None else
                 herdr.read_conversation(str(row.current_session), codex=observed.codex))
+        if (bulk := _BULK_REPORT.get()) is not None and bulk.named_restart and isinstance(live, herdr.StoppedConversation):
+            _ = bulk.discovery.setdefault(row.id, NamedSessionState.STOPPED)
         pending = stop_resume.pending_director_opening(row)
         if isinstance(pending, code_mode.PendingDirectorOpening):
             if isinstance(idle_restart, IdleAgentRestart):
@@ -2450,12 +2518,16 @@ def _read_live_members(rows: Iterable[staff.StaffRow], record: staff.StaffSnapsh
               if not isinstance(read.sessions, codex_daemon.DaemonUnreadable)
               for session in read.sessions} if not isinstance(account, AllRestartAccounts) else {}
     resolver = session_staff.RowResolver(record) if resolver is None else resolver
+    bulk = _BULK_REPORT.get()
+    named = bulk if bulk is not None and bulk.named_restart else None
     for row in rows:
         if row.awaits_legacy_removal:
             continue
         try:
             machine, _folder = shutdown_record.row_folder(row, record, resolver=resolver)
             if machine != remote.local_machine():
+                if named is not None:
+                    named.named_target(row, NamedSessionState.REMOTE, f"The session is on {machine}")
                 continue
             if codex is None:
                 observed = herdr.read_conversation(str(row.current_session), "claude")
@@ -2474,10 +2546,19 @@ def _read_live_members(rows: Iterable[staff.StaffRow], record: staff.StaffSnapsh
                         and (home := hosted.get(str(row.current_session))) is not None
                         and home.resolve() == account.home.resolve()):
                     selected.append(row)
+                    if named is not None:
+                        named.named_target(row, NamedSessionState.LOCAL)
+                elif named is not None:
+                    named.named_target(row, NamedSessionState.EXCLUDED)
                 elif base_kind(row.kind) == "worker" and not observed.pids and (
                         observed.kind == "claude" or str(row.current_session) not in hosted):
                     print(f"{row.name}: left alone; account unknown")
-            elif isinstance(observed, herdr.UnknownConversation):
+            elif isinstance(observed, herdr.StoppedConversation):
+                if named is not None:
+                    named.stopped_target(row, record, resolver)
+            else:
+                if named is not None:
+                    named.named_target(row, NamedSessionState.UNKNOWN)
                 complete = False
                 if (report := _BULK_REPORT.get()) is not None:
                     report.track(row, record)
@@ -2490,6 +2571,8 @@ def _read_live_members(rows: Iterable[staff.StaffRow], record: staff.StaffSnapsh
             complete = False
             if (report := _BULK_REPORT.get()) is not None:
                 report.track(row, record)
+                if named is not None:
+                    named.named_target(row, NamedSessionState.UNKNOWN)
             _anomaly(row, error)
     if shared_unknown:
         print(f"anomaly: {shared_unknown} rows not proved live or stopped (shared cause above); not blocking", file=sys.stderr)
@@ -2633,6 +2716,13 @@ def live_rows(record: staff.StaffSnapshot, client: herdr.Herdr, *, save_tabs: bo
             for state in workers.values())
         if report is not None:
             for state in workers.values():
+                if report.named_restart:
+                    if isinstance(state, (UncertainWorker, ProcessUnknownWorker)):
+                        report.named_target(state.row, NamedSessionState.UNKNOWN)
+                    elif isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
+                        report.stopped_target(state.row, record, resolver)
+                    elif isinstance(account, AllRestartAccounts):
+                        report.named_target(state.row, NamedSessionState.LOCAL)
                 if isinstance(state, (UncertainWorker, ProcessUnknownWorker)) and state.row.id not in report.issues:
                     report.track(state.row, record)
                     report.failure(state.row.id, state.row.name, state.reason)
@@ -2943,6 +3033,8 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
     command = BulkCommand("stop" if after_stop is AfterStop.KEEP_STOPPED else "restart",
                           account=None if isinstance(account, AllRestartAccounts) else account.label,
                           all_rows=stop_all, only=only, why=why, dry_run=dry_run)
+    if report is not None:
+        report.named_restart = bool(only) and after_stop is AfterStop.RESTART and report.reports_restart
     retry = report.retry if report is not None else command.retry()
     plan = report.restart_plan if report is not None else RestartPlanSource.DISCOVER
 
@@ -2957,29 +3049,40 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         record = staff.initial_snapshot()
         if report is not None and report.fixed_targets is not None:
             report.rows.update((row.id, row) for row in record.rows if row.id in report.fixed_targets)
-        if stop_all and not dry_run:
-            deadline = time.monotonic() + conf.read("shutdown").number("upkeep_row_wait_seconds")
+        if stop_all and only and not isinstance(plan, DetachedRestartPlan):
             only = tuple(str(row.id) if (row := record.by_member_reference(reference)) is not None else reference
                          for reference in only)
+        if stop_all and not dry_run:
+            deadline = time.monotonic() + conf.read("shutdown").number("upkeep_row_wait_seconds")
             for row in record.find(kind="producer"):
                 if isinstance(plan, DetachedRestartPlan) and row.id not in plan.stop_ids and row.id not in plan.saved_ids:
                     continue
-                if only and row.id not in only:
+                if not isinstance(plan, DetachedRestartPlan) and only and row.id not in only:
                     continue
                 try:
                     staff.wait_for_upkeep_row(row, deadline)
                 except staff.UpkeepRowBusy as error:
                     upkeep_blocked[row.id] = row, error
             record = staff.initial_snapshot()
+        selection: SelectedRestartRows | AllRestartRows = AllRestartRows.CURRENT
+        if isinstance(plan, DetachedRestartPlan):
+            selection = SelectedRestartRows(plan.stop_ids)
+        elif stop_all and only:
+            requested: set[staff.StaffId] = set()
+            for reference in only:
+                row = record.rows_by_id.get(staff.StaffId(reference))
+                if row is not None and not row.awaits_legacy_removal:
+                    requested.add(row.id)
+                elif report is not None and report.named_restart:
+                    report.discovery[reference] = NamedSessionState.MISSING
+                    report.targets[reference] = reference
+                    report.failure(reference, reference, "No staff row has this ID")
+            selection = SelectedRestartRows(frozenset(requested))
     except (OSError, ValueError, staff.StaffRefused) as error:
         if _DETACHED_CHILD.get():
             raise OSError(f"Could not read the staff record. {_error_reason(error)}") from error
         _discovery_anomaly(f"Could not prepare staff discovery: {_error_reason(error)}")
         return 0
-    selection = (SelectedRestartRows(frozenset(row.id for reference in only
-        if (row := record.by_member_reference(reference)) is not None)) if only else AllRestartRows.CURRENT)
-    if isinstance(plan, DetachedRestartPlan):
-        selection = SelectedRestartRows(plan.stop_ids)
     preview = report.preview.append if report is not None else print
     with herdr.observation_snapshot():
         resolver = session_staff.RowResolver(record)
@@ -3098,7 +3201,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             for key in missing:
                 report.failure(key, report.targets[key], "The current live session list does not include this session")
     errors = (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError)
-    started: list[str] = []
+    ready: set[str] = set()
     worker_scope = (WorkerRestartScope.SELECTED_ROWS if only or not isinstance(account, AllRestartAccounts)
                     else WorkerRestartScope.FOLLOW_OWNER)
     exit_code = 0
@@ -3367,7 +3470,8 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 record_save_failures.update(dict.fromkeys(done, error))
 
     def start_holder(holder: staff.StaffRow, focus: bool,
-                     success_report: RestartSuccessReport = RestartSuccessReport.START_ROW) -> RestartDisposition | None:
+                     success_report: RestartSuccessReport = RestartSuccessReport.START_ROW, *,
+                     confirm_live: bool = False) -> RestartDisposition | None:
         began = time.monotonic()
         members = members_by_holder[holder.id]
         changed = role_changes_by_holder.get(holder.id, set())
@@ -3386,10 +3490,10 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 _anomaly(child, "target process still runs; worker kept pending"
                          if isinstance(fresh, herdr.LiveConversation) else fresh.reason)
         blocked_by_holder[holder.id] = blocked_workers
-        sessions = {str(record.rows_by_id[staff.StaffId(member)].current_session) for member in members
-                    if staff.StaffId(member) in stop_ids and staff.StaffId(member) not in blocked_workers}
+        stop_sessions = {str(record.rows_by_id[staff.StaffId(member)].current_session) for member in members
+                         if staff.StaffId(member) in stop_ids and staff.StaffId(member) not in blocked_workers}
         holder_observed = replace(observed, codex=herdr.CodexConversations(
-            {identity: pids for identity, pids in observed.codex.live.items() if identity not in sessions},
+            {identity: pids for identity, pids in observed.codex.live.items() if identity not in stop_sessions},
             observed.codex.unknown))
         resume_policies = {record.rows_by_id[identity].current_session: policy
                            for identity, policy in worker_policies.items() if identity not in blocked_workers}
@@ -3445,8 +3549,41 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             director = base_kind(current.kind) in ("unit", "showrunner")
             paused = director and isinstance(current.paused, staff.Paused)
             scope = WorkerRestartScope.SELECTED_ROWS if paused else worker_scope
+            if confirm_live:
+                live = herdr.read_conversation(str(current.current_session))
+                if not isinstance(live, herdr.LiveConversation):
+                    _anomaly(current, live.reason if isinstance(live, herdr.UnknownConversation)
+                             else "The session stopped before the retry")
+                    return RestartDisposition.HELD
+                remove_started(current, blocked_workers)
+                return RestartDisposition.RESTORED
             if holder.id in unconfirmed:
-                fresh = _after_unconfirmed_stop(current, pre_stop_codex)
+                if report is not None and report.named_restart:
+                    issue = report.issues.get(current.id)
+                    reason = f"{issue.reason.rstrip('.')}. " if issue is not None else ""
+                    target = report.stop_targets.get(current.id)
+                    try:
+                        state = sessions.process_liveness(target.pid, target.start) if target is not None else None
+                        if isinstance(state, sessions.LiveSessionProcess):
+                            fresh = state
+                        elif isinstance(state, sessions.SessionLivenessUnknown):
+                            fresh = herdr.UnknownConversation(state.reason)
+                        else:
+                            fresh = _after_unconfirmed_stop(current, pre_stop_codex)
+                    except errors as error:
+                        fresh = herdr.UnknownConversation(str(error))
+                    if (isinstance(fresh, sessions.LiveSessionProcess) or
+                            target is None and isinstance(fresh, herdr.LiveConversation) and fresh.pids):
+                        report.failure(current.id, current.name,
+                            reason + "The session did not stop, so this command did not restart it")
+                        remove_started(current, blocked_workers)
+                        return RestartDisposition.DID_NOT_STOP
+                    if (isinstance(fresh, herdr.UnknownConversation) or
+                            isinstance(fresh, herdr.LiveConversation) and (fresh.kind != "claude" or not fresh.pids)):
+                        report.failure(current.id, current.name, reason + "Could not confirm the restart")
+                        return RestartDisposition.HELD
+                else:
+                    fresh = _after_unconfirmed_stop(current, pre_stop_codex)
                 if isinstance(fresh, herdr.UnknownConversation):
                     raise OSError(fresh.reason)
                 if isinstance(fresh, herdr.LiveConversation):
@@ -3492,14 +3629,17 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         members = members_by_holder[holder.id]
         if disposition in (RestartDisposition.HELD, RestartDisposition.REMOVED):
             return
+        ready.update(member for member in members if staff.StaffId(member) not in blocked_by_holder[holder.id])
+        if disposition is RestartDisposition.DID_NOT_STOP:
+            return
         if report is not None and base_kind(holder.kind) != "worker":
-            if select_only and disposition is RestartDisposition.RESTORED:
+            if (select_only and disposition is RestartDisposition.RESTORED
+                    and report.discovery.get(holder.id) is not NamedSessionState.STOPPED):
                 report.row_status[holder.id] = (
                     "The session already runs, so this command did not restart it. "
-                    + f"To restart it, run agents restart --all --only {holder.id}")
+                    + f"Run agents restart --all --only {holder.id} to restart it")
             else:
                 report.finish(holder.id)
-        started.extend(member for member in members if staff.StaffId(member) not in blocked_by_holder[holder.id])
         if disposition is RestartDisposition.STARTED and isinstance(holder.worktree, staff.PresentWorktree):
             restarted.add(holder.worktree.path)
 
@@ -3542,12 +3682,14 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 fresh = herdr.read_conversation(str(holder.current_session))
             except errors:
                 pass
-        if not isinstance(fresh, herdr.StoppedConversation):
+        became_live = (select_only and report is not None and isinstance(fresh, herdr.LiveConversation)
+                       and report.discovery.get(holder.id) is NamedSessionState.STOPPED)
+        if not became_live and not isinstance(fresh, herdr.StoppedConversation):
             if not isinstance(failed.error, WorkerRestoreIncomplete):
                 _anomaly(holder, failed.error)
             return
         try:
-            disposition = start_holder(holder, failed.focus, RestartSuccessReport.CALLER)
+            disposition = start_holder(holder, failed.focus, RestartSuccessReport.CALLER, confirm_live=became_live)
             if disposition is None:
                 if not isinstance(failed.error, WorkerRestoreIncomplete):
                     _anomaly(holder, failed.error)
@@ -3621,7 +3763,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     defer_resume(identity)
                     pending_starts.remove(identity)
                     continue
-                if (parent := dependent_workers.get(identity)) is not None and parent not in started:
+                if (parent := dependent_workers.get(identity)) is not None and parent not in ready:
                     continue
                 prepare_server(identity)
                 pending_starts.remove(identity)
@@ -3662,7 +3804,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             defer_resume(identity)
         elif (parent := dependent_workers.get(identity)) is not None:
             _anomaly(holders[identity], f"The director {record.rows_by_id[parent].name} is not ready")
-    if started:
+    if ready:
         try:
             _ = client.sort_tabs()
         except errors as error:
@@ -3757,7 +3899,7 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
             stage = "Could not write the report"
             result_offset = log.tell()
             save_report(log, failure)
-        return code
+        return code if dry_run else report.exit_status(code)
     except BaseException as error:
         detail = _error_reason(error)
         if isinstance(error, SystemExit):

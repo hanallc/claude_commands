@@ -87,7 +87,7 @@ from scripts.agents.stop_results import shutdown_state_root
 
 if TYPE_CHECKING:
     from scripts.agents.shutdown_failures import RestartFailureNotice
-    from scripts.agents.restart import ProfileSwitchLaunch, ProfileSwitchPane, ProfileWorkState, StopReadArguments
+    from scripts.agents.restart import ProfileSwitchLaunch, ProfileSwitchPane, ProfileWorkState, StopReadArguments, StopTargetArguments
     from scripts.herdr import worker_panes
     from scripts.notify.push_texts import RenderedPush
     from scripts.production import unit_lookup
@@ -1905,8 +1905,10 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                     if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
                         if not moves.finish_member_move(row.id, admitted):
                             return ProfileSwitchPending("the profile move claim changed before completion")
-                return (ProfileSwitchRolledBack(current, journal.reason) if journal.step is ProfileSwitchStep.ROLLED_BACK
-                        else ProfileSwitchConfirmed(current))
+                if journal.step is ProfileSwitchStep.ROLLED_BACK:
+                    return ProfileSwitchRolledBack(current, journal.reason)
+                _close_switched_panes(current.id, journal.pane, herdr.Herdr(herdr.shared_session()))
+                return ProfileSwitchConfirmed(current)
             return ProfileSwitchPending("the confirmed destination changed")
         work_path = path.with_suffix(".work.json")
         if journal.step is ProfileSwitchStep.ROLLBACK_RESERVED:
@@ -2012,6 +2014,19 @@ def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herd
     journal = replace(journal, pane=saved_pane.pane, terminal_id=saved_pane.terminal)
     journal.save(path)
     return journal
+
+
+def _close_switched_panes(member: StaffId, destination: str, client: herdr.Herdr) -> None:
+    """Close the empty panes that held the member before the switch."""
+    path = pane_launch.record_directory() / f"{client.session}.json"
+    try:
+        for pane, entry in pane_launch.read_valid_entries(path).items():
+            if pane == destination or not entry.get("ended", False) or pane_launch.reference_id(entry) != member:
+                continue
+            if client.close_tab_confirmed(pane):
+                pane_launch.retire_launch(path, pane, entry)
+    except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+        print(f"anomaly: {member}: an old pane stays open: {error}", file=sys.stderr)
 
 
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
@@ -2121,6 +2136,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                                               journal.started, client)
         if isinstance(outcome, herdr.PromptNotSubmitted):
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
+        _close_switched_panes(published.id, journal.pane, client)
         shutdown_record.forget_moved(published.id)
         replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED).save(path)
         if not retain_claim and not moves.finish_member_move(row.id, claim):
@@ -2220,6 +2236,8 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         journal = replace(journal, rollback_herdr_session=rollback_pane.session, rollback_terminal=rollback_pane.terminal)
         journal.save(path)
     launch = replace(launch, start=restart.ProfileSourceRecovery(rollback_pane, source.current_session))
+    # The start of a Claude source refuses a model row of the other family.
+    restore_profile()
     recovered = restart.start_profile_destination(launch, journal.rollback_pane, client, started_at=journal.started)
     if (recovered.pane, recovered.identity) != (journal.rollback_pane, source.current_session):
         return ProfileSwitchPending("the rollback did not resume the original native ID")
@@ -2229,7 +2247,6 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         phase_reservation.bind_phase_handoff(expected, recovered.identity, operation, handoff)
     published = staff.publish_switch_owner(expected, recovered.identity, recovered.proof, home=launch.home)
     _ = pane_launch.staff_admitted(published)
-    restore_profile()
     restart.restore_profile_work(launch, source, published, work)
     if journal.destination:
         moves.transfer_profile_move_request(journal.destination, published.current_session)
@@ -2252,12 +2269,15 @@ class StopWithoutIdleCheck(Enum):
 
 def stop(session: str, kind: str = "", *, deadline: float = math.inf,
          codex: herdr.CodexConversations | None = None, exact_native: bool = False,
+         on_target: Callable[[staff.SessionProcessGeneration], None] | None = None,
          idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     try:
         source = _profile_stop_source.get()
         row_lock = staff.slot_operation(source.id, source.name) if source is not None else staff.row_operation(session)
         with operation_deadline.within(deadline), row_lock:
-            shared: StopReadArguments = {"codex": codex} if codex is not None else {}
+            shared: StopTargetArguments = {"codex": codex} if codex is not None else {}
+            if on_target is not None:
+                shared["on_target"] = on_target
             if isinstance(idle_restart, herdr.IdleRestartSource):
                 return _stop_recorded(session, kind, idle_restart=idle_restart, **shared)
             if exact_native:
@@ -2306,6 +2326,7 @@ def stop_producer(identity: StaffId, why: str, *, deadline: float,
 
 def _stop_recorded(session: str, kind: str = "", *,
                    codex: herdr.CodexConversations | None = None,
+                   on_target: Callable[[staff.SessionProcessGeneration], None] | None = None,
                    idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     """Stop on purpose; retain its launch for an explicit resume, not crash recovery."""
     from scripts.herdr import worker_panes
@@ -2336,7 +2357,9 @@ def _stop_recorded(session: str, kind: str = "", *,
             _worker_stopped(before, kind, codex=codex), NotRunning):
         result: StopResult = NotRunning(str(before.row.current_session))
     else:
-        shared: StopReadArguments = {"codex": codex} if codex is not None else {}
+        shared: StopTargetArguments = {"codex": codex} if codex is not None else {}
+        if on_target is not None:
+            shared["on_target"] = on_target
         if isinstance(idle_restart, herdr.IdleRestartSource):
             result = _stop(session, kind, exact_native=True, idle_restart=idle_restart, **shared)
         else:
@@ -2522,6 +2545,7 @@ def stop_target(session: str, *, strict: bool = False, follow_copy: bool = False
 
 def _stop(session: str, kind: str = "", *,
           codex: herdr.CodexConversations | None = None, exact_native: bool = False,
+          on_target: Callable[[staff.SessionProcessGeneration], None] | None = None,
           idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     """Signal only the process that proves the current conversation."""
     from scripts.message import codex_daemon, review_hold, send
@@ -2639,6 +2663,8 @@ def _stop(session: str, kind: str = "", *,
         if proved.current_identity != identity:
             return StopFailed(identity, "process runs another conversation; no signal sent")
         started = proved.started
+        if on_target is not None and started:
+            on_target(staff.SessionProcessGeneration(live.pid, started))
         daemon_client = isinstance(proved.identity, codex_daemon.DaemonThread)
         budget = worker_lifecycle.stop_budget(stop_grace, kill_grace, daemon_client=daemon_client)
         if isinstance(idle_restart, herdr.IdleRestartSource) and (

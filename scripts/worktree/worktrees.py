@@ -74,6 +74,7 @@ from scripts.worktree.worktree_records import (
     registered_checkout,
     state_folder,
     worktree_branches,
+    worktree_list,
 )
 
 if TYPE_CHECKING:
@@ -89,6 +90,8 @@ class Landed:
 
 @dataclass(frozen=True)
 class NotLanded:
+    """The first commit, or the first changed path, that is not on the target."""
+
     commits: tuple[str, ...]
     paths: tuple[str, ...] = ()
 
@@ -726,31 +729,27 @@ def landed(record: WorktreeRecord, target: str) -> Landed | NotLanded:
         raise Refused(1, ancestor.stderr.strip())
     equivalent = {line[2:] for line in git(repo, "cherry", target, branch).stdout.splitlines()
                   if line.startswith("- ")}
-    remaining: list[str] = []
-    for commit in git(repo, "rev-list", f"{target}..{branch}").stdout.splitlines():
-        parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
-        if commit in equivalent or len(parents) > 2:
+    for line in git(repo, "rev-list", "--parents", f"{target}..{branch}").stdout.splitlines():
+        commit, *parents = line.split()
+        if commit in equivalent or len(parents) > 1:
             continue
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit).stdout
         if all(plan_path(path) for path in paths.split("\0") if path):
             continue
-        remaining.append(commit)
+        return NotLanded((commit,))
+    # One comparison serves every path. A path that is a folder on one side differs when a file inside it differs.
+    different: set[str] = set()
+    for path in git(repo, "diff", "--name-only", "--no-renames", "-z", target, branch).stdout.split("\0"):
+        if path:
+            different.update((path, *(str(folder) for folder in Path(path).parents)))
     changed = git(repo, "diff", "--name-only", "--no-renames", "-z", record.base, branch).stdout
     last_commit = int(git(repo, "log", "-1", "--format=%ct", branch).stdout.strip())
-    unmatched: list[str] = []
     for path in changed.split("\0"):
-        if not path or plan_path(path):
+        if not path or plan_path(path) or path not in different:
             continue
-        difference = git(repo, "diff", "--quiet", target, branch, "--", path, check=False)
-        if difference.returncode == 0:
-            continue
-        if difference.returncode != 1:
-            raise Refused(1, difference.stderr.strip())
         last_change = git(repo, "log", "-1", "--format=%ct", target, "--", path).stdout.strip()
         if not last_change or int(last_change) <= last_commit:
-            unmatched.append(path)
-    if remaining or unmatched:
-        return NotLanded(tuple(remaining), tuple(unmatched))
+            return NotLanded((), (path,))
     return Landed()
 
 
@@ -1033,7 +1032,8 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
             continue
         # A producer's worktree is its launch folder; it holds no branch of this repository.
         # A test producer is a producer here too.
-        if development_roles.base_kind(row.kind) != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+        kind = development_roles.base_kind(row.kind)
+        if kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
             if local_only:
                 owner_tree = resolver.unit_worktree(row)
                 if isinstance(owner_tree, staff.PresentWorktree) and owner_tree.machine != local_machine:
@@ -1043,14 +1043,14 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                 return f"{row.name}: owner branch is unreadable"
             if owner_branch.name == branch:
                 return f"{row.name} has a present worktree on this branch"
-            if row.kind == "unit":
+            if kind == "unit":
                 if row.worktree.machine == local_machine:
                     saved = checkout_record(row.worktree.path)
                     if saved is not None and saved.branch == branch:
                         return f"{row.name} uses this unit branch"
                 else:
                     remote_units.setdefault(row.worktree.machine, []).append((row.name, row.worktree.path))
-        if (row.kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
+        if (kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
                 and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value == branch):
             return f"{row.name} uses this unit branch"
     for path, name in worktree_branches(checkout).items():
@@ -1342,6 +1342,9 @@ def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Adver
             if record.completeness is staff.StaffCompleteness.INCOMPLETE:
                 return Kept(path, "the staff authority snapshot is incomplete")
             return end_absent_record(pending, heads, keep_without_own_work=keep_without_own_work, discard=discard)
+    except WorktreeMoveLockHeld:
+        # end_landed reports this refusal. Only the finish command retries it.
+        raise
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
         return Kept(path, " ".join(str(error).splitlines()))
 
@@ -3170,7 +3173,7 @@ class RegisteredTree:
 
 def linked_trees(repo: Path) -> tuple[RegisteredTree, ...]:
     """Read each linked entry, including detached and missing worktrees."""
-    sections = git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0")
+    sections = worktree_list(repo).split("\0\0")
     entries: list[RegisteredTree] = []
     for section in sections[1:]:
         fields = section.split("\0")
@@ -5278,7 +5281,10 @@ def branch_only_identity(path: Path | None, repository: Path, ref: str) -> Delet
         for file in files:
             if file.suffix == ".json":
                 record = read_record(file)
-                if record.branch == branch and Path(record.repo).resolve() == repository:
+                if record.branch != branch or Path(record.repo).resolve() != repository:
+                    continue
+                if (record.stage is MakeStage.MAKING or os.path.lexists(record.path)
+                        or _is_registered_worktree(Path(record.path).resolve(), repository)):
                     raise Refused(1, f"{ref}: a worktree record holds this branch")
     if branch in worktree_branches(repository).values():
         raise Refused(1, f"{ref}: a registered worktree holds this branch")
@@ -5301,6 +5307,12 @@ def reject_branch_in_use(common: Path, branch: str) -> None:
     except FileNotFoundError:
         linked = ()
     for git_dir in (common, *(path for path in linked if path.is_dir())):
+        try:
+            updates = (git_dir / "rebase-merge/update-refs").read_text().splitlines()
+        except FileNotFoundError:
+            updates = []
+        if f"refs/heads/{branch}" in updates[::3]:
+            raise Refused(1, f"{branch}: a Git operation holds this branch for rebase --update-refs")
         for marker in ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"):
             try:
                 saved_branch = (git_dir / marker).read_text().strip().removeprefix("refs/heads/")
@@ -5555,6 +5567,127 @@ def take_deletion_preview(directory: Path, preview_id: str, *, automatic: bool) 
         used.unlink()
 
 
+def require_unused_branch(repo: Path, branch: str, tips: tuple[str, ...]) -> None:
+    """Protect unit branches even when the checkout has gone."""
+    from scripts.production import merge_group_record, staff
+
+    try:
+        snapshot = staff.authority_snapshot()
+        if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
+            raise Refused(1, "the staff authority snapshot is incomplete")
+        if reason := branch_keep_reason(repo, branch, snapshot):
+            raise Refused(1, f"{branch}: {reason}")
+    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        raise Refused(1, f"cannot check staff: {error}") from error
+
+    try:
+        for group in merge_group_record.active().values():
+            if group.step is merge_group_record.Step.DONE:
+                continue
+            for member in group.members:
+                unit = member.row.unit
+                if (branch == main_unit_branch(unit) or branch.startswith(f"{unit}-")
+                        or member.row.commit in tips):
+                    raise Refused(1, f"{branch}: {unit} has a row in unfinished merge group {group.group_id}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+        raise Refused(1, f"cannot read the merge group: {error}") from error
+
+
+def discarded_ref(branch: str, tip: str) -> str:
+    return f"refs/rescue/discarded/{branch}/{tip[:12]}"
+
+
+def check_discard_ref(repo: Path, branch: str, tip: str) -> None:
+    ref = discarded_ref(branch, tip)
+    if (git(repo, "symbolic-ref", "-q", ref, check=False).returncode != 1
+            or git(repo, "show-ref", "--verify", "--hash", ref).stdout.strip() != tip):
+        raise Refused(1, f"{ref} does not hold {tip}")
+    environment = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
+                   "GIT_NO_LAZY_FETCH": "1"}
+    if git(repo, "cat-file", "-t", tip, env=environment).stdout.strip() != "commit":
+        raise Refused(1, f"{tip} is not a commit")
+    _ = git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--", env=environment)
+
+
+def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> None:
+    from scripts.lib import origin_deletion
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return git(repo, *args)
+
+    for tip in tips:
+        if git(repo, "--no-lazy-fetch", "cat-file", "-e", tip, check=False).returncode:
+            _ = origin_deletion.fetch_without_refs(run, url, tip)
+    for tip in tips:
+        ref = discarded_ref(branch, tip)
+        if not ref_exists(repo, ref):
+            _ = git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
+        check_discard_ref(repo, branch, tip)
+
+
+def ref_exists(repo: Path, ref: str) -> bool:
+    result = git(repo, "show-ref", "--exists", ref, check=False)
+    if result.returncode not in (0, 2):
+        raise Refused(1, failure_detail(result))
+    return result.returncode == 0
+
+
+def discard_branch(word: str, branch: str, approved: set[str]) -> None:
+    from scripts.lib import origin_deletion
+
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", word):
+        raise Refused(1, "give a repository word")
+    repo = main_checkout_for_word(word)
+    length = 64 if git(repo, "rev-parse", "--show-object-format").stdout.strip() == "sha256" else 40
+    if not approved or any(not re.fullmatch(rf"[0-9a-f]{{{length}}}", tip) or not tip.strip("0") for tip in approved):
+        raise Refused(1, "--tip needs a full commit id")
+    ref = f"refs/heads/{branch}"
+    with move_lock():
+        identity = branch_only_identity(None, repo, ref)
+        origin = branch_only_origin(repo, ref, all_heads=False)
+        local = identity.get("local_commit", "")
+        for place, commit in (("local", local), ("origin", origin.tip)):
+            if commit and commit not in approved:
+                raise Refused(1, f"{branch}: the {place} tip {commit} is not approved")
+        tips = tuple(dict.fromkeys(tip for tip in (local, origin.tip) if tip))
+        require_unused_branch(repo, branch, tips)
+        if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+            raise Refused(1, "cannot verify the full history in a shallow repository")
+        if any(line.startswith("alternate:") for line in git(repo, "count-objects", "-v").stdout.splitlines()):
+            raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
+        saved: list[str] = []
+        for tip in sorted(approved.difference(tips)):
+            if ref_exists(repo, discarded_ref(branch, tip)):
+                check_discard_ref(repo, branch, tip)
+                saved.append(tip)
+            elif not tips:
+                raise Refused(1, f"{branch}: no local or origin branch and no rescue ref for {tip}")
+        if not tips:
+            print(f"{branch}: no local or origin branch remains")
+        else:
+            save_discard_tips(repo, branch, tips, origin.push_url)
+            if branch_only_identity(None, repo, ref) != identity:
+                raise Refused(1, f"{branch}: the local branch changed before removal")
+            require_unused_branch(repo, branch, tips)
+            record_discard(branch, local, origin.tip)
+            if origin.tip:
+                result = origin_deletion.delete(repo, "origin", ref, origin.tip, expected_push_url=origin.push_url)
+                if isinstance(result, origin_deletion.Kept):
+                    raise Refused(1, result.reason)
+            if local:
+                if branch_only_identity(None, repo, ref) != identity:
+                    raise Refused(1, f"{branch}: the local branch changed during removal")
+                if origin.tip:
+                    require_unused_branch(repo, branch, tips)
+                check_discard_ref(repo, branch, local)
+                _ = git(repo, "update-ref", "--no-deref", "-d", ref, local)
+            print(f"Removed branch {branch}")
+        if not ref_exists(repo, ref):
+            _remove_branch_config(repo, branch)
+        for tip in (*tips, *saved):
+            print(f"{discarded_ref(branch, tip)}: " + shlex.join(["git", "push", "origin", f"{tip}:{ref}"]))
+
+
 def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo: Path, ref: str) -> None:
     from scripts.production import production_doc
 
@@ -5568,6 +5701,9 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
         raise Refused(1, "the local branch identity changed after preview")
     repo = Path(identity["repository"])
     with move_lock() if path is None else nullcontext():
+        branch = ref.removeprefix("refs/heads/")
+        tips = tuple(tip for tip in (identity.get("local_commit"), preview["origin_commit"]) if tip)
+        require_unused_branch(repo, branch, tips)
         if path is None:
             from scripts.lib import origin_deletion
 
@@ -5579,7 +5715,7 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
             if branch_only_identity(None, repo, ref) != identity:
                 raise Refused(1, "the local branch identity changed after preview")
             # A dash in discarded.log means that the local branch was absent.
-            record_discard(ref.removeprefix("refs/heads/"), identity.get("local_commit", "-"), origin.tip)
+            record_discard(branch, identity.get("local_commit", "-"), origin.tip)
             if origin.tip:
                 result = origin_deletion.delete(repo, "origin", ref, origin.tip, expected_push_url=origin.push_url)
                 if isinstance(result, origin_deletion.Kept):
@@ -5587,6 +5723,7 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
                 if "local_status" in identity:
                     print(f"Deleted origin ref {ref}.")
                     return
+                require_unused_branch(repo, branch, tips)
                 if branch_only_identity(None, repo, ref) != identity:
                     raise Refused(1, "the local branch changed during origin deletion")
         if "local_commit" in identity:
@@ -5666,7 +5803,10 @@ def main() -> int:
     repair_branch = commands.add_parser("record-branch")
     _ = repair_branch.add_argument("path", type=Path)
     finish = commands.add_parser("finish", help="remove a finished worktree, its build output and its branches")
-    _ = finish.add_argument("path", type=Path)
+    _ = finish.add_argument("path", type=Path, nargs="?")
+    _ = finish.add_argument("--repo", metavar="WORD")
+    _ = finish.add_argument("--branch", metavar="NAME")
+    _ = finish.add_argument("--tip", metavar="COMMIT", action="append")
     _ = finish.add_argument("--discard", action="store_true",
                             help="drop the uncommitted work and the branch work that is not on main")
     remove = commands.add_parser("remove")
@@ -5857,8 +5997,21 @@ def main() -> int:
                     return 1
                 print(make(repo, unit, short_name, snapshot))
             case "finish":
-                return _finished_worktrees().finish_command(cast(Path, arguments.path),
-                                                     discard=cast(bool, arguments.discard))
+                finish_path = cast(Path | None, arguments.path)
+                discard = cast(bool, arguments.discard)
+                word = cast(str | None, arguments.repo)
+                name = cast(str | None, arguments.branch)
+                tips = cast(list[str] | None, arguments.tip)
+                if finish_path is not None and word is None and name is None and tips is None:
+                    return _finished_worktrees().finish_command(finish_path, discard=discard)
+                if finish_path is not None or not discard or not word or not name or not tips:
+                    finish.error("give a path or --discard --repo WORD --branch NAME --tip COMMIT")
+                try:
+                    discard_branch(word, name, {tip.lower() for tip in tips})
+                except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused,
+                        subprocess.SubprocessError) as error:
+                    print(" ".join(str(error).splitlines()), file=sys.stderr)
+                    return 1
             case "move":
                 with redirect_stdout(sys.stderr):
                     path = move_worktree(cast(Path, arguments.path), MoveRepository.FROM_ORIGIN,
