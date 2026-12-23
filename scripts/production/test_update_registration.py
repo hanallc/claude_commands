@@ -553,7 +553,7 @@ exit 7
                                     self.checkout, production_state=True)
                 self.assertEqual(record.path.read_bytes(), before)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
-                                 (255, "", "update_registration: natedev: natedev unavailable. The result is not known. "
+                                 (255, "", "update_registration: natedev: natedev unavailable. The result is not known. " +
                                   "Read the record before you repeat the command.\n") if offline else (7, "received\n", "detail\n" + (
                                      "natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.\n"
                                      if str(state) in expected else "")))

@@ -127,7 +127,7 @@ printf '%s\\n' "$word" >> "$CALLS"
         with patch.object(staff, "is_owner", return_value=False):
             with redirect_stderr(io.StringIO()) as errors:
                 tickets.ticket_assign("1", "main")
-            self.assertEqual(errors.getvalue(), "style_item: natedev: natedev unavailable. The result is not known. "
+            self.assertEqual(errors.getvalue(), "style_item: natedev: natedev unavailable. The result is not known. " +
                                                 "Read the record before you repeat the command.\n")
             self.assertEqual(tickets.ticket_get("1")["state"], "assigned")
             os.environ["OFFLINE"] = "no"

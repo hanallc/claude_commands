@@ -95,7 +95,7 @@ printf '%s\\n' "$word" >> "$CALLS"
                 "ZONE_SSH": str(fake), "CALLS": str(calls), "OFFLINE": "yes"}):
             with redirect_stderr(io.StringIO()) as errors:
                 pass_record.record_pass_step(self.session, "review")
-            self.assertEqual(errors.getvalue(), "item_steps: natedev: natedev unavailable. The result is not known. "
+            self.assertEqual(errors.getvalue(), "item_steps: natedev: natedev unavailable. The result is not known. " +
                                                 "Read the record before you repeat the command.\n")
             os.environ["OFFLINE"] = "no"
             with redirect_stderr(io.StringIO()) as errors:

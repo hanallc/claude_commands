@@ -324,8 +324,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   patch.object(mac.refusal_index_check, "due", return_value=True),
                   patch.object(mac.image_answer_check, "due", return_value=True),
                   patch.object(mac, "refresh_list_projections") as lists,
-                  patch.object(mac, "start_recovery_thread") as repair, patch.object(mac, "recovery_thread") as recovery):
-                repair.return_value.is_alive.return_value = False
+                  patch.object(mac, "start_recovery_thread", return_value=Mock(is_alive=Mock(return_value=False))) as repair,
+                  patch.object(mac, "recovery_thread") as recovery):
                 # The test server does no maintenance itself.
                 serve.ReviewLinksServer.service_actions(mac)
                 self.assertEqual(lists.called, starts)

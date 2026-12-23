@@ -471,7 +471,7 @@ with build_folders.hold_publication_names((name,)):
             dependencies.assert_called_once_with(unit.id, "fixture-old", "fixture-new")
             _ = local_unit("fixture-old", self.owner.id)
             self.assertEqual(shutdown.main(arguments), 0)
-            self.assertIs(references.call_args.kwargs["unique"], False)
+            references.assert_called_with(unit.id, "fixture-old", "fixture-new", unique=False)
             dependencies.assert_called_once()
 
     def test_mac_showrunner_rename_finishes_on_the_next_run(self) -> None:
