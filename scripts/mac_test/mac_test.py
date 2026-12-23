@@ -1817,7 +1817,7 @@ def save_lost_claim_reasons(paths: StatePaths, fences: tuple[HeldClaim, ...], re
             entries[key] = {"unit": unit, "reason": reasons[key]}
             continue
         session = run["submitting_session"]
-        unit = memory_admit.queue_unit("", session, memory_admit.priority_labels([session]) if session else {})
+        unit = memory_admit.queue_unit("", session, memory_admit.session_units([session]) if session else {})
         # A run without a unit shows its step.
         entries[key] = {"unit": unit or mirror_diagnostic_text(run["what"], 64), "reason": reasons[key]}
     if entries == saved:

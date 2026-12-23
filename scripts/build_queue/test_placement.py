@@ -8342,7 +8342,7 @@ class MacOrderTests(unittest.TestCase):
             busy = ("busy", "the target is busy")
             self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
             key = claim_state.pending_start_key(identity)
-            with (mock.patch.object(gate, "priority_labels", return_value={"lost-session": UnitLabels("director", unit="organon")}),
+            with (mock.patch.object(gate, "session_units", return_value={"lost-session": UnitLabels("director", unit="organon")}),
                   mock.patch.object(user_zone, "user_zone", return_value=ZoneInfo("Asia/Ho_Chi_Minh"))):
                 mac_test.save_lost_claim_reasons(paths, claims, {key: "the Mac does not answer"})
                 line = "Mac held by a lost run of organon since 17:05: the Mac does not answer"
