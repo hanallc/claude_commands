@@ -520,7 +520,7 @@ def _refresh_group(context: EffectContext, folder: Path, effects: Iterator[Mappi
 
 
 def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
-    """Write one reply effect with the Python writer that the Python selection uses for it."""
+    """Apply one effect. The Rust extension writes the ledger. The adapter handles external operations."""
     ledger = context.ledger
     pending = style_ledger.publication_path(context.worktree, "pending-sync")
     match json_text(effect["kind"]):
