@@ -2015,7 +2015,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(fields, source[0])
         if not note.keeper:
             self.assertEqual(log[:-1], source[1])
-            self.assertEqual((log[-1].who, log[-1].words, log[-1].feedback_request_id), ('nate', note.feedback().words, ''))
+            self.assertTrue(note.reason)
+            message = (f'nate pressed {note.action} on {note.identity}. The action was not applied.\n'
+                       + f'Reason: {note.reason}\n{note.words}')
+            self.assertEqual((log[-1].who, log[-1].words, log[-1].feedback_request_id), ('nate', message, ''))
             return
         self.assertEqual(log, source[1])
         current = list_records.load(note.keeper, note.identity)
