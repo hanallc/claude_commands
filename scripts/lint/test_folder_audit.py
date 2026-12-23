@@ -28,7 +28,7 @@ import unittest.mock
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production.cli_fixture import ImmutableGitSeed
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint import tmp_sweep, folder_audit, sweep
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, scratch, session_folder
 from scripts.lib import removal_guard
@@ -96,7 +96,7 @@ class FolderAuditTests(unittest.TestCase):
             + f"roots.build={configuration / 'build'}\nroots.build.natedev={configuration / 'build'}\n"
             + f"roots.workspace={configuration / 'worktrees'}\n")
         _ = cast(object, self.enterContext(unittest.mock.patch.dict(os.environ, environment)))
-        self.root = Path(self.enterContext(short_socket_directory())).resolve()
+        self.root = Path(self.enterContext(shared_socket_directory())).resolve()
         self.home = self.root / "home"
         self.rust = self.home / "rust"
         self.temp = self.root / "tmp"

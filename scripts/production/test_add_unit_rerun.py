@@ -627,7 +627,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             staff.remove_unit_for_retirement(member, pilot.parent, (), token)
             staff.finish_unit_retirement(member.id, token)
             with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
                                          unit_type="direct")
 
@@ -653,7 +653,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             staff.remove_unit_for_retirement(member, pilot.parent, (), token)
             staff.finish_unit_retirement(member.id, token)
             with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
                                          unit_type="direct")
 
@@ -777,7 +777,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             staff.remove_unit_for_retirement(member, pilot.parent, (), token)
             staff.finish_unit_retirement(member.id, token)
             with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new")
             self.assertFalse(add_unit.opening_record(production, pilot.name).exists())
             self.assertEqual(pending.read_text(), saved)
@@ -806,7 +806,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     staff.remove_unit_for_retirement(member, pilot.parent, (), token)
                     staff.finish_unit_retirement(member.id, token)
                     with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                        models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                        models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     self.assertNotIn(f"unit.{name}", models_registry.parse_registry(pilot.registry.read_text())["roles"])
                 self.assert_fresh_codex_unit(production, name, case="reuse-retired-name", native_suffix="-reused",
                                              unit_type=unit_type)
@@ -998,7 +998,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 staff.remove_unit_for_retirement(current, pilot.parent, (), token)
                 staff.finish_unit_retirement(member.id, token)
                 with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 if legacy:
                     saved = legacy_path.read_bytes()
                     wrong = add_unit.read_opening(legacy_path)
@@ -1382,7 +1382,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=peer_reservation)
         self.assertNotIn(key.removesuffix(".model"), models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
     def test_prune_requires_the_peer_to_confirm_the_pilot_is_absent(self) -> None:
@@ -1403,7 +1403,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 with self.subTest(reply=reply):
                     peer.reset_mock(return_value=True)
                     peer.return_value = reply
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
                     roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
                     self.assertEqual(key.removesuffix(".model") in roles, reply != (0, "absent"))
@@ -1426,7 +1426,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     peer.reset_mock()
                     clear.reset_mock()
                     peer.return_value = reply
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key])
                     expected: frozenset[str] = frozenset((key,)) if reply == (0, "absent") else frozenset()
                     clear.assert_called_once_with(expected)
@@ -1480,7 +1480,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                   patch.object(remote, "other_machine", return_value="mac"),
                   patch.object(remote, "run_remote", side_effect=OSError("fixture check failed")) as peer,
                   redirect_stderr(stderr)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertEqual(stderr.getvalue(), f"Kept {key} because {reason}.\n")
                 self.assertEqual(peer.call_count, calls)
                 self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], PILOT_PROFILE)
@@ -1499,7 +1499,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=peer)
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], updated)
 
     def test_prune_preserves_an_older_pilot_before_retry_after_a_document_move(self) -> None:
@@ -1524,7 +1524,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                   patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record),
                   patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertEqual(pilot.registry.read_bytes(), before)
             peer.assert_not_called()
             moved = production_admission.complete_document_rebind(pilot.parent, destination)
@@ -1584,7 +1584,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
         before_prune = pilot.registry.read_bytes()
         with patch.dict(os.environ, self.env):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         self.assertEqual(pilot.registry.read_bytes(), before_prune)
         with self.subTest(operation="prune after the production document moves"):
             moved = replace(pilot.parent, doc=staff.LiveDoc("mac", self.root / "moved-production.md"))
@@ -1592,7 +1592,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
                   patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertEqual(pilot.registry.read_bytes(), before_prune)
             peer.assert_not_called()
         with self.subTest(operation="prune without retirement evidence or a launch intent"):
@@ -1601,7 +1601,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             try:
                 with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
                       patch.object(remote, "run_remote", return_value=(0, "absent"))):
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertEqual(pilot.registry.read_bytes(), before_prune)
             finally:
                 _ = intent.write_bytes(saved_intent)

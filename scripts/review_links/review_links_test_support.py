@@ -98,6 +98,11 @@ ROLE_COLOR_CONFIG = (
 )
 
 
+def old_review_place(key: str) -> str:
+    """Return the address that older messages used for one Review record."""
+    return review_page.PAGE_PATH + "?" + urlencode({"type": "for-you", "show": "open", "item": key})
+
+
 def console_probe(actions: bytes) -> bytes:
     return br"""<script>
 (async()=>{
@@ -240,7 +245,7 @@ def setUpModule() -> None:
 @contextmanager
 def capture_sender(name: str) -> Generator[ThreadingMock]:
     """Capture the recipient, sender, and message of a keyed send."""
-    send = ThreadingMock()
+    send = ThreadingMock(timeout=TEST_HANG_GUARD_SECS)
 
     def capture(recipient: str, sender: str, message: str, **_options: str) -> None:
         _ = cast(object, send(recipient, sender, message))
@@ -361,6 +366,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.review_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
+        self.go_posts: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
 
     @property
@@ -374,6 +380,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
         for delivery in self.new_item_deliveries:
             delivery.join(TEST_HANG_GUARD_SECS)
             self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
@@ -473,6 +480,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         review_posts = self.review_posts
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
+        go_posts = self.go_posts
         self.new_item_deliveries.clear()
         start_delivery = server.start_new_item_delivery
 
@@ -520,6 +528,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
             def new_item_post(self) -> None:
                 with new_item_posts.running():
                     super().new_item_post()
+
+            @override
+            def go_post(self) -> None:
+                with go_posts.running():
+                    super().go_post()
 
         server.RequestHandlerClass = ReviewFixtureHandler
         self.port = server.server_port
@@ -2214,7 +2227,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
     @staticmethod
     def for_you_fixture_row(key: str = "action/fixture", reason: str = "The release is waiting.") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore access", "github-warmup", "mac", "/fixture", "release",
-                                 reason, "The release", "", "open", "manual", "")
+                                 reason, "The release", "", "open", "manual")
 
     def check_for_you_refusal_answer_reads(self, *, legacy: bool) -> None:
         case = self.review_fixture()
@@ -3006,8 +3019,6 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
             entry['waitingWhy'] = why
         if len(row) > 13 and row[13] is True:
             entry['type'] = review_items.ReviewType.RESPONSE
-        if len(row) > 14 and isinstance(action_status := row[14], str):
-            entry['actionStatus'] = action_status
         if len(row) > 15 and row[15] is True:
             entry['unreadAnswer'] = True
         if len(row) > 16 and row[16] is True:
@@ -3304,7 +3315,7 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
                 self._stop.set()
             return False
 
-        with patch.object(self._wake, 'wait', side_effect=wait):
+        with patch.object(self.readers.review.ready, 'wait', side_effect=wait):
             self._update()
         self._stop.clear()
 
@@ -3746,7 +3757,6 @@ class ReviewPageFixture(unittest.TestCase):
         with self.subTest(key=key, boundary='table'):
             self.assertNotIn(key, {entry['key'] for entry in snapshot.entries})
             self.assertNotIn(key.encode(), snapshot.full_index.body)
-            self.assertNotIn(key.encode(), snapshot.legacy_index.body)
         with self.subTest(key=key, boundary='body'):
             with self.assertRaises(review_page.OpenStudioReport) as body:
                 _ = snapshot.body(key)
