@@ -197,7 +197,13 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 del fields["launch_marker"]
                 _ = claim.write_text(json.dumps(fields))
                 self.assertIn(add_unit.dropped_start(name), self.run_command(name).stdout)
-                self.assertEqual(started.call_count, 3)
+                self.assertEqual((started.call_count, closed.call_count), (3, 2))
+                # A pane ID alone does not prove the pane of this start.
+                fields = add_unit.read_opening(claim)
+                fields["terminal"] = ""
+                _ = claim.write_text(json.dumps(fields))
+                self.assertIn(f"{name}: pane {pane} stays open.", self.run_command(name).stdout)
+                self.assertEqual((started.call_count, closed.call_count), (4, 2))
                 return
             starting = False
             if replacement_foreground:
@@ -357,7 +363,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual((opening["model"], opening["effort"]), ("opus", "xhigh"))
         home = Path(opening["config_dir"])
         self.assertEqual(home.name, ".claude2")
-        transcript = home / "projects/fixture" / f"{opening['session_id']}.jsonl"
+        # The conversation is in the folder of another account.
+        transcript = home.with_name(".claude3") / "projects/fixture" / f"{opening['session_id']}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
         _ = transcript.write_text("{}\n")
         saved = pending.read_bytes()
@@ -394,6 +401,14 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_a_new_start_takes_the_row_of_a_claude_start_without_a_conversation(self) -> None:
         first = self.prepare_restored_worktree("alpha", self.unit_tree("alpha"))
         self.assertNotEqual(first.current_session, self.env.get("FAKE_CLAUDE_SESSION_ID"))
+        transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{first.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        _ = transcript.write_text("{}\n")
+        kept = self.cli("alpha", "docs/plans/given.md")
+        self.assertNotEqual(kept.returncode, 0, kept.stdout)
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(unit_membership(self.production_name, "alpha"), first)
+        transcript.unlink()
         with patch.object(sessions, "session_liveness", wraps=sessions.session_liveness) as liveness:
             finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)

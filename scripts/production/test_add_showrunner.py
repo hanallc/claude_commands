@@ -571,7 +571,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         registry = write_registry(self.root / "changed-role.conf", {"roles": {"showrunner": "codex:gpt-test:high"}})
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         _ = self.named_account()
-        transcript = home / ".claude2" / "projects/fixture" / f"{native}.jsonl"
+        # The conversation is in the folder of another account.
+        transcript = home / ".claude3" / "projects/fixture" / f"{native}.jsonl"
         for conversation, complete, resume in ((True, False, ()), (True, False, ("--resume", native, "--cwd", str(self.root))),
                                                (True, True, ()), (False, False, ())):
             with self.subTest(conversation=conversation, complete=complete, resume=resume):
