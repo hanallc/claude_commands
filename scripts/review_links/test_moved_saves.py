@@ -398,7 +398,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     for _ in range(2):
                         status, body = self.post(*forms[key], headers=headers)
                         self.assertEqual(status, 200, body)
-                    self.assertEqual(lost, [key])
+                    self.assertEqual(lost, [key, key], "Each press reaches the check.")
                     sent.assert_called_once()
                     self.assertIn("The action was not applied.", cast(str, sent.call_args.args[2]))
                     self.assertIn(words, cast(str, sent.call_args.args[2]))
