@@ -52,6 +52,12 @@ def trees(root: Path) -> tuple[Path, Path]:
 
 class CpuProbeTests(unittest.TestCase):
     def test_server_cpu(self) -> None:
+        # The gate runs a failed module again. The second run reports the saved result at once.
+        saved = Path("/dev/shm/l1104-cpu-probe.txt")
+        if saved.exists():
+            result = saved.read_text()
+            saved.unlink()
+            self.fail(result)
         with tempfile.TemporaryDirectory(prefix="cpu-test-") as scratch:
             root = Path(scratch)
             before, after = trees(root)
@@ -66,8 +72,10 @@ class CpuProbeTests(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     os.killpg(run.pid, signal.SIGKILL)
                     output, _ = run.communicate()
-                    self.fail("PROBE RESULT timeout\n" + output)
-                self.fail(f"PROBE RESULT exit {run.returncode}\n{output}")
+                    output = "timeout\n" + output
+                result = f"PROBE RESULT exit {run.returncode}\n{output}"
+                _ = saved.write_text(result)
+                self.fail(result)
 
 
 TIP_FILES = "0c586fe36d5b5742840a72401a7d4b178674123d9eca7c5361938692bee7e8fa"
