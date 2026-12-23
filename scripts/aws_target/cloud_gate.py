@@ -129,7 +129,6 @@ class RegionalLiveSpotRead:
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
 RESULT_READ_CHARACTERS = 256 * 1024
-RESULT_COPY_BYTES = 1024 * 1024
 GATE_SOURCE_UPLOAD_LOCK = 'cloud-gate-source-upload.lock'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
 NO_SCALER_RESULT = 'The scaler service has no final result'
@@ -387,7 +386,7 @@ def save_result_receipt(path: Path, received_at: float) -> None:
     with (path.open('rb') as source,
           prepared_replacement(path, b'', mode=stat.S_IMODE(os.fstat(source.fileno()).st_mode)) as pending):
         with pending.open('r+b') as target:
-            shutil.copyfileobj(source, target, RESULT_COPY_BYTES)
+            shutil.copyfileobj(source, target)
             end = target.tell()
             while end and (target.seek(end - 1), target.read(1))[1] in b' \t\r\n':
                 end -= 1
