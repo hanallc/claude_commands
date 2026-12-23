@@ -5488,7 +5488,11 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                                                      missing_names(missing, members, feedback.recipient_names))
                 return feedback
             if failures:
-                if feedback.carries_action_words:
+                # A saved notice that waits for its receipt stays pending, so the next send can confirm it.
+                needs_receipt = (feedback.studio_save_notice or feedback.action == "unpause"
+                                 or any(isinstance(failure, change_page.UnconfirmedDelivery) and failure.needs_staff_receipt
+                                        for failure in failures))
+                if feedback.carries_action_words and not needs_receipt:
                     return replace(feedback, state="sent", action_words_unconfirmed=True, alerted_to="")
                 return replace(feedback, state="pending", alerted_to="")
             outcome = change_page.DeliveryConfirmed()

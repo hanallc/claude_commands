@@ -3716,6 +3716,18 @@ remote_step_kind() {
 }
 
 try_mac_test() {
+    record_remote_wait() {
+        if [[ "$selected_is_mac" == 1 ]]; then
+            step_state waiting_mac
+        elif [[ -z "${PINNED_TARGET:-}" && ( "$selected_target" == hana-gpu || "$selected_target" == cargo-aws ) &&
+                "$LAST_TARGET_REASON" != busy && "$LAST_TARGET_REASON" != blocked ]]; then
+            # The queue does not offer this AWS target again after the refusal.
+            step_state waiting_hold
+        else
+            step_state waiting_ssh "$selected_target"
+        fi
+    }
+
     exec_mac_runner() {
         eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
@@ -4034,10 +4046,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         MAC_LOG_FILE=""
         export BUILDLOG_TARGET=""
         LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=runner
-        if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else
+        if [[ "$selected_is_mac" == 0 ]]; then
             BUILDLOG_MAC="" BUILDLOG_MAC_REASON="" BUILDLOG_MAC_S="" BUILDLOG_MAC_HOLDER=""
-            step_state waiting_ssh "$selected_target"
         fi
+        record_remote_wait
         return
     fi
 
@@ -4075,7 +4087,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 echo 'verify.sh: Mac cleanup is unconfirmed; stop and submit again' >&2
                 exit 2
             fi
-            if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
+            record_remote_wait
             return
             ;;
         failed|prelaunch_failed)
