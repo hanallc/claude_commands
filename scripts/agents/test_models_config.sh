@@ -658,6 +658,8 @@ EOF
     done <<'EOF'
 unit gpt-test
 unit gpt-test:medium
+showrunner gpt-test
+showrunner gpt-test:medium
 EOF
     cmp "$CONF_DIR/before-production-refusal.conf" "$CONF_DIR/models.conf" \
         || fail "the production edit changed the registry"
@@ -775,9 +777,6 @@ EOF
         fail "the unit default changed during the Codex pilot"
     fi
     grep -Fxq 'unit=claude:opus:high' "$CONF_DIR/models.conf" || fail "the unit default changed"
-    admin showrunner gpt-test:high > "$CONF_DIR/status"
-    grep -Fxq 'showrunner=codex:gpt-test:high, claude:opus:high' "$CONF_DIR/models.conf" \
-        || fail "the named model move did not add the showrunner's Codex entry"
     admin worker.test flex > "$CONF_DIR/status"
     grep -Fx '[service_tiers] worker.test=flex' < <(registry_records < "$CONF_DIR/models.conf") \
         || fail "the tier edit did not write the approved section"
