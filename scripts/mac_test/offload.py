@@ -1129,6 +1129,7 @@ class OffloadRequest:
     kind: str = ""
     placement: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
     run_id: str = ""
+    start_folder: Path = Path(".")
 
     @property
     def source_root(self) -> Path:
@@ -3518,11 +3519,18 @@ def remote_test_command(
         cleanup_command = "echo mac_cleanup=kept"
     else:
         cleanup_command = remote_cleanup_command(config, request, repository)
-    abandoned_sessions = ""
+    preparation = [f"cd {shlex.quote(folder)}"]
     if not custom_target:
-        abandoned_sessions = removal_script(target, config.abandoned_session_minutes) + " && "
+        # The cleanup ignores its own errors. Keep a failed cd visible.
+        preparation.append(f"{{ {removal_script(target, config.abandoned_session_minutes)}; }}")
     forced_config = "LINT_CONFIG_FORCE=1 " if request.verb == "doc" else ""
-    clear_fetch = ""
+    if fixed and custom_target:
+        program = ("import sys; from pathlib import Path; from scripts.lib.build_folders import fixed_cargo_folder; "
+                   "print(fixed_cargo_folder(Path(sys.argv[1]), Path(sys.argv[2])))")
+        output = request.start_folder / build_folders.cargo_target_argument(words)
+        arguments = shlex.join([program, folder, str(output)])
+        preparation.append(f'fixed_target=$("$HOME/.claude/scripts/lib/py" -c {arguments})')
+        target = '"$fixed_target"'
     if isinstance(request.fetch, FetchFolder) and not fetch_prepared_by_mirror:
         program = "\n".join((
             "import sys",
@@ -3532,7 +3540,7 @@ def remote_test_command(
             "except (CopyError, OSError, ValueError) as error:",
             '    sys.exit(f"mac_test: {error}")',
         ))
-        clear_fetch = f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([program, request.fetch.value])} && '
+        preparation.append(f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([program, request.fetch.value])}')
     environment = "".join(f"{name}={shlex.quote(value)} " for name, value in request.environment)
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
@@ -3546,30 +3554,33 @@ def remote_test_command(
             item_environment = (f"BUILDLOG_ITEM={shlex.quote(item.item or 'MISSING')} "
                                 f"BUILDLOG_ITEM_SOURCE={shlex.quote(item.source)} ")
     capture = ""
+    setup_failure = (f"echo {MAC_NEXTTEST_SETUP_FAILURE}" if native_verdict is None
+                     else f"{native_verdict.reporter()} setup")
     if request.verb == "nextest":
+        report_status = f" || {setup_failure}"
         limits = nextest_log.output_limits(config.settings)
         if native_verdict is None:
             capture = nextest_log.capture_function(limits) + " && "
-            report_status = f" || echo {MAC_NEXTTEST_SETUP_FAILURE}"
         else:
             reporter = native_verdict.reporter()
             capture = (f'run_nextest_logged() {{ {reporter} nextest '
                        + f'{limits.tail_bytes} {limits.summary_bytes} "$@"; }} && ')
-            report_status = f" || {reporter} setup"
     else:
         report_status = "; echo mac_exit=$?" if native_verdict is None else f'; {native_verdict.reporter()} "$?"'
     runner = "run_nextest_logged " if capture else ""
-    target_check = ""
-    if fixed and custom_target:
-        program = ("import sys; from pathlib import Path; from scripts.lib.build_folders import fixed_cargo_folder; "
-                   "print(fixed_cargo_folder(Path(sys.argv[1]), Path(sys.argv[2])))")
-        arguments = shlex.join([program, folder, build_folders.cargo_target_argument(words)])
-        target_check = f'fixed_target=$("$HOME/.claude/scripts/lib/py" -c {arguments}) && '
-        target = '"$fixed_target"'
     cargo_output = f"CARGO_TARGET_DIR={target} CARGO_BUILD_BUILD_DIR={target} " if fixed else ""
+    # Prepare the whole mirror before Cargo searches for the nearest manifest.
+    if request.start_folder != Path("."):
+        preparation.append(f"cd {shlex.quote(f'./{request.start_folder}')}")
+    prepare = " && ".join(preparation)
+    if request.verb == "nextest":
+        prepare += " && "
+    else:
+        # Only a command that started can report a Cargo exit status.
+        prepare = f"if {prepare}; then "
+        report_status += f"; else {setup_failure}; fi"
     return (
-        f"cd {shlex.quote(folder)} && {target_check}"
-        f"{abandoned_sessions}{clear_fetch}{clear_environment}{run_export}{capture}{environment}"
+        f"{prepare}{clear_environment}{run_export}{capture}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:{token_path}$HOME/.cargo/bin:$PATH" '
         f"{mac_placement}{item_environment}{run_id}{cargo_output}"
         "BUILDLOG_CALLER=verify-mac "
@@ -5012,7 +5023,8 @@ def run_offload(
             and request.placement.assignment.destination.provider == "mac"
             and request.placement.assignment.destination.target == (request.target or "mac")):
         switch_check = target_config.MacSwitchCheck.AT_LAUNCH_PERMISSION
-    decision = eligibility.mac_step_eligibility(config, request.repo_root, request.package, request.verb,
+    start = request.source_root / request.start_folder
+    decision = eligibility.mac_step_eligibility(config, start, request.package, request.verb,
         request.target, kind=request.kind, mac_repository=policy_repository, switch_check=switch_check)
     if isinstance(decision, IneligibleMacStep):
         return declined(decision.reason, started)
@@ -5375,9 +5387,12 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
     elif not arguments.target:
         # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
         arguments.target = target_config.MAC_TARGET
+    root = claim_worktree_path(arguments.repo_root)
+    cwd = Path.cwd()
     return OffloadRequest(
         placement=assigned,
-        repo_root=claim_worktree_path(arguments.repo_root),
+        repo_root=root,
+        start_folder=cwd.relative_to(root) if cwd.is_relative_to(root) else Path("."),
         source=StagedDocSnapshot(Path(arguments.source_root).resolve()) if arguments.source_root else RepositoryWorkingTree(),
         owner=copies.source_owner(Path(arguments.repo_root)),
         holder_session=holder_session(),
