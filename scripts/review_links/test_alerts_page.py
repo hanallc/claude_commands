@@ -14,7 +14,7 @@ from unittest.mock import patch
 from scripts.alerts import active, registry, switch
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import duty_alert, staff
+from scripts.production import duty_alert, producer_map, staff
 from scripts.review_links import alerts_page, console_tune
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
@@ -58,6 +58,7 @@ class AlertsPageTests(unittest.TestCase):
         _ = write_config_fixture(config / "production_backup.conf", "failure_alert_recipient=backup-alerts\n")
         _ = write_config_fixture(config / "prompt_ledger.conf", "alert_to=prompt-ledger-alerts\n")
         _ = write_config_fixture(config / "settings.conf", "local_key_notice_to=settings-key-notices\n")
+        _ = write_config_fixture(config / "showrunners.conf", "always=quota-notices\nfaults_to=showrunner-faults\n")
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "XDG_STATE_HOME": str(self.root / "state"), "USER_ZONE": "America/New_York",
@@ -203,36 +204,81 @@ class AlertsPageTests(unittest.TestCase):
         self.assertIn('>No duty holder</span>', row)
         self.assertIn('data-recipient="builds"', body)
 
-    def test_every_receiver_matches_the_route_before_the_alerts_control(self) -> None:
+    def test_every_receiver_shows_the_holder_of_the_duty_that_its_sender_uses(self) -> None:
         record = staff.StaffSnapshot((
             replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,)),
             replace(member("bob", "producer"), duties=(staff.Duty.AWS_COST_CHANGES,)),
             replace(member("linus", "showrunner"), duties=(staff.Duty.UNROUTED_ALERTS, staff.Duty.BACKUP_ALERTS)),
             replace(member("sdlc", "showrunner"), duties=(staff.Duty.PROMPT_LEDGER_ALERTS,)),
-            member("natedev", "showrunner"),
+            replace(member("natedev", "showrunner"), duties=(staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.DISK_FLOOR_ALERTS)),
         ))
-        sender_duties = {21: staff.Duty.AWS_NOTICES, 25: staff.Duty.AWS_COST_CHANGES, 26: staff.Duty.AWS_COST_CHANGES,
-                         42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
-                         44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES,
-                         69: staff.Duty.AWS_NOTICES, 70: staff.Duty.AWS_NOTICES,
-                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES,
-                         77: staff.Duty.AWS_NOTICES}
+        sender_duties = {number: duties for duties, numbers in (
+            ((staff.Duty.MACHINE_OUTAGE_ALERTS,), (1, 66, 76)),
+            ((staff.Duty.BUILD_QUEUE_ALERTS,), (2, 3, 15, 16, 56, 57, 58, 59)),
+            ((staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.DISK_FLOOR_ALERTS), (10, 52)),
+            ((staff.Duty.DISK_FLOOR_ALERTS,), (11, 50, 51)),
+            ((staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.UNROUTED_ALERTS), (60,)),
+            ((staff.Duty.BUILD_READING_ALERTS,), (55,)), ((staff.Duty.GATE_ALERTS,), (61,)),
+            ((staff.Duty.BUILD_FOLDER_SWEEP_ALERTS,), (63,)), ((staff.Duty.AWS_GATE_FAULTS,), (68,)),
+            ((staff.Duty.AWS_NOTICES,), (21, 69, 70, 73, 74, 77)), ((staff.Duty.AWS_COST_CHANGES,), (24, 25, 26)),
+            ((staff.Duty.QUOTA_NOTICES,), (33,)), ((staff.Duty.SHOWRUNNER_FAULTS,), (36,)),
+            ((staff.Duty.ACCOUNT_FAULTS,), (75,)), ((staff.Duty.UNROUTED_ALERTS,), (42, 71)),
+            ((staff.Duty.BACKUP_ALERTS,), (43,)), ((staff.Duty.PROMPT_LEDGER_ALERTS,), (44,)),
+            ((staff.Duty.SETTINGS_KEY_NOTICES,), (45,)), ((staff.Duty.CHANGE_RECORD_ALERTS,), (72,)),
+            ((staff.Duty.VAULT_SAVE_ALERTS,), (78,)), ((staff.Duty.SAVE_FAULTS,), (79,)),
+        ) for number in numbers}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
-        configs = registry.Configs()
         for alert in registry.alerts():
             with self.subTest(alert=alert.number):
                 row = self.row(body, alert.number)
-                if alert.number in sender_duties:
-                    recipient = duty_alert.recipient(sender_duties[alert.number], record)
-                    self.assertIn(f'data-current="{recipient.staff_id}"', row)
-                    self.assertEqual('data-no-holder>' in row, recipient.missing_duty is not None)
-                else:
-                    assert not isinstance(alert.goes_to, registry.DutyRoute)
-                    label = registry.row_text(alert.goes_to, configs).casefold()
-                    self.assertIn(f'data-sort-to="{label}"', row)
+                duties = sender_duties.get(alert.number, ())
+                self.assertEqual(re.findall(r'data-duty="([^"]+)"', row), list(duties))
+                recipients = [duty_alert.recipient(duty, record) for duty in duties]
+                self.assertEqual(re.findall(r'data-current="([^"]+)"', row), [recipient.staff_id for recipient in recipients])
+                self.assertEqual(row.count("data-no-holder>"), sum(recipient.missing_duty is not None for recipient in recipients))
+                for part in alert.receivers:
+                    if isinstance(part, str):
+                        self.assertIn(f"<span data-receiver-name>{part}</span>", row)
+
+    def test_a_row_with_two_duties_and_a_phone_shows_and_moves_each_receiver(self) -> None:
+        record = staff.StaffSnapshot((
+            replace(member("builds", "showrunner"), duties=(staff.Duty.MACHINE_OUTAGE_ALERTS,)),
+            replace(member("bob", "producer"), duties=(staff.Duty.DISK_FLOOR_ALERTS,))))
+        with patch.object(staff, "snapshot", return_value=record):
+            row = self.row(alerts_page.render().decode(), 10)
+        self.assertIn('data-sort-to="builds · bob · phone"', row)
+        self.assertIn('data-receiver-tip="builds holds the duty machine-outage-alerts"', row)
+        self.assertIn('data-receiver-tip="bob holds the duty disk-floor-alerts"', row)
+        self.assertEqual(row.count('class="receiver-line"'), 3)
+        for duty in (staff.Duty.MACHINE_OUTAGE_ALERTS, staff.Duty.DISK_FLOOR_ALERTS):
+            self.assertIn(f'id="alert-receiver-failure-10-{duty}"', row)
+            with patch.object(staff, "move_duty", return_value=staff.DutyMove("builds", "bob")) as move:
+                _ = alerts_page.move_receiver("10", duty, "bob")
+            move.assert_called_once_with(duty, "bob")
+        for number, duty in (("10", staff.Duty.GATE_ALERTS), ("5", staff.Duty.GATE_ALERTS)):
+            with self.subTest(alert=number), self.assertRaises(staff.StaffRefused):
+                _ = alerts_page.move_receiver(number, duty, "bob")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_a_build_hold_clear_names_the_producer_of_the_duty_holder(self) -> None:
+        producer = member("bob", "producer")
+        holder = replace(member("builds", "showrunner"), duties=(staff.Duty.BUILD_QUEUE_ALERTS,))
+        mapped = producer_map.MappedProducer(producer, producer)
+        for rows, producers, clear in (
+            ((holder, producer), mapped, "Clear: <span data-receiver-name>bob</span>"),
+            ((holder, producer), producer_map.NO_ROW, "Receiver unavailable"),
+            ((producer,), mapped, "Receiver unavailable"),
+        ):
+            with (self.subTest(rows=len(rows), clear=clear), patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)),
+                  patch.object(producer_map, "producer_for", return_value=producers)):
+                row = self.row(alerts_page.render().decode(), 65)
+                self.assertIn(clear, row)
+                self.assertEqual(row.count('class="receiver-line"'), 3)
+                self.assertNotIn("data-receiver=", row)
+        with self.assertRaises(staff.StaffRefused):
+            _ = alerts_page.move_receiver("65", staff.Duty.BUILD_QUEUE_ALERTS, "bob")
+
     def test_receiver_menu_searches_marks_the_holder_and_keeps_the_refusal_reason(self) -> None:
         runner = replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,))
         record = staff.StaffSnapshot((runner, member("bob", "producer"), member("archive", "unit")))
@@ -277,7 +323,7 @@ class AlertsPageTests(unittest.TestCase):
   check(menu.hidden && document.activeElement===button,'Escape restores focus to the receiver.');
   button.click();
   check(counts()==='1,1,1','Reopen with an empty search.');
-  const status=q('#alert-receiver-failure-21');
+  const status=q('#alert-receiver-failure-21-aws-notices');
   check(status?.parentElement===button.parentElement && status.classList.contains('action-failure'),
    'Put the error beside the receiver control.');
   const refusal=changed(status,()=>!status.hidden);
@@ -295,6 +341,16 @@ class AlertsPageTests(unittest.TestCase):
   check(button.querySelector('[data-receiver-name]').textContent==='bob','Show the saved receiver.');
   check(status.hidden && requests.length===2 && requests.every(request=>
    request.alert==='21' && request.duty==='aws-notices' && request.recipient==='bob'),'Save only the selected duty move.');
+  q('#alerts-disk').open=true;
+  const floor=q('[data-receiver="10"][data-duty="disk-floor-alerts"]'),check10=q('[data-receiver="10"][data-duty="machine-outage-alerts"]');
+  floor.click();
+  const moved=changed(floor,()=>requests.length===3);
+  q('[data-recipient="bob"]').click();
+  await moved;
+  check(requests[2].alert==='10' && requests[2].duty==='disk-floor-alerts','Save the duty of the pressed control.');
+  check(check10.querySelector('[data-receiver-name]').textContent==='builds','Keep the other receiver of the row.');
+  check(floor.closest('tr').dataset.sortTo==='builds · bob · phone','Sort by each receiver of the row.');
+  check(q('[data-receiver="11"] [data-receiver-name]').textContent==='bob','Move each row of the duty.');
   const turn=q('[data-alert-switch]'),before=turn.getAttribute('aria-checked'),pageFailure=q('#alert-action-failure');
   const held=changed(pageFailure,()=>!pageFailure.hidden);
   turn.click();

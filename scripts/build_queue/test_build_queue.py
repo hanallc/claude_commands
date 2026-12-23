@@ -325,7 +325,7 @@ build-host.hosts=build-host
             for selector in (floor.identity.session_id, "shared-worker", floor.identity.folder, "tree-100", "recorded-gpu"):
                 with self.subTest(selector=selector):
                     self.assertEqual(self.bump_output(selector), (3,
-                        "build queue: the step waits for the build-host safety floor and has no place to bump\n", ""))
+                        "build queue: the step waits for the build-host safety floor and has no place in line\n", ""))
         self.assertEqual(self.bumps(), [])
 
     def test_bump_selectors_record_the_selected_step_and_unit(self) -> None:

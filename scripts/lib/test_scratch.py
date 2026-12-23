@@ -449,6 +449,90 @@ class ScratchTests(unittest.TestCase):
         self.assertIn("refs/tags/published^{}", subprocess.check_output(
             ["git", "ls-remote", str(backup)], text=True))
 
+    def test_removal_checks_local_refs_without_a_head_commit_or_a_dot_git_directory(self) -> None:
+        for case in ("empty", "damaged", "branch", "tag", "stash", "published", "separate", "linked"):
+            with self.subTest(case=case):
+                task = f"gate:refs-{case}"
+                if case in ("empty", "damaged"):
+                    path = self.copy(name=case, task=task)
+                    if case == "empty":
+                        self.assertIsNone(scratch.repo_problem(path))
+                    else:
+                        self.git(path, "symbolic-ref", "HEAD", "refs/heads/broken")
+                        _ = (path / ".git/refs/heads/broken").write_text("damaged\n")
+                        self.assertIsNotNone(scratch.repo_problem(path))
+                    continue
+
+                path, origin = self.copy_with_published_head(case, task)
+                self.git(path, "commit", "-qm", "Local work", "--allow-empty")
+                if case == "linked":
+                    linked = self.base / "linked-checkout"
+                    self.git(path, "worktree", "add", "--detach", "-q", str(linked))
+                    self.assertIsNone(scratch.repo_problem(linked))
+                    continue
+                if case == "separate":
+                    self.git(path, "init", "-q", "--separate-git-dir", str(self.base / "metadata"))
+                else:
+                    if case in ("tag", "stash"):
+                        ref = "refs/tags/local" if case == "tag" else "refs/stash"
+                        self.git(path, "update-ref", ref, "HEAD")
+                        self.git(path, "reset", "--hard", "-q", "HEAD^")
+                    if case == "published":
+                        self.git(path, "push", "-q", str(origin), "HEAD:refs/heads/saved")
+                    self.git(path, "checkout", "--orphan", "next", "-q")
+                if case == "stash":
+                    self.assertEqual(scratch.repo_problem(path), "it has a stash")
+                    continue
+                self.assertEqual(scratch.repo_problem(path), "a remote check is needed to verify publication")
+                with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+                    result = self.removal_attempt(path, task)
+                if case == "published":
+                    self.assertIsInstance(result, scratch.RemovedCopy)
+                else:
+                    self.assertEqual(result, scratch.RemoteKeptFolder(path, f"{path}: it has commits that are on no remote"))
+
+    def test_missing_objects_keep_local_work_and_cannot_prove_publication(self) -> None:
+        for packed in (False, True):
+            for kind in ("remote", "branch", "tag", "head", "linked", "only", "published"):
+                with self.subTest(packed=packed, kind=kind):
+                    name = f"missing-{kind}-{packed}"
+                    task = f"gate:{name}"
+                    path, origin = self.copy_with_published_head(name, task)
+                    if kind in ("only", "published"):
+                        self.git(path, "commit", "-qm", "Local work", "--allow-empty")
+                        if kind == "published":
+                            self.git(path, "push", "-q", str(origin), "HEAD:refs/heads/saved")
+                    self.git(path, "checkout", "--detach", "-q")
+                    self.git(path, "commit", "-qm", "Lost tip", "--allow-empty")
+                    oid = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+                    if kind not in ("branch", "tag", "head", "linked"):
+                        self.git(path, "update-ref", "refs/remotes/origin/gone", oid)
+                    if kind in ("branch", "linked"):
+                        self.git(path, "branch", "lost", oid)
+                    if kind == "tag":
+                        self.git(path, "tag", "lost", oid)
+                    if kind != "head":
+                        self.git(path, "checkout", "--detach", "-q", "HEAD^")
+                    if packed:
+                        self.git(path, "pack-refs", "--all")
+                    repo = path
+                    if kind == "linked":
+                        repo = self.base / name
+                        self.git(path, "worktree", "add", "--detach", "-q", str(repo))
+                    (path / ".git/objects" / oid[:2] / oid[2:]).unlink()
+                    if kind in ("remote", "linked"):
+                        self.assertIsNone(scratch.repo_problem(repo))
+                    elif kind in ("only", "published"):
+                        with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+                            result = self.removal_attempt(path, task)
+                        if kind == "published":
+                            self.assertIsInstance(result, scratch.RemovedCopy)
+                        else:
+                            self.assertEqual(result, scratch.RemoteKeptFolder(
+                                path, f"{path}: it has commits that are on no remote"))
+                    else:
+                        self.assertIn("HEAD" if kind == "head" else "lost", scratch.repo_problem(repo) or "")
+
     def test_removal_keeps_a_head_below_a_remote_tip_that_is_absent_locally(self) -> None:
         task = "gate:missing-remote-tip"
         path, origin = self.copy_with_published_head("missing-remote-tip", task)

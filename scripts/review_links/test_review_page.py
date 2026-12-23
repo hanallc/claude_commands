@@ -481,7 +481,7 @@ class ReviewPageTests(ReviewPageFixture):
         snapshot = review_page.build_snapshot(self.root)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
-        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.action_notices))
+        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.notices))
 
     def test_refusal_link_waits_for_the_studio_receipt(self) -> None:
         members = staff.snapshot()
@@ -1561,7 +1561,7 @@ window.fetch=(url,options)=>{
     return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
    }
    if(url==='/send-hold/'+hold)
-    return Promise.resolve(Response.json({reason:reviewSaveUnconfirmed},{status:503}));
+    return Promise.resolve(Response.json({reason:'The server is busy.'},{status:503}));
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
@@ -3252,6 +3252,7 @@ function installCardTransport(view){
         self.assertFalse(set(keys.values()) & snapshot.records.keys())
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
         self.addCleanup(cache.close)
+        _ = cache.get()
         for path, repaired in repairs.items():
             with self.subTest(path=path.name):
                 published = threading.Event()
@@ -4099,6 +4100,7 @@ function installCardTransport(view){
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
                                                 report=lambda _line: reported.set())
         self.addCleanup(cache.close)
+        _ = cache.get()
         path = self.file_list_handoff(keeper)
         key = self.question('A second source changed?')
         with (patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as full,

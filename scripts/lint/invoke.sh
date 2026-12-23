@@ -64,10 +64,8 @@ fi
 if [[ -z "${CARGO_MAKEFLAGS:-}" && -c /dev/steve && -r /dev/steve && -w /dev/steve ]]; then
     export CARGO_MAKEFLAGS="--jobserver-auth=fifo:/dev/steve"
 fi
-# Runs that share a pool also share memory. One full Hana test build started 87
-# mold processes at the same time, and they held 12 GiB. With MOLD_JOBS=1 each
-# mold waits for the lock file in XDG_RUNTIME_DIR, so one program links at a time.
-# The lock ends with the process that holds it.
+# The Cargo wrapper sets MOLD_JOBS=1 for builds in a FIFO pool.
+# Export it here so that doc and clippy --fix keep the limit when they leave the pool.
 if [[ "${CARGO_MAKEFLAGS:-}" == *--jobserver-auth=fifo:* ]]; then
     export MOLD_JOBS=1
 fi

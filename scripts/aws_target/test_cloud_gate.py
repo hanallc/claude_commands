@@ -1420,7 +1420,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_gate_startup_skips_a_blob_timestamp(self) -> None:
         import sqlite3
-        self.record_gate_startup()
+        self.record_gate_startup(seconds=90)
+        cloud_gate.append_launch(self.state, {'attempt': 'startup-history', 'result': 'launched',
+            'time': self.now - 180, 'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
+            gate_job=GATE_JOB_NOT_RECORDED)
         cloud_gate.append_launch(self.state, {'attempt': 'bad-startup', 'result': 'launched',
             'time': self.now - 180, 'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
             gate_job=GATE_JOB_NOT_RECORDED)
@@ -5339,6 +5342,50 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         assert booking is not None
         self.assertEqual(booking.state, ledger.GateTerminated(int(started), 'i-cleanup'))
 
+    def test_stop_reports_booking_end_only_after_an_empty_launch_lookup(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=4\nresult_poll_s=2')
+        region = 'fixture-region'
+        expires = int(self.now) + 1020
+        reservation = ledger.GateReservation('attempt', int(self.now), expires, Decimal('.8'), Decimal('.02'),
+                                             region=region)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+        cloud_gate.save(self.folder / 'launch.json', {'region': region, 'arguments': {'ClientToken': 'fixture-token'}})
+        sidecar = self.folder / 'sidecar'
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake), self.book,
+            self.settings, sidecar, clock=lambda: self.now, pause=self.advance)
+        unit = cloud_gate_run.gate_unit(self.folder)
+        arguments = ['cloud_gate', '--cleanup', str(self.folder), '--directory', str(self.state),
+                     '--sidecar', str(sidecar), '--settings', str(self.settings)]
+        gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, '', '')
+        for lookups in (('empty',), ('error',), ('empty', 'found')):
+            with self.subTest(lookups=lookups):
+                controller = process_stop.GateController.register(unit, 10, self.folder)
+                self.fake.confirm_termination = False
+                self.fake.commands.clear()
+                with (mock.patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(controller.record),
+                                                  'INVOCATION_ID': 'a' * 32, 'USER_ZONE': 'Asia/Bangkok'}),
+                      mock.patch.object(sys, 'argv', arguments), redirect_stderr(StringIO()),
+                      mock.patch.object(cloud_gate, 'GateWorker', return_value=worker)):
+                    self.assertTrue(process_stop.start_gate_controller())
+                    for lookup in lookups:
+                        self.fake.has_instance = lookup == 'found'
+                        if lookup == 'error':
+                            self.fake.describe_errors = [AwsUnavailable('lookup failed')]
+                        self.assertEqual(cloud_gate.main(), 1)
+                self.assertTrue(any('Name=client-token,Values=fixture-token' in call for call in self.fake.commands))
+                self.assertEqual(self.fake.terminated, 'found' in lookups)
+                self.assertFalse(controller.record.with_suffix('.clean').exists())
+                with (mock.patch.object(process_stop, 'read_user_unit', return_value=gone),
+                      mock.patch.object(time, 'time', return_value=self.now),
+                      self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as stop):
+                    controller.stop()
+                expected = ('No machine was found. The booking stays until 08:17.' if lookups == ('empty',) else
+                            'No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: '
+                            + f'{unit}. Read {controller.log_path}.')
+                self.assertEqual(str(stop.exception), expected)
+                booking, = self.book.read_snapshot().gate_reservations
+                self.assertTrue(ledger.gate_is_open(booking))
+
     def test_cleanup_reports_spending_changes_without_writing_the_receipt(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=4\nresult_poll_s=2')
         attempt, region = ledger.text(self.request, 'attempt'), 'fixture-region'
@@ -6031,7 +6078,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1), self.book, self.settings, sidecar)
         worker.kept_modules = 2
         _ = (self.folder / 'gate.log').write_text('Runner: 3 modules, whole machine, 8 CPUs\nfixture/test_ok.py exit=0 seconds=1.00\n')
-        worker.publish_log(self.folder)
+        _ = worker.publish_log(self.folder)
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 3, 5))
 
     def test_a_lost_box_keeps_only_modules_with_no_red_or_stopped_result(self) -> None:
@@ -6039,7 +6086,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 + 'fixture/test_b.py exit=0 seconds=2.00\nfixture/test_c.py exit=0 seconds=3.00 stopped\n'
                 + 'other/test_d.py exit=0 seconds=4.00\n')
         modules = ['scripts/fixture/test_a.py', 'scripts/fixture/test_b.py', 'scripts/fixture/test_c.py']
-        self.assertEqual(cloud_gate_run.lost_box_passes(text, modules), {'scripts/fixture/test_a.py': 1.5})
+        self.assertEqual(cloud_gate_run.lost_box_passes(StringIO(text), modules), {'scripts/fixture/test_a.py': 1.5})
 
     def test_a_request_keeps_lost_passes_but_never_drops_every_module(self) -> None:
         box: dict[str, object] = {'attempt': 'lost', 'kept': [{'module': 'scripts/a/test_a.py', 'seconds': 1.5}]}

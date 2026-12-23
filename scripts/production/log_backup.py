@@ -530,7 +530,7 @@ def alert_failure() -> None:
     scripts = Path(__file__).resolve().parents[1]
     try:
         result = limited(tuple(session_send.send_argv(
-            *failure_alert(), urgent=False, send_script=scripts / "message/send.py", python_interpreter=scripts / "lib/py",
+            *failure_alert(), urgent=False, python_interpreter=scripts / "lib/py",
         )))
     except (OSError, ValueError) as error:
         print(f"log_backup: the failure alert did not send: {error}", file=sys.stderr)

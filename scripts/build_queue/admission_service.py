@@ -79,7 +79,7 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use
 from scripts.build_queue import memory_trace
 from scripts.build_queue import cloud_progress
-from scripts.build_queue import person_actions, queue_snapshot
+from scripts.build_queue import approved_moves, person_actions, queue_snapshot
 from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import BoxTransport, ExecutionTransport, HanaGpuNextestTransport, is_box_target
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
@@ -128,6 +128,21 @@ class ProviderConfiguration:
     fixed_eligibility: dict[str, dict[str, placement.AllowedHost | placement.FixedExclusion]] = field(default_factory=dict)
     source_folders: dict[str, str] = field(default_factory=dict)
     mac_claims: dict[str, tuple[StatePaths, tuple[HeldClaim, ...]] | OSError | ValueError] = field(default_factory=dict)
+    lost_mac_waits: dict[str, tuple[tuple[HeldClaim, str], ...]] = field(default_factory=dict)
+
+    def lost_mac_claim_wait(self, destination: placement.PlacementDestination) -> str:
+        """Name the lost claim that holds the Mac lane, or give no text. Read the reasons of a target once per pass."""
+        from scripts.mac_test import claim_state, mac_test
+
+        target = destination.target
+        try:
+            paths = claim_state.state_paths("" if target == "mac" else target)
+            if target not in self.lost_mac_waits:
+                self.lost_mac_waits[target] = mac_test.lost_claim_waits(paths)
+        except (OSError, ValueError):
+            self.lost_mac_waits[target] = ()
+            return ""
+        return mac_test.lost_claim_wait(paths, self.lost_mac_waits[target], destination.scope)
 
     def source_folder(self, folder: str) -> str:
         """Resolve each source folder once per pass."""
@@ -283,7 +298,8 @@ class ScalerReader(Protocol):
              pin: GatePin = NO_PIN) -> ScalerEligibility: ...
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
-                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]: ...
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                 run: placement.SpendingRun = placement.SpendingRun.GATE) -> Future[ScalerEligibility]: ...
 
     def close(self) -> None: ...
 
@@ -300,7 +316,8 @@ class InProcessScalerReader:
         return answer
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
-                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]:
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                 run: placement.SpendingRun = placement.SpendingRun.GATE) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending, start_limit_notice_delivery
 
@@ -308,7 +325,7 @@ class InProcessScalerReader:
 
         answer: Future[ScalerEligibility] = Future()
         started = time.monotonic()
-        eligibility = aws_gate_spending(bindings, now, daily_limit=daily_limit)
+        eligibility = aws_gate_spending(bindings, now, daily_limit=daily_limit, run=run)
         start_limit_notice_delivery(eligibility, now + (time.monotonic() - started))
         answer.set_result(eligibility)
         return answer
@@ -3515,9 +3532,9 @@ class AdmissionServer:
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
         self.scaler_readings: dict[tuple[str, SuiteMode, type[DailyLimitScope], GatePin], ScalerReading] = {}
         self.scaler_reader: ScalerReader = scaler_reader if scaler_reader is not None else InProcessScalerReader()
-        # The newest finished AWS spending check, and the check that runs, for each daily limit scope.
-        self.aws_spending: dict[type[DailyLimitScope], SpendingAnswer] = {}
-        self.aws_spending_check: dict[type[DailyLimitScope], SpendingAnswer] = {}
+        # The newest finished AWS spending check, and the check that runs, for each daily limit scope and kind of run.
+        self.aws_spending: dict[tuple[type[DailyLimitScope], placement.SpendingRun], SpendingAnswer] = {}
+        self.aws_spending_check: dict[tuple[type[DailyLimitScope], placement.SpendingRun], SpendingAnswer] = {}
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -3576,6 +3593,7 @@ class AdmissionServer:
         self.pending_configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration | NoPass = NoPass()
         self.priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
         self.bumps: person_actions.BumpProgress = person_actions.BumpProgress()
+        self.moves: approved_moves.MoveProgress = approved_moves.MoveProgress()
         self.pending_priority: PendingPriorityRoster | NoPendingPriorityRoster = NoPendingPriorityRoster()
         self.queue_changes: deque[OrderedQueueChange] = deque()
         self.priority_history: PriorityHistoryReadable | PriorityHistoryUnreadable = PriorityHistoryReadable()
@@ -3715,6 +3733,7 @@ class AdmissionServer:
             self.placement_replacements = ReplayLedger(state.placement_replacements)
             self.spacing, self.priority = state.spacing, state.priority
             self.bumps = state.bumps
+            self.moves = state.moves
             self.build_history_generation = state.build_history_generation
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
@@ -3942,7 +3961,7 @@ class AdmissionServer:
             self.build_history_generation, self.run_places, self.caller_versions,
             (*self.lifecycle_outbox, *(job.entry for job in self.source_alert_jobs)),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
-            queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
+            queue_pins=self.queue_pins, bumps=self.bumps, moves=self.moves, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
@@ -5644,6 +5663,7 @@ class AdmissionServer:
               ) -> gate.PassResult | gate.UnusableAdmissionConfiguration:
         self.last_pass_started = self.clock.monotonic()
         self._apply_bumps()
+        self._apply_moves()
         self._prune_runs()
         self._prune_verify_run_slots()
         self.configuration = configuration
@@ -8528,9 +8548,25 @@ done
         if saved is None:
             return placement.RetryAt(0)
         retry = saved.retry
+        report = saved.terminal_report
+        if (isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.outcome, (placement.AttemptDeclined, placement.PrelaunchRefused))
+                and placement.spending_refusal(destination, report.outcome.reason)):
+            reason = report.outcome.reason
+            if isinstance(request.constraints.selection, placement.PinnedHost):
+                return placement.DoNotRetry(reason)
+            # A saved final refusal uses the original report time after a reload.
+            if isinstance(retry, placement.DoNotRetry) and retry.reason == reason:
+                kind = report.outcome.decline_kind if isinstance(report.outcome, placement.PrelaunchRefused) else "temporary"
+                retry = placement.retry_decision(destination, reason, report.received_at, self._decline_wait_seconds(), kind)
+            if isinstance(retry, placement.RetryAt):
+                if self.clock.now() < retry.deadline:
+                    return placement.TemporaryExclusion(reason)
+                spending = self._aws_gate_spending(COUNTED_IN_DAILY_LIMIT, run=placement.SpendingRun.HANA)
+                if not isinstance(spending, placement.AllowedHost):
+                    return spending or placement.TemporaryExclusion(reason)
         if destination.target == "cargo-aws":
             return retry
-        report = saved.terminal_report
         # A guest retry after settlement can reuse the current availability reading.
         if (isinstance(retry, placement.RetryAt)
                 and (destination.provider == "scaler" or guest)
@@ -9082,13 +9118,15 @@ done
         except OSError:
             store.note_error(f"mac grant record: {path}")
 
-    def _aws_gate_spending(self, daily_limit: DailyLimitScope
+    def _aws_gate_spending(self, daily_limit: DailyLimitScope, *,
+                           run: placement.SpendingRun = placement.SpendingRun.GATE
                            ) -> placement.AllowedHost | placement.TemporaryExclusion | None:
         """Give the spending answer for the current AWS grants, or None while the check for them runs.
 
         The check runs off the loop thread. An answer applies only to the grants that it read, so a new grant makes
         the next AWS gate wait for a new answer. A new check starts after each waiting pass.
         A run outside the daily limit gets the answer of its own scope.
+        A Hana step that a limit refused asks again after each decline wait, and all such steps share the answer.
         """
         try:
             bindings = tuple(sorted((self._aws_gate_binding(self.assignments[key].assignment)
@@ -9098,18 +9136,22 @@ done
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
         now = self.clock.now()
-        scope = type(daily_limit)
+        scope = type(daily_limit), run
         check = self.aws_spending_check.get(scope)
         if check is not None and check.eligibility.done():
             self.aws_spending[scope] = check
             del self.aws_spending_check[scope]
         answer = self.aws_spending.get(scope)
+        if (run is placement.SpendingRun.HANA and answer is not None
+                and now - answer.started_at < self._decline_wait_seconds()
+                and isinstance(refused := answer.eligibility.result(), placement.TemporaryExclusion)):
+            return refused
         if answer is not None and answer.bindings != bindings:
             answer = None
         if scope not in self.aws_spending_check and (
                 answer is None or now - answer.started_at >= self._waiting_pass_interval()):
             check = SpendingAnswer(bindings, now,
-                                   self.scaler_reader.spending(bindings, int(now), self._wake_loop, daily_limit))
+                                   self.scaler_reader.spending(bindings, int(now), self._wake_loop, daily_limit, run))
             if check.eligibility.done():
                 self.aws_spending[scope] = answer = check
             else:
@@ -9330,7 +9372,7 @@ done
                                   or _waits_for_mac_berth(candidate.eligibility.reason)))
                     and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
-                                                            self._decline_wait_seconds()),
+                                                            self._decline_wait_seconds(), pinned_host=True),
                         placement.DoNotRetry) for candidate in selected):
                 reason = "; ".join(candidate.eligibility.reason for candidate in selected
                     if isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion)))
@@ -9431,7 +9473,7 @@ done
         """Publish pass reasons and check that each assignment still holds its place."""
         waits = self.placement_candidate_waits.get(episode)
         if not waits:
-            return candidates
+            return tuple(self._with_lost_mac_claim(candidate) for candidate in candidates)
         reading: list[placement.CandidateEligibility] = []
         for candidate in candidates:
             wait = waits.get(candidate.destination)
@@ -9449,7 +9491,18 @@ done
                               else placement.PLACEMENT_REASON_TEXT["busy"])
             reading.append(replace(candidate, eligibility=placement.TemporaryExclusion(reason))
                            if reason is not None else candidate)
-        return tuple(reading)
+        return tuple(self._with_lost_mac_claim(candidate) for candidate in reading)
+
+    @staticmethod
+    def _with_lost_mac_claim(candidate: placement.CandidateEligibility) -> placement.CandidateEligibility:
+        """Name the lost run that holds the Mac and why its claim stays, in place of a busy reason."""
+        state = candidate.eligibility
+        if (candidate.destination.provider != "mac" or not isinstance(state, placement.TemporaryExclusion)
+                or not (placement.candidate_reason_words(state.reason) == placement.PLACEMENT_REASON_TEXT["busy"]
+                        or state.reason.startswith(placement.MAC_ASSIGNMENT_HOLD_PREFIX))):
+            return candidate
+        reason = _provider_configuration().lost_mac_claim_wait(candidate.destination)
+        return replace(candidate, eligibility=placement.TemporaryExclusion(reason)) if reason else candidate
 
     def _newer_remote_free_readings(self, queued: list[wire.PlacementRequest]
                                    ) -> dict[tuple[str, placement.PlacementDestination], float]:
@@ -10710,7 +10763,9 @@ done
         if assignment.destination.provider == "scaler" and request is not None:
             pin = (request.constraints.aws_only if request.identity.gate_targets is not None
                    else command_pin(request.constraints.command))
-        return placement.retry_decision(assignment.destination, reason, received_at, wait, kind, gate_pin=pin)
+        pinned_host = request is not None and isinstance(request.constraints.selection, placement.PinnedHost)
+        return placement.retry_decision(assignment.destination, reason, received_at, wait, kind, gate_pin=pin,
+                                        pinned_host=pinned_host)
 
     def _close_for_report(self, saved: records.SavedPlacementAssignment, report: placement.TerminalAttemptReport, *,
                           persist_change: bool = True) -> None:
@@ -11009,8 +11064,8 @@ done
                 retained = request.claim if isinstance(request.claim, placement.ProviderClaimReference) else saved.provider
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
-                retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at,
-                                                 self._decline_wait_seconds())
+                retry = self._retry_declined_placement(assignment, request.reason, terminal.received_at,
+                                                        self._decline_wait_seconds(), "temporary")
                 if assignment.destination.provider == "scaler":
                     refused = replace(refused, retry=retry)
                     self.assignments[key] = refused
@@ -12348,6 +12403,114 @@ done
             self.persist()
             if not self._settle_priority():
                 return
+
+    def _move_unit(self, step_key: str) -> str | approved_moves.ActionRefused:
+        """Return the unit of the exact waiting run or kept place of a move (List 408)."""
+        for held in self.held_places:
+            if records.kept_id(held) == step_key:
+                return held.unit
+        # The saved place keeps the same key while a live waiter reconnects.
+        for place in self.places.values():
+            if place.move_id != step_key:
+                continue
+            request = self.placement_requests.get(place.episode)
+            if (place.episode in self.reservations
+                    or not (self._placement_waiting(request) if request is not None else self._live(place.owner))):
+                break
+            identity = place.queue_identity
+            unit = identity.get("unit", "")
+            session = identity["session_id"]
+            if not unit and session:
+                unit = gate.queue_unit(unit, session, gate.priority_labels([session]))
+            return "" if unit in (OWNER_NOT_RECORDED, "—") else unit
+        return approved_moves.ActionRefused("the run left the queue")
+
+    def _numbered_move_ids(self, order: Sequence[str], step_key: str) -> list[str]:
+        """Read the ids that have a place number on the Builds page, in queue order."""
+        shown = {member.row_id for member in self.move_line.order()}
+        if step_key not in shown:
+            # After a restart no line is published yet: number each run that has not started.
+            started = {place.move_id for place in self.places.values() if place.episode in self.reservations}
+            shown = set(order) - started - self._hidden_speculative_waits() - self._scaler_fallback_waits()
+        return [row_id for row_id in order if row_id in shown]
+
+    def _move_to_place(self, step_key: str, to_place: int) -> tuple[int, int] | approved_moves.ActionRefused:
+        """Pin one run as a page drag to that place does; return its old and new place (List 408)."""
+        full_order = self._full_queue_ids()
+        if step_key not in full_order:
+            return approved_moves.ActionRefused("the run left the queue")
+        if step_key in self.lost_move_ids:
+            return approved_moves.ActionRefused("the run lost its start and keeps its place at the head")
+        numbered = self._numbered_move_ids(full_order, step_key)
+        from_place = numbered.index(step_key) + 1
+        # The page keeps the merge test runs and the other runs in two groups; a move stays in its group (List 1670).
+        group = self._move_group(full_order, step_key)
+        ahead = [row_id for row_id in numbered if row_id != step_key][:to_place - 1]
+        neighbor = next((row_id for row_id in reversed(ahead) if row_id in group), None)
+        protected = sum(member in self.lost_move_ids for member in group)
+        _, self.queue_pins = move_queue_pin(group, self.queue_pins, step_key,
+            QueueHeadAnchor() if neighbor is None else QueueRowAnchor(neighbor), protected)
+        self.pass_stale = True
+        return from_place, self._numbered_move_ids(self._full_queue_ids(), step_key).index(step_key) + 1
+
+    def _apply_action(self, entry: approved_moves.PersonAction, progress: approved_moves.MoveProgress
+                      ) -> approved_moves.MoveProgress | approved_moves.ActionRefused:
+        """Apply one saved grant, revoke or move (List 408)."""
+        action = entry.action
+        if isinstance(action, approved_moves.GrantMoves):
+            saved_grant = approved_moves.SavedGrant(action, entry.words, entry.actor, entry.written_at)
+            return replace(progress, grants={**progress.grants, entry.id: saved_grant})
+        if isinstance(action, approved_moves.RevokeGrant):
+            saved = progress.grants.get(action.grant)
+            if saved is None:
+                return approved_moves.ActionRefused(f"no grant {action.grant}")
+            if not isinstance(saved.revoked_at, approved_moves.NotRevoked):
+                return approved_moves.ActionRefused("the grant was revoked")
+            return replace(progress, grants={**progress.grants, action.grant: replace(saved, revoked_at=entry.written_at)})
+        unit = self._move_unit(action.step_key)
+        if isinstance(unit, approved_moves.ActionRefused):
+            return unit
+        grants, words = progress.grants, entry.words
+        if isinstance(action.approval, approved_moves.GrantApproval):
+            grant = action.approval.grant
+            saved = grants.get(grant)
+            if saved is None:
+                return approved_moves.ActionRefused(f"no grant {grant}")
+            if refusal := approved_moves.grant_refusal(saved, entry.agent, unit, entry.written_at):
+                return approved_moves.ActionRefused(refusal)
+            # One use of the grant is spent in the same state change that applies the move.
+            grants, words = {**grants, grant: replace(saved, used=saved.used + 1)}, saved.words
+        elif not words.strip():
+            return approved_moves.ActionRefused("the move has no words of nate")
+        places = self._move_to_place(action.step_key, action.to_place)
+        if isinstance(places, approved_moves.ActionRefused):
+            return places
+        from_place, to_place = places
+        # A new move of the same run replaces its earlier move.
+        move = approved_moves.AppliedMove(entry.id, unit, entry.actor, entry.agent, words, action.approval,
+                                          action.from_place or from_place, entry.written_at, to_place)
+        return replace(progress, moves={**progress.moves, action.step_key: move}, grants=grants)
+
+    def _apply_moves(self) -> None:
+        """End the moves of runs that left the line, then apply each new move record (List 408)."""
+        if self.moves.moves:
+            waiting = {place.move_id for place in self.places.values() if place.episode not in self.reservations}
+            waiting.update(records.kept_id(place) for place in self.held_places)
+            if not self.moves.moves.keys() <= waiting:
+                # A move ends when its run starts, cancels or exits; the same rule holds after a restart.
+                self.moves = replace(self.moves, moves={key: move for key, move in self.moves.moves.items()
+                                                       if key in waiting})
+                self.persist()
+        for offset, entry in approved_moves.pending_actions(self.state_dir, self.moves.offset):
+            progress = replace(self.moves, offset=offset)
+            result = self._apply_action(entry, progress)
+            if isinstance(result, approved_moves.ActionRefused):
+                refused = approved_moves.ActionNotApplied(entry.id, entry.unit, entry.actor, result.reason)
+                self.moves = replace(progress, refusals=(*progress.refusals, refused))
+            else:
+                self.moves = replace(result, refusals=tuple(
+                    refusal for refusal in result.refusals if refusal.actor != entry.actor))
+            self.persist()
 
     def _mutation_reply(self, key: str, reply: wire.Ok | wire.Refused | wire.QueueMoveConflict,
                         reservation: str = "") -> list[wire.Reply]:

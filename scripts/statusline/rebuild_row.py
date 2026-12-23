@@ -310,7 +310,7 @@ class RebuildNeedsUnavailable:
 class PartialRebuildNeeds:
     """The readable requests from a folder with one or more damaged records."""
 
-    reason: str
+    reasons: tuple[str, ...]
     summaries: OpenRebuildNeeds
 
     def __iter__(self) -> Iterator[need.MachineNeeds]:
@@ -736,10 +736,9 @@ def read_compared_changes(config: str | Path, answer: RebuildAnswer) -> dict[str
             if (changes := matched_changes(answer, machine, cached)) is not None}
 
 
-def read(config: str | Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = time.time,
-         read_only: bool = False) -> RebuildAnswer:
-    """Combine cached comparisons and open rebuild needs. A read-only call leaves observations intact."""
-    answer = read_comparison_cache(config, clock, read_only=read_only)
+def read(config: str | Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = time.time) -> RebuildAnswer:
+    """Combine cached comparisons and open rebuild needs."""
+    answer = read_comparison_cache(config, clock)
     errors: list[str] = []
     try:
         needs = tuple(need.read_needs(errors))
@@ -747,7 +746,7 @@ def read(config: str | Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = ti
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         return replace(answer, needs=RebuildNeedsUnavailable(str(error)))
     return replace(answer, machines=tuple(machine for machine in MACHINES if machine in machines),
-                   needs=PartialRebuildNeeds("\n".join(errors), needs) if errors else needs)
+                   needs=PartialRebuildNeeds(tuple(errors), needs) if errors else needs)
 
 
 _cache_path_failures: dict[Path, str] = {}
@@ -845,27 +844,26 @@ def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
     return ObservedMachineNeed(comparison.needed, False)
 
 
-def read_comparison_cache(config: str | Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
+def read_comparison_cache(config: str | Path, clock: Callable[[], float]) -> RebuildAnswer:
     """Read the configured comparison cache without evaluating systems."""
     try:
         source = conf.path(config)
         cache = cache_path(config)
     except (OSError, ValueError, KeyError) as error:
-        if not read_only:
-            _report_cache_path_failure(Path(config), Path(config), error)
+        _report_cache_path_failure(Path(config), Path(config), error)
         return RebuildAnswer((), False)
-    if not read_only and not cache.exists():
+    if not cache.exists():
         # Lock files beside a missing cache would change the folder that its watchers read.
         answer = _read_cache_file(source, cache, clock)
         if not answer.configured_revision():
             return answer
-    with (nullcontext(set[str]()) if read_only else _lock_observations(cache)) as unavailable:
-        answer = _read_cache_file(source, cache, clock, read_only=read_only)
+    with _lock_observations(cache) as unavailable:
+        answer = _read_cache_file(source, cache, clock)
         if answer.configured_revision():
             answer = _with_saved_running_paths(answer, lambda: _read_changes(cache))
             compared: list[str] = []
             for machine in MACHINES:
-                result = _observe_machine_need(cache, machine, answer, locked=not read_only and machine not in unavailable,
+                result = _observe_machine_need(cache, machine, answer, locked=machine not in unavailable,
                                                report_failure=_report_comparison_failure)
                 if result.needed:
                     compared.append(machine)
@@ -921,7 +919,7 @@ def _decode_machine_comparison(machine: str, marker: RebuildNeedMarker, *,
     return DecodedMachineComparison(marker is RebuildNeedMarker.VALID, outcome, reading, path)
 
 
-def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
+def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float]) -> RebuildAnswer:
     """Read the comparison cache without evaluating systems."""
     try:
         with cache.open(encoding="utf-8") as stream:
@@ -929,12 +927,10 @@ def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float], *, r
             stamp = os.fstat(stream.fileno())
         config_stamp = config.stat()
     except (OSError, ValueError) as error:
-        if not read_only:
-            _report_cache_path_failure(config, cache, error)
+        _report_cache_path_failure(config, cache, error)
         return RebuildAnswer((), True)
-    if not read_only:
-        with _cache_path_failure_lock:
-            _ = _cache_path_failures.pop(config, None)
+    with _cache_path_failure_lock:
+        _ = _cache_path_failures.pop(config, None)
     try:
         if len(lines) < 4 or not lines[1].isascii() or not lines[1].isdecimal():
             return RebuildAnswer((), True)

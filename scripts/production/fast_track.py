@@ -947,4 +947,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A push and its check wait for a test machine. Their late imports must keep the code that they started with (List 6098).
+    if not {"--pending", "--mark-reviewed", "--close-restore"} & set(sys.argv):
+        from scripts.production.gate import pin_checkout_code
+
+        pin_checkout_code()
     raise SystemExit(main())
