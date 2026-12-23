@@ -90,6 +90,7 @@ class VerifyMacResultsTests(VerifyMacOffloadFixture):
         accepted = {
             "natedev": ["usual", "producer natedev pin", "Linux output"],
             "mac": ["usual", "Mac"],
+            "mac-linux": ["usual"],
             "hana-gpu": ["usual"],
             "cargo-aws": ["usual"],
         }
@@ -98,6 +99,8 @@ class VerifyMacResultsTests(VerifyMacOffloadFixture):
             for name, setting in requests.items())
         for target, expected in accepted.items():
             with self.subTest(target=target):
+                for old in self.saved_results():
+                    old.unlink()
                 record = ('EXIT_STATUS=0; cache_record pass 1' if target == "natedev"
                           else f'record_remote_pass "$RUN_LOG" 1 {target}')
                 result = self.call_mac_functions(f"""
@@ -112,6 +115,9 @@ echo "output of the run" > "$RUN_LOG"
                 answers = [line.removeprefix("answers: ") for line in result.stdout.splitlines()
                            if line.startswith("answers: ")]
                 self.assertEqual(answers, expected, result.stdout + result.stderr)
+                saved, = self.saved_results()
+                hosts = [line for line in saved.read_text().splitlines() if line.startswith("host=")]
+                self.assertEqual(hosts, [] if target == "natedev" else [f"host={target}"])
 
 
 if __name__ == "__main__":

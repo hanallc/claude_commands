@@ -5723,7 +5723,7 @@ cache_lookup() {
             esac
         done <<< "$record_text"
         if [[ "$kind" == pass ]]; then
-            # Pass records must match the requested host. A natedev record has no host line.
+            # Pass records must match the requested host. A natedev test record has no host line.
             if [[ ( ( "$LOCAL_ONLY" == 1 || -n "${LOCAL_FACT:-}" ) && -n "$host" ) || ( "$MAC_ONLY" == 1 && "$host" != mac ) ]]; then
                 continue
             fi
@@ -5777,8 +5777,9 @@ build_seconds() {
 # Records a pass, or a lint failure, under the tree its verdict was judged on
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
 # so a peer queued on the same call finds it. A record replaces the other kind
-# on the same tree. The third word names the remote target of a pass (`host=<target>`).
-# A natedev-pinned call reuses no remote pass, and a Mac call reuses only a Mac pass. Fails when there is nothing to record,
+# on the same tree. The third word names the remote target of a test pass
+# (`host=<target>`). A natedev-pinned call reuses no remote test pass, and a Mac
+# call reuses only a Mac pass. Fails when there is nothing to record,
 # or when the tree has changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
