@@ -6902,16 +6902,37 @@ async function pasteImage(id, png, scenario) {
         self.assertNotIn(b'value="retry"', self.http("GET", images.PAGE_PATH)[2])
 
     def test_image_answer_refuses_a_failed_list_save(self) -> None:
-        _, _, item = self.list_item()
+        keeper, _, item = self.list_item()
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
         token = images.request_token(images.console_token(self.root), record["id"])
         body = urlencode({"image": record["id"], "token": token, "feedback": "Too dark.", "action": "feedback"})
-        with patch.object(the_list, "save_image_answer", side_effect=OSError("disk unavailable")):
+        wait_for_delivery = self.watch_deliveries(record["id"])
+        failures: list[tuple[int, str]] = []
+        report = serve.ReviewLinksHandler.browser_failure
+
+        def capture(handler: serve.ReviewLinksHandler, status: int, reason: str, error: Exception) -> None:
+            failures.append((status, reason))
+            report(handler, status, reason, error)
+
+        with (patch.object(serve.ReviewLinksHandler, "browser_failure", capture),
+              patch.object(send_hold, "result_wait", return_value=0),
+              patch.object(the_list, "save_image_answer", side_effect=OSError("disk unavailable"))):
             status, _, answer = self.http("POST", images.PAGE_PATH, body)
-        self.assertEqual(status, 503)
-        self.assertIn(f"Could not save the answer on {item.id}", answer.decode())
-        self.assertNotIn("the owner did not get", answer.decode())
-        self.assertEqual(self.sent, [])
+            self.assertEqual(status, 202, answer)
+            self.assertEqual(self.sent, [])
+        code, reason = failures[0]
+        self.assertEqual(code, 503)
+        self.assertIn(f"Could not save the answer on {item.id}", reason)
+        self.assertNotIn("the owner did not get", reason)
+        key = cast(dict[str, str], json.loads(answer))["hold"]
+        assert self.holds is not None
+        result = self.holds.result(key, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(result, send_hold.HeldResponse), result
+        self.assertEqual(result.status, 200, result.body)
+        wait_for_delivery(record["id"])
+        saved = list_records.load(keeper.id, item.id)
+        self.assertEqual(sum(isinstance(entry.what, str) and "Too dark." in entry.what for entry in saved.log), 1)
+        self.assertEqual(len(self.sent), 2)
 
     def test_a_removed_legacy_picture_sends_owner_feedback_without_a_list_write(self) -> None:
         keeper, _producer, item = self.list_item()

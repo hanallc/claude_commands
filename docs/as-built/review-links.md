@@ -2642,6 +2642,7 @@ Select Undo before the notice fades to add the tag again.
 The same signed List action path uses `the_list.add_tag` and `the_list.remove_tag` to save the record header.
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
+If a receipt confirms the save but omits the tags, the List reads the current tags without a save error.
 If a save fails, the List reads the item's current tags.
 If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
@@ -3542,6 +3543,7 @@ An unreadable queue blocks replacement. After the deadline, the sender reports t
 At the copy limit, the producer archive alerts the sender or the duty holder. A parent in that role can receive both alerts.
 The List timer is the only retry loop for a notice that a List item holds, Studio notices included.
 A second thread repeats messages that no List item holds, such as the words of a Review row.
+The same thread checks the open saves and the receipts of those messages.
 The List timer starts the sender for each retry when the owner uses another host.
 The server reads the key file once per round with open notices. The file on natedev measures 26 MB.
 Alert cleanup skips a damaged Go record because no send uses it. A Go record that the server cannot read stops the cleanup.
@@ -5669,7 +5671,8 @@ The page sets the countdown start time to the time it shows the toast. A busy pa
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 Each read has its own timeout.
 A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
-A pending answer starts another read with a new timeout.
+If the server cannot read the page timeout, it waits up to 0.25 s for the result.
+Each pending answer gives the next read a new timeout.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 The server stores the request immediately. It waits for the Undo time to end before it applies the action.
 When `undo_seconds` is zero, the server stores the request and applies it immediately.
@@ -5680,7 +5683,13 @@ A request with no ID ends with its reply. The server does not repeat it, because
 In a List stop (`docs/as-built/list-stop.md`), the server also saves a List POST that has no Undo hold, with no Undo time.
 It answers 202 with the hold ID and the reason "The server saved your action. It applies when the List is released."
 Each held request stays pending until the release, also after a server restart, and then applies one time.
-A page read that stops at the 300 s limit does not cancel the request. The New item command reads until the result is final.
+A page read that stops at the 300 s limit does not cancel the request.
+In a List stop, the New item command reads until the result is final.
+With no List stop, the command does not wait for a held save. It ends after `page_request_timeout_seconds` and says that the server has the item and repeats the save.
+The command gives that text only when the server gave a hold for this request.
+If the server gives no answer, the command says that the result is not known and that a second run is safe.
+The command keeps its draft in both cases. A second run sends the same request ID, so it files the item only one time.
+When the server finds the filed item at a repeat, its result also gives the List number, the owner and the producer.
 New item shows the receipt after the save even when Undo is off.
 The receipt preserves line breaks and fades for three seconds per line.
 A successful Scheduled send keeps the dialog closed and refreshes the List.
@@ -6235,6 +6244,65 @@ The first message uses the submission request ID. A late picture uses `screensho
 If a stored investigation has no item, the server files a task with the words.
 
 ## Receipts for held saves
+
+The server stores each save before it runs the handler.
+If a temporary fault interrupts a stored save, these routes return HTTP 202 with `X-Send-Hold: held`.
+
+- The List, Studio List actions and Go
+- Mockups and both New item paths
+- Kill and queue moves on Builds
+- Settings at `/console/tune`
+
+The server supplies an ID when the browser omits it.
+The page follows the hold until it gets the result.
+The server checks the receipt before each retry and completes only the missing steps.
+Review cards keep their direct replies.
+A request that starts or discards a page picture is not a save, so the page gets its error at once.
+A queue refusal returns HTTP 400. A stale move returns HTTP 409.
+Kill checks the original handle against the current run before it stops the process.
+
+The server scans for interrupted New item messages at startup.
+After that, the retry timer gets a marker only when its claim fails.
+It keeps the marker until the claim saves, and then the claim path until delivery ends.
+A retry uses the saved claim if the marker has gone.
+The server reports each error for a file once and continues to retry the file.
+
+All senders share the receipt watch for a server root.
+Each pass also reads the watch files that another process wrote.
+A tracked Review stores its held recipients and time in `review_dispatch`.
+Each other held Review or change message has a separate file for its attempt.
+A recipient that is paused at the send, or whose group ended, has a watch too.
+The watch checks staff receipts without sending the message again.
+A hold leaves the page result and the immediate alerts for failed recipients unchanged.
+If the write of a watch file fails for a Studio message, its held recipient gets no immediate alert.
+The server reports the failed write and keeps the message for a retry.
+A notice that a List item holds, a Go included, has no receipt watch. The sender and the List timer give its alert.
+
+After `save.receipt_alert_minutes` (60 minutes), the server alerts the item producer once.
+For a held Review or change message, it first reads the sender record of the same key, one time for each pass.
+If a session already got the alert of the sender for a recipient, the server leaves that recipient out.
+An alert of the sender that waits in a queue, a group or a pause does not count.
+If no recipient remains, the watch gets the mark of a completed alert and sends nothing.
+A pause or an unreadable record proves no alert, so the server sends its own.
+Linked change feedback uses the producer of the linked List item.
+If the producer has no route, the server uses the holder of `unrouted_alert_recipient`.
+The server never sends this alert to nate.
+Before the first try, the server saves the alert key and recipient.
+It uses both for each retry until the sender confirms the alert or the staff receipt arrives.
+If the send fails finally, the next route is the holder of `unrouted_alert_recipient`.
+If that holder is the failed recipient or is absent, the time limit starts again.
+
+Each open save uses the same time limit, which starts when the server stores the save.
+Saves that must keep their order give one alert, for the oldest open save.
+A save that waited behind another starts its time limit when it becomes the oldest.
+The alert goes to the producer of the item.
+A save without an item goes to the holder of `unrouted_alert_recipient`.
+Queue moves, Kill and settings are such saves.
+A first message of a New item whose claim fails also uses this limit.
+After the first message of a New item fails, that message gives the alert and its save gives none.
+Before that failure, the save gives its own alert.
+An open save gets no added write before its alert. The end of a List stop starts a new hour for it.
+The hold keeps the alert key across a restart. The server continues to retry the save.
 
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.
 Pass the decoded body bytes and the Undo ID.

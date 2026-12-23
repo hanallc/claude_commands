@@ -8396,11 +8396,12 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
 function listItemName(key){
  return rowIn(content,key)?.querySelector('[data-label="Item"] strong')?.textContent.trim() || key;
 }
-async function readTagResult(response){
+async function readTagResult(response,receipt=false){
  const result=await response.json();
  if(result.applied===false) return result;
  if(response.status===202 && result.reason) return {held:result.reason};
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+ if(receipt && result.state==='saved' && result.tags===undefined) return result;
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
  return result;
@@ -8409,14 +8410,14 @@ async function saveListTag(key,edit,draft,undo){
  const [keeper,id]=key.split('/');
  const {action,words,query}=edit;
  const fields=tagRequest(key,keeper,id);
- let request='',result,saved=false;
+ let request='',result,saved=false,message;
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
   request=freshListRequest(signed.request);
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
-   slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}));
+   slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
   if(result.applied===false) return false;
   if(result.held){
    if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
@@ -8424,19 +8425,21 @@ async function saveListTag(key,edit,draft,undo){
   }
   saved=true;
  }catch(error){
-  let message=error.message;
-  if(request){
-   const query=new URLSearchParams({'item-state':id,keeper});
-   if(action==='remove-tag'){
-    query.set('tag-removal-request',request);
-    query.set('tag-removal',words);
-   }
-   try{
-    result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
-   }catch{
-    message+=' The current tags could not be read.';
-   }
+  message=error.message;
+ }
+ if(request && !result?.tags){
+  const query=new URLSearchParams({'item-state':id,keeper});
+  if(action==='remove-tag'){
+   query.set('tag-removal-request',request);
+   query.set('tag-removal',words);
   }
+  try{
+   result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
+  }catch{
+   if(!saved) message+=' The current tags could not be read.';
+  }
+ }
+ if(!saved){
   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
@@ -9881,7 +9884,8 @@ function bindLinkedChange(card,view){
     pendingChangeVerdicts.delete(key);undoAll();
     return view===tableView ? undefined : refreshListOverlay(item,view);
    },
-   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
+   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view,
+    !saved && focus?.dataset.changeVerdict==='works' ? {focusButton:focus,changeKey:key} : undefined),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
