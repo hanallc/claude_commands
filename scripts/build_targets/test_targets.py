@@ -338,11 +338,14 @@ class EligibilityTests(IsolatedTargetTest):
         local = targets.LocalTarget("natedev", "linux")
         mac = targets.SshTarget("mac", "macos", self.settings)
         excluded = targets.ExcludedTarget(local, "off")
-        for configured in ((local,), (mac, local)):
+        cargo = targets.SshTarget("cargo-aws", "linux", self.root / "cloud_gate.conf")
+        for configured in ((local,), (mac, local), (cargo, local), (cargo, mac, local)):
             with (self.subTest(configured=configured), mock.patch.object(targets, "read_targets", return_value=configured),
                   mock.patch.object(eligibility, "local_command_eligibility", return_value=excluded) as decide):
                 result = targets.target_eligibility(self.root, "hana", targets.LocalRequired("fixture local route"))
                 self.assertEqual(result[-1], excluded)
+                if cargo in configured:
+                    self.assertEqual(result[0], targets.ExcludedTarget(cargo, "This target requires a direct cargo-liner nextest run"))
                 decide.assert_called_once_with(local, self.root)
 
     def test_eligibility_table_keeps_linux_and_excludes_each_mac_constraint(self) -> None:

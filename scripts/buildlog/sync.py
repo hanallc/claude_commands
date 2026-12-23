@@ -35,6 +35,7 @@ from scripts.buildlog.transfer_bytes import (
 from pathlib import Path
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.build_targets.execution_transport import is_box_target
 from scripts.build_targets.target_config import SshTarget, read_targets
 from scripts.lib import conf
 
@@ -133,8 +134,8 @@ def configured_peers() -> tuple[SyncPeer, ...]:
         return ()
     peers: list[SyncPeer] = []
     for target in read_targets():
-        # The Mac's Linux guest keeps no buildlog store: each guest gate run has a temporary home.
-        if isinstance(target, SshTarget) and target.name != MAC_LINUX_TARGET:
+        # Temporary boxes and the Mac Linux guest keep no build log between runs.
+        if isinstance(target, SshTarget) and target.name != MAC_LINUX_TARGET and not is_box_target(target.name):
             host = conf.read(target.settings).values().get("host", "")
             if not host or host.startswith("-") or any(character.isspace() for character in host):
                 raise ValueError(f"invalid sync host for {target.name}")

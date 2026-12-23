@@ -227,8 +227,11 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def test_steps_that_wait_on_an_idle_machine_message_the_outage_holder_once(self) -> None:
         """A machine that takes no work is ours to repair, so no machine sends a phone push for it."""
-        for name in ("natedev", "mac", "mac-linux", "hana-gpu"):
+        _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.cargo-aws=on\n")
+        for name in ("natedev", "mac", "mac-linux", "hana-gpu", "cargo-aws"):
             with self.subTest(machine=name):
+                if name == "cargo-aws":
+                    self.ssh_state = targets.Unreachable("failed probe")
                 notice = self.notice(name)
                 self.commands.clear()
                 if name == "natedev":

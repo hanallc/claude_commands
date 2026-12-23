@@ -97,12 +97,19 @@ class TargetSyncTests(unittest.TestCase):
         return status
 
     def test_natedev_exchanges_with_every_configured_ssh_peer(self) -> None:
-        self.assertEqual(self.exchange(), 0)
-
-        self.assertEqual(self.peers(), ["fake-mac", "fake-spare"])
-        self.assertEqual({argv[-2] for argv in self.pulls()}, {
-            f"fake-mac:{sync.REMOTE_ROOT}", f"fake-spare:{sync.REMOTE_ROOT}",
-        })
+        registry = self.registry.read_text()
+        _ = (self.registry.parent / "cloud_gate.conf").write_text("execution_transport=hana-gpu\n")
+        for box in ("", "cargo-aws"):
+            with self.subTest(box=box):
+                self.commands.clear()
+                if box:
+                    _ = self.registry.write_text(registry.replace("targets=mac,", f"targets={box},mac,")
+                        + f"kind.{box}=ssh\nplatform.{box}=linux\nsettings.{box}=cloud_gate.conf\nenabled.{box}=on\n")
+                self.assertEqual(self.exchange(), 0)
+                self.assertEqual(self.peers(), ["fake-mac", "fake-spare"])
+                self.assertEqual({argv[-2] for argv in self.pulls()}, {
+                    f"fake-mac:{sync.REMOTE_ROOT}", f"fake-spare:{sync.REMOTE_ROOT}",
+                })
 
     def test_mac_linux_guest_is_not_a_sync_peer(self) -> None:
         _ = (self.registry.parent / "mac_linux.conf").write_text("ssh.hops=mac linux-guest\nguest.user=gate-runner\n")

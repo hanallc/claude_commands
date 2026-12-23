@@ -1825,6 +1825,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.worker_at_the_daily_limit(None), {'status': 'fallback', 'reason': 'daily_limit'})
         self.assertEqual(self.fake.launches, [])
 
+        with self.subTest(target='cargo-aws'):
+            _ = self.cargo_upload_worker()
+            self.assertEqual(self.worker_at_the_daily_limit(None), {'status': 'fallback', 'reason': 'daily_limit'})
+            self.assertEqual(self.fake.launches, [])
+            self.assertIsNone(self.book.read_gate_booking(self.folder.name))
+            for source in (self.folder, self.folder / 'cargo'):
+                self.assertFalse((source / gate_source.SOURCE_ARCHIVE).exists())
+            self.assertTrue((self.folder / 'request.json').is_file())
+
     def test_worker_books_a_run_outside_the_daily_limit_with_its_words(self) -> None:
         self.assertEqual(self.worker_at_the_daily_limit('run the ten box trials')['status'], 'complete')
         self.assertEqual(len(self.fake.launches), 1)

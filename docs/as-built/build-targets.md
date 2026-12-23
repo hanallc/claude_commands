@@ -15,7 +15,7 @@ A held target admits only work that its hold rules permit.
 ### Targets: `config/build_targets.conf` and `scripts/build_targets/target_config.py`
 
 - `scripts/lib/conf.py` reads the config as `key=value` lines.
-  No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
+  The queue tries `cargo-aws` before the Mac for eligible tests.
   The target accepts direct `cargo nextest run` commands only for cargo-liner. Both unit and merge tests qualify.
   Local steps, tree writes and macOS tests cannot use it.
   The hourly Spot cap is 0.157 USD. The queue tries the next target if the box cannot run the test.
@@ -177,7 +177,13 @@ A scaler assignment uses a cloud slot until the queue confirms settlement.
 - natedev is `Held` while `build_hold.home_holds` finds a hold in force: `ReleaseEstimated` with an ETA, else `UntilReleased`. The last release removes its file at once and natedev becomes free. Old cycle records still identify files left by a completed hold.
 - The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a claim that holds work (`mac_test.run_holds_work`), with one `RunningJob` per such claim, oldest first, otherwise `Free`. Each kept claim (`mac_test.run_is_kept`) gives one `KeptClaim` in the `Held`, `Running` or `Free` state. `Unreachable` and `StateUnreadable` carry no kept claims. The state does not change or remove a kept claim. `status_claims` splits the Mac claim folder by `mac_test.claim_kind`: a `GUEST` claim belongs to `mac-linux`, and the `mac` state reads only the other claims. `TargetSnapshot.claims` keeps every claim. Build limits counts each claim only in its own lane. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
 - `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. A failed-probe record also makes a target `Unreachable`, before any AWS state lookup.
-- `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. A `linux` target is always eligible. A `macos` target is excluded with the `LocalRequired` reason under a natedev pin, with `repo` when the repository is unknown, its settings have no `linux_only.<repo>` key, or its workspace cannot be read. It is excluded with `linux_only` under the one rule in `eligibility.linux_only_policy`: a named package is checked alone, and no package checks every workspace member. A `check`, `lint` or `doc` step ignores `linux_only` (`eligibility.linux_only_applies`). Each `ssh` target is judged by its own settings file.
+- `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. The local command rule checks the local target. Plain `eligible` excludes `cargo-aws` because it lacks the nextest command. Other remote Linux targets remain eligible. A natedev pin excludes a `macos` target with the `LocalRequired` reason.
+  The Mac reports `off` when its switch is off.
+  It reports `repo` for an unknown repository, a closed lane, or a workspace that it cannot read.
+  A missing `linux_only.<repo>` key excludes no packages.
+  The Mac reports `linux_only` when `eligibility.linux_only_policy` excludes the named package or any workspace member for a workspace run.
+  A `check`, `lint` or `doc` step ignores `linux_only` (`eligibility.linux_only_applies`).
+  Each `ssh` target uses its own settings file.
 
 A Mac block lets each run that already started on the Mac or its Linux guest finish all its steps.
 The pending block shows how many of these runs remain. New work waits except for the holder’s own work.

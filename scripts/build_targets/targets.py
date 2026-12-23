@@ -179,14 +179,21 @@ class TargetSnapshot:
     backoff: eligibility.BackoffState
 
 
+def linux_command_eligibility(target: Target, repo_root: Path) -> EligibleTarget | ExcludedTarget:
+    if isinstance(target, LocalTarget):
+        return eligibility.local_command_eligibility(target, repo_root)
+    if target.name == "cargo-aws":
+        return ExcludedTarget(target, "This target requires a direct cargo-liner nextest run")
+    return EligibleTarget(target)
+
+
 def target_eligibility(
     repo_root: Path, package: str, routing: Routing
 ) -> tuple[EligibleTarget | ExcludedTarget, ...]:
     """Keep configured order while excluding Mac targets the test cannot use."""
     configured = read_targets()
     if all(target.platform == "linux" for target in configured):
-        return tuple(eligibility.local_command_eligibility(target, repo_root) if isinstance(target, LocalTarget)
-                     else EligibleTarget(target) for target in configured)
+        return tuple(linux_command_eligibility(target, repo_root) for target in configured)
     return mac_policy_eligibility(repo_root, package, routing, configured)
 
 
@@ -198,10 +205,8 @@ def mac_policy_eligibility(
     repository = eligibility.repository_identity(repo_root)
     registry = target_config.read_registry()
     for target in configured:
-        if isinstance(target, LocalTarget):
-            results.append(eligibility.local_command_eligibility(target, repo_root))
-        elif target.platform == "linux":
-            results.append(EligibleTarget(target))
+        if isinstance(target, LocalTarget) or target.platform == "linux":
+            results.append(linux_command_eligibility(target, repo_root))
         elif isinstance(routing, LocalRequired):
             results.append(ExcludedTarget(target, routing.reason))
         elif not target_config.target_enabled(registry, target.name):

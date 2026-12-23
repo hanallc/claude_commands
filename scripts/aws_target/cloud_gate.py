@@ -2581,9 +2581,12 @@ class GateWorker:
                     if isinstance(reservation, (ledger.GateCapReached, ledger.GateAttemptEnded)):
                         start.owner = None
                         hold.close()
-                        if isinstance(reservation, ledger.GateCapReached) and reservation.reason in ledger.LIMIT_REASONS:
-                            with self._cli_timing.cost_ledger_step('deliver_limit_notices'):
-                                self.book.deliver_limit_notices(self.settings_path, offered.at)
+                        if isinstance(reservation, ledger.GateCapReached):
+                            if queued_cargo(request):
+                                discard_source_archive(folder)
+                            if reservation.reason in ledger.LIMIT_REASONS:
+                                with self._cli_timing.cost_ledger_step('deliver_limit_notices'):
+                                    self.book.deliver_limit_notices(self.settings_path, offered.at)
                         return {'status': 'fallback', 'reason': reservation.reason}
                     created = reservation.created
                 if not created or claim is not None:

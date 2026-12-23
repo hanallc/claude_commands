@@ -3,7 +3,8 @@
 ## Current model
 
 AWS runs temporary Spot boxes for gate jobs, paired AWS trials, and the GPU size trial.
-No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
+The queue tries `cargo-aws` first for eligible tests.
+The Cargo box needs a nonempty list of valid Nix store paths in `source_tool_paths` in `gate-deployment.json`.
 The `cargo-aws` target uses one CPU Spot box per direct `cargo nextest run` command for cargo-liner.
 Unit and merge tests can use it. The queue sends macOS tests to the Mac.
 The lane permits four simultaneous tests. The hourly Spot cap of 0.157 USD keeps 180 seconds of compute below 0.01 USD.

@@ -433,11 +433,12 @@ def unusable(target: Target, transport: Transport) -> Outage | Usable:
     """Only a fixed cause counts: a refused GPU setup, a refused key, or an unreachable SSH target."""
     from scripts.aws_target import hana_placement
     from scripts.build_targets import targets
-    from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+    from scripts.build_targets.execution_transport import CargoNextestTransport, HanaGpuNextestTransport
     from scripts.build_targets.target_config import SshTarget
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
-    if not isinstance(target, SshTarget):
+    # Cargo starts a new box for each run. An SSH probe cannot establish an outage.
+    if not isinstance(target, SshTarget) or isinstance(transport, CargoNextestTransport):
         return USABLE
     if isinstance(transport, HanaGpuNextestTransport):
         setup = hana_placement.gpu_setup(transport)
