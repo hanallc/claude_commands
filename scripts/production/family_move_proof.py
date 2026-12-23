@@ -363,12 +363,20 @@ def request(server: serve.ReviewLinksServer, path: str, fields: dict[str, str], 
         connection.request("POST" if fields else "GET", path, urlencode(fields) if fields else None,
                            {"Origin": origin, "Content-Type": "application/x-www-form-urlencoded", **headers})
         with connection.getresponse() as response:
-            body = response.read()
-            if response.status != expected:
-                raise RuntimeError(f"Proof request to {path} returned {response.status}, expected {expected}.")
-            return cast(dict[str, object], json.loads(body))
+            status, body = response.status, response.read()
     finally:
         connection.close()
+    result = cast(dict[str, object], json.loads(body)) if status in (expected, 202) else {}
+    if status == expected:
+        return result
+    if hold := result.get("hold"):
+        # The server keeps a repeat until the first action ends. Read its result as the page does.
+        outcome = server.send_holds.result(str(hold), wait=120)
+        if isinstance(outcome, send_hold.HeldResponse):
+            status = outcome.status
+            if status == expected:
+                return cast(dict[str, object], json.loads(outcome.body))
+    raise RuntimeError(f"Proof request to {path} returned {status}, expected {expected}.")
 
 
 def stop_command(*args: str) -> bool:

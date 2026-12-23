@@ -2895,7 +2895,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
         record = kill_action.SavedKillAction("a" * 32, run, saved, staff.StaffId("fixture"), "fixture",
                                               kill_action.FinishedStop(1000), kill_action.OutsideCommandTree())
         folder = self.root / ".review-link-build-kill"
-        folder.mkdir()
+        folder.mkdir(exist_ok=True)
         _ = (folder / f"{run.reference}.json").write_text(admission_wire.encode_record(record))
         self.publish_kill_rows(run.reference)
         actions = kill_action.KillActions(self.root)
