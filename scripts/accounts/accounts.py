@@ -7420,7 +7420,13 @@ class CodexBeforeFirstTurn(SessionModelUnknown):
     """The verified rollout has no profile from this process yet."""
 
 
-SessionModel = ObservedSessionModel | SessionModelUnknown
+@dataclass(frozen=True)
+class SavedSessionExit:
+    """The staff row holds the exit of a session with no process."""
+
+
+CountedSessionModel = ObservedSessionModel | SavedSessionExit
+SessionModel = CountedSessionModel | SessionModelUnknown
 
 
 @dataclass
@@ -7509,7 +7515,7 @@ class StatusRow:
     selected_roles: tuple[str, ...] = ()
     sessions: tuple[AccountSessionDocument, ...] = ()
     login_ends_at: agent_accounts.LoginEndKnown | agent_accounts.LoginEndUnknown = field(default_factory=agent_accounts.LoginEndUnknown)
-    models_by_role: dict[str, Counter[ObservedSessionModel]] = field(default_factory=dict)
+    models_by_role: dict[str, Counter[CountedSessionModel]] = field(default_factory=dict)
     inherited_roles: tuple[ClaudeGroup, ...] = ()
     model_names_by_role: dict[str, dict[SessionModel, ModelSessionNames]] = field(default_factory=dict)
     # The read fills this field only for local sessions and only with include_models=True.
@@ -8453,7 +8459,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
                 unknown_roles.add(role)
             if not isinstance(activity, RoleSessionCounts):
                 continue
-            known = row.models_by_role.get(role, Counter[ObservedSessionModel]())
+            known = row.models_by_role.get(role, Counter[CountedSessionModel]())
             total[role] += activity.total
             for model, count in known.items():
                 grouped.setdefault(model, Counter())[role] += count
@@ -8464,7 +8470,13 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
                 total_names.setdefault(role, ModelSessionNames()).extend(names)
 
     def model_name(model: SessionModel) -> str:
-        return model.model if isinstance(model, ObservedSessionModel) else "unknown"
+        if isinstance(model, ObservedSessionModel):
+            return model.model
+        return "exited" if isinstance(model, SavedSessionExit) else "unknown"
+
+    def model_order(model: SessionModel, *, reverse: bool = False) -> tuple[bool, str]:
+        """Keep the rows without a model last in both directions."""
+        return isinstance(model, ObservedSessionModel) == reverse, model_name(model)
 
     def effort_order(model: SessionModel) -> int:
         if isinstance(model, ObservedSessionModel) and model.effort in MODEL_EFFORTS:
@@ -8487,7 +8499,7 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
             columns["total"] = lines
         return columns
 
-    models = sorted(grouped, key=lambda model: (model_name(model), effort_order(model)))
+    models = sorted(grouped, key=lambda model: (model_order(model), effort_order(model)))
     hosts: frozenset[str] = conf.known_host_names() if models else frozenset()
     rows: list[ModelsBoardRow] = []
     previous = ""
@@ -8517,12 +8529,12 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
     orders: dict[str, list[AccountRowPlacement]] = {}
     for key in ("model", "effort", *count_columns):
         for reverse in (False, True):
-            def sort_value(index: int) -> str | int:
+            def sort_value(index: int) -> tuple[bool, str] | int:
                 model = models[index]
                 if key == "model":
-                    return "" if reverse and isinstance(model, SessionModelUnknown) else model_name(model)
+                    return model_order(model, reverse=reverse)
                 if key == "effort":
-                    return -1 if reverse and isinstance(model, SessionModelUnknown) else effort_order(model)
+                    return -1 if reverse and not isinstance(model, ObservedSessionModel) else effort_order(model)
                 return grouped[model].total() if key == "total" else grouped[model][key]
 
             indexes = sorted(range(len(models)), key=sort_value, reverse=reverse != (key in count_columns))
@@ -9979,7 +9991,7 @@ class LocalRoleSessions:
     continuation_lines: tuple[str, ...]
     claude_registry_unreadable: bool
     running_claude_sessions: frozenset[str]
-    models: dict[tuple[Path, str], ObservedSessionModel] = field(default_factory=dict)
+    models: dict[tuple[Path, str], CountedSessionModel] = field(default_factory=dict)
     model_session_names: dict[tuple[Path, str], str] = field(default_factory=dict)
     running_claude_folders: frozenset[Path] = frozenset()
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
@@ -10138,8 +10150,11 @@ def _encode_page_sessions(observed: LocalRoleSessions) -> dict[str, object]:
             key = home, identity
             entry: dict[str, object] = {"home": str(home), "role": role, "id": identity, "state": state,
                                        "name": observed.model_session_names.get(key, "")}
-            if model := observed.models.get(key):
+            model = observed.models.get(key)
+            if isinstance(model, ObservedSessionModel):
                 entry.update(model=model.model, effort=model.effort)
+            elif isinstance(model, SavedSessionExit):
+                entry["saved_exit"] = True
             if key in observed.live_code_mode_sessions:
                 entry["code_mode"] = True
             if job := observed.document_workers.get(identity):
@@ -10159,7 +10174,7 @@ def _decode_page_sessions(value: object) -> LocalRoleSessions:
 
     fields = _model_fields(value)
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
-    models: dict[tuple[Path, str], ObservedSessionModel] = {}
+    models: dict[tuple[Path, str], CountedSessionModel] = {}
     names: dict[tuple[Path, str], str] = {}
     jobs: dict[str, DocumentJobSession] = {}
     code_mode: set[tuple[Path, str]] = set()
@@ -10178,6 +10193,8 @@ def _decode_page_sessions(value: object) -> LocalRoleSessions:
             if not _full_session_model(model) or effort not in MODEL_EFFORTS:
                 raise ValueError("invalid Accounts observation model")
             models[key] = ObservedSessionModel(model, effort)
+        elif entry.get("saved_exit") is True:
+            models[key] = SavedSessionExit()
         if entry.get("code_mode") is True:
             code_mode.add(key)
         if "job" in entry:
@@ -10968,7 +10985,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     if include_models:
         inputs.add(_worker_models_path())
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
-    models: dict[tuple[Path, str], ObservedSessionModel] = {}
+    models: dict[tuple[Path, str], CountedSessionModel] = {}
     names: dict[tuple[Path, str], str] = {}
     live_code_mode_sessions: set[tuple[Path, str]] = set()
     running_since: dict[Path, datetime] = {}
@@ -11031,6 +11048,13 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     def record_name(directory: Path, identity: str, name: str) -> None:
         if include_models:
             names[directory, identity] = " ".join(name.splitlines()).strip() or identity[:8]
+
+    def record_saved_exit(member: staff.StaffRow, directory: Path, state: session_state.SessionState) -> bool:
+        if state != "exited" or not isinstance(member.exited, staff.Exited):
+            return False
+        if include_models:
+            models[directory, member.current_session] = SavedSessionExit()
+        return True
 
     def record_worker_activity(member: staff.StaffRow, directory: Path, status: str,
                                family: Literal["claude", "codex"], *, pid: int | None = None) -> None:
@@ -11256,12 +11280,15 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             state = session_state.classify(member, session_state.NoLiveSession(), detached=detached)
             counts.setdefault((directory, group), {})[identity] = state
             record_name(directory, identity, member.name)
+            _ = record_saved_exit(member, directory, state)
             session_lines.append(f"session {identity} ({member.name}): {selected}; {state}")
             continue
         activity = session_state.LiveActivity(process.activity) if process else session_state.NoLiveSession()
-        counts.setdefault((directory, member.kind if test else group), {})[identity] = session_state.classify(
-            member, activity, detached=detached)
+        state = session_state.classify(member, activity, detached=detached)
+        counts.setdefault((directory, member.kind if test else group), {})[identity] = state
         record_name(directory, identity, member.name)
+        if record_saved_exit(member, directory, state):
+            continue
         if include_models and isinstance(model := model_reader.codex(directory, identity, process=process), ObservedSessionModel):
             models[directory, identity] = model
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
@@ -11295,17 +11322,17 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
         if any(role != "spare" and (row.tool != "codex" or role not in TEST_KINDS) for role in roles):
             roles = tuple(role for role in roles if role != "spare")
         members: dict[str, session_state.SessionState] = {}
-        models: dict[str, Counter[ObservedSessionModel]] = {}
+        models: dict[str, Counter[CountedSessionModel]] = {}
         model_names: dict[str, dict[SessionModel, ModelSessionNames]] = {}
         named: dict[str, tuple[NamedSession, ...]] = {}
         for role in roles:
-            role_models: Counter[ObservedSessionModel] = Counter()
+            role_models: Counter[CountedSessionModel] = Counter()
             role_named: list[NamedSession] = []
             for identity, state in counts.get((directory, role), {}).items():
                 members[identity] = state
                 key = (directory, identity)
                 model = observed.models.get(key, SessionModelUnknown())
-                if isinstance(model, ObservedSessionModel):
+                if not isinstance(model, SessionModelUnknown):
                     role_models[model] += 1
                 if name := observed.model_session_names.get(key):
                     model_names.setdefault(role, {}).setdefault(model, ModelSessionNames()).names.append(name)
