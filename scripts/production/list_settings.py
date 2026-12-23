@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, cast
@@ -85,9 +86,26 @@ def read_model(folder: Path) -> Model:
     return Model(_read(folder / MODEL_FILE).get("model", Model.OLD))
 
 
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+def read_since(folder: Path) -> list_records.Timestamp:
+    fields = _read(folder / MODEL_FILE)
+    since = fields.get("since")
+    if fields.get("model") == Model.NEW and isinstance(since, str):
+        return list_records.time_value(since)
+    return list_records.NoTimestamp.UNSET
+
+
 def write_model(folder: Path, model: Model) -> None:
     path = folder / MODEL_FILE
-    _write(path, {**_read(path), "model": Model(model)})
+    fields = _read(path)
+    if model is Model.NEW and fields.get("model") != Model.NEW:
+        fields["since"] = now().isoformat()
+    elif model is Model.OLD:
+        _ = fields.pop("since", None)
+    _write(path, {**fields, "model": Model(model)})
 
 
 def read_routes(folder: Path) -> dict[Family, Route]:
