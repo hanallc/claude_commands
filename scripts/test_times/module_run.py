@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Protocol
 import unittest
 import unittest.case as unittest_case
 
+from scripts.lib.python_startup.message_guard_test_support import end_write_path_answers, write_path_answers
 from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
 
 if TYPE_CHECKING:
@@ -788,7 +789,12 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
     open_path, read_link, close, lstat = os.open, os.readlink, os.close, os.lstat
     path_flag = getattr(os, "O_PATH", 0) if sys.platform == "linux" else 0
 
-    def canonical(path: str) -> str:
+    def canonical(path: str, answers: dict[str, str]) -> str:
+        if (resolved := answers.get(path)) is None:
+            resolved = answers[path] = kernel_path(path)
+        return resolved
+
+    def kernel_path(path: str) -> str:
         if path_flag:
             try:
                 name = ""
@@ -815,14 +821,14 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
                 pass
         return realpath(path)
 
-    def entry_path(path: str) -> str:
+    def entry_path(path: str, answers: dict[str, str]) -> str:
         parent, _, name = path.rstrip("/").rpartition("/")
-        resolved = canonical(parent or "/")
+        resolved = canonical(parent or "/", answers)
         if name in {"", ".", ".."}:
             return os.path.normpath(os.path.join(resolved, name))
         return resolved.rstrip("/") + "/" + name
 
-    roots = (entry_path(folder), canonical(folder))
+    roots = (entry_path(folder, {}), canonical(folder, {}))
     prefixes = tuple(root.rstrip(os.sep) + os.sep for root in roots)
     reported = False
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
@@ -834,7 +840,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             return os.fsdecode(raw)
         return read_link(f"/proc/self/fd/{descriptor}")
 
-    def check(value: object, directory_fd: object = -1, *, follow_entry: bool) -> None:
+    def check(value: object, directory_fd: object, answers: dict[str, str], *, follow_entry: bool) -> None:
         nonlocal reported
         try:
             if isinstance(value, int):
@@ -849,7 +855,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
                     absolute = os.path.join(descriptor_path(directory_fd), path)
                 if not absolute.startswith("/"):
                     absolute = os.path.join(os.getcwd(), absolute)
-            resolved = canonical(absolute) if follow_entry else entry_path(absolute)
+            resolved = canonical(absolute, answers) if follow_entry else entry_path(absolute, answers)
         except (OSError, ValueError):
             return
         if resolved in roots or resolved.startswith(prefixes):
@@ -866,34 +872,45 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
                 reported = True
             raise AssertionError(f"Test attempted to write live configuration at {absolute}")
 
-    def check_entry(value: object, directory_fd: object = -1) -> None:
-        check(value, directory_fd, follow_entry=False)
+    def check_entry(value: object, directory_fd: object, answers: dict[str, str]) -> None:
+        check(value, directory_fd, answers, follow_entry=False)
+
+    write_events = frozenset({"os.rename", "os.link", "os.symlink", "os.mkdir", "os.remove", "os.rmdir",
+                              "shutil.rmtree", "os.chmod", "os.chown", "os.utime", "os.setxattr",
+                              "os.removexattr", "os.truncate"})
 
     def audit(event: str, arguments: tuple[object, ...]) -> None:
         if event == "open":
             flags = arguments[2]
             if not isinstance(flags, int) or not flags & write_flags:
                 return
-            path = arguments[0]
-            # The event omits dir_fd. The working directory may be wrong.
-            if isinstance(path, (str, bytes)) and os.path.isabs(path):
-                exclusive = flags & os.O_CREAT and flags & os.O_EXCL
-                check(path, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
-        elif event not in {"os.rename", "os.link", "os.symlink", "os.mkdir", "os.remove", "os.rmdir",
-                            "shutil.rmtree", "os.chmod", "os.chown", "os.utime", "os.setxattr",
-                            "os.removexattr", "os.truncate"}:
+        elif event not in write_events:
             return
+        answers = write_path_answers(audit, arguments)
+        try:
+            check_write(event, arguments, answers)
+        except BaseException:
+            end_write_path_answers()
+            raise
+
+    def check_write(event: str, arguments: tuple[object, ...], answers: dict[str, str]) -> None:
+        if event == "open":
+            path, flags = arguments[0], arguments[2]
+            # The event omits dir_fd. The working directory may be wrong.
+            if isinstance(path, (str, bytes)) and os.path.isabs(path) and isinstance(flags, int):
+                exclusive = flags & os.O_CREAT and flags & os.O_EXCL
+                check(path, -1, answers, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
         elif event in {"os.rename", "os.link"}:
-            check_entry(arguments[0], arguments[2])
-            check_entry(arguments[1], arguments[3])
+            check_entry(arguments[0], arguments[2], answers)
+            check_entry(arguments[1], arguments[3], answers)
         elif event == "os.symlink":
-            check_entry(arguments[1], arguments[2])
+            check_entry(arguments[1], arguments[2], answers)
         elif event in {"os.setxattr", "os.removexattr"}:
-            check_entry(arguments[0])
+            check_entry(arguments[0], -1, answers)
         elif event == "os.truncate":
-            check(arguments[0], follow_entry=True)
+            check(arguments[0], -1, answers, follow_entry=True)
         else:
-            check_entry(arguments[0], arguments[-1])
+            check_entry(arguments[0], arguments[-1], answers)
 
     sys.addaudithook(audit)
 
@@ -917,7 +934,8 @@ import sys
 from importlib.machinery import PathFinder
 from importlib.util import module_from_spec
 
-""" + getsource(install_live_config_guard)
+""" + getsource(write_path_answers) + "\n\n" + getsource(end_write_path_answers) + "\n\n"
+        + getsource(install_live_config_guard)
         + f"\ninstall_live_config_guard({str(folder)!r}, {str(violation_log)!r}, __file__)\n"
         + used_hook
         + """
