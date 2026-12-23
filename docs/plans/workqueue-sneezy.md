@@ -221,9 +221,9 @@ nate approved the three pictures: `13156b99ff33` (the column Rank), `58b70436ccc
 4. With `Model.OLD`, each page is as before.
 5. An After link alone sets no Blocked mark (nate, picture `58b70436ccc2`). A Working item that gets an After link becomes Queued at place 1. The change starts in `followers.wait_marks` and in condition 3 of `followers.wait_end`. Also check each place that reads the mark as a sign of a wait: `has_wait_mark`, `finish`, `_settle_task`, `follow_start`, the link and mark edits, "Work on now", the edit that puts a Working follower at the end of the queue, and the repair of a lost end (`followers.WaitScan` and `_start_follower`).
 
-   A Blocked mark on a Queued item then means that the item also waits for work that has no item (workqueue, Dec 22). The words are in its next step. So when the last After link of a Queued item ends:
-   - A Blocked mark stays. The item is not ready, and no "ready" message goes. The owner removes the mark when the other work is done.
-   - The same is true for a Task: with this mark it does not start.
+   When the last After link of a Queued item ends (workqueue, Dec 23):
+   - If After links alone explain the Blocked mark, the mark goes. The owner gets the notice, and a Task starts.
+   - If the next step names work that has no item, the mark stays. The item is not ready, no notice goes, and a Task does not start. The owner removes the mark when the other work is done.
 
    The cutover removes each old mark that came from links only (`LINK_MARK` of Phase 2). The report names each item that loses it, with its next step.
 
