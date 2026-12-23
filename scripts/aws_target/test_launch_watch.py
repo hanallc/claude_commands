@@ -249,7 +249,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertEqual(merged["steps"], [])
         self.assertEqual(merged.get("mark"), {"kind": "bug", "item": "L1"})
         self.assertEqual(len(active.active()[70].notice.splitlines()), 1)
-        self.assertNotIn('"streaks"', path.read_text())
+        self.assertNotIn('"streaks"', (self.journal.directory / launch_watch.PROBLEMS).read_text())
 
     def test_aws_call_groups_request_details_by_operation(self) -> None:
         for index, retries in enumerate(("", " (reached max retries: 2)")):
