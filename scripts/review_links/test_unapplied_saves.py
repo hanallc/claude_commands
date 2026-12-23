@@ -77,7 +77,7 @@ class UnappliedTests(ReviewLinksServerFixture):
         saved = list_records.load(keeper.id, item.id)
         self.assertEqual(the_list.open_asks(saved), (current,))
         self.assertEqual(self.go_ledger_records(), [])
-        self.assertEqual(list(the_list.feedback_requests(saved)), [request])
+        self.assertEqual(list(the_list.feedback_requests(saved)), [f"{other.ask_id}-no", request])
         shown = unapplied_saves.note_html(keeper.id, item.id)
         note = unapplied_saves.find(self.root, request)
         assert isinstance(note, unapplied_saves.Note)
@@ -210,7 +210,7 @@ class UnappliedTests(ReviewLinksServerFixture):
         with capture_sender("send_message") as send:
             # The start of the server reads the message from the item. The later retry sends no copy.
             list_page.recover_pending(self.root, send_notice=self.server.deliver_list_notice)
-            self.server.retry_studio_notices()
+            self.server.resend_list_words()
             send.assert_called_once()
             self.assertIn("Kept title", str(send.call_args))
 
@@ -226,10 +226,10 @@ class UnappliedTests(ReviewLinksServerFixture):
             status, result = self.submit(studio_page.PAGE_PATH, form, send_hold.new_hold_id())
             self.assertEqual((status, result.get("applied")), (200, False), result)
             restarted = self.restart_server(self.root)
-            restarted.retry_studio_notices()
+            restarted.resend_list_words()
         with capture_sender("send_message") as send:
-            restarted.retry_studio_notices()
-            restarted.retry_studio_notices()
+            restarted.resend_list_words()
+            restarted.resend_list_words()
             send.assert_called_once()
             self.assertIn("Kept title", str(send.call_args))
         feedback, = the_list.feedback_requests(list_records.load(keeper.id, item.id)).values()
@@ -246,10 +246,10 @@ class UnappliedTests(ReviewLinksServerFixture):
                 # A later answer on the row removes the note. The message must still reach the producer.
                 unapplied_saves.clear_review(case.root, note.row)
                 restarted = self.restart_server(case.root)
-                restarted.retry_studio_notices()
+                restarted.retry_review_words()
             with capture_sender("send_message") as send:
-                restarted.retry_studio_notices()
-                restarted.retry_studio_notices()
+                restarted.retry_review_words()
+                restarted.retry_review_words()
                 send.assert_called_once()
                 self.assertIn("Keep the old note.", str(send.call_args))
 
@@ -275,8 +275,8 @@ class UnappliedTests(ReviewLinksServerFixture):
                 restarted = self.restart_server(case.root)
                 self.assertEqual(len(keys), 1)
                 results.append(change_page.DeliveryConfirmed())
-                restarted.retry_studio_notices()
-                restarted.retry_studio_notices()
+                restarted.retry_review_words()
+                restarted.retry_review_words()
             self.assertEqual(keys, [keys[0]] * 2)
 
     def test_start_keeps_an_unreadable_review_message_for_a_later_read(self) -> None:
@@ -292,10 +292,10 @@ class UnappliedTests(ReviewLinksServerFixture):
             with capture_sender("send_message") as send:
                 with patch.object(change_page, "stored_record", side_effect=OSError("The file does not open.")):
                     restarted = self.restart_server(case.root)
-                    restarted.retry_studio_notices()
+                    restarted.retry_review_words()
                 send.assert_not_called()
-                restarted.retry_studio_notices()
-                restarted.retry_studio_notices()
+                restarted.retry_review_words()
+                restarted.retry_review_words()
                 send.assert_called_once()
                 self.assertIn("Keep the old note.", str(send.call_args))
 
@@ -330,8 +330,8 @@ class UnappliedTests(ReviewLinksServerFixture):
             self.assertCountEqual(tried, (first.id, second.id))
             send.assert_called_once()
             self.assertIn(f"Kept {tried[1]}", str(send.call_args))
-            restarted.retry_studio_notices()
-            restarted.retry_studio_notices()
+            restarted.resend_list_words()
+            restarted.resend_list_words()
             self.assertEqual(send.call_count, 2)
             self.assertIn(f"Kept {tried[0]}", str(send.call_args))
 
@@ -364,7 +364,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                     results.append(change_page.DeliveryConfirmed())
                     with patch.object(staff, "delivery_recorded", return_value=held):
                         if restart:
-                            self.restart_server(case.root).retry_studio_notices()
+                            self.restart_server(case.root).retry_review_words()
                         _ = unapplied_saves.finish(note, list_page.deliver)
                     self.assertTrue(unapplied_saves.finish(note, list_page.deliver))
             message, = received.values()
@@ -385,7 +385,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                         self.assertEqual(unapplied_saves.finish(note, list_page.deliver), durable)
                     with capture_sender("send_message") as send:
                         restarted = self.restart_server(case.root)
-                        restarted.retry_studio_notices()
+                        restarted.retry_review_words()
                     messages = self.sent_messages(send).get(f"session:{note.producer}", [])
                     self.assertEqual(len(messages), 0 if durable else 1, messages)
                     self.assertTrue(all("Keep the old note." in message for message in messages))
