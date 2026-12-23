@@ -479,13 +479,16 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
     ask = next((row for row in item.asks if row.ask_id == fields["ask"]), None)
     if ask is None:
         return NotDone()
+    delivery = serve.words_delivery_result(change_page.DeliveryConfirmed())
+    reads_delivery = fields.get("delivery-mode") in ("retry", "status")
     if no:
         if not isinstance(ask.status, list_records.GoClosedNo):
             return NotDone()
         team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
         source = list_records.folder(keeper) / f"{item.id}.md"
         key = change_page.review_delivery_key(source, item.id, ask.ask_id + "-no")
-        return Done({"state": "closed"}) if staff.delivery_recorded(team, key) else Partly("owner-message")
+        return (Done(delivery if reads_delivery else {"state": "closed"}) if staff.delivery_recorded(team, key)
+                else Partly("owner-message"))
     if (send_hold.valid_hold_id(request_id) and not fields.get("delivery-mode") and not fields.get("words", "").strip()
             and ask.go_id != send_hold.action_id(request_id)):
         return NotDone()
@@ -504,13 +507,12 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
         return Partly("owner-message")
     if not all(entry["sent"].values()) or entry.get("words_unconfirmed"):
         return Partly("owner-message")
+    if reads_delivery:
+        return Done(delivery)
     reply: dict[str, object] = {"state": "sent", "detail_unavailable": True}
     if "answer" in fields:
         reply["saved_answer"] = fields["answer"]
     if entry.get("feedback"):
-        delivery = serve.words_delivery_result(change_page.DeliveryConfirmed())
-        if fields.get("delivery-mode") in ("retry", "status"):
-            return Done(delivery)
         reply.update(delivery)
     return Done(reply)
 

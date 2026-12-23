@@ -2022,6 +2022,10 @@ def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, obj
     return {"words_receipt": True, "words_delivery": state, **held_delivery_result(outcome)}
 
 
+# The send of a saved action still runs, so the page asks again.
+SEND_CONTINUES: dict[str, object] = {"words_receipt": True, "words_delivery": "pending"}
+
+
 def page_token(folder: Path) -> str:
     """Read the token that each page sends with a save, or make it. It stays the same after a server restart.
 
@@ -6222,9 +6226,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 except OSError as error:
                     print(f"review-links delivery status: {error}", file=sys.stderr)
 
+    def reply_then_send(self, reply: dict[str, object], send: Callable[[], object], name: str) -> None:
+        """Answer a saved action before its send. The page reads the result of the send with the delivery key of the answer."""
+        server = cast(ReviewLinksServer, self.server)
+        with server.item_delivery(True) as check:
+            try:
+                self.json_response(200, {**reply, "delivery": check})
+            finally:
+                try:
+                    _ = send()
+                except (OSError, ValueError) as error:
+                    print(f"review-links {name} delivery: {error}", file=sys.stderr)
+
+    def send_continues(self, fields: dict[str, list[str]]) -> bool:
+        """Tell the page to ask again when the send of its action still runs."""
+        server = cast(ReviewLinksServer, self.server)
+        if not server.await_item_delivery(fields.get("delivery", [""])[0]):
+            return False
+        self.json_response(200, SEND_CONTINUES)
+        return True
+
     def list_words_result(self, server: ReviewLinksServer, fields: dict[str, list[str]], *, retry: bool) -> None:
-        if not retry:
-            server.await_item_delivery(fields.get("delivery", [""])[0])
+        if not retry and self.send_continues(fields):
+            return
         with server.list_store_access():
             address = list_page.ListActionRequest.read(server.root, fields)
             unprepared: the_list.UnpreparedPriorityWords | the_list.RefuseUnpreparedPriorityWords = (
@@ -6244,24 +6268,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                          "priority_outcome": outcome, "priority_request": fields["request"][0]})
                 return
             delivery = list_page.ListFeedbackDelivery(address.keeper, address.identity, notice.request)
-            if retry:
-                with change_page.retry_saved_words():
-                    outcome = list_page.deliver_with_outcome(delivery, retry_words=True)
-            else:
+            if not retry:
                 outcome = list_page.words_delivery_status(delivery)
-            result = words_delivery_result(outcome)
-            if isinstance(priority, list_records.PriorityWordsRequest):
-                result["priority_outcome"] = "saved"
-                result["priority_request"] = fields["request"][0]
-                server.clear_staff_snapshot()
-            if not isinstance(outcome, change_page.DeliveryConfirmed):
-                item = list_records.load(delivery.keeper, delivery.identity)
-                notice = the_list.feedback_requests(item).get(delivery.request)
-                if notice is not None:
-                    members = list_page.words_preview_members()
-                    missing = list_page.notice_failures(the_list.feedback_requests(item).values())
-                    result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members, missing)
-        self.json_response(200, result)
+                result = words_delivery_result(outcome)
+                if isinstance(priority, list_records.PriorityWordsRequest):
+                    result["priority_outcome"] = "saved"
+                    result["priority_request"] = fields["request"][0]
+                    server.clear_staff_snapshot()
+                if not isinstance(outcome, change_page.DeliveryConfirmed):
+                    item = list_records.load(delivery.keeper, delivery.identity)
+                    notice = the_list.feedback_requests(item).get(delivery.request)
+                    if notice is not None:
+                        members = list_page.words_preview_members()
+                        missing = list_page.notice_failures(the_list.feedback_requests(item).values())
+                        result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members, missing)
+                self.json_response(200, result)
+                return
+
+        def send() -> None:
+            with change_page.retry_saved_words():
+                _ = list_page.deliver_with_outcome(delivery, retry_words=True)
+
+        self.reply_then_send(SEND_CONTINUES, send, "List words")
 
     def go_post(self) -> None:
         """Write the ledger record, close the ask and send the Go. A Go from any device counts, natedev included."""
@@ -6276,19 +6304,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             mode = fields.get("delivery-mode", [""])[0]
-            if mode in ("status", "retry"):
-                if mode == "status":
-                    server.await_item_delivery(fields.get("delivery", [""])[0])
+            if mode == "retry":
                 with server.list_store_access():
-                    go_id = list_page.saved_go_words(server.root, server.store_folder, body)
-                    if mode == "retry":
-                        with change_page.retry_saved_words():
-                            outcome = list_page.deliver_go(server.store_folder, go_id, retry_words=True)
-                    else:
-                        outcome = list_page.go_words_status(server.store_folder, go_id)
+                    saved_go = list_page.saved_go(server.root, server.store_folder, body)
+
+                def send_again() -> None:
+                    with change_page.retry_saved_words():
+                        _ = list_page.deliver_go(server.store_folder, saved_go, retry_words=True)
+
+                self.reply_then_send(SEND_CONTINUES, send_again, "List Go")
+                return
+            if mode == "status":
+                if self.send_continues(fields):
+                    return
+                with server.list_store_access():
+                    go_id = list_page.saved_go(server.root, server.store_folder, body)
+                    outcome = list_page.go_words_status(server.store_folder, go_id)
                     result = words_delivery_result(outcome)
-                    if not isinstance(outcome, change_page.DeliveryConfirmed):
-                        entry = go_ledger.read(server.store_folder, go_id)
+                    entry = go_ledger.read(server.store_folder, go_id)
+                    if entry.get("feedback") and not isinstance(outcome, change_page.DeliveryConfirmed):
                         result["words_retry_preview"] = list_page.go_words_preview(entry, list_page.words_preview_members())
                 self.json_response(200, result)
                 return
@@ -6315,25 +6349,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         reply: dict[str, object] = {"state": "sent", **({"detail_unavailable": True} if current is None else current)}
         if "answer" in fields:
             reply["saved_answer"] = fields["answer"][0]
-        if not carries_words and self.headers.get("X-Review-Delivery-Result") == "go":
-            try:
-                reply.update(held_delivery_result(list_page.deliver_go(server.store_folder, go_id)))
-            except (OSError, ValueError) as error:
-                print(f"review-links List Go delivery: {error}", file=sys.stderr)
-                reply["delivery_unconfirmed"] = True
-                reply["send_failure"] = f"The server saved the {label} but could not confirm delivery."
-            self.json_response(200, reply)
-            return
-        with server.item_delivery(carries_words) as check:
-            if check:
-                reply.update(words_receipt=True, delivery=check)
-            try:
-                self.json_response(200, reply)
-            finally:
-                try:
-                    _ = list_page.deliver_go(server.store_folder, go_id)
-                except (OSError, ValueError) as error:
-                    print(f"review-links List Go delivery: {error}", file=sys.stderr)
+        if carries_words:
+            reply["words_receipt"] = True
+        self.reply_then_send(reply, lambda: list_page.deliver_go(server.store_folder, go_id), "List Go")
 
     def go_no_post(self) -> None:
         """Close an open Go request when nate presses No, then tell its team to drop the step."""
@@ -6344,6 +6362,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not 0 < length <= 100000:
                 raise ValueError("invalid List No size")
             body = self.rfile.read(length).decode("utf-8")
+            fields = parse_qs(body, keep_blank_values=True)
+            if fields.get("delivery-mode") == ["status"]:
+                if self.send_continues(fields):
+                    return
+                with server.list_store_access():
+                    outcome = list_page.go_no_status(server.root, body)
+                result = words_delivery_result(outcome)
+                if isinstance(outcome, change_page.FailedDelivery):
+                    result["send_failure"] = list_page.NO_NOT_RECEIVED
+                self.json_response(200, result)
+                return
             with server.list_store_access(), server.staff_save_scope():
                 replay = self.headers.get(send_hold.REPLAY_HEADER) == "1" and bool(self.replay_action_id())
                 closed = list_page.save_go_no(server.root, body, replay=replay)
@@ -6359,26 +6388,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except OSError as error:
             self.browser_failure(503, "The No could not be saved. Try again.", error)
             return
-        if self.headers.get("X-Review-Delivery-Result") == "go":
-            try:
-                failure = list_page.deliver_go_no(closed)
-                unconfirmed = failure == list_page.NO_DELIVERY_UNCONFIRMED
-            except (OSError, ValueError) as error:
-                print(f"review-links List No delivery: {error}", file=sys.stderr)
-                failure = "The server saved No but could not confirm delivery."
-                unconfirmed = True
-            result: dict[str, object] = {"state": "closed", "send_failure": failure}
-            if unconfirmed:
-                result["delivery_unconfirmed"] = True
-            self.json_response(200, result)
-            return
-        try:
-            self.json_response(200, {"state": "closed"})
-        finally:
-            try:
-                _ = list_page.deliver_go_no(closed)
-            except (OSError, ValueError) as error:
-                print(f"review-links List No delivery: {error}", file=sys.stderr)
+        self.reply_then_send({"state": "closed"}, lambda: list_page.deliver_go_no(closed), "List No")
 
     def go_check(self, query: str) -> None:
         """Answer go_check.py: accept one use of a Go by its target session."""
@@ -7288,7 +7298,7 @@ class StudioSendHolds(send_hold.Holds):
     def order_values(self, hold_id: str, saved: send_hold.PendingFile) -> frozenset[str]:
         """A request that only sends saved words again changes no record, so it has no place in the order."""
         path = urlsplit(saved["path"]).path
-        if path in LIST_ACTION_PATHS or path == go_ledger.GO_PATH:
+        if path in LIST_ACTION_PATHS or path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
             fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
             # A priority retry can refuse a priority that is not saved yet, so it keeps its place.
             repeats = fields.get("action") == "retry-words" and "priority-words" not in fields
@@ -7995,12 +8005,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 with self._item_delivery_lock:
                     self._unapplied_retries.add(note)
 
-    def await_item_delivery(self, check: str) -> None:
-        """Allow a words receipt to report the result of the first send."""
+    def await_item_delivery(self, check: str) -> bool:
+        """Wait for the end of a send. Return True when it still runs, before the time limit of the page ends."""
         with self._item_delivery_lock:
             done = self._item_deliveries.get(check)
-        if done is not None:
-            _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
+        return done is not None and not done.wait(
+            send_hold.result_wait(conf.read("review_links").whole("page_request_timeout_seconds")))
 
     def studio_document(self, query: str) -> bytes:
         """Render the Studio page with its owner control."""

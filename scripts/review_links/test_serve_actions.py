@@ -73,7 +73,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                        go_ledger.token_prefix(choice.ask_id))
         body = urlencode(dict(keeper=keeper.id, id=item.id, ask=choice.ask_id, token=token,
                               page=list_page.PAGE_PATH, answer="Undo")).encode()
-        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Review-Delivery-Result": "go"}
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             with self.list_stop():
                 status, marker, fields = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
@@ -82,6 +82,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
             status, _, replay = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
             self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
+            self.assertTrue(self.go_posts.wait_until_none_run())
             self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
                 [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
 

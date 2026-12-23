@@ -618,7 +618,7 @@ class NeedsMeItemsTests(ListPageFixture):
         for subject in ("price", "count", "tax", "discount"):
             _ = self.choice(1, f"Check the {subject}?")
         from scripts.review_links import serve
-        held = serve.held_delivery_result(change_page.DeliveryUnconfirmed(held=True))
+        held = serve.words_delivery_result(change_page.DeliveryUnconfirmed(held=True))
         script = list_page.SCRIPT.removesuffix("})();") + r"""
 window.refreshAnswers=()=>refresh();
 window.openChoice=key=>showListCard(key,'Review totals',{restore:()=>{}});
@@ -678,10 +678,14 @@ window.refreshChoice=snapshot=>{
  await press(dialog.querySelector('[data-ask="A6"] '+undo),{reason:'Later refusal.'});
  acceptEarlier({saved_answer:'Undo'});await flush();await flush();
  check(dialog.innerText.includes('Later refusal.') && !dialog.innerText.includes('You answered Undo.'),'Keep the later failure.');
- await press(dialog.querySelector('[data-ask="A7"] '+undo),HELD_RESULT);
+ await press(dialog.querySelector('[data-ask="A7"] '+undo),{delivery:'held'});
+ check(requests.at(-1).get('delivery')==='held' && requests.at(-1).get('delivery-mode')==='status' &&
+  !dialog.innerText.includes('The sender has not confirmed delivery.'),'Ask for the result without a notice during the send.');
+ finishPost(HELD_RESULT);await flush();await flush();
  check(dialog.innerText.includes('The sender has not confirmed delivery.') &&
   !dialog.innerText.includes('Not sent: The sender has not confirmed delivery.'),'Show a held delivery without a failure prefix.');
- await press(dialog.querySelector('[data-ask="A3"] button'),{send_failure:'Offline.'});
+ await press(dialog.querySelector('[data-ask="A3"] button'),{delivery:'choice'});
+ finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Offline.'});await flush();await flush();
  check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
  draft().value='Keep these words';draft().dispatchEvent(new Event('input'));
  await press(dialog.querySelector('[data-ask="A6"] '+undo),{saved_answer:'Undo',words_receipt:true,delivery:'card'});
@@ -774,7 +778,11 @@ window.reloadRetries=async row=>{
  const retry=recordDetails(row).querySelector('[data-action-words-retries] button');
  check(retry?.textContent==='Retry answer delivery','Retry label: '+retry?.textContent);
  check(recordDetails(row).innerText.includes('Check the totals. Not sent to '),'Restore the failed answer on reload.');
- retry.click();finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ retry.click();finishPost({words_receipt:true,words_delivery:'pending',delivery:'again'});await flush();
+ for(const words_delivery of ['pending','delivered']){
+  check(requests.at(-1).get('delivery')==='again' && requests.at(-1).get('delivery-mode')==='status','Ask for the result of the retry.');
+  finishPost({words_receipt:true,words_delivery});await flush();
+ }
  check(!recordDetails(row).innerText.includes('Not sent to '),'Remove the confirmed failure.');
  const field=recordDetails(row).querySelector('[data-feedback-form]').elements.words;
  const edit=value=>{field.value=value;field.dispatchEvent(new Event('input'));};
@@ -1212,7 +1220,8 @@ window.reloadRetries=async row=>{
  next.querySelector('[data-number="2"]').remove();
  refreshMarkup=studioFixtureMarkup(next.documentElement);
  second.querySelector('.wait-item button[type=submit]').click();
- finishPost({detail_unavailable:true,send_failure:'Agent offline.'});await flush();
+ finishPost({detail_unavailable:true,delivery:'second'});await flush();
+ finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Agent offline.'});await flush();
  check(failuresAbove().some(line=>line.innerText==='Not sent: Agent offline. (item 2)'),'Keep a saved approval failure.');
  check(second.hidden && !visible(second.querySelector('.list-toggle')),'A saved approval without detail leaves Needs me.');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));

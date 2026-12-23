@@ -1728,9 +1728,16 @@ class ListPageTests(ListPageFixture):
   const next=card.cloneNode(true);
   next.dataset.action+='/'+answer;
   cards.replaceChildren(next);
+  notice.hidden=true;
   next.querySelector('[data-go-box-form="'+answer+'"] button').click();
-  finishPost({send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.',
-              delivery_unconfirmed:unconfirmed});
+  finishPost({delivery:'check'});
+  await flush();
+  check(requests.at(-1).get('delivery')==='check' && notice.hidden,answer+' asks for the result without a notice');
+  finishPost({words_delivery:'pending'});
+  await flush();
+  check(notice.hidden,answer+' shows no failure during the send');
+  finishPost({words_delivery:unconfirmed ? 'unconfirmed' : 'failed',delivery_unconfirmed:unconfirmed,
+              send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.'});
   await flush();
   check(!notice.hidden && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
   check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,

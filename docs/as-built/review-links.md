@@ -3792,8 +3792,11 @@ The server tells the team to drop the step. If the request has no team, the serv
 The row names the missing recipient until delivery. The timer retries the notice with the original key.
 After a failed Go or No delivery, Stops now explains that the server retries until delivery.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
-For requests without words, the pages ask for the delivery result with `X-Review-Delivery-Result: go`.
-Requests with words keep the separate delivery check.
+The server answers a Go, a No and an answer to a choice after the save and before the send, so a slow send gives no failure.
+The answer has a delivery key. The page then asks for the result with `delivery-mode=status` and this key.
+While the send runs, the server replies `pending` before the time limit of the page ends, and the page asks again.
+A page that loads during the send shows the saved action and does not offer it again.
+If the page closes, the send continues. A failed send shows on the row at the next load and gives its alert.
 The List projection keeps What and Why of an open Go request, so the rows need no full read of the record.
 
 ##### Row asks
@@ -3852,7 +3855,8 @@ An accepted click does these steps in this order:
 3. The page applies the saved marks. The row can leave Needs me.
    The item log shows the recipient of the Go.
    An Approved box goes away.
-4. The server sends the Go to the ask target through the List Tell sender.
+4. The server answers the page, then sends the Go to the ask target through the List Tell sender.
+   If the server stops between the answer and the send, it sends the Go at the next start.
    The `go-copies` duty holder gets a copy when the holder differs from the target.
    If the duty has no holder, the console owner receives the copy.
    The message names What and includes the go id and the check command.
@@ -3876,6 +3880,7 @@ The log then shows “Go request A1 is running — <agent>”, and later “Go r
 The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
+The server answers **Retry Go delivery** and **Retry words** before the send. The page asks for the result with the new delivery key.
 The retry shows the ask's **What** text beside the saved words and recipients.
 An open or closed card lists both answer words and List feedback that still need delivery.
 The page reads the Go ledger for a closed item when you open its card.

@@ -1751,7 +1751,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  check(!row.querySelector('[data-choice-failure]') && words.value==='Keep the first total.','A held message has no failure.');
  const again=submit('tell');
  check(again.id===original.id && requests.at(-1).get('action')==='retry-words','Send retries the saved words.');
- finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Delivery failed: sdlc',
+ finishPost({words_receipt:true,words_delivery:'pending',delivery:'again'});
+ await flush();
+ finishWordsStatus({words_receipt:true,words_delivery:'failed',send_failure:'Delivery failed: sdlc',
   words_retry_preview:{words:words.value,recipients:['sdlc']}});
  await flush();
  const lines=()=>[...document.querySelectorAll('[data-choice-failure],[data-choice-alert]')].filter(line=>line.getClientRects().length);

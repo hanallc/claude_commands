@@ -544,12 +544,29 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
+// The server answers after the save and before the send. Report only a send that fails.
+async function followGoDelivery(path,data,check,notice){
+ const body=new URLSearchParams(data);
+ body.set('delivery-mode','status');
+ body.set('delivery',check);
+ try{
+  let result;
+  do{
+   const response=await heldFetch(path,{method:'POST',body,keepalive:false,repeatable:true,
+    requestTimeoutSeconds:listRequestSeconds()});
+   if(!response.ok) return;
+   result=await response.json();
+  }while(result.words_delivery==='pending');
+  if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
+ }catch{
+  // The server continues the send and gives the alert when it fails.
+ }
+}
 async function sendGoAnswer(path,data,hide,restore,notice){
  hide();
  let response,result;
  try{
-  response=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'},
-   repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
+  response=await heldFetch(path,{method:'POST',body:data,repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
@@ -557,7 +574,7 @@ async function sendGoAnswer(path,data,hide,restore,notice){
   return;
  }
   if(result.applied===false) notice('Your '+result.action+' was not applied. '+result.reason);
-  else if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
+  else if(result.delivery && !result.words_receipt) void followGoDelivery(path,data,result.delivery,notice);
  return result;
 }
 '''

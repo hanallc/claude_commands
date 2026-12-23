@@ -5944,6 +5944,7 @@ def save_go_no(root: Path, body: str, *, replay: bool = False) -> GoNo:
 
 
 NO_DELIVERY_UNCONFIRMED = "The sender has not confirmed delivery."
+NO_NOT_RECEIVED = "The team did not receive No."
 
 
 def deliver_go_no(closed: GoNo) -> str:
@@ -5952,11 +5953,17 @@ def deliver_go_no(closed: GoNo) -> str:
     result = deliver_with_outcome(ListFeedbackDelivery(keeper, item.id, ask.ask_id + "-no"))
     if isinstance(result, change_page.FailedDelivery):
         print(f"review-links List No {item.id}: not sent to the team", file=sys.stderr)
-        return "The team did not receive No."
+        return NO_NOT_RECEIVED
     return NO_DELIVERY_UNCONFIRMED if isinstance(result, change_page.DeliveryUnconfirmed) else ""
 
 
-def saved_go_words(root: Path, ledger: Path, body: str) -> str:
+def go_no_status(root: Path, body: str) -> change_page.DeliveryOutcome:
+    """Read the delivery of a saved No."""
+    keeper, identity, ask_id, _, _, _ = _signed_go(root, body)
+    return words_delivery_status(ListFeedbackDelivery(keeper, identity, ask_id + "-no"))
+
+
+def saved_go(root: Path, ledger: Path, body: str) -> str:
     """Resolve a signed delivery request for a Go that already saved."""
     keeper, identity, ask_id, _, words, answer = _signed_go(root, body)
     item = list_records.load(keeper, identity)
@@ -5964,7 +5971,7 @@ def saved_go_words(root: Path, ledger: Path, body: str) -> str:
     if answer and (not saved or not isinstance(saved.status, list_records.ChoiceAnswered) or answer != saved.status.answer):
         raise question_record.AnswerRefused("The answer does not match.")
     go_id = saved.go_id if saved else ""
-    if not go_id or not words or go_ledger.read(ledger, go_id).get("feedback") != words:
+    if not go_id or go_ledger.read(ledger, go_id).get("feedback", "") != words:
         raise question_record.AnswerRefused("No saved Go with these words was found.")
     return go_id
 
@@ -12058,30 +12065,35 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   unresolvedActionWords.set(key,previousRecords);
   if(retry || typedTell) bindOpenActionWordsRetries(key);
  }
- let options={signal:listRequestSignal()};
- if(go || retry){
-  const request=new URLSearchParams(data);
-  request.set(go ? 'delivery-mode' : 'action',go ? (retry ? 'retry' : 'status') : 'retry-words');
-  if(priority && retry) request.set('priority-words','1');
-  if(check) request.set('delivery',check);
-  options={...options,method:'POST',body:request};
- }else{
+ const ask=retry=>{
+  const options={signal:listRequestSignal()};
+  if(go || retry){
+   const request=new URLSearchParams(data);
+   request.set(go ? 'delivery-mode' : 'action',go ? (retry ? 'retry' : 'status') : 'retry-words');
+   if(priority && retry) request.set('priority-words','1');
+   if(check) request.set('delivery',check);
+   return heldFetch(path,{...options,method:'POST',body:request,keepalive:false,repeatable:true,
+    requestTimeoutSeconds:listRequestSeconds()});
+  }
   const query=new URLSearchParams({'item-state':data.get('id'),'words-status':'1'});
   for(const field of ['keeper','id','request','token']) query.set(field,data.get(field));
   if(check) query.set('delivery',check);
-  path+='?'+query;
-  options.cache='no-store';
- }
+  return fetch(path+'?'+query,{...options,cache:'no-store'});
+ };
  let result={},error='';
  try{
-  const response=await (go || retry
-   ? heldFetch(path,{...options,keepalive:false,repeatable:true,requestTimeoutSeconds:listRequestSeconds()})
-   : fetch(path,options));
-  const payload=await response.json();
-  if(!payload || typeof payload!=='object' || Array.isArray(payload))
-   throw new Error('The saved words status is unavailable.');
-  result=payload;
-  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+  let response=await ask(retry);
+  for(;;response=await ask(false)){
+   const payload=await response.json();
+   if(!payload || typeof payload!=='object' || Array.isArray(payload))
+    throw new Error('The saved words status is unavailable.');
+   result=payload;
+   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+   // The send still runs. Read its result with the delivery key.
+   if(result.words_delivery!=='pending') break;
+   if(latestActionWordsChecks.get(latestKey)!==latest) return;
+   check=result.delivery ?? check;
+  }
   if(priority && response.status!==200) throw new Error('The priority result is unavailable.');
   if(go && !result.send_failure && result.words_delivery!=='delivered') throw new Error('The sender has not confirmed delivery.');
   if(!Object.hasOwn(result,'words_receipt')){
@@ -12323,7 +12335,7 @@ document.addEventListener('submit',async event=>{
    if(result.saved_answer) answerNotice(item,'You answered '+result.saved_answer+'.',false,ask);
   };
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery,confirmed});
-  else if(!result.send_failure) confirmed();
+  else confirmed();
   tableView.preserveRecordRowTop(()=>{
    const updated={...result,...state};
    if(result.item_state==='Closed' || result.parked==='true' || result.needs_me==='false') updated.needs_me='false';
