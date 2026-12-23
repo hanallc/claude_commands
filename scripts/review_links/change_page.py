@@ -1146,16 +1146,18 @@ def _alert_question_failure(status: DeliveryStatus, delivery: MessageDelivery, f
     """Alert the team before the result write can fail."""
     reason = failures[-1].error
     try:
-        if studio:
-            _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner, question=True)
-        else:
-            page = delivery.page
-            if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
-                owner = staff.StaffId(page.saved["owner"])
-            recipients = review_alert_showrunners(owner) if owner is not None else delivery.alert_recipients
-            _ = alert_delivery_failures(failures, 1, source=page.review_list, row=delivery.row,
-                                        message=delivery.message, recipients=recipients, attempt=delivery.attempt,
-                                        question=True)
+        # The alert has the limit of the question, so one slow alert does not hold the other questions.
+        with unrouted_alert.limited_list_sends():
+            if studio:
+                _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner, question=True)
+            else:
+                page = delivery.page
+                if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
+                    owner = staff.StaffId(page.saved["owner"])
+                recipients = review_alert_showrunners(owner) if owner is not None else delivery.alert_recipients
+                _ = alert_delivery_failures(failures, 1, source=page.review_list, row=delivery.row,
+                                            message=delivery.message, recipients=recipients, attempt=delivery.attempt,
+                                            question=True)
     except StudioAlertWriteError as error:
         reason += f" (alert write failed: {error})"
     except Exception as error:
@@ -3914,7 +3916,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         if isinstance(recipient, MissingRecipient):
             return DeliveryFailure(recipient, "no showrunner to send to")
         try:
-            outcome = outbound.send(recipient, SENDER, key)
+            with unrouted_alert.limited_list_sends():
+                outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
@@ -3970,12 +3973,15 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             slots = status.slots(page, row)
             if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
                 return DeliveryUnconfirmed()
-            if not unknown:
-                if intent.kind == "question":
-                    status.write_save_receipt(page, row, intent)
-                status.record_result_locked(delivery, NoFailedDelivery(), question_id=question.question_id)
+            if unknown:
+                # The person can have the words. The question thread sends the same key again until a receipt arrives.
+                status.keep_unsent_question(delivery)
+                return DeliveryUnconfirmed()
+            if intent.kind == "question":
+                status.write_save_receipt(page, row, intent)
+            status.record_result_locked(delivery, NoFailedDelivery(), question_id=question.question_id)
             status.finish_intent_locked(delivery, slots, intent)
-        return DeliveryUnconfirmed() if unknown else DeliveryConfirmed()
+        return DeliveryConfirmed()
     except (OSError, ValueError) as failure:
         _question_error(row, failure)
         status.keep_unsent_question(delivery)

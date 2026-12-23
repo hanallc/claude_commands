@@ -3063,7 +3063,8 @@ The sender releases the Review and store locks before it calls `send.py`.
 The server sends a saved List or Mockups question until the recipient has it. A failed or unconfirmed send goes again each minute.
 This rule includes **Ask question back**. An unconfirmed send of a question back goes again to the same person, also after the item gets a new owner.
 A List or Mockups question has the same limit for each send as a List notice. A stopped send is unconfirmed, so it goes again.
-A Review question has no such limit. It goes again after a failed send only.
+A Review question follows the same two rules. The delivery alert of a question has this limit too.
+A second Ask with the same words after a refused send goes to the owner at that time. The item can have a new owner, so two people can get the question.
 At startup, the server sends each question that has no accepted send.
 Each send uses the same message ID or key, so the recipient gets one copy.
 A question that fails again sends no second alert.
@@ -5435,7 +5436,7 @@ If both copies changed or a digest is missing, recovery reports the refusal and 
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
 Recovery sends List, Mockups and Review questions again.
-`resend_questions` sends each failed question again while the server runs. An answered or replaced question does not go again.
+`resend_questions` sends each failed or unconfirmed question again while the server runs. An answered or replaced question does not go again.
 Recovery and live sends use the same function to alert the team before the result write.
 If the result write fails, the server reports the original failure and the write error on one line.
 If a List or Mockups attempt write fails, the server sends the question again with the same attempt ID.
