@@ -661,6 +661,7 @@ It verifies these facts again at closure.
 An empty prompt ends with `%`, `$`, `#` or `❯` alone or directly after the prompt text, as in `natedev .claude%`.
 Retirement keeps the tab if the prompt has another form or a fact is unknown.
 For an unexplained process, the refusal names the tab, gives the reason and shows `agents retire STAFF_ID` for a retry.
+If a program runs in the foreground of the tab, the reason names the program and its process.
 A program that starts between the last check and closure stops with the tab.
 Cleanup excludes the recorded idle shell from the process check.
 It closes the recorded idle pane last on the pane's machine.
