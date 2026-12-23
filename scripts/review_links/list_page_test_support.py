@@ -2318,12 +2318,17 @@ window.fixtureRefreshList=async()=>{
  const toast=()=>detail().querySelector('[data-studio-question-update]');
  const answered=()=>detail()?.querySelector('[data-question="Q2"]')?.textContent.includes(FOLLOWUP_ANSWER);
  document.dispatchEvent(new Event('visibilitychange'));
- // The page can offer the filed question first and its answer next. Show each update.
- const deadline=new Promise((_,reject)=>setTimeout(
-  ()=>reject(new Error('Studio did not show the answer: '+detail()?.innerText)),15000));
+ // The sent question leaves the Answered tab, so its row can close. The answer brings the row back.
+ // An open row can offer the filed question first and its answer next.
+ const returned=()=>!recordIsOpen(row(1)) && !row(1).hidden && row(1).dataset.unread==='true';
+ const deadline=new Promise((_,reject)=>setTimeout(()=>reject(new Error('Studio did not show the answer: '+
+  JSON.stringify({open:recordIsOpen(row(1)),hidden:row(1).hidden,row:{...row(1).dataset},
+   detail:detail()?.textContent}))),15000));
+ deadline.catch(()=>{});
  while(!answered()){
-  await Promise.race([until(()=>toast() || answered()),deadline]);
-  if(!answered()) toast().querySelector('button').click();
+  await Promise.race([until(()=>toast() || answered() || returned()),deadline]);
+  if(toast()) toast().querySelector('button').click();
+  else if(!answered()) await Promise.race([openRow(row(1)),deadline]);
   await paint();
  }
  check(followupPosts.length===3,'The answer sends no other follow-up.');
