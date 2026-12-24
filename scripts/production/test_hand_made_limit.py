@@ -8,13 +8,14 @@ import fcntl
 import glob
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Unpack, override
+from typing import Unpack, cast, override
 import unittest
 from unittest import mock
 
@@ -310,9 +311,48 @@ class NatedevRunTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_build_variables(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        os.environ["XDG_RUNTIME_DIR"] = str(runtime)
         checkout = self.root / "checkout"
         checkout.mkdir()
         self.program = Program(("sh", "-c", f"touch {checkout}/ran /tmp/temp-mark"), checkout, None, ())
+
+    def test_mold_shares_the_host_lock(self) -> None:
+        lock = self.root / "runtime/mold-lock"
+        probe = f"""exec "{sys.executable}" - <<'PYTHON'
+import fcntl, os
+with open(os.environ["XDG_RUNTIME_DIR"] + "/mold-lock", "r+b") as lock:
+    try:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("busy")
+    else:
+        print("free")
+PYTHON"""
+        with lock.open("wb") as outside:
+            fcntl.lockf(outside, fcntl.LOCK_EX)
+            self.assertEqual(self.run_script(("probe",), probe), (b"busy\n", 0))
+        self.assertEqual(self.run_script(("probe",), probe), (b"free\n", 0))
+
+    def test_only_the_mold_lock_is_visible_in_the_runtime_folder(self) -> None:
+        runtime = self.root / "runtime"
+        (runtime / "bus").touch()
+        os.environ["MOLD_JOBS"] = "4"
+        script = 'echo "$MOLD_JOBS"; ls -A "$XDG_RUNTIME_DIR"'
+        self.assertEqual(self.run_script(("probe",), script), (b"1\nmold-lock\n", 0))
+        self.assertEqual((runtime / "mold-lock").stat().st_mode & 0o777, 0o600)
+
+    def test_a_link_at_the_mold_lock_stays_hidden(self) -> None:
+        target = self.root / "private"
+        (self.root / "runtime/mold-lock").symlink_to(target)
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                if exists:
+                    target.touch()
+                script = 'test ! -e "$XDG_RUNTIME_DIR/mold-lock"'
+                self.assertEqual(self.run_script(("probe",), script), (b"", 0))
+                self.assertEqual(target.exists(), exists)
 
     def test_the_attempt_temp_folder_is_tmp_in_the_place_folder_and_goes_with_the_place(self) -> None:
         with mock.patch.dict(os.environ, {"TMPDIR": str(self.root)}):
@@ -529,12 +569,18 @@ class NatedevRunTests(unittest.TestCase):
     def test_in_report_mode_an_unassigned_checkout_runs_with_a_note_and_no_lock(self) -> None:
         reason = f"{self.program.repo}: no build folder. Use worktrees.py make <repo> <unit> <short-name>"
         _ = self.assigned_cargo(cargo_folder.UnassignedWorkspace(reason), enforce=False)
+        buildlog = self.root / "buildlog"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(buildlog)})))
         locks = self.recorded_locks()
         note = io.StringIO()
         with contextlib.redirect_stderr(note):
             written, result = self.run_script(("cargo", "build"), "touch ran; ! grep -qs FLOCK /proc/self/fdinfo/*")
         self.assertEqual((result, note.getvalue(), locks), (0, f"cargo: {reason}\n", []), written)
         self.assertTrue((self.program.repo / "ran").exists())
+        rows = [cast(dict[str, object], json.loads(line))
+                for path in buildlog.rglob("*.jsonl") for line in path.read_text().splitlines()]
+        self.assertEqual([(row["kind"], row["reason"]) for row in rows if row["kind"] == "folder_check"],
+                         [("folder_check", reason)])
 
     def test_in_report_mode_the_attempt_start_check_and_the_run_give_the_note_once(self) -> None:
         reason = f"{self.program.repo}: no build folder. Use worktrees.py make <repo> <unit> <short-name>"

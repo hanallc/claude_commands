@@ -19,9 +19,11 @@ from scripts.berth.tests.installed_front_end import (
     INSTALL_SCRIPT,
     POST_BASH_HOOK,
     PRE_EDIT_HOOK,
+    SCRIPTS_ROOT,
     SESSION_START_HOOK,
     InstalledFrontEndFixture,
 )
+from scripts.lib import berth_release
 
 
 class HookWrapperTests(InstalledFrontEndFixture):
@@ -74,6 +76,85 @@ class HookWrapperTests(InstalledFrontEndFixture):
                     decoded["systemMessage"],
                     "cargo-berth rejected an invalid PostToolUse payload.",
                 )
+
+    def test_codex_shell_hook_claims_a_write_and_reports_a_held_file(self) -> None:
+        """With the real engine, a write is claimed and a read is not. A held file is a notice, another cause is a stop."""
+        fixture = self.new_scratch_post_tool_use_repository(2)
+        self.addCleanup(fixture.temporary_directory.cleanup)
+        repository = fixture.repository_root
+        run_directory = self.fixture_root / "run"
+        run_directory.mkdir()
+        environment = {**self.base_environment, "CARGO_BERTH_SESSION_ID": "fixture-worker",
+                       "UNIT_RUN_DIR": str(run_directory)}
+        _ = environment.pop("CLAUDE_CODE_SESSION_ID", None)
+
+        def after_command(thread: str = "fixture-thread") -> dict[str, object]:
+            completed = subprocess.run(
+                [str(SCRIPTS_ROOT / "hooks/post-tool-use-berth.py")],
+                input=json.dumps(self.post_bash_payload_for(repository, thread)),
+                capture_output=True, text=True, env=environment, cwd=repository, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            return cast(dict[str, object], json.loads(completed.stdout)) if completed.stdout else {}
+
+        def reservations() -> object:
+            return self.engine_command(repository, ["board", "--json"])["reservations"]
+
+        self.assertEqual((after_command(), reservations()), ({}, []))
+        _ = (repository / "src/lib.rs").write_text("pub fn changed() {}\n", encoding="utf-8")
+        self.assertIn("cargo-berth reserved src/lib.rs", str(after_command()["systemMessage"]))
+        claimed = reservations()
+        self.assertEqual(len(cast(list[object], claimed)), 1)
+        # The released file is still changed. A read must not claim it again.
+        for reservation in cast(list[str], claimed):
+            reply = self.engine_command(repository, ["release", reservation, "--json"],
+                                        expected_exit_codes=(0, berth_release.RELEASE_OPEN), session_id="fixture-worker")
+            if reply["exit_code"] == berth_release.RELEASE_OPEN:
+                self.assertGreaterEqual(cast(int, reply["output_contract_version"]), berth_release.RELEASE_STATE_CONTRACT)
+        released = reservations()
+        self.assertEqual((after_command(), reservations()), ({}, released))
+        # A write after the release is claimed again, also when a read came first.
+        _ = (repository / "src/lib.rs").write_text("pub fn changed_again() {}\n", encoding="utf-8")
+        self.assertEqual(after_command(), {})
+        claimed_again = reservations()
+        self.assertEqual(len(cast(list[object], claimed_again)), 2)
+        self.assertEqual((after_command(), reservations()), ({}, claimed_again))
+
+        # A kept and an abandoned release count too. The next session writes the file again, and the hook claims it.
+        for number, option in enumerate(("--keep-work", "--abandon")):
+            with self.subTest(option=option):
+                live = cast(list[str], reservations())[-1]
+                _ = self.engine_command(repository, ["release", live, option, "--why", "The fixture ends.", "--json"],
+                                        session_id="fixture-worker")
+                count = len(cast(list[object], reservations()))
+                _ = (repository / "src/lib.rs").write_text(f"pub fn next_session_{number}() {{}}\n", encoding="utf-8")
+                self.assertEqual(after_command(f"fixture-thread-{number}"), {})
+                self.assertEqual(len(cast(list[object], reservations())), count + 1)
+
+        holder = self.fixture_root / "holder"
+        _ = self.git_command(repository, ["worktree", "add", "--quiet", "-b", "holder", str(holder)])
+        _ = (holder / "src/held.rs").write_text("pub fn held() {}\n", encoding="utf-8")
+        _ = self.engine_command(holder, ["claim", "src/held.rs", "--json"], session_id="fixture-holder")
+        held = reservations()
+        _ = (repository / "src/held.rs").write_text("pub fn other() {}\n", encoding="utf-8")
+        for command in ("write", "first read", "second read"):
+            with self.subTest(command=command):
+                answer = after_command()
+                self.assertNotIn("decision", answer)
+                self.assertNotIn("continue", answer)
+                report = str(answer["hookSpecificOutput"])
+                self.assertIn("src/held.rs", report)
+                self.assertIn("Continue your work.", report)
+                self.assertEqual(reservations(), held)
+
+        # Two reservations of the worktree can own the next file, so cargo-berth cannot attribute it. This stop stays.
+        (repository / "src/held.rs").unlink()
+        for path in ("src/first.rs", "src/second.rs"):
+            _ = self.engine_command(repository, ["claim", path, "--json"], session_id="fixture-worker")
+        _ = (repository / "src/unheld.rs").write_text("pub fn unheld() {}\n", encoding="utf-8")
+        answer = after_command()
+        self.assertEqual(answer.get("decision"), "block", answer)
+        self.assertIn("DRIFT ATTRIBUTION REQUIRED", str(answer["reason"]))
 
     def test_every_wrapper_states_its_own_binary_absent_failure(self) -> None:
         """Each wrapper's answer when there is no engine to ask.

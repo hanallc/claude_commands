@@ -76,7 +76,7 @@ async def main() -> None:
     workers_home = resolve_workers_home()
     if isinstance(workers_home, NoWorkersHome):
         print(workers_home.reason, file=sys.stderr)
-    reports = await live_reports(selection, workers_home)
+    reports = await live_reports(selection, codex_homes(workers_home))
     reports = [report for report in reports
                if report.tool != "Claude" or report.email is None or selection.is_in_use(report.email)]
     print("\n\n".join("\n".join(render(report, selection, workers_home)) for report in reports))

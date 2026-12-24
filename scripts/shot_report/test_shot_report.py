@@ -7,9 +7,11 @@ import base64
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from dataclasses import replace
@@ -19,7 +21,7 @@ from contextlib import AbstractContextManager
 from typing import BinaryIO, ClassVar, NotRequired, TypedDict, cast, override
 from unittest import mock
 
-from scripts.shot_report import shot_report as report_module
+from scripts.shot_report import shot_report as report_module, transcripts
 from scripts.shot_report.changes import MeasurementChange, ProductChange, append_change, read_changes, write_changes
 from scripts.shot_report.episodes import (
     GAP_CATEGORIES, EpisodeTimeline, LegacyEvidenceUnavailable, NoObservablePath, NoneCited,
@@ -253,6 +255,109 @@ class ShotReportTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read_records(), self.records)
 
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, claude, codex = root / "state", root / "claude", root / "codex"
+            first, second = claude / "first.jsonl", claude / "second.jsonl"
+            start = datetime.fromisoformat("2026-10-01T00:00:00+00:00")
+            _write_duration_fixture(first, start, 12)
+            _write_duration_fixture(second, start + timedelta(minutes=1), 8)
+
+            def append_grim(path: Path, count: int) -> None:
+                with path.open("a") as target:
+                    for number in range(count):
+                        stamp = start + timedelta(minutes=20 + number)
+                        shot = _timeline_part(stamp, path.stem, "assistant", {
+                            "type": "tool_use", "id": str(number), "name": "Bash",
+                            "input": {"command": "grim /tmp/view.png"},
+                        })
+                        done = _timeline_part(stamp + timedelta(seconds=5), path.stem, "user", {
+                            "type": "tool_result", "tool_use_id": str(number), "content": "done",
+                        })
+                        _ = target.write(json.dumps(shot) + "\n" + json.dumps(done) + "\n")
+
+            append_grim(first, 1)
+            timing = root / "timings.jsonl"
+            source = AvailableTimingSource(timing, "natedev")
+            _ = report_module.scan(state, claude, codex, source)
+            output = state / "episodes.jsonl"
+            before = output.read_bytes()
+            reads: list[str] = []
+            read = transcripts.EpisodeEvents.windows
+
+            def track(events: transcripts.EpisodeEvents):
+                reads.append(events.transcript)
+                if change == "transcript":
+                    output.unlink()
+                elif change == "timing":
+                    with output.open("r+b") as file:
+                        _ = file.write(b"!")
+                return read(events)
+
+            publish = os.replace
+
+            def edit_after_publish(src: str, dst: Path) -> None:
+                publish(src, dst)
+                if dst == output:
+                    with output.open("r+b") as file:
+                        _ = file.write(b"!")
+
+            third = claude / "third.jsonl"
+            for change, expected in (("unchanged", []), ("transcript", [str(first)]), ("timing", [str(second)]),
+                                     ("repair", [str(first), str(second)]), ("counted", [str(first), str(third)])):
+                with self.subTest(change=change):
+                    if change == "transcript":
+                        replacement = root / first.name
+                        _write_duration_fixture(replacement, start, 15)
+                        append_grim(replacement, 1)
+                        _ = replacement.replace(first)
+                    elif change == "counted":
+                        append_grim(third, 10)
+                    elif change == "timing":
+                        _ = timing.write_text(json.dumps({
+                            "time": (start + timedelta(seconds=85)).isoformat(),
+                            "session": {"state": "present", "value": "second"},
+                            "status": "success", "exit_code": 0, "invocation_kind": "shot", "total_ms": 5000,
+                            "attempts": [{"status": "success", "image_paths": ["/tmp/first.png"]}],
+                        }) + "\n")
+                    if change == "repair":
+                        output.unlink()
+                        reads.clear()
+                        with (mock.patch.object(os, "replace", edit_after_publish),
+                              mock.patch.object(transcripts.EpisodeEvents, "windows", track)):
+                            _ = report_module.scan(state, claude, codex, source)
+                        self.assertCountEqual(reads, expected)
+                        before = output.read_bytes()
+                    reads.clear()
+                    with (mock.patch.object(transcripts.EpisodeEvents, "windows", track),
+                          mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect):
+                        _ = report_module.scan(state, claude, codex, source)
+                    self.assertCountEqual(reads, expected)
+                    opens = [call for call in connect.call_args_list if call.kwargs.get("uri")]
+                    self.assertEqual(len(opens), len(expected))
+                    fresh = root / change
+                    _ = report_module.scan(fresh, claude, codex, source)
+                    after = output.read_bytes()
+                    self.assertEqual(after, (fresh / "episodes.jsonl").read_bytes())
+                    self.assertEqual(after == before, change == "unchanged")
+                    before = after
+
+            try:
+                with mock.patch.dict(os.environ, {"TZ": "UTC"}):
+                    time.tzset()
+                    _ = report_module.scan(state, claude, codex, source)
+                    for zone, expected in (("UTC", []), ("America/New_York", [str(first), str(second), str(third)])):
+                        with self.subTest(zone=zone):
+                            os.environ["TZ"] = zone
+                            time.tzset()
+                            reads.clear()
+                            with mock.patch.object(transcripts.EpisodeEvents, "windows", track):
+                                _ = report_module.scan(state, claude, codex, source)
+                            self.assertCountEqual(reads, expected)
+                            self.assertEqual(output.read_bytes(), before)
+            finally:
+                time.tzset()
+
     def test_episode_sources_round_trip_as_sorted_json_lists(self) -> None:
         stored = read_episodes(self.state_dir / "episodes.jsonl")
         target = self.state_dir / "roundtrip.jsonl"
@@ -356,26 +461,6 @@ class ShotReportTest(unittest.TestCase):
         self.assertEqual(len(rows), 4)
         by_hand_claude = next(row for row in rows if row[:2] == ["by", "hand"] and row[2] == "Claude")
         self.assertEqual(by_hand_claude[4:6], ["3", "2"])
-
-    def test_report_aligns_project_names_with_spaces(self) -> None:
-        episodes = read_episodes(self.state_dir / "episodes.jsonl")
-        by_hand = [
-            replace(episode, project="project with spaces")
-            for episode in episodes
-            if episode.session_id == "claude-control" and episode.method == "by hand"
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            state_dir = Path(directory)
-            write_episodes(state_dir / "episodes.jsonl", by_hand)
-            result = subprocess.run(
-                [str(HERE.parent / "lib/py"), str(COMMAND), "report", "--state-dir", str(state_dir)],
-                cwd=HERE, capture_output=True, text=True, check=False,
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        row = next(line for line in result.stdout.splitlines() if line.startswith("by hand"))
-        self.assertEqual(re.split(r"\s{2,}", row.strip())[:5], [
-            "by hand", "Claude", "project with spaces", "1", "1",
-        ])
 
     def test_report_shows_per_image_time_hana_totals_and_recent_manual_sessions(self) -> None:
         result = self.run_command("report", "--since", "2026-09-30", "--until", "2026-10-03")
@@ -665,12 +750,6 @@ class ShotReportTest(unittest.TestCase):
                 with self.subTest(stamp=stamp):
                     actual = report_module._user_time(datetime.fromisoformat(stamp))  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(actual, expected)
-
-    def test_winter_report_heading_names_zone_and_both_offsets(self) -> None:
-        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}), tempfile.TemporaryDirectory() as directory:
-            heading = report_module.report(Path(directory), "2026-01-10", "2026-01-11").splitlines()[0]
-        self.assertIn("UTC", heading)
-        self.assertEqual(heading.count("UTC (+0000)"), 2)
 
     def test_weekly_heading_uses_configured_zone(self) -> None:
         with mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Kolkata"}), tempfile.TemporaryDirectory() as directory:

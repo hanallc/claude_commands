@@ -19,6 +19,7 @@ import tempfile
 import time
 from typing import cast, override
 
+from scripts.mac_test import command_capture
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.lib import free_space
 from scripts.lib import process_start as process_identity
@@ -57,13 +58,14 @@ class SshEligibilityTests(unittest.TestCase):
         self.notices = []
         self.now = instant("2026-01-15T00:00:00+00:00")
         environment = config_environment(self.root)
-        _ = (self.root / "build_targets.conf").write_text(
+        _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=mac,natedev,linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n" + UNREACHABLE_WAIT_FIXTURE)
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.hana=linux-part\n")
+            + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
+            + "enabled.linux=on\nlanes.linux.hana=1\n" + UNREACHABLE_WAIT_FIXTURE)
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.hana=linux-part\n")
         _ = write_config_fixture(self.root / "linux.conf",
-                              "offload=on\nhost=fake-linux\nkinds=test,check,doc\n", template="mac_test")
+                              "host=fake-linux\nkinds=test,check,doc\n", template="mac_test")
         _ = (self.root / "Cargo.toml").write_text('[package]\nname="linux-part"\nversion="0.1.0"\n')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, "HOME": str(self.root), "MAC_TEST_CONFIG": str(self.root / "mac_test.conf"),
@@ -104,14 +106,14 @@ class SshEligibilityTests(unittest.TestCase):
         return True
 
     def capture(self, arguments: Sequence[str],
-                _deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                _deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
         argv = list(arguments)
         self.commands.append(argv)
         self.assertEqual(argv[0], "ssh")
         self.assertEqual(argv[-1], "true", "Routing must not evaluate a shell")
         return offload.CommandOutput(0 if self.reachable else 255, "", "")
 
-    def capture_mac_probe(self, arguments: Sequence[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+    def capture_mac_probe(self, arguments: Sequence[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
         self.commands.append(list(arguments))
         self.assertEqual(arguments[0], "ssh")
         script = arguments[-1]
@@ -120,7 +122,8 @@ class SshEligibilityTests(unittest.TestCase):
         self.assertNotIn("probe_remote_folder", script)
         self.assertIn(free_space.IMPORTANT_USAGE_KEY, script)
         self.assertIn('$(hostname -s)', script)
-        self.assertIn(r"free_gib=%s\nhost=%s\nrc=0\n", script)
+        self.assertIn(r"free_gib=%s\nhost=%s\n", script)
+        self.assertTrue(script.endswith(r"""printf '\nrc=%s\n' "$?" """.rstrip()), script)
         return offload.CommandOutput(0, "free_gib=100\nhost=fixture\nrc=0\n", "") if self.reachable else (
             offload.CommandOutput(255, "", "fixture connection failed"))
 
@@ -136,7 +139,7 @@ class SshEligibilityTests(unittest.TestCase):
 
     def mac_offload_off(self) -> None:
         # check, lint and doc ignore linux_only, so turn the Mac off to keep these Linux tests from probing it.
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=off\nlinux_only.hana=linux-part\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
 
     def linux(self, kind: str = "test", local: bool = False) -> list[str]:
         return next(row for row in self.answer(kind, local) if row[0] == "linux")
@@ -149,7 +152,8 @@ class SshEligibilityTests(unittest.TestCase):
             self.assertEqual(mac_test.command_claim(args, mac_test.state_paths(target)), 0)
 
     def enable_mac_for_tests(self) -> None:
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.hana=\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.hana=\n")
 
     def mac_probe_commands(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "probe_mac", new=REAL_MAC_PROBE))
@@ -210,7 +214,7 @@ class SshEligibilityTests(unittest.TestCase):
         self.assertEqual(self.commands, [])
 
     def test_a_mac_block_stops_a_memory_wait_from_reusing_its_reservation(self) -> None:
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.hana=\n")
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.hana=\n")
         self.assertEqual(self.reserve("mac"), 0)
         paths = mac_test.state_paths("mac")
         claim, = mac_test.read_claims(paths)
@@ -279,10 +283,11 @@ class SshEligibilityTests(unittest.TestCase):
 
     def add_spare_target(self) -> None:
         _ = write_config_fixture(self.root / "spare.conf",
-                                 "offload=on\nhost=fake-spare\n", template="mac_test")
+                                 "host=fake-spare\n", template="mac_test")
         table = self.root / "build_targets.conf"
         _ = table.write_text(table.read_text().replace("targets=mac,natedev,linux", "targets=mac,natedev,linux,spare")
-                             + "kind.spare=ssh\nplatform.spare=macos\nsettings.spare=spare.conf\n")
+                             + "kind.spare=ssh\nplatform.spare=macos\nsettings.spare=spare.conf\n"
+                             + "enabled.spare=on\nlanes.spare.hana=1\n")
 
     def test_wait_release_matches_the_acquired_attempt(self) -> None:
         self.enable_mac_for_tests()
@@ -349,7 +354,7 @@ class SshEligibilityTests(unittest.TestCase):
         self.assertEqual(mac_test.read_claims(mac_test.state_paths("linux")), ())
 
     def test_busy_mac_recovery_keeps_the_existing_reserve_status(self) -> None:
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.hana=\n")
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.hana=\n")
         self.assertEqual(self.reserve("mac", recover_only=True), 11)
         self.assertFalse((self.root / "reservation.tsv").exists())
 
@@ -425,7 +430,7 @@ class SshEligibilityTests(unittest.TestCase):
         with (mock.patch.object(admission_service, "loaded_git_revision", return_value="fixture"),
               PlacementFixture() as fixture, fixture.loop_turn()):
             target = target_config.configured_ssh_target("mac")
-            _ = write_config_fixture(target.settings, "offload=on\nlinux_only.hana=\n")
+            _ = write_config_fixture(target.settings, "linux_only.hana=\n")
             self.assertEqual(mac_test.free_now(mac_test.state_paths("mac"), target.settings, self.root), "busy")
             with mock.patch.object(subprocess, "Popen", new=REAL_POPEN):
                 request = placement_request(fixture, session=NoOwningSession(),

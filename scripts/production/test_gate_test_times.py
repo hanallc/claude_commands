@@ -265,7 +265,7 @@ store._write_all = arm_after_append
 
     @gate_suites("hooks", "notify", "direct")
     def test_record_keeps_each_attempt_and_only_failed_or_slow_tests(self) -> None:
-        self.configure_gate("merge_gate_governor_gib=5.5")
+        self.configure_gate("gate_memory_limit_gib=5.5")
         for suite in self.suites:
             extra = SLOW_TESTS if suite == "direct" else ""
             self.write(self.checkout / "scripts" / suite / "test_first.py", SUITE_MODULE + FIXED_DURATION + extra)
@@ -513,16 +513,6 @@ store._write_all = arm_after_append
         self.assertEqual(hold_waits, [record["hold_wait_s"]])
         self.assertGreater(record["hold_wait_s"], 0)
         self.assertGreaterEqual(record["wall_s"], 0)
-
-    def test_a_failed_marker_unlink_does_not_write_an_aborted_record(self) -> None:
-        marker = self.state / "runner" / "full-required"
-        marker.mkdir(parents=True)
-        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()):
-            with self.assertRaises(IsADirectoryError):
-                _ = gate.run_suites(self.checkout, full=True)
-        record = self.only_record()
-        self.assertEqual((record["aborted"], record["status"]), (False, 0))
-        self.assertTrue(marker.is_dir())
 
     def test_a_hold_read_failure_keeps_the_finished_signal_attempt(self) -> None:
         self.write(self.state / "signal-hooks", "always")

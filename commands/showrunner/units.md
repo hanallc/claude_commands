@@ -156,8 +156,8 @@ Staff name conflicts also produce lines. Worker run checks share one process sna
 A process with an identity but no staff row produces no line and cannot use a unit's pane placement.
 A process without an identity reports an unreadable thread when its pane holds staff.
 One staff candidate retains its pane placement with unknown status.
-Morty produces no anomaly when its native ID is on the producer staff row named `morty`.
-The command sends one message with all anomaly lines to `unit_anomalies_to` in `config/production.conf` (`sdlc`).
+The List producer produces no anomaly when its native ID is on the staff row that `page.list.owner` in config/console.conf names.
+The command sends one message with all anomaly lines to `unit_anomalies_to` in `config/production.conf` (`unit-anomalies`).
 The same text to the same recipient sends once inside `units_anomaly_repeat_minutes`.
 A failed send adds one anomaly line. It changes neither the table nor the exit code.
 
@@ -174,6 +174,7 @@ An unmatched value refuses the command before any row changes.
 The refusal names the value and the production.
 Pause and exit record the time, caller, and reason in the staff row.
 A pause lets the director finish its current turn. It starts no new work.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 An exit preserves the staff rows, tabs, and shells.
 Resume removes the record. A paused director receives one continuation message.
 An exited director starts on its configured role account.

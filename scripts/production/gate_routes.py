@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, override
 
@@ -43,33 +44,24 @@ class GateResultUnknown(GatePlacementIncomplete):
         return GATE_RESULT_UNKNOWN_STATUS
 
 
+def whole_machine_jobs(factor: float, cpus: int) -> int:
+    return max(1, math.floor(factor * cpus))
+
+
 class SuiteMode(Enum):
     """Choose the step and whether the runner selects affected modules."""
     GATE = "gate"
     TARGETED = "test-affected"
-
-    @classmethod
-    @override
-    def _missing_(cls, value: object) -> SuiteMode | None:
-        # Box requests and older checkouts name the steps merge-gate and targeted-test.
-        return {"merge-gate": cls.GATE, "targeted-test": cls.TARGETED}.get(str(value))
-
-    @property
-    def wire(self) -> str:
-        """Name the step on a box request with the value that old and new box code both read."""
-        return "merge-gate" if self is SuiteMode.GATE else "targeted-test"
-
-    @classmethod
-    def step(cls, value: str) -> str:
-        """Name a recorded step by its new value; a step that is not a suite mode keeps its name."""
-        mode = cls._missing_(value)
-        return mode.value if mode is not None else value
 
 
 class GateJobKind(Enum):
     TEST_MODULE = auto()
     TYPE_CHECK = auto()
     RUNNER_FAILURE = auto()
+    IMPORT_CHECK = auto()
+
+
+IMPORT_CHECK_JOB = ("imports", "python")
 
 
 @dataclass(frozen=True)
@@ -88,6 +80,7 @@ class TreeSelection:
     """Hold selected paths and the Git tree that the selection read."""
     paths: tuple[str, ...]
     tree: str
+    imports: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,6 +137,13 @@ class GateRun:
     def passed(self) -> bool:
         return ((bool(self.jobs) or self.tests_reused or self.selection_certified)
                 and not self.time_limit_report and all(job.returncode == 0 for job in self.jobs))
+
+
+def validate_import_job(run: GateRun, *, expected: bool) -> None:
+    """Require the import result when the request names imports."""
+    jobs = tuple((job.suite, job.module) for job in run.jobs if job.kind is GateJobKind.IMPORT_CHECK)
+    if jobs != ((IMPORT_CHECK_JOB,) if expected else ()):
+        raise ValueError("The result has a different Python import job list")
 
 
 @dataclass(frozen=True)

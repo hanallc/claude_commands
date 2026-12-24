@@ -12,7 +12,9 @@ from typing import TypedDict, cast, final, override
 from unittest.mock import patch
 
 from scripts.agents.test_support import linux_process_fixture, ShutdownSendLeaf, ShutdownTestCase, write_machine_config
-from scripts.agents import remote
+from scripts.agents import remote, status_entry
+from scripts.lib import peer_reach
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, real_exit_codes
 from scripts.accounts import role_map
 from scripts.production import staff
 
@@ -36,6 +38,7 @@ class RemoteTests(ShutdownTestCase):
         write_machine_config(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         super().setUp()
+        _ = self.enterContext(real_exit_codes())
         linux_process_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.bin = self.root / "bin"
@@ -59,6 +62,8 @@ print(os.environ.get("SHUTDOWN_TEST_OUTPUT", "remote output"))
 status = os.environ.get("SHUTDOWN_TEST_REMOTE_STATUS")
 if status is not None:
     print("rc=" + status)
+if "SHUTDOWN_TEST_PEER_EXIT" in os.environ:
+    print("\\npeer_exit=" + os.environ["SHUTDOWN_TEST_PEER_EXIT"])
 raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
 """,
             encoding="utf-8",
@@ -107,25 +112,32 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
 
         self.assertEqual((status, output), (3, "remote output"))
         called = self.invocation()
-        self.assertEqual(
-            called["arguments"][:3],
-            ["-o", "BatchMode=yes", "mac"],
-        )
+        self.assertEqual(called["arguments"][:5], [*peer_reach.ssh_options(), "mac"])
         self.assertEqual(called["stdin"], "request body")
         self.assertNotIn("ServerAliveInterval=15", called["arguments"])
         self.assertNotIn("ServerAliveCountMax=4", called["arguments"])
-        command = called["arguments"][3]
+        command = called["arguments"][5]
         self.assertIn('"$HOME/.claude/scripts/lib/py"', command)
         self.assertIn('"$HOME/.claude/scripts/agents/shutdown.py"', command)
         self.assertIn("status claude2 --json", command)
         self.assertTrue(command.endswith('; printf "rc=%s\\n" $?'))
 
-        authority = staff.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+        authority = status_entry.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
         result = remote.run_remote(["status", "claude2", "--json", "--here"], stdin=authority.encode())
         self.assertEqual(result, (status, output))
         called = self.invocation()
-        self.assertTrue(called["arguments"][3].startswith("AGENTS_STATUS_STAFF_STDIN=1 "))
-        self.assertEqual(staff.decode_peer_status_authority(called["stdin"]), authority)
+        self.assertTrue(called["arguments"][5].startswith("AGENTS_STATUS_STAFF_STDIN=1 "))
+        self.assertEqual(status_entry.decode_peer_status_authority(called["stdin"]), authority)
+
+    def test_the_exit_code_of_the_mac_leaves_the_answer_of_the_command_intact(self) -> None:
+        for peer_exit, expected in (("0", (3, "remote output")), (None, (255, "remote output\nrc=3"))):
+            environment = {"SHUTDOWN_TEST_REMOTE_STATUS": "3"}
+            if peer_exit is not None:
+                environment["SHUTDOWN_TEST_PEER_EXIT"] = peer_exit
+            with self.subTest(peer_exit=peer_exit), hidden_exit_codes(), patch.dict(os.environ, environment):
+                self.assertEqual(remote.run_remote(["status", "claude2", "--json"], stdin="body"), expected)
+                self.assertEqual(remote.run_remote(["pause"], limit=remote.WhileLinkAlive(kind="while link alive"),
+                                                   progress=self.fail), expected)
 
     def test_missing_remote_status_line_is_unreachable(self) -> None:
         _ = os.environ.pop("SHUTDOWN_TEST_REMOTE_STATUS", None)
@@ -146,14 +158,7 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
 
         self.assertEqual(status, 0)
         called = self.invocation()
-        self.assertEqual(
-            called["arguments"][:3],
-            [
-                "-o",
-                "BatchMode=yes",
-                "mac",
-            ],
-        )
+        self.assertEqual(called["arguments"][:5], [*peer_reach.ssh_options(), "mac"])
 
     def test_while_link_alive_waits_for_remote_status_beyond_a_time_limit(
         self,
@@ -172,6 +177,16 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
 
         self.assertEqual(linked_status, 7)
         self.assertEqual(limited_status, 255)
+
+    def test_pause_progress_uses_the_callback_and_preserves_the_final_status(self) -> None:
+        step = 'pause-progress {"done": 1, "total": 3}'
+        received: list[str] = []
+        with patch.dict(os.environ, {"SHUTDOWN_TEST_OUTPUT": step + "\nfixture refused",
+                                     "SHUTDOWN_TEST_REMOTE_STATUS": "2"}):
+            result = remote.run_remote(["pause", "--all", "units", "--why", "fixture", "--progress"],
+                                       limit=remote.WhileLinkAlive(kind="while link alive"), progress=received.append)
+        self.assertEqual(received, [step])
+        self.assertEqual(result, (2, "fixture refused"))
 
 
 if __name__ == "__main__":

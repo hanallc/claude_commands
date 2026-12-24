@@ -71,7 +71,7 @@ def message_was_accepted(outcome: MessageSendOutcome) -> bool:
 
 def _send_command() -> list[str]:
     override = os.environ.get("SHUTDOWN_SEND")
-    return [override] if override else session_send.send_argv()
+    return [override] if override else session_send.send_argv(urgent=False)
 
 
 def _deliver_message(

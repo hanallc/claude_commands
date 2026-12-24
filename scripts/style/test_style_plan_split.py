@@ -27,13 +27,14 @@ from unittest import mock
 
 from scripts.style import approved_renames
 from scripts.style import declarations
-from scripts.style import style_plan
+from scripts.style import style_plan, style_config
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, production_membership, recorded_showrunner, recorded_unit
 from scripts.production import live_units
 from scripts.style import unit_plans
 from scripts.style import style_proposals
 
-from scripts.lib import berth_board
+from scripts.lib import berth_board, build_folders
+from scripts.lib.descendants import adopt_descendants
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.style import rules
@@ -45,10 +46,177 @@ from scripts.style.style_config import StyleUnitAssignment
 
 
 @final
+class SplitCleanupTests(unittest.TestCase):
+    parent: Path = Path()
+
+    @property
+    def args(self) -> list[str]:
+        return ["split", "--unit", "names", "--repo", str(self.parent.parent / "sample")]
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.parent = root / "split-parent"
+        self.parent.mkdir()
+        _ = self.enterContext(build_folders.use_build_root(root / "build"))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, TMPDIR=str(self.parent))))
+        _ = self.enterContext(mock.patch.object(build_folders, "inherited_temporary_parent", return_value=self.parent))
+
+        repo = root / "sample"
+        (repo / ".git").mkdir(parents=True)
+        location = style_ledger.LedgerLocation(repo, repo / "ledger.sqlite")
+        _ = self.enterContext(mock.patch.object(style_ledger, "ledger_location", return_value=location))
+
+    @property
+    def capture(self) -> Path:
+        return self.parent.parent / "build/sample/sample-style/ledger-capture"
+
+    def run_next_phase(self) -> None:
+        with (mock.patch.object(style_plan, "next_phase", return_value=style_plan.RepairFirst()),
+              mock.patch.object(style_ledger, "record_refill"), redirect_stdout(io.StringIO())):
+            self.assertEqual(style_plan.main(["next-phase", "--plan", "plan", *self.args[1:]]), 0)
+
+    def run_split_command(self) -> None:
+        recorded = style_ledger.RecordedSplit(0, 0, 0, 0, "now")
+        with mock.patch.object(style_plan, "split", return_value=recorded), redirect_stdout(io.StringIO()):
+            self.assertEqual(style_plan.main(self.args), 0)
+
+    def stop_split_after_backup(self) -> None:
+        parent = self.parent
+        repo = parent.parent / "sample"
+        with closing(sqlite3.connect(repo / "ledger.sqlite")) as source:
+            _ = source.execute("CREATE TABLE sample (id INTEGER)")
+
+        def run_split() -> int:
+            caller = os.getpid()
+
+            def stop_scan(*_arguments: object) -> None:
+                with style_ledger.preview_ledger(repo, cleanup=False):
+                    keeper = os.getppid()
+                    os.kill(keeper, signal.SIGSTOP)
+                    os.kill(caller, signal.SIGKILL)
+                    os.kill(keeper, signal.SIGKILL)
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            with (mock.patch.object(style_ledger, "Ledger"),
+                  mock.patch.object(style_plan, "measure_split", new=stop_scan)):
+                return style_plan.main(self.args)
+
+        def supervise() -> int:
+            adopted = adopt_descendants()
+            with ForkChildren() as children:
+                result = children.start(run_split).result()
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                if adopted:
+                    # The caller can collect the keeper. The supervisor always adopts the worker.
+                    collected = 0
+                    while True:
+                        try:
+                            _, status = os.waitpid(-1, 0)
+                        except ChildProcessError:
+                            break
+                        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                        collected += 1
+                    self.assertGreaterEqual(collected, 1)
+            return 0
+
+        with ForkChildren() as children:
+            result = children.start(supervise).result()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        entries = set(parent.iterdir())
+        folder, = (path for path in entries if path.is_dir())
+        self.assertEqual(entries, {folder, build_folders.lease_path(folder), folder.with_suffix(".lock")})
+        copy = self.capture / "style-ledger-preview/ledger.sqlite"
+        self.assertGreater(copy.stat().st_size, 0)
+        self.assertEqual(list(self.capture.glob("*/ledger.sqlite")), [copy])
+
+    def test_split_removes_both_folders_before_the_next_backup(self) -> None:
+        self.stop_split_after_backup()
+
+        def scan(_unit: str, repo: Path, _minutes: float) -> style_ledger.RecordedSplit:
+            self.assertEqual(list(self.parent.iterdir()), [])
+            self.assertEqual(list(self.capture.iterdir()), [])
+            with mock.patch.object(style_ledger, "Ledger"), style_ledger.preview_ledger(repo, cleanup=False):
+                self.assertEqual(len(list(self.capture.glob("*/ledger.sqlite"))), 1)
+            return style_ledger.RecordedSplit(0, 0, 0, 0, "now")
+
+        with mock.patch.object(style_plan, "split", new=scan), redirect_stdout(io.StringIO()):
+            self.assertEqual(style_plan.main(self.args), 0)
+        self.assertEqual(list(self.capture.iterdir()), [])
+
+    def test_next_phase_removes_both_folders_after_sigkill(self) -> None:
+        self.stop_split_after_backup()
+        self.run_next_phase()
+        self.assertEqual(list(self.parent.iterdir()), [])
+        self.assertEqual(list(self.capture.iterdir()), [])
+
+    def test_split_keeps_a_live_owner_with_a_free_lock(self) -> None:
+        with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-split-"),
+                                                 keep_on_exit=lambda: True) as folder:
+            entries = set(self.parent.iterdir())
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.run_split_command()
+        self.assertEqual(errors.getvalue(), "")
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(set(self.parent.iterdir()), entries)
+
+    def test_next_phase_reports_each_bad_lease_once_even_when_removal_refuses(self) -> None:
+        self.capture.mkdir(parents=True)
+        expected: dict[Path, str] = {}
+        for parent, prefix in ((self.parent, "style-split"), (self.capture, "style-ledger-preview")):
+            for number, reason in enumerate(("missing", "unreadable", "owner"), start=2):
+                folder = parent / f"{prefix}-{number}"
+                folder.mkdir()
+                expected[folder] = reason
+                if reason != "missing":
+                    _ = build_folders.lease_path(folder).write_text("{" if reason == "unreadable" else "{}")
+        for refuse in (True, False):
+            errors = io.StringIO()
+            removal = mock.patch.object(build_folders, "remove_build_folder", return_value=False)
+            with self.subTest(refuse=refuse), redirect_stderr(errors), (removal if refuse else nullcontext()):
+                self.run_next_phase()
+                lines = errors.getvalue().splitlines()
+                self.assertEqual(len(lines), len(expected), lines)
+                for folder, reason in expected.items():
+                    self.assertTrue(folder.is_dir())
+                    self.assertTrue(any(str(folder) in line and reason in line for line in lines), lines)
+
+    def test_next_phase_keeps_a_live_preview_without_a_warning(self) -> None:
+        errors = io.StringIO()
+        with build_folders.tool_folder("style-ledger-preview", self.capture) as live, redirect_stderr(errors):
+            self.run_next_phase()
+            self.assertTrue(live.is_dir())
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_split_keeps_another_prefix_after_its_owner_exits(self) -> None:
+        def allocate() -> int:
+            _ = build_folders.create_build_folder(build_folders.UniqueBuildFolder("style-other-"))
+            return 0
+
+        with ForkChildren() as children:
+            result = children.start(allocate).result()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        entries = set(self.parent.iterdir())
+        self.assertEqual(len(entries), 3)
+        self.run_split_command()
+        self.assertEqual(set(self.parent.iterdir()), entries)
+
+    def test_next_phase_checks_split_leases_and_accepts_a_removal_failure(self) -> None:
+        folder = self.parent / "style-split-stopped"
+        folder.mkdir()
+        build_folders.lease_path(folder).touch()
+        with mock.patch.object(build_folders, "remove_build_folder", side_effect=OSError) as remove:
+            self.run_next_phase()
+        remove.assert_called_once_with(folder, wait=False, prepare_locked=mock.ANY)
+
+
+@final
 class StylePlanTests(StylePlanFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.enterContext(build_folders.use_build_root(self.root / "build"))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = recorded_showrunner("sample", self.repo / "docs/product-production.md")
         _ = recorded_unit("sample-style", "names", self.unit, self.doc,
@@ -150,6 +318,16 @@ class StylePlanTests(StylePlanFixture):
                                               unit_plans.PilotCrates(frozenset({"crates/alpha"})),
                                               style_plan.BusyFiles(self.board(), frozenset({paths["busy"], paths["ticketed"]})),
                                               definitions, style_ledger.GitReadCache(self.repo), measured_at)
+            binary = os.environ.get("STYLE_READER_BINARY")
+            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1)):
+                    for _ in range(2):
+                        report = style_plan.classify_split(
+                            self.ledger(), "names", self.doc, self.base(), unit_plans.PilotCrates(frozenset({"crates/alpha"})),
+                            style_plan.BusyFiles(self.board(), frozenset({paths["busy"], paths["ticketed"]})),
+                            definitions, style_ledger.GitReadCache(self.repo), measured_at)
+                        self.assertEqual(report, split)
         self.assertEqual(split, style_ledger.RecordedSplit(3, 2, 1, 6, measured_at))
         left = split.ready + split.changed + split.structure + split.other
         output = style_units.table([live_units.LiveUnit("names", None)], {}, doc=self.doc, now=datetime(2026, 10, 28, 12, tzinfo=UTC),
@@ -213,11 +391,11 @@ class StylePlanTests(StylePlanFixture):
         self.assertIn("| 0 | 0 | 2 |", table)
         self.assertEqual(result.ready + result.changed + result.structure + result.other, 2)
 
-    def test_refill_and_split_readers_agree_on_rank_waits_and_changed_judgments(self) -> None:
+    def decisions_with_rank_wait_and_changed_judgment(self) -> tuple[Path, style_ledger.Ledger, tuple[style_ledger.HeldFinding, ...]]:
         name_rule = self.rule("shared-name-inputs")
         type_rule = self.rule("shared-type-inputs", "tier: C\nfamily: types\ninput_scope: file\n")
         self.sync()
-        issue, findings = self.judged_findings(name_rule, tuple((path, 1, "pub fn value() {}")
+        issue, _ = self.judged_findings(name_rule, tuple((path, 1, "pub fn value() {}")
                                                               for path in self.sources[:2]))
         ledger = self.ledger()
         # The helper files each finding after hold(); site evidence consumes the current ledger row.
@@ -233,6 +411,20 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_drop("2001")
         self.commit_files({self.sources[1]: "pub fn value() { changed(); }\n"})
         self.finish_judging()
+        return issue, ledger, findings
+
+    def test_refill_reports_rank_waits_and_changed_judgments_together(self) -> None:
+        _ = self.types_unit()
+        issue, _, _ = self.decisions_with_rank_wait_and_changed_judgment()
+        with mock.patch.object(style_proposals, "proposal_command") as command:
+            _, output, errors = self.run_next()
+        self.assertEqual(errors, "")
+        self.assertIn(f"waiting names: {self.sources[0]} has open types work\n", output)
+        self.assertIn(f"waiting {issue}: {self.sources[1]} changed since it was judged (1 finding)\n", output)
+        command.assert_not_called()
+
+    def test_split_uses_rank_waits_and_changed_judgments(self) -> None:
+        _, ledger, findings = self.decisions_with_rank_wait_and_changed_judgment()
         scopes: dict[rules.Family, unit_plans.PilotScope] = {"names": unit_plans.AllCrates(), "types": unit_plans.AllCrates()}
         cache = style_ledger.GitReadCache(self.repo)
         expected = {self.sources[0]: style_proposals.RankWait("names", self.sources[0], "types")}
@@ -247,20 +439,12 @@ class StylePlanTests(StylePlanFixture):
         reading = style_ledger.DeclarationReading(self.tip, tuple(style_ledger.DeclarationNotRead(finding) for finding in findings))
         definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
         measured_at = "2026-10-28T12:00:00+00:00"
-        output = io.StringIO()
         with (mock.patch.object(style_plan, "family_pilot_scopes", return_value=scopes),
               mock.patch.object(style_proposals.RankExemptions, "allows", return_value=False),
-              mock.patch.object(style_proposals, "run_follow", return_value=style_proposals.FollowRun(reading, (), ())),
-              mock.patch.object(ledger, "declaration_reading", return_value=reading), redirect_stdout(output)):
+              mock.patch.object(ledger, "declaration_reading", return_value=reading)):
             split = style_plan.classify_split(ledger, "names", self.doc, self.base(), unit_plans.AllCrates(),
                                               style_plan.BusyFiles(self.board(), frozenset()), definitions, cache, measured_at)
-            _ = style_plan._select_phase(ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo,  # pyright: ignore[reportPrivateUsage]
-                                         self.doc, self.plan.read_text(), unit_plans.AllCrates(),
-                                         style_plan.BusyFiles(self.board(), frozenset()), frozenset(), definitions, style_plan.MainChanges(self.tip), family="names")
         self.assertEqual(split, style_ledger.RecordedSplit(0, 1, 1, 0, measured_at))
-        self.assertIn(f"waiting names: {self.sources[0]} has open types work\n", output.getvalue())
-        changed = next(finding for finding in findings if finding.path == self.sources[1])
-        self.assertIn(f"waiting {issue}: {changed.path} changed since it was judged (1 finding)\n", output.getvalue())
 
 
     def test_split_changes_only_refill_results_and_keeps_the_plan_and_decisions(self) -> None:
@@ -700,11 +884,11 @@ class RefillRecordingTests(unittest.TestCase):
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.style import unit_files
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 class BranchFileLocationTests(StaffTestCase):

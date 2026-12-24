@@ -3,34 +3,42 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import unittest
 
 from scripts.build_queue.admission_records import process_start_time
 from scripts.build_queue.admission_test_support import caller_admission, only_admitted
 from scripts.build_queue import admission_protocol as wire
-from scripts.direct.verify_doc_test_support import VERIFY, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import PrivateVerifyDocFixture
 from scripts.direct.verify_mac_offload_test_support import processes_carrying, reap
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_supervisor import launch as launch_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-CONNECT_OBSERVER = '''import os, runpy, sys
+# Hold the wait until TERM so Verify cannot resume between the marker and the signal.
+ROUTING_WAIT = '''import os, signal, sys
 from pathlib import Path
-if len(sys.argv) > 1 and sys.argv[1].endswith("verify_helper.py"):
-    def connected(event, arguments):
-        if event == "socket.connect" and arguments[1] == os.environ.get("ADMISSION_SOCKET"):
-            Path(os.environ["TEST_ADMISSION_CONNECT"]).touch()
-    sys.addaudithook(connected)
-    sys.argv = sys.argv[1:]
-    runpy.run_path(sys.argv[0], run_name="__main__")
-else:
-    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+
+if "BUILDLOG_ROUTING_WAIT" not in os.environ:
+    os.execv(os.environ["TEST_REAL_SLEEP"], sys.argv)
+Path(os.environ["TEST_WAIT_READY"]).touch()
+signal.pause()
+'''
+
+PLACEMENT_WAIT = '''import os, signal, sys
+from pathlib import Path
+
+episode = Path(os.environ["TEST_WAIT_EPISODE"])
+if not episode.exists() or episode.read_text() != sys.argv[2]:
+    raise SystemExit(0)
+Path(os.environ["TEST_WAIT_READY"]).touch()
+signal.pause()
 '''
 
 
-class VerifyAdmissionSignalsTests(VerifyDocFixture):
+class VerifyAdmissionSignalsTests(PrivateVerifyDocFixture):
     def test_nested_verify_refuses_before_a_token_or_admission_wait(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
         start = process_start_time(os.getpid())
@@ -40,8 +48,7 @@ class VerifyAdmissionSignalsTests(VerifyDocFixture):
             grant = only_admitted(admission.server.handle_request(outer))
         self.environment["BUILDLOG_RESERVED_STEP"] = (
             f"{grant.reservation}\t{outer.owner.pid}\t{admission.state_dir.resolve()}")
-        result = subprocess.run(["bash", str(VERIFY), "doc"], cwd=self.repo,
-                                env=self.environment, capture_output=True, text=True, timeout=10)
+        result = self.verify()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn(f"{grant.reservation} (pid {outer.owner.pid})", result.stderr)
         self.assertNotIn("waiting for", result.stdout + result.stderr)
@@ -50,28 +57,35 @@ class VerifyAdmissionSignalsTests(VerifyDocFixture):
     def test_sigterm_ends_admission_and_reaps_the_doc_step(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
         _ = admission.occupy_host()
-        observer = self.root / "observe-connect"
-        self.executable(observer, CONNECT_OBSERVER)
+        episode = self.root / "memory-wait-episode"
+
+        def observed_wait(reply: wire.Reply) -> wire.Reply:
+            if isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait):
+                _ = episode.write_text(reply.episode)
+            return reply
+
         for unavailable in (False, True):
             with self.subTest(unavailable=unavailable):
                 marker = f"TEST_ADMISSION_SIGNAL_CASE={self.root}:{unavailable}"
                 ready = self.root / f"admission-ready-{unavailable}"
                 environment = {**self.environment, "TEST_ADMISSION_SIGNAL_CASE": marker.split("=", 1)[1],
-                    "CLAUDE_PYTHON": str(observer), "TEST_ADMISSION_CONNECT": str(ready)}
-
-                def observed_wait(reply: wire.Reply) -> wire.Reply:
-                    if isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait):
-                        ready.touch()
-                    return reply
-
+                    "TEST_WAIT_READY": str(ready)}
                 if unavailable:
                     environment["ADMISSION_SOCKET"] = str(admission.socket_dir / "absent.sock")
+                    real_sleep = shutil.which("sleep")
+                    assert real_sleep is not None
+                    environment["TEST_REAL_SLEEP"] = real_sleep
+                    self.executable(self.root / "bin/sleep", ROUTING_WAIT)
                 else:
+                    # The server filters the reply before Verify resumes and starts the release check.
                     admission.server.reply_filter = observed_wait
+                    release = self.root / "placement-wait.py"
+                    self.executable(release, PLACEMENT_WAIT)
+                    environment.update(VERIFY_LOCAL_RELEASE_WAIT_SCRIPT=str(release), TEST_WAIT_EPISODE=str(episode))
                     _ = Path(environment["BUILDLOG_MEMINFO"]).write_text(
                         "MemTotal: 67108864 kB\nMemAvailable: 0 kB\n")
                 self.addCleanup(reap, marker)
-                process = self.enterContext(launch_process(["bash", str(VERIFY), "doc"], cwd=self.repo,
+                process = self.enterContext(launch_process(["bash", str(self.verify_script), "doc"], cwd=self.repo,
                                            env=environment, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True))
                 wait_until(ready.exists, self.root, processes=(process,))

@@ -88,6 +88,8 @@ CROSS_SESSION_TAG = re.compile(r"^<cross-session-message\b[^>]*>")
 # Claude Code types these itself: a session it was asked to watch is idle, or a message was dropped.
 HARNESS_NOTICE = re.compile(r"^\[Cross-session [a-z]+ notice\]")
 USAGE_RESET = "Your claude.ai usage limit has reset."
+# Claude Code types a /loop timer's prompt itself, from ScheduleWakeup or a cron job.
+AUTONOMOUS_LOOP = re.compile(r"^# Autonomous loop (?:check|tick)\b")
 FROM_NAME = re.compile(r'\bfrom-name="([^"]*)"')
 CLIPPED_PROMPT_MARKER = re.compile(r"… \[\+\d+ chars\]")
 WHOLE_PASTE = re.compile(
@@ -205,7 +207,7 @@ def sessions_command() -> list[str]:
 
 def send_command() -> list[str]:
     override = os.environ.get("CONVERSATION_PAUSE_SEND")
-    return [override] if override else session_send.send_argv()
+    return [override] if override else session_send.send_argv(urgent=False)
 
 
 def first_error_line(message: str) -> str:
@@ -308,8 +310,9 @@ def prompt_source(
     if script_text.startswith(SCRIPT_ENVELOPE_START):
         return PromptSource.SCHEDULED
     recorded_script = typed_by_script(script_text)
-    if CROSS_SESSION_TAG.match(text) is not None:
-        opening_tag = text.partition(">")[0]
+    envelope = text.removeprefix("Another Claude session sent a message:\n")
+    if CROSS_SESSION_TAG.match(envelope) is not None:
+        opening_tag = envelope.partition(">")[0]
         match = FROM_NAME.search(opening_tag)
         name = message_sender_name(match.group(1)) if match is not None else ""
         return (PromptSource.SCHEDULED if name in JOB_SENDERS or name in senders()
@@ -320,7 +323,8 @@ def prompt_source(
             or HARNESS_NOTICE.match(text) is not None
             or text.startswith(USAGE_RESET)):
         return PromptSource.NOTICE
-    if _is_recorded_scheduled_prompt(text, scheduled_prompts()) or recorded_script:
+    if (AUTONOMOUS_LOOP.match(text) is not None
+            or _is_recorded_scheduled_prompt(text, scheduled_prompts()) or recorded_script):
         return PromptSource.SCHEDULED
     return PromptSource.TYPED
 

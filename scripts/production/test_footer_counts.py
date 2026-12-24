@@ -19,6 +19,8 @@ from unittest import mock
 from scripts.production import change_review
 from scripts.production import footer_counts
 from scripts.production import investigation
+from scripts.production import list_records
+from scripts.production import list_settings
 from scripts.production import next_item
 from scripts.production import proposal_issue
 from scripts.production import proposals_folder
@@ -185,8 +187,9 @@ class FooterCountsTests(unittest.TestCase):
         identities = QuestionStaff.read()
         owner = identities.owner(doc)
         questions = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / owner.id / "questions"
+        routes = list_records.folder(staff.list_keeper_id()) / list_settings.ROUTES_FILE
         with mock.patch.object(staff, "snapshot", side_effect=AssertionError("use the supplied snapshot")):
-            self.assertEqual(footer_counts.sources(doc, identities=identities), [doc, listing, questions])
+            self.assertEqual(footer_counts.sources(doc, identities=identities), [doc, listing, routes, questions])
 
     def test_sources_keep_the_document_when_the_proposals_folder_is_unreadable(self) -> None:
         folder = self.root / "issues"
@@ -219,7 +222,7 @@ class FooterCountsTests(unittest.TestCase):
         doc = self.doc(f"- **Change review:** `{listing}`", f"- **Proposals:** {folder}",
                        f"- **Improvement queue:** {ledger}", f"- **Efficiency ledger:** `{efficiency}`")
         with accepting_console_text():
-            item = investigation.file(self.production, "Find the cause", "What caused this?",
+            item = investigation.write_record(self.production, "Find the cause", "What caused this?",
                                       waiting_why="The owner must complete the investigation.")
             _ = investigation.answer(self.production, item.id, "The cause is known.")
         self.assertEqual(review_items.investigations(doc, staff.snapshot()), 1)
@@ -351,12 +354,14 @@ class FooterCountsTests(unittest.TestCase):
         ledger = self.root / "ledger.md"
         doc = self.doc(f"- **Change review:** `{listing}`", f"- **Proposals:** {folder}",
                        f"- **Improvement queue:** {ledger}")
-        self.assertEqual(footer_counts.sources(doc), [doc, listing, folder, ledger, folder / "wanted.md"])
+        # A move of the proposals changes the count, so the reader watches the routes file.
+        routes = list_records.folder(staff.list_keeper_id()) / list_settings.ROUTES_FILE
+        self.assertEqual(footer_counts.sources(doc), [doc, listing, routes, folder, ledger, folder / "wanted.md"])
         empty_doc = self.doc()
         owner = staff.snapshot().by_doc(remote.local_machine(), empty_doc)
         assert owner is not None
         question_folder = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / owner.id / "questions"
-        self.assertEqual(footer_counts.sources(empty_doc), [empty_doc, question_folder])
+        self.assertEqual(footer_counts.sources(empty_doc), [empty_doc, routes, question_folder])
 
     def test_a_shared_folder_counts_only_the_productions_own_proposals(self) -> None:
         folder = self.root / "issues"
@@ -409,7 +414,7 @@ class FooterCountsTests(unittest.TestCase):
         source = configuration / "change_review.conf"
         _ = source.write_text(f"lists_directory={self.root}\nreview_links_directory={self.root / 'links'}\n")
         root_configuration = configuration / "review_links.conf"
-        _ = root_configuration.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = root_configuration.write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)}):
             paths = footer_counts.routing_sources(staff.snapshot())
         self.assertIn(source, paths)
@@ -426,7 +431,7 @@ class FooterCountsTests(unittest.TestCase):
         config.mkdir()
         source = Path(__file__).resolve().parents[2] / "config/change_review.conf"
         _ = copy_config_file_fixture(source, config / "change_review.conf")
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         _ = write_config_fixture(config / "user_zone.conf")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         listing = self.root / "change-review - top.md"
@@ -481,12 +486,13 @@ class FooterCountsTests(unittest.TestCase):
         doc = self.root / "top-production.md"
         own_list = self.root / "change-review - top.md"
         _ = doc.write_text(f"# Top\n- **Change review:** `{own_list}`\n")
-        _ = fixture_member("showrunner", name="top", doc=staff.LiveDoc(remote.local_machine(), doc))
+        top = fixture_member("showrunner", name="top", doc=staff.LiveDoc(remote.local_machine(), doc))
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, top.id)
         self.tree = {"top": doc}
         config = self.root / "config"
         config.mkdir()
         _ = (config / "review_links.conf").write_text(
-            "unrouted_alert_recipient=top\nchanges_first_root=top\npage_typing_quiet_seconds=2\n")
+            "unrouted_alert_recipient=unrouted-alerts\nchanges_first_root=top\npage_typing_quiet_seconds=2\n")
         _ = (config / "change_review.conf").write_text(
             f"lists_directory={self.root}\nreview_links_directory={self.root / 'links'}\n")
         _ = write_config_fixture(config / "user_zone.conf")

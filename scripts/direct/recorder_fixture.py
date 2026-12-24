@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.lib.checkout_test_support import copy_runtime
 
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -17,7 +16,6 @@ from pathlib import Path
 import json
 import os
 import signal
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +28,7 @@ from scripts.direct import progress_history
 from scripts.lib import models_registry
 from scripts.lib.test_models_registry import write_registry
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production.staff_test_support import write_staff_launch_accounts
 from scripts.production import session_staff, staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
 
@@ -105,6 +104,7 @@ class LauncherFixture(unittest.TestCase):
 
     def prepare_project(self, branch: str, prompt_name: str, prompt: str,
                         configuration: Sequence[str], registry: str) -> None:
+        write_staff_launch_accounts(self.root)
         self.history_dir = self.root / "history"
         self.working_dir = self.root / "project"
         self.working_dir.mkdir()
@@ -146,22 +146,6 @@ class LauncherFixture(unittest.TestCase):
 
 def prepare_launcher_runtime(root: Path) -> tuple[Path, Path, Path]:
     """Install shared launcher dependencies once in the disposable script tree."""
-    source = Path(__file__).resolve().parents[1]
-    direct, agents, lib = (root / "scripts" / name for name in ("direct", "agents", "lib"))
-    for directory in (direct, agents, lib, root / "scripts/production"):
-        directory.mkdir(parents=True)
-    for name in ("process_group.py", "atomic_file.py", "user_zone.py", "unit_runs.py", "models_registry.py", "process_failure.py",
-                 "codex_models_cache.py", "build_folders.py"):
-        _ = shutil.copy2(source / "lib" / name, lib / name)
-    home_lib = root / ".claude/scripts/lib"
-    home_lib.mkdir(parents=True, exist_ok=True)
-    _ = shutil.copy2(source / "lib/process_group.py", home_lib / "process_group.py")
-    for checkout in (root, root / ".claude"):
-        for relative in STARTUP_FILES:
-            destination = checkout / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            _ = shutil.copy2(source.parent / relative, destination)
-    _ = shutil.copy2(source / "production/production_doc.py", root / "scripts/production/production_doc.py")
     copy_runtime(root)
     copy_runtime(root / ".claude")
     # The launcher fixtures do not contact a Codex catalog.
@@ -170,12 +154,8 @@ def prepare_launcher_runtime(root: Path) -> tuple[Path, Path, Path]:
         _ = catalog.write_text("#!/bin/sh\nexit 0\n")
         catalog.chmod(0o755)
     _ = (root / ".claude.json").write_text('{"oauthAccount":{"emailAddress":"worker@example.invalid"}}')
-    for name in ("models_config.sh", "claude_account.sh", "heartbeat.sh", "heartbeat_watch.sh", "worker_lifecycle.py"):
-        _ = shutil.copy2(source / "agents" / name, agents / name)
-    for name in ("assign.sh", "assign.py", "assign_claude.py", "claude_worker.py", "assign_gate.py", "workers.py", "end_session.sh", "remove_run_scratch.py", "worker_name.sh", "worker_state.py", "progress_history.py", "pass_record.py", "plan_history.py",
-                 "phase_reservation.py", "recorder_state.py", "findings.py", "board.sh", "file_lock.sh"):
-        _ = shutil.copy2(source / "direct" / name, direct / name)
-    return direct, agents, lib
+    scripts = root / "scripts"
+    return scripts / "direct", scripts / "agents", scripts / "lib"
 
 
 def configure_launcher_fixture(launcher: Path) -> None:

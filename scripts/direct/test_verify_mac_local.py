@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 from typing import final
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PRODUCER
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 
 
@@ -24,7 +25,8 @@ class VerifyMacLocalTests(VerifyMacOffloadFixture):
         self.assertEqual(first_record["command"], "test sample")
         self.assertEqual(first_record["mac"], "declined")
         self.assertEqual(first_record["mac_reason"], "local_flag")
-        self.assertEqual(first_record["local_reason"], first_reason)
+        # List 2602: the reason comes from the producer's run pin.
+        self.assertEqual(first_record["local_reason"], f"producer {FIXTURE_PRODUCER}: {first_reason}")
         self.assertNotIn(first_reason, first_record["command"])
         saved_results = self.saved_results()
         self.assertEqual(len(saved_results), 1)
@@ -48,7 +50,7 @@ class VerifyMacLocalTests(VerifyMacOffloadFixture):
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.saved_results(), saved_results)
         second_record = self.last_call()
-        self.assertEqual(second_record["local_reason"], second_reason)
+        self.assertEqual(second_record["local_reason"], f"producer {FIXTURE_PRODUCER}: {second_reason}")
         self.assertEqual(second_record["command"], "test sample")
 
 

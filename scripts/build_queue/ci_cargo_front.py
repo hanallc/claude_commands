@@ -7,7 +7,7 @@ except FileNotFoundError:
     pass
 
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import ctypes
 from dataclasses import dataclass
 from functools import partial
@@ -30,8 +30,10 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import queue_place
 from scripts.build_queue import step_estimator
 from scripts.buildlog import parse
+from scripts.buildlog.step_context import git_directory
+from scripts.copies import copies
 from scripts.lib import cancellation, process_stat
-from scripts.lib.descendants import adopt_descendants
+from scripts.lib.descendants import adopt_descendants, reap_exited_children
 
 
 PR_SET_PDEATHSIG = 1
@@ -96,7 +98,7 @@ def capture_progress(stream: int, sidecar: Path) -> None:
 
 def cancel(number: int, frame: object) -> None:
     del frame
-    raise SystemExit(128 + number)
+    cancellation.stop(SystemExit(128 + number))
 
 
 def end_with_front(front_pid: int) -> None:
@@ -126,6 +128,31 @@ def remove_abandoned_folders(shared_folder: Path) -> None:
                 pass
 
 
+def ci_job_item(argv: list[str], cwd: str) -> records.ItemRecord | None:
+    inherited = copies.inherited_job_item()
+    if inherited is not None and inherited.item:
+        return inherited
+    revision = os.environ.get("GITHUB_SHA", "")
+    if revision:
+        committed_item = None
+        directory = git_directory(argv, cwd)
+        with suppress(OSError, subprocess.TimeoutExpired):
+            result = subprocess.run(["git", "show", "-s", "--format=%B", "--end-of-options", revision, "--"],
+                                    cwd=directory, capture_output=True, check=False, timeout=5)
+            if result.returncode == 0:
+                committed_item = copies.commit_job_item(result.stdout.decode(errors="replace"))
+        if committed_item is not None and committed_item.source == "SUBMITTED":
+            return committed_item
+        with suppress(OSError):
+            if item := copies.delivery_job_item(revision):
+                return item
+        if committed_item is not None:
+            return committed_item
+    if revision or os.environ.get("GITHUB_ACTIONS") == "true":
+        return copies.unresolved_job_item(warn=inherited is None)
+    return inherited
+
+
 def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_folder: Path | JobTemporaryFolder) -> int:
     pid = os.getpid()
     start = records.process_start_time(pid)
@@ -135,7 +162,13 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
     if os.environ.get("GITHUB_ACTIONS") == "true" and boot_start is None:
         print("::warning::build queue: no readable Runner.Worker ancestor, so this step has no job start", file=sys.stderr)
     argv = [command, *arguments]
-    repository, worktree = step_estimator.git_identity(argv, os.getcwd())
+    cwd = os.getcwd()
+    try:
+        item = ci_job_item(argv, cwd)
+    except copies.CopyError as error:
+        print(f"cargo: {error}", file=sys.stderr)
+        return 1
+    repository, worktree = step_estimator.git_identity(argv, cwd)
     width = records.test_threads(argv)
     test_width: records.TestWidth = records.RequestedTestWidth(width) if width else records.UnspecifiedTestWidth()
     prefix = f"build-admission-ci-{os.getuid()}-"
@@ -150,11 +183,11 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
         _ = sidecar.write_text("")
         sidecar.chmod(0o644)
         now = client.CLOCK.now()
-        request = wire.ServiceEstimateRequest(client.request_id(), wire.Owner(pid, start), tuple(argv), os.getcwd(),
+        request = wire.ServiceEstimateRequest(client.request_id(), wire.Owner(pid, start), tuple(argv), cwd,
             now, str(sidecar), repository, worktree,
             os.environ.get("RUNNER_NAME", ""), os.environ.get("GITHUB_JOB", ""), test_width,
             route=records.direct_cargo_route(),
-            job_start=queue_job_start(boot_start, now=now, boot_now=time.clock_gettime(time.CLOCK_BOOTTIME)))
+            job_start=queue_job_start(boot_start, now=now, boot_now=time.clock_gettime(time.CLOCK_BOOTTIME)), item=item)
         with ExitStack() as reservation:
             try:
                 held = reservation.enter_context(queue_place.held_reservation(request))
@@ -168,6 +201,8 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
             place = queue_place.QueuePlace(sidecar, sidecar, configuration=grant.execution,
                 purpose=queue_place.ProgramPurpose.RUNNER, arguments=tuple(argv))
             environment = dict(os.environ, PATH=child_path, CARGO_TERM_PROGRESS_WHEN="always", CARGO_TERM_PROGRESS_WIDTH="80")
+            if item is not None:
+                environment.update(copies.item_environment(item))
             status = 1
             cleanup = ExitStack()
             try:
@@ -183,12 +218,14 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
                 _ = cleanup.callback(stream.close)
                 _ = cleanup.callback(reader.join)
                 # Popen owns Cargo's exit status. All other children at this point are adopted.
-                while process.returncode is None:
-                    exited = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
-                    assert exited is not None
-                    if exited.si_pid == process.pid:
-                        break
-                    _ = os.waitpid(exited.si_pid, 0)
+                with cancellation.deferred_stops():
+                    while process.returncode is None:
+                        cancellation.check()
+                        exited = cancellation.interruptible(partial(os.waitid, os.P_ALL, 0, os.WEXITED | os.WNOWAIT))
+                        assert exited is not None
+                        if exited.si_pid == process.pid:
+                            break
+                        _ = cancellation.interruptible(partial(os.waitpid, exited.si_pid, 0))
                 status = process.wait()
             except SystemExit as error:
                 status = error.code if isinstance(error.code, int) else 1
@@ -202,10 +239,7 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
                             cleanup.close()
                         finally:
                             try:
-                                while os.waitpid(-1, os.WNOHANG)[0]:
-                                    pass
-                            except ChildProcessError:
-                                pass
+                                reap_exited_children()
                             finally:
                                 held.status = status
         return status if status >= 0 else 128 - status

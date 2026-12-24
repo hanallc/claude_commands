@@ -174,6 +174,21 @@ def park_settings(settings: conf.ConfigRead) -> dict[str, int]:
             'step': settings.whole('park_time_step_minutes')}
 
 
+DATE_TIME_FIELDS = (
+    '<div class="schedule-date-row"><button type="button" data-schedule-date aria-label="Start date" aria-expanded="false" hidden></button>'
+    '<div data-calendar><div class="later-month-header"><strong data-later-month aria-live="polite"></strong><div>'
+    '<button type="button" tabindex="-1" data-later-month-step="-1" aria-label="Previous month">‹</button>'
+    '<button type="button" tabindex="-1" data-later-month-step="1" aria-label="Next month">›</button></div></div>'
+    '<div role="grid" aria-label="Choose a day" data-later-grid></div></div>'
+    # Keep Enter in the time field from submitting the first form action.
+    '<div class="later-time"><label><span>Time</span><input type="text" inputmode="numeric" autocomplete="off" form="" '
+    'role="combobox" aria-expanded="false" data-later-time></label>'
+    '<button type="button" tabindex="-1" aria-label="Show suggested times" data-later-time-choices>▾</button>'
+    '<div role="listbox" aria-label="Suggested times" data-later-times hidden></div></div>'
+    '<span data-schedule-zone hidden></span></div>'
+)
+
+
 def park_control(label: str, *, field: str, action: str, value: str, identity: str = '',
                  allow_delivery: bool = False) -> str:
     """Render the park menu and date picker."""
@@ -193,15 +208,7 @@ def park_control(label: str, *, field: str, action: str, value: str, identity: s
             + '<button type="button" role="menuitem" tabindex="-1" data-later-choose><span>Pick a date…</span></button>'
             + '<div class="later-custom" data-later-custom hidden>'
             +f'<input type="hidden" name="{html.escape(field, quote=True)}">'
-            +'<div class="later-month-header"><strong data-later-month aria-live="polite"></strong><div>'
-            +'<button type="button" tabindex="-1" data-later-month-step="-1" aria-label="Previous month">‹</button>'
-            +'<button type="button" tabindex="-1" data-later-month-step="1" aria-label="Next month">›</button></div></div>'
-            +'<div role="grid" aria-label="Choose a day" data-later-grid></div>'
-            # Keep Enter in the time field from submitting the first form action.
-            +'<div class="later-time"><label>Time<input type="text" inputmode="numeric" autocomplete="off" form="" '
-            +'role="combobox" aria-expanded="false" data-later-time></label>'
-            +'<button type="button" tabindex="-1" aria-label="Show suggested times" data-later-time-choices>▾</button>'
-            +'<div role="listbox" aria-label="Suggested times" data-later-times hidden></div></div>'
+            + DATE_TIME_FIELDS
             +'<div class="later-save"><span data-later-summary aria-live="polite"></span>'
             +f'<button class="primary" name="{action}" value="{html.escape(value, quote=True)}">Save</button>'
             +'</div></div></div></div>')
@@ -399,6 +406,7 @@ background:var(--card);color:var(--ink)}[data-later-menu] .primary{background:va
 [data-later-menu] [data-later-grid] button:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
 [data-later-menu] .later-time{position:relative;margin:0 0 10px}
 [data-later-menu] .later-time label{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:400}
+[data-schedule-picker] .schedule-date-row .later-time label{font-size:inherit}
 [data-later-menu] .later-time input{font:inherit;min-height:32px;width:120px;max-width:100%;box-sizing:border-box;padding:3px 28px 3px 8px;
 border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);color-scheme:light dark}
 [data-later-menu] .later-time input[aria-invalid=true]{border-color:var(--error);color:var(--error)}
@@ -415,13 +423,56 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 [data-later-menu] hr{border:0;border-top:1px solid var(--line);margin:5px 4px}
 [data-later-menu][data-choosing]>:is([role=menuitem],hr){display:none}
 .later-save [data-later-summary]{font-size:11px;white-space:nowrap;color:var(--ink-3)}
+.later-save [data-later-summary][data-problem]{white-space:normal}
 [data-later-menu] .later-save button{min-height:32px;padding:4px 10px;font-size:12px;flex-shrink:0}
 [data-later-menu] .later-save button:disabled{opacity:.4}
 </style>'''
 
 
+ITEM_VIEW_STYLE = '''@media(min-width:961px){
+.list-table .list-row>td{padding:13px 8px 14px}
+.list-table .list-row>td:first-child{padding-left:20px}
+.list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
+.list-table th[data-list-eta],.list-table th[data-list-eta]>button,.list-table td[data-label="ETA"]{text-align:center}
+.list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
+.list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
+ display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
+.list-table tbody[data-list-item]:has(>.list-row.open){background:var(--hover)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>tr>td{border-bottom:0}
+.list-table .list-row.open>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>[data-detail]>td{padding:4px 20px 0;border-bottom:1px solid var(--line);
+ box-shadow:inset 3px 0 0 var(--accent)}
+.list-table [data-detail] .list-panel.list-panel-column{padding:0;border-left:0}
+}
+.list-panel.list-panel-column{display:block}
+.list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
+.list-panel-column :is(p,li){text-wrap:pretty}
+'''
+
+
 DETAIL_SCRIPT = r'''
+function recordInlineView(){
+ return document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+}
+function openRecordOverlay(item,close){
+ const cell=item.querySelector('[data-detail]>td');
+ const view=recordInlineView();
+ item.openDetails=view.querySelector('[data-record-inline-detail]');
+ item.openDetails.replaceChildren(...cell.childNodes);
+ cell.append(view);
+ item.querySelector('[data-detail]').hidden=false;
+ item.querySelector('.list-row').classList.add('open');
+ const toggle=item.querySelector('.list-toggle');
+ toggle.setAttribute('aria-expanded','true');
+ toggle.setAttribute('aria-label','Hide item '+item.dataset.number);
+ toggle.addEventListener('click',close);
+}
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
+function actionNoticeStatus(item,questionKey){
+ const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+ return recordDetails(item)?.querySelector(selector);
+}
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}
 function recordFromDetail(element){
  return element?.closest('[data-list-item]');
@@ -430,12 +481,14 @@ function recordFromDetail(element){
 
 
 PLACE_SCRIPT = 'const listQueryFields=' + json.dumps(LIST_QUERY_FIELDS) + r''';
-function recordPlaceParams({expandFilters}={}, {search,hash}=location){
+function recordPlaceParams({expandFilters,actionPlace}={}, {search,hash}=location){
  const params=new URLSearchParams(search);
+ const fragment=new URLSearchParams(hash.slice(1));
+ const action=actionPlace && [params,fragment].find(actionPlace);
+ if(action) return action;
  expandFilters?.(params);
  const preferred=new Set(listQueryFields.filter(key=>params.has(key)));
  // The server cannot see the fragment, so its values apply after load.
- const fragment=new URLSearchParams(hash.slice(1));
  expandFilters?.(fragment);
  for(const key of new Set(fragment.keys())) if(!preferred.has(key)) params.delete(key);
  for(const [key,value] of fragment) if(!preferred.has(key)) params.append(key,value);
@@ -443,7 +496,12 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 }
 '''
 
+MIN_WINDOW_ROWS = 18
+MAX_WINDOW_ROWS = 90
+DESKTOP_ROW_HEIGHT = 84
+
 SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+          + f'const minWindowRows={MIN_WINDOW_ROWS},maxWindowRows={MAX_WINDOW_ROWS},desktopRowHeight={DESKTOP_ROW_HEIGHT};'
           + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
           + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
@@ -452,7 +510,8 @@ const encodeIdentity=value=>value.replace(/[%\r\0]/g,character=>encodeURICompone
 const staffChipId=value=>decodeURIComponent(value.slice(staffChipPrefix.length));
 const staffChipValue=id=>staffChipPrefix+encodeIdentity(id);
 let recordSpaceAbove,recordSpaceBelow,recordScrollTop,trackedRecordRow;
-const recordScrollInputs=['wheel','touchmove','keydown'];
+let userScrollPending=false,cancelRecordRestore;
+const recordScrollInputs=['wheel','touchmove','keydown','pointerdown'];
 const recordScrollKeys=new Set(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ']);
 function recordSpaceHeight(space){return space?.getBoundingClientRect().height ?? 0;}
 function setRecordSpace(space,height){
@@ -467,12 +526,15 @@ function createRecordSpace(frame,above){
  return space;
 }
 function bindRecordScroll(){
- if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow)
-  addEventListener('scroll',recordScrolled,{passive:true});
- else removeEventListener('scroll',recordScrolled);
+ const watching=recordSpaceAbove || recordSpaceBelow || trackedRecordRow || cancelRecordRestore;
+ if(watching) addEventListener('scroll',recordScrolled,{passive:true});
+ else{
+  removeEventListener('scroll',recordScrolled);
+  userScrollPending=false;
+ }
  for(const type of recordScrollInputs){
-  if(recordSpaceAbove) addEventListener(type,recordScrollAtLimit,{passive:true});
-  else removeEventListener(type,recordScrollAtLimit);
+  if(watching) addEventListener(type,recordScrollInput,{passive:true});
+  else removeEventListener(type,recordScrollInput);
  }
 }
 function stopTrackingRecordRow(){
@@ -491,14 +553,18 @@ function releaseRecordPosition(current){
  const target=Math.max(0,current-height);
  if(height && target!==window.scrollY) window.scrollTo({top:target,behavior:'instant'});
 }
-function recordScrolled(){
+function recordScrolled(event){
  const current=window.scrollY;
- if(current!==recordScrollTop) releaseRecordPosition(current);
+ // Motion checks also call this function. Only a scroll event consumes the input.
+ const userScroll=event && userScrollPending;
+ if(event) userScrollPending=false;
+ if(userScroll || current!==recordScrollTop){
+  if(event) cancelRecordRestore?.();
+  if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow) releaseRecordPosition(current);
+ }
 }
-function recordScrollAtLimit(event){
- // Input at a scroll limit can leave the scroll position unchanged.
- const {scrollHeight,clientHeight}=document.scrollingElement;
- if(window.scrollY>0 && window.scrollY<scrollHeight-clientHeight) return;
+function recordScrollInput(event){
+ if(event.type==='pointerdown' && event.clientX<document.documentElement.clientWidth) return;
  if(event.defaultPrevented || (event.type==='wheel' && (!event.deltaY || event.ctrlKey))) return;
  if(event.type==='keydown'){
   if(!recordScrollKeys.has(event.key) || event.altKey || event.metaKey) return;
@@ -506,11 +572,20 @@ function recordScrollAtLimit(event){
   if(target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])') ||
      (event.key===' ' && target?.closest('button,summary,[role="button"]'))) return;
  }
- releaseRecordPosition(window.scrollY);
+ userScrollPending=true;
+ cancelRecordRestore?.();
+ // Input at a scroll limit can leave the scroll position unchanged.
+ if(!recordSpaceAbove) return;
+ const {scrollHeight,clientHeight}=document.scrollingElement;
+ if(window.scrollY<=0 || window.scrollY>=scrollHeight-clientHeight) releaseRecordPosition(window.scrollY);
 }
 function alignRecordRowTop(row,top,remainingShrink){
  const difference=row.getBoundingClientRect().top-top;
- if(!difference && !remainingShrink && !recordSpaceBelow) return;
+ if(!difference && !remainingShrink && !recordSpaceBelow){
+  // The browser can anchor the row before it reports a user scroll.
+  if(!userScrollPending) recordScrollTop=window.scrollY;
+  return;
+ }
  const frame=row.closest('main');
  if(!frame){
   window.scrollBy({top:difference,behavior:'instant'});
@@ -557,7 +632,7 @@ function trackRecordRowDuringMotion(row,top,motions){
  });
  trackedRecordRow={row,top,observer};
  for(const {clip} of motions.values()) observer.observe(clip);
- recordScrollTop=window.scrollY;
+ if(!userScrollPending) recordScrollTop=window.scrollY;
  bindRecordScroll();
 }
 function activeChipLabels(content,selector){
@@ -688,9 +763,9 @@ const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
 const pendingFilterIds=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='';
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='',awaitedReveal='';
 let placeHash=location.hash;
-let highlightedRow,highlightTimer;
+let clearHighlight;
 const opened=new Set(),filterNames=options.filters || [],filters={};
 const columns=[...content.querySelectorAll('[data-sort]')].map(button=>button.textContent);
 const rowMotion=new Map(),actionNotices=new Map();
@@ -699,7 +774,7 @@ let latestSubmission=0,latestActionFailure=null;
 const boundRoots=new WeakSet();
 const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 let windowEntries=[],pendingFrame=0,revealKey='';
-const inlineView=document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+const inlineView=recordInlineView();
 const viewDetail=inlineView?.querySelector('[data-record-inline-detail]');
 const detailFocus=()=>openItem?.querySelector('.list-toggle');
 const detailMissing=inlineView?.querySelector('[data-record-missing]');
@@ -709,6 +784,7 @@ let openItem=null,openNeedsRecord=false,focusShowOnClose=false;
 // Changes when a row opens or closes; never on a remount, a snapshot or a link to the open row.
 let openSession=0;
 let shownRevision,statusError='',savedDisplayFailed=false;
+let linkedReadError='',missingLinkNotice='';
 let itemRequest=null;
 const measured=new Map(),mounted=new Map(),windowGaps=[];
 const resize=typeof ResizeObserver==='function' ? new ResizeObserver(()=>scheduleWindow()) : null;
@@ -732,18 +808,19 @@ const openLog=()=>recordDetails(openItem)?.querySelector('.list-log-scroll');
 // Moving or replacing the open row resets its log scroll, so hold the first visible entry for this task.
 function holdLog(){
  const log=openLog();
- if(heldLog || !log?.clientHeight || !log.scrollTop) return;
+ if(heldLog || !log?.clientHeight || !log.scrollTop) return heldLog;
  const top=log.getBoundingClientRect().top;
  const entry=[...log.querySelector('.list-log').children].find(entry=>entry.getBoundingClientRect().bottom>top);
- if(!entry) return;
+ if(!entry) return null;
  heldLog={key:openItem.dataset.key,index:entry.dataset.logIndex,offset:entry.getBoundingClientRect().top-top};
  queueMicrotask(()=>{heldLog=null;});
+ return heldLog;
 }
-function restoreLog(){
+function restoreLog(position=heldLog){
  const log=openLog();
- if(!heldLog || openItem?.dataset.key!==heldLog.key) return;
- const entry=log?.querySelector('[data-log-index="'+CSS.escape(heldLog.index)+'"]');
- if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-heldLog.offset;
+ if(!position || openItem?.dataset.key!==position.key) return;
+ const entry=log?.querySelector('[data-log-index="'+CSS.escape(position.index)+'"]');
+ if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-position.offset;
 }
 function scheduleWindow(){
  if(!options.mount || pendingFrame) return;
@@ -779,7 +856,7 @@ function drawWindow(){
  for(const [key,node] of mounted){const height=node.getBoundingClientRect().height;if(height>0) measured.set(key,height);}
  const motions=motionsByKey();
  const entries=windowEntries.filter(({data,visible})=>visible || motions.has(data.key));
- const prefix=[0],motionRanges=[],estimate=innerWidth<=960 ? 230 : 84;
+ const prefix=[0],motionRanges=[],estimate=innerWidth<=960 ? 230 : desktopRowHeight;
  for(const [at,{data}] of entries.entries()){
   const motion=motions.get(data.key);
   if(motion) motionRanges.push([at,at+1]);
@@ -798,7 +875,7 @@ function drawWindow(){
   if(outsideView(y-scrollY)) windowTop=Math.max(0,y-inset-16);
  }
  const start=Math.max(0,locate(prefix,windowTop-origin)-8);
- const end=Math.min(entries.length,start+90,Math.max(start+18,locate(prefix,windowTop-origin+innerHeight)+9));
+ const end=Math.min(entries.length,start+maxWindowRows,Math.max(start+minWindowRows,locate(prefix,windowTop-origin+innerHeight)+9));
  const focusedRow=document.activeElement?.closest('[data-list-item]');
  const focused=focusedRow?.dataset.key || options.focusKey?.();
  const ranges=[[start,end],...motionRanges];
@@ -880,6 +957,10 @@ function drawDetailStatus(){
  detailError.textContent=error;
 }
 function itemError(message){statusError=message;drawDetailStatus();}
+function itemLinkError(message){
+ linkedReadError=message;
+ if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
+}
 function queueItemUpdate(item,update){
  if(item!==openItem){update?.(item,recordDetails(item));return;}
  if(update){
@@ -951,6 +1032,8 @@ function returnItemDetail(){
  itemRequest=null;
  savedDisplayFailed=false;
  statusError='';
+ linkedReadError='';
+ missingLinkNotice='';
  delete openItem.openDetails;
  recordDetails(openItem).replaceChildren(...viewDetail.childNodes);
  inlineView.remove();
@@ -972,7 +1055,7 @@ function syncOpenItem(){
   returnItemDetail();
   if(restoreFocus){
    const row=options.mount ? mounted.get(previous) : itemWithKey(previous);
-   const target=row && !row.hidden ? row.querySelector('.list-toggle') : showChip || words();
+   const target=row && !row.hidden ? options.rowControl?.(row) ?? row.querySelector('.list-toggle') : showChip || words();
    target.focus({preventScroll:true});
   }
   return;
@@ -1128,7 +1211,11 @@ function readFilterKeys(params,saved){
   }
  }
 }
-function place(){return readPlace(placeParams());}
+function place({revealOnLoad=false}={}){
+ const top=readPlace(placeParams());
+ if(revealOnLoad && !history.state?.recordTable) revealKey=linkedItem;
+ return top;
+}
 function itemWithKey(key){
  if(options.hasKey && !options.hasKey(key)) return;
  return options.entries ? options.entries().map(dataset=>({dataset})).find(item=>item.dataset.key===key) :
@@ -1156,7 +1243,7 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
   if(!['owner','showrunner','show','q','sort','dir','type','source-owner',...filterNames].some(key=>params.has(key))){
    owner='';show='all';
    query='';type='';for(const name of filterNames) filters[name]='';}
-  if(itemWithKey(item)){openCard(item);revealKey=item;}
+  if(itemWithKey(item)){openCard(item);if(options.mount) revealKey=item;}
   else if(inlineView && !options.keepItemOnMissingLink) opened.clear();
  }else if(inlineView && !followingItemLink) opened.clear();
  linkedItem=options.missingItem ? saved?.linkedItem ?? (
@@ -1169,7 +1256,7 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
  if(sharedWords()) filterControl.setWords(words(),query);
  return saved?.top;
 }
-function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}){
+function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump,revealInView=false}={}){
  if(unappliedOnly && location.hash===placeHash) return false;
  const params=placeParams();
  const {key,pending}=recordItemLink(params,linkLookup);
@@ -1179,7 +1266,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  if(motion){
   const hash=location.hash;
   void motion.finished.then(()=>{
-   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump});
+   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump,revealInView});
   });
   return true;
  }
@@ -1190,7 +1277,8 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  }
  const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
  readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
- jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending,
+  revealInView:revealInView || resolveStoredItem(key)===awaitedReveal});
  return true;
 }
 function retryLinks(){
@@ -1271,27 +1359,28 @@ function animateRow(table,item,showRow,previousItem=item){
  rowMotion.set(item,{spacer,clip,copy,animation,finished,leaving:!showRow,sortValues:showRow ? sortValues(item.dataset) :
   previous?.sortValues ?? sortValues(item.dataset)});
 }
+const actionNoticeKey=(key,questionKey)=>questionKey===undefined ? key : JSON.stringify([key,questionKey]);
 function showHiddenActionResults(items){
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
- const hidden=key=>{
+ const hidden=(key,questionKey)=>{
   const item=items ? items.find(item=>item.dataset.key===key) :
    content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
-  return !item || item.hidden || openItem!==item ||
-   !recordDetails(item)?.querySelector('[data-send-status]');
+  return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
  };
  const messages=[];
- for(const [key,{hiddenMessage}] of actionNotices)
-  if(hiddenMessage && hidden(key)) messages.push(hiddenMessage);
- if(latestActionFailure && hidden(latestActionFailure.key)) messages.push(latestActionFailure.message);
+ for(const {key,questionKey,hiddenMessage} of actionNotices.values())
+  if(hiddenMessage && hidden(key,questionKey)) messages.push(hiddenMessage);
+ if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
+  messages.push(latestActionFailure.message);
  showActionFailure(status,messages.join(' '));
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
+function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
  const key=item.dataset.key;
- actionNotices.set(key,{message,hiddenMessage});
- if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,message:label+': '+message};
- const status=recordDetails(item)?.querySelector('[data-send-status]');
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage});
+ if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
+ const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
  apply(false,{animate:true});
  const restored=mounted.get(key);
@@ -1337,10 +1426,13 @@ function apply(write=true,layout={}){
  applyRows(write,layout);
 }
 function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=false,pushPlace=false,top}={}){
+ const textSelection=options.readTextSelection?.(query);
  const previousReveal=revealedLinkedItem;
  const motion=animate && !matchMedia('(prefers-reduced-motion: reduce)').matches;
  if(!motion) for(const item of rowMotion.keys()) stopMotion(item);
  const rows=options.entries ? options.entries().map(dataset=>({dataset})) : [...content.querySelectorAll('[data-list-item]')];
+ const pending=options.pendingRows?.();
+ if(pending?.size) rows.push(...pending.values());
  const hasKey=options.hasKey ?? (key=>rows.some(item=>item.dataset.key===key));
  const missingLinkedItem=linkedItem!=='' && !hasKey(linkedItem);
  if(missingLinkedItem){
@@ -1369,6 +1461,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   filters[name]=filterSelection(name).set(filters[name]);
  options.filtersSelected?.(filters);
  const active=currentSelection({now});
+ fuzzyPairsFor(active.query);
  const counts=options.filterFacets && Object.fromEntries(options.filterFacets.map(([name])=>[name,Object.create(null)]));
  const column=columns.indexOf(sort);
  const windowMotions=options.mount && rowMotion.size ? motionsByKey() : null;
@@ -1379,8 +1472,9 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   return (transition?.sortValues ?? sortValues(item.dataset))[column];
  };
  const compareOrder=(a,b)=>compare(Number(a.dataset.order),Number(b.dataset.order));
- const items=[...rows,...departingRows].sort((a,b)=>column<0 ? compareOrder(a,b) :
-  (compare(sortValue(a),sortValue(b)) || compareOrder(a,b))*(direction==='desc' ? -1 : 1));
+ const priority=options.rowPriority?.(active,rows);
+ const items=[...rows,...departingRows].sort((a,b)=>priority?.(a,b) || (column<0 ? compareOrder(a,b) :
+  (compare(sortValue(a),sortValue(b)) || compareOrder(a,b))*(direction==='desc' ? -1 : 1)));
  const table=content.querySelector('table');let count=0,closedHiddenItem=false;
  if(options.mount){
   const visibleKeys=new Set(rows.filter(item=>matches(item,active,counts)).map(item=>item.dataset.key));
@@ -1404,7 +1498,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  }else{
   const linkedSection=content.querySelector('[data-linked-item]');
   const linkedTable=linkedSection?.querySelector('table');
-  const linked=linkedTable && opened.has(linkedItem) && items.find(item=>
+  const linked=linkedTable && opened.has(linkedItem) && items.find(item=>!item.anchor &&
    item.dataset.key===linkedItem && canRevealLinked(item,active) && !matches(item,active));
   if(linked){
    // Keep the link when a refresh changes the item's filter values.
@@ -1418,24 +1512,41 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
    (!item.hidden || rowMotion.has(item)) && !matches(item,active));
   const results=linked || leavingLinked ? items.filter(item=>item!==linked && item!==leavingLinked) : items;
   const tableRows=linkedTable ? rows.filter(item=>item.parentElement===table) : rows;
-  if(results.some((item,index)=>item!==tableRows[index])) for(const item of results){
-   if(linkedTable && item.parentElement===linkedTable) stopMotion(item);
-   table.append(item);
-   const spacer=rowMotion.get(item)?.spacer;
-   if(spacer) table.append(spacer);
+  if(pending?.size) options.orderRows(results);
+  else if(results.some((item,index)=>item!==tableRows[index])){
+   const focused=document.activeElement;
+   // A sort value can move one row past many others. Start at the end nearest the moved row.
+   const first=results.findIndex((item,index)=>item!==tableRows[index]);
+   const backward=tableRows[first+1]===results[first];
+   let adjacent=backward ? null : table.tHead;
+   for(let i=0;i<results.length;i++){
+    const item=results[backward ? results.length-1-i : i];
+    if(linkedTable && item.parentElement===linkedTable) stopMotion(item);
+    const spacer=rowMotion.get(item)?.spacer;
+    const before=backward ? adjacent : adjacent.nextElementSibling;
+    if(backward ? (spacer ?? item).nextElementSibling!==before || item.parentNode!==table : item!==before){
+     table.insertBefore(item,before);
+     if(spacer) table.insertBefore(spacer,before);
+    }
+    adjacent=backward ? item : spacer ?? item;
+   }
+   if(focused?.isConnected && document.activeElement!==focused && table.contains(focused))
+    focused.focus({preventScroll:true});
   }
   if(linkedSection) linkedSection.hidden=!linked && !leavingLinked;
   items.forEach(item=>{
    const matched=matches(item,active,counts);
+   if(item.anchor){item.hidden=!matched;if(matched) count++;return;}
    const showRow=matched || item===linked,wasShown=!item.hidden;
    if(!showRow && opened.has(item.dataset.key) && options.closeHiddenItem?.(dismissMissingItem)){
     closeCard(item.dataset.key,{write:false});
     closedHiddenItem=true;
    }
    if(motion && wasShown && !showRow) animateRow(item.parentElement,item,false);
-   item.hidden=!showRow;if(matched) count++;
+   if(wasShown!==showRow) item.hidden=!showRow;
+   if(matched) count++;
    const expanded=opened.has(item.dataset.key);
-   const expansionChanged=setExpanded(item,expanded);
+   const expansionChanged=(expanded || item===openItem || recordIsOpen(item)) && setExpanded(item,expanded);
    const transition=rowMotion.get(item);
    if(motion && showRow && (!wasShown || (expansionChanged && transition))) animateRow(item.parentElement,item,true);
    else if(expansionChanged && transition) setExpanded(transition.copy,expanded);
@@ -1447,7 +1558,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   button.querySelector('[data-sort-mark]').textContent=active ? direction==='desc' ? ' ↓' : ' ↑' : '';
  });
  const empty=content.querySelector('[data-empty]');
- const missing=[...active.keys].filter(key=>!hasKey(key));
+ const missing=[...active.keys].filter(key=>!hasKey(key) && !pending?.has(key));
  let notice=content.querySelector('[data-missing-keys]');
  if(missing.length || notice || options.missingItem){
   if(!notice){
@@ -1463,7 +1574,8 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   const message=linkedItem && missingLinkedItem && openItem?.dataset.key!==linkedItem ? options.missingItem(linkedItem) : '';
   const inside=openItem && message;
   showActionFailure(missingItem,inside ? '' : message);
-  if(detailLinkNotice) showActionFailure(detailLinkNotice,inside || '');
+  missingLinkNotice=inside || '';
+  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
@@ -1475,7 +1587,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
  if(!options.mount) showHiddenActionResults(items);
  restoreLog();
- options.applied?.(selection,active,{rows,matches,count});
+ options.applied?.(selection,active,{rows,matches,count,textSelection});
  const reset=options.emptyFilters && noResults ? resetSelection(active.now) : null;
  const canResetToResults=reset!==null && rows.some(item=>matches(item,reset));
  const filteredEmpty=options.emptyFilters && updateEmptyResult(table,{
@@ -1488,6 +1600,16 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   (closedHiddenItem || revealedLinkedItem!==previousReveal || owner!==previousOwner || show!==previousShow ||
    filterNames.some(name=>filters[name]!==previousFilters[name])))
   writePlace(pushPlace,top);
+ if(!options.mount && revealKey){
+  if(revealKey!==linkedItem) revealKey='';
+  else if(openItem?.dataset.key===revealKey && !openItem.hidden){
+   revealKey='';
+   const row=openItem.querySelector('.list-row');
+   const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+   const bounds=row.getBoundingClientRect();
+   if(bounds.top<inset || bounds.bottom>innerHeight) scrollRecordRow(row);
+  }
+ }
  if(inlineView && (rowMotion.size || trackedRecordRow)){
   const row=visibleRecordRow(openItem);
   if(row && rowMotion.size){
@@ -1519,6 +1641,7 @@ function writePlace(push=false,top){
 function restorePlace(event){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
+ if(!options.mount) revealKey='';
  const top=place();
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
@@ -1533,13 +1656,39 @@ function saveDeparturePlace(){
   writePlace(false,scrollY);
  }else history.replaceState(placeState(scrollY),'');
 }
+function scrollRecordRow(row){
+ row.style.scrollMarginTop='16px';
+ if(typeof measurePageActions==='function') measurePageActions();
+ row.scrollIntoView({block:'start',behavior:'instant'});
+}
+function highlightRecordRow(row){
+ row.dataset.recordHighlight='';
+ const isAnimating=()=>row.getAnimations().some(animation=>
+  animation.animationName==='record-highlight' && animation.playState!=='finished');
+ const clear=()=>{
+  clearHighlight=undefined;
+  clearTimeout(timer);
+  row.removeEventListener('animationend',onEnd);
+  row.removeEventListener('animationcancel',onEnd);
+  row.removeAttribute('data-record-highlight');
+ };
+ const onEnd=event=>{
+  // A row that moves can cancel its animation and start another one.
+  if(event.target===row && event.animationName==='record-highlight' && !isAnimating()) clear();
+ };
+ const timer=isAnimating() ? undefined : setTimeout(clear,1200);
+ clearHighlight=clear;
+ row.addEventListener('animationend',onEnd);
+ row.addEventListener('animationcancel',onEnd);
+}
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
- keepItemOnMissing=options.keepItemOnMissingLink}={}){
+ keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
  key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
  // A clicked link to a row that loads later goes to that row when it arrives.
  awaitedJump=!target && focusTarget ? key : '';
+ awaitedReveal=!target && revealInView ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){
@@ -1569,21 +1718,31 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   notice?.scrollIntoView({block:'nearest',behavior:'instant'});
   return;
  }
- const row=mountedTarget.querySelector('.list-row');
  if(mountedTarget.hidden) return;
- if(!focusTarget) return;
- highlightedRow?.removeAttribute('data-record-highlight');
- clearTimeout(highlightTimer);
- row.style.scrollMarginTop='16px';
+ if(!focusTarget){
+  if(revealInView && !options.mount){
+   const session=openSession;
+   // The Console shows Studio after it sends the destination.
+   requestAnimationFrame(()=>{
+    if(openSession!==session || openItem?.dataset.key!==key) return;
+    // A refresh can replace the row before this frame.
+    const row=visibleRecordRow(openItem);
+    if(!row) return;
+    const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+    const box=row.getBoundingClientRect();
+    if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
+     scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
+   });
+  }
+  return;
+ }
+ const row=mountedTarget.querySelector('.list-row');
+ clearHighlight?.();
  // The frozen top can change size after its last measure, so measure it before the scroll.
  if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
- // A header resize can precede its observer callback.
- if(typeof measurePageActions==='function') measurePageActions();
- row.scrollIntoView({block:'start',behavior:'instant'});
- row.dataset.recordHighlight='';
- highlightedRow=row;
- highlightTimer=setTimeout(()=>row.removeAttribute('data-record-highlight'),1200);
+ scrollRecordRow(row);
+ highlightRecordRow(row);
 }
 function openCard(key){
  if(!opened.has(key)) openSession++;
@@ -1627,10 +1786,10 @@ function resetFilters(){
  Object.assign(filters,reset.filters);
  if(sharedWords()) filterControl.setWords(words(),query);
  apply(true);
- options.firstFilter(content).focus({preventScroll:true});
+ if(options.focusFirstFilter) options.focusFirstFilter(content);
+ else options.firstFilter(content).focus({preventScroll:true});
 }
 function bind(){
- if(boundRoots.has(content)) return;boundRoots.add(content);
  const changePlace=(normalizeOwner=false)=>{
    apply(true,{dismissMissingItem:true,normalizeOwner});
  };
@@ -1638,7 +1797,6 @@ function bind(){
  content.querySelector('[data-clear-linked-reviews]')?.addEventListener('click',()=>{
   keys.clear();pendingFilterIds.clear();changeFilter();words().focus({preventScroll:true});
  });
- content.addEventListener('click',followRecordLink);
  filterSelection('owner').bind(value=>{
   const current=currentSelection(),next=ownerChipSelection(current,value);
   if(next===current) return;
@@ -1655,6 +1813,9 @@ function bind(){
   const selected=columns[Number(button.dataset.sort)];direction=sort===selected && direction==='asc' ? 'desc' : 'asc';
   sort=selected;changePlace();
  }));
+ if(boundRoots.has(content)) return;
+ boundRoots.add(content);
+ content.addEventListener('click',followRecordLink);
  // A drag that starts in a text field and ends on the row selects text; the release does not toggle the row.
  let pressedInField=false;
  content.addEventListener('pointerdown',event=>{
@@ -1673,7 +1834,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,itemLinkError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);
@@ -1698,18 +1859,18 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
    writePlace();
   };
  },
- startAction(item,{redraw=true}={}){
+ startAction(item,{redraw=true,questionKey}={}){
   const submission=++latestSubmission;
   latestActionFailure=null;
-  actionNotices.delete(item.dataset.key);
-  const status=recordDetails(item)?.querySelector('[data-send-status]');
+  actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  const status=actionNoticeStatus(item,questionKey);
   if(status) showActionFailure(status);
   if(redraw) apply(false,{animate:true});
   else showHiddenActionResults();
   return submission;
  },
  showActionResult,
- actionNotice(item){return actionNotices.get(item.dataset.key)?.message ?? '';},
+ actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
  applyAction(){apply(false,{animate:true});},
  rowFading(key){return [...rowMotion.keys()].some(item=>item.dataset.key===key);},
  async rowSettled(item){while(rowMotion.has(item)) await rowMotion.get(item).finished;},
@@ -1738,21 +1899,26 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
 ''')
 
 
-DATE_TIME_SCRIPT = r'''
+DATE_TIME_FIELDS_SCRIPT = r'''
 function zoneParts(zone,epoch){
  const parts=Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:zone,hourCycle:'h23',
   year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'numeric',second:'numeric'})
   .formatToParts(epoch).map(part=>[part.type,Number(part.value)]));
  return parts;
 }
-function zoneEpoch(zone,year,month,day,minutes){
- // Use both offsets near the wall time. Choose the earlier repeat or advance through a skipped hour.
+function zoneEpochs(zone,year,month,day,minutes){
+ // Use both offsets near the wall time. A repeated time has two exact epochs and a skipped time has none.
  const wall=Date.UTC(year,month-1,day,0,minutes);
  const shownWall=epoch=>{const shown=zoneParts(zone,epoch);
   return Date.UTC(shown.year,shown.month-1,shown.day,shown.hour,shown.minute,shown.second);};
  const offsets=new Set([-86400000,0,86400000].map(delta=>shownWall(wall+delta)-(wall+delta)));
- const candidates=[...offsets].map(offset=>wall-offset),exact=candidates.filter(epoch=>shownWall(epoch)===wall);
- return exact.length ? Math.min(...exact) : Math.max(...candidates);
+ const candidates=[...offsets].map(offset=>wall-offset);
+ return {candidates,exact:candidates.filter(epoch=>shownWall(epoch)===wall)};
+}
+function zoneEpoch(zone,year,month,day,minutes,requireExact=false){
+ // Choose the earlier repeat or advance through a skipped hour.
+ const {candidates,exact}=zoneEpochs(zone,year,month,day,minutes);
+ return exact.length ? Math.min(...exact) : requireExact ? NaN : Math.max(...candidates);
 }
 function parseDateTimeDraft(wall){
  const match=/^(\d{4}-\d{2}-\d{2})T([^T]+)$/.exec(wall);
@@ -1763,8 +1929,11 @@ function parseDateTimeDraft(wall){
  if(!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10)!==day) return null;
  return {date,minutes};
 }
-function dateTimeEpoch(zone,date,minutes){
- return zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes);
+function dateTimeEpoch(zone,date,minutes,requireExact=false){
+ return zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes,requireExact);
+}
+function dateTimeOccursTwice(zone,date,minutes){
+ return zoneEpochs(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes).exact.length>1;
 }
 function dateTimeMinutes(value){
  const text=value.trim(),match=/^(\d{1,2}):(\d{2})$/.exec(text) || /^(\d{2})(\d{2})$/.exec(text);
@@ -1775,10 +1944,271 @@ function dateTimeMinutes(value){
 function dateTimeClock(minutes){
  return String(Math.floor(minutes/60)).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0');
 }
-function dateTimeDraftEpoch(zone,wall){
+function dateTimeDraftEpoch(zone,wall,requireExact=false){
  const draft=parseDateTimeDraft(wall);
- return draft ? dateTimeEpoch(zone,draft.date,draft.minutes) : NaN;
+ return draft ? dateTimeEpoch(zone,draft.date,draft.minutes,requireExact) : NaN;
 }
+let parkTimeListId=0;
+function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSummary,retryTime=()=>NaN}){
+ const currentZone=typeof zone==='function' ? zone : ()=>zone;
+ const grid=custom.querySelector('[data-later-grid]'),time=custom.querySelector('[data-later-time]');
+ const times=custom.querySelector('[data-later-times]'),timeChoices=custom.querySelector('[data-later-time-choices]');
+ times.id='park-times-'+(++parkTimeListId);time.setAttribute('aria-controls',times.id);
+ const focusCalendar=()=> (grid.querySelector('[tabindex="0"]') ?? time).focus();
+ const save=custom.querySelector('.later-save button'),month=custom.querySelector('[data-later-month]');
+ const previousMonth=custom.querySelector('[data-later-month-step="-1"]');
+ const dateBox=custom.querySelector('[data-schedule-date]'),calendar=custom.querySelector('[data-calendar]');
+ const zoneLabel=custom.querySelector('[data-schedule-zone]');
+ const compact=()=>!dateBox.hidden;
+ const dateLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'short',day:'numeric',year:'numeric'});
+ const dayText=date=>date.toISOString().slice(0,10);
+ const monthText=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'long',year:'numeric'});
+ const dayLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',dateStyle:'full'});
+ let selected=new Date(),display=new Date();
+ const today=zone=>{const now=zoneParts(zone,Date.now());return new Date(Date.UTC(now.year,now.month-1,now.day));};
+ const problem=()=>{
+  if(!selected) return 'Select a date and a time.';
+  const minutes=dateTimeMinutes(time.value);
+  if(!Number.isFinite(minutes)) return 'Type a 24-hour time, for example 09:00.';
+  const epoch=dateTimeEpoch(currentZone(),selected,minutes,compact());
+  if(!Number.isFinite(epoch)) return 'This time does not exist on this date.';
+  return epoch>Date.now() ? '' : 'Select a time in the future.';
+ };
+ const update=(normalize=false,edited=false)=>{
+  const zone=currentZone();
+  const minutes=dateTimeMinutes(time.value),valid=Number.isFinite(minutes);
+  const clock=valid ? dateTimeClock(minutes) : '';
+  const epoch=selected && valid ? dateTimeEpoch(zone,selected,minutes,compact()) : NaN;
+  const missing=Boolean(selected && valid && !Number.isFinite(epoch));
+  time.setAttribute('aria-invalid',String(!valid || missing));
+  if(valid && normalize) time.value=clock;
+  field.value=selected && valid ? dayText(selected)+'T'+clock : '';
+  field.toggleAttribute('data-missing-time',missing);
+  field.dispatchEvent(new CustomEvent('input',{bubbles:Boolean(save),detail:{edited}}));
+  dateBox.textContent=selected ? dateLabel.format(selected) : '';
+  const offset=new Intl.DateTimeFormat('en-US',{timeZone:zone,timeZoneName:'longOffset'})
+   .formatToParts(Number.isFinite(epoch) ? epoch : Date.now()).find(part=>part.type==='timeZoneName').value;
+  const twice=compact() && Number.isFinite(epoch) && dateTimeOccursTwice(zone,selected,minutes);
+  zoneLabel.textContent=missing ? '' : (offset==='GMT' ? 'GMT+00' : offset.replace(/:00$/,''))
+   +(twice ? ' (this time occurs twice; the first is used)' : '');
+  if(!save) return;
+  const retry=retryTime();
+  const at=Number.isFinite(retry) ? retry : epoch,reason=Number.isFinite(retry) ? '' : problem();
+  const summary=custom.querySelector('[data-later-summary]');
+  // The schedule status gives the reason for a missing time.
+  summary.textContent=missing && reason ? 'Choose a time'
+   : reason || summaryPrefix+(formatSummary ? formatSummary(at) : pickerSummary(zone,at));
+  summary.toggleAttribute('data-problem',Boolean(reason));
+  save.disabled=Boolean(reason);
+ };
+ const place=(box,popup)=>{
+  const rect=box.getBoundingClientRect();
+  const below=innerHeight-rect.bottom-10,above=rect.top-10;
+  popup.style.maxHeight=Math.max(0,Math.min(popup===times ? 250 : Infinity,Math.max(below,above)))+'px';
+  popup.style.left=Math.max(6,Math.min(rect.left,innerWidth-popup.offsetWidth-6))+'px';
+  popup.style.top=(below>=popup.offsetHeight || below>=above ? rect.bottom+4 : rect.top-popup.offsetHeight-4)+'px';
+ };
+ const closeCalendar=()=>{
+  if(calendar.matches(':popover-open')) calendar.hidePopover();
+  dateBox.setAttribute('aria-expanded','false');
+ };
+ const openCalendar=()=>{
+  display=new Date(selected<today(currentZone()) ? today(currentZone()) : selected);
+  calendar.showPopover();
+  draw();
+  dateBox.setAttribute('aria-expanded','true');
+  focusCalendar();
+ };
+ dateBox.onclick=event=>{
+  event.preventDefault();
+  if(calendar.matches(':popover-open')) closeCalendar();
+  else openCalendar();
+ };
+ calendar.addEventListener('toggle',()=>dateBox.setAttribute('aria-expanded',String(calendar.matches(':popover-open'))));
+ calendar.addEventListener('keydown',event=>{
+  if(!compact()) return;
+  if(event.key==='Escape'){
+   event.preventDefault();closeCalendar();dateBox.focus();
+  }
+  event.stopPropagation();
+ });
+ const activeTime=()=>times.querySelector('[aria-selected="true"]');
+ const showTimes=open=>{
+  if(compact()){
+   if(open && !times.matches(':popover-open')){
+    times.hidden=false;
+    times.showPopover();
+    place(time,times);
+    const index=Math.round(dateTimeMinutes(time.value)/settings().step);
+    const option=times.children[Math.min(index,times.children.length-1)] ?? times.firstElementChild;
+    option.setAttribute('aria-selected','true');
+    time.setAttribute('aria-activedescendant',option.id);
+    times.scrollTop=option.offsetTop-2*option.offsetHeight;
+   }else if(!open && times.matches(':popover-open')) times.hidePopover();
+  }
+  times.hidden=!open;
+  time.setAttribute('aria-expanded',String(open));
+  if(!open){
+   activeTime()?.setAttribute('aria-selected','false');
+   time.removeAttribute('aria-activedescendant');
+  }
+ };
+ times.addEventListener('toggle',()=>{
+  if(compact() && !times.matches(':popover-open')) showTimes(false);
+ });
+ time.addEventListener('click',()=>{if(compact()) showTimes(times.hidden);});
+ const acceptTime=option=>{
+  time.value=option.textContent;
+  showTimes(false);
+  update(false,true);
+ };
+ timeChoices.addEventListener('mousedown',event=>event.preventDefault());
+ timeChoices.addEventListener('click',()=>{
+  time.focus({preventScroll:true});showTimes(times.hidden);
+ });
+ times.addEventListener('mousedown',event=>{
+  if(event.target.closest('[role=option]')) event.preventDefault();
+ });
+ times.addEventListener('click',event=>{
+  const option=event.target.closest('[role=option]');
+  if(option) acceptTime(option);
+ });
+ time.addEventListener('keydown',event=>{
+  if(event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if(event.key==='ArrowDown' || event.key==='ArrowUp'){
+   if(!times.firstElementChild) return;
+   event.preventDefault();
+   showTimes(true);
+   const active=activeTime();
+   const down=event.key==='ArrowDown';
+   const next=down ? active?.nextElementSibling : active?.previousElementSibling;
+   const option=next ?? active ?? (down ? times.firstElementChild : times.lastElementChild);
+   active?.setAttribute('aria-selected','false');
+   option.setAttribute('aria-selected','true');
+   time.setAttribute('aria-activedescendant',option.id);
+   option.scrollIntoView({block:'nearest'});
+  }else if(!times.hidden && (event.key==='Enter' || event.key==='Escape')){
+   event.preventDefault();
+   event.stopPropagation();
+   const option=activeTime();
+   if(event.key==='Enter' && option) acceptTime(option);
+   else showTimes(false);
+  }
+ });
+ const draw=(edited=false)=>{
+  const zone=currentZone();
+  const current=today(zone),currentText=dayText(current),selectedText=selected ? dayText(selected) : '';
+  const step=settings().step,now=zoneParts(zone,Date.now());
+  const firstTime=compact() ? 0 : (Math.floor((now.hour*60+now.minute)/step)+1)*step;
+  const clockValues=[];
+  for(let minutes=firstTime;minutes<1440;minutes+=step) clockValues.push(minutes);
+  if(selected>current) for(let minutes=0;minutes<Math.min(firstTime,1440);minutes+=step) clockValues.push(minutes);
+  showTimes(false);
+  times.replaceChildren(...clockValues.map(minutes=>{
+   const option=document.createElement('div');
+   option.id=times.id+'-'+minutes;
+   option.setAttribute('role','option');
+   option.setAttribute('aria-selected','false');
+   option.textContent=dateTimeClock(minutes);
+   return option;
+  }));
+  timeChoices.disabled=!clockValues.length;
+  month.textContent=monthText.format(display);grid.replaceChildren();
+  grid.setAttribute('aria-label',month.textContent);
+  const header=document.createElement('div');header.setAttribute('role','row');
+  ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].forEach(day=>{
+   const cell=document.createElement('span');cell.setAttribute('role','columnheader');cell.setAttribute('aria-label',day);
+   cell.textContent=day[0];header.append(cell);
+  });grid.append(header);
+  const first=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),1));
+  const count=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+1,0)).getUTCDate();
+  const last=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),count));
+  const firstEnabled=first>current ? first : current;
+  const tabDate=selected>=firstEnabled && selected<=last ? selectedText : dayText(firstEnabled);
+  previousMonth.disabled=first<=current;
+  let row;
+  for(let cell=0;cell<first.getUTCDay()+count;cell++){
+   if(cell%7===0){row=document.createElement('div');row.setAttribute('role','row');grid.append(row);}
+   const day=cell-first.getUTCDay()+1;
+   if(day<1){const blank=document.createElement('span');blank.setAttribute('role','gridcell');row.append(blank);continue;}
+   const date=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),day)),button=document.createElement('button');
+   button.type='button';button.setAttribute('role','gridcell');button.textContent=day;
+   button.dataset.date=dayText(date);button.setAttribute('aria-label',dayLabel.format(date));
+   button.setAttribute('aria-selected',String(button.dataset.date===selectedText));
+   button.tabIndex=button.dataset.date===tabDate ? 0 : -1;button.disabled=date<current;
+   if(button.dataset.date===currentText) button.setAttribute('aria-current','date');
+   button.addEventListener('click',()=>{selected=date;draw(true);
+    if(compact()){closeCalendar();dateBox.focus();}else focusCalendar();});row.append(button);
+  }
+  update(false,edited);
+  if(compact() && calendar.matches(':popover-open')) place(dateBox,calendar);
+ };
+ custom.querySelectorAll('[data-later-month-step]').forEach(button=>button.addEventListener('click',()=>{
+  const hadFocus=document.activeElement===button;
+  display=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+Number(button.dataset.laterMonthStep),1));
+  draw();
+  if(hadFocus && button.disabled) focusCalendar();
+ }));
+ time.addEventListener('input',()=>{showTimes(false);update(false,true);});
+ time.addEventListener('blur',()=>{showTimes(false);update(true);});
+ grid.addEventListener('keydown',event=>{
+  const days={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[event.key];
+  const day=event.target.dataset.date;
+  if(days===undefined || !day) return;
+  event.preventDefault();
+  const date=new Date(day+'T00:00:00Z');
+  date.setUTCDate(date.getUTCDate()+days);
+  if(date<today(currentZone())) return;
+  if(compact()){
+   display=new Date(date);draw();
+   const next=grid.querySelector('[data-date="'+dayText(date)+'"]');
+   grid.querySelector('[tabindex="0"]').tabIndex=-1;next.tabIndex=0;next.focus();
+  }else{selected=date;display=new Date(date);draw(true);focusCalendar();}
+ });
+ function reset(unfinished){
+  const zone=currentZone(),draft=parseDateTimeDraft(field.value);
+  if(unfinished){
+   selected=unfinished.day ? new Date(unfinished.day+'T00:00:00Z') : null;
+   time.value=unfinished.time;
+  }else if(draft && (compact() || Number.isFinite(retryTime()) || dateTimeEpoch(zone,draft.date,draft.minutes)>Date.now())){
+   selected=draft.date;time.value=dateTimeClock(draft.minutes);
+  }else{
+   selected=today(zone);selected.setUTCDate(selected.getUTCDate()+1);
+   time.value=dateTimeClock(settings().morning);
+  }
+  const current=today(zone);
+  display=new Date(selected<current ? current : selected);
+  draw();
+ }
+ function setCompact(enabled){
+  if(compact()===enabled) return;
+  closeCalendar();showTimes(false);
+  dateBox.hidden=zoneLabel.hidden=!enabled;
+  timeChoices.hidden=enabled;
+  // The date button controls the popover, so a press on it does not dismiss the calendar before the click.
+  dateBox.popoverTargetElement=enabled ? calendar : null;
+  // The compact layout hides the Time label.
+  if(enabled) time.setAttribute('aria-label','Start time');
+  else time.removeAttribute('aria-label');
+  for(const popup of [calendar,times]){
+   if(enabled) popup.setAttribute('popover','auto');
+   else{
+    popup.removeAttribute('popover');
+    for(const key of ['left','top','maxHeight']) popup.style[key]='';
+   }
+  }
+  custom.toggleAttribute('data-schedule-picker',enabled);
+  for(const button of calendar.querySelectorAll('[data-later-month-step]')) button.tabIndex=enabled ? 0 : -1;
+  if(time.value && field.value) reset();
+ }
+ const unfinished=()=>field.value ? undefined : {day:selected ? dayText(selected) : '',time:time.value};
+ return {reset,unfinished,problem,setCompact,openCalendar,refresh:()=>draw(),focus:()=>compact() ? dateBox.focus() : focusCalendar(),
+  close:()=>{closeCalendar();showTimes(false);},normalize:()=>update(true)};
+}
+'''
+
+
+PARK_SCRIPT = r'''
 function parkPresetTime(preset,now,zone,settings){
  if(preset==='soon') return now+settings.soon*60000;
  const today=zoneParts(zone,now);
@@ -1821,10 +2251,8 @@ function pickerSummary(zone,at){
  const {hour,minute}=zoneParts(zone,at);
  return date.format(at)+' '+dateTimeClock(hour*60+minute);
 }
-let parkTimeListId=0;
 function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retryTime=()=>NaN,
                                   prepareMenu=()=>{},openCustom=false}){
- const currentZone=typeof zone==='function' ? zone : ()=>zone;
  const toggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
  const custom=menu.querySelector('[data-later-custom]'),chooseItem=menu.querySelector('[data-later-choose]');
  const items=()=>[...menu.querySelectorAll('[role=menuitem]')];
@@ -1835,146 +2263,13 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   if(openCustom) choose();
   else items()[0].focus();
  });
- const grid=custom.querySelector('[data-later-grid]'),time=custom.querySelector('[data-later-time]');
- const times=custom.querySelector('[data-later-times]'),timeChoices=custom.querySelector('[data-later-time-choices]');
- times.id='park-times-'+(++parkTimeListId);time.setAttribute('aria-controls',times.id);
- const focusCalendar=()=> (grid.querySelector('[tabindex="0"]') ?? time).focus();
- const save=custom.querySelector('.later-save button'),month=custom.querySelector('[data-later-month]');
- const previousMonth=custom.querySelector('[data-later-month-step="-1"]');
- const field=custom.querySelector('input[type="hidden"]');
- const dayText=date=>date.toISOString().slice(0,10);
- const monthText=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'long',year:'numeric'});
- const dayLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',dateStyle:'full'});
- let selected=new Date(),display=new Date();
- const today=zone=>{const now=zoneParts(zone,Date.now());return new Date(Date.UTC(now.year,now.month-1,now.day));};
- const update=(normalize=false,edited=false)=>{
-  const zone=currentZone();
-  const minutes=dateTimeMinutes(time.value),valid=Number.isFinite(minutes);
-  const clock=valid ? dateTimeClock(minutes) : '';
-  time.setAttribute('aria-invalid',String(!valid));
-  if(valid && normalize) time.value=clock;
-  field.value=valid ? dayText(selected)+'T'+clock : '';
-  field.dispatchEvent(new CustomEvent('input',{bubbles:true,detail:{edited}}));
-  const retry=retryTime();
-  const at=Number.isFinite(retry) ? retry : valid ? dateTimeEpoch(zone,selected,minutes) : NaN;
-  custom.querySelector('[data-later-summary]').textContent=Number.isFinite(at)
-   ? summaryPrefix+(formatSummary ? formatSummary(at) : pickerSummary(zone,at)) : 'Choose a time';
-  save.disabled=!Number.isFinite(retry) && !(at>Date.now());
- };
- const activeTime=()=>times.querySelector('[aria-selected="true"]');
- const showTimes=open=>{
-  times.hidden=!open;
-  time.setAttribute('aria-expanded',String(open));
-  if(!open){
-   activeTime()?.setAttribute('aria-selected','false');
-   time.removeAttribute('aria-activedescendant');
-  }
- };
- const acceptTime=option=>{
-  time.value=option.textContent;
-  showTimes(false);
-  update(false,true);
- };
- timeChoices.addEventListener('mousedown',event=>event.preventDefault());
- timeChoices.addEventListener('click',()=>{
-  time.focus({preventScroll:true});showTimes(times.hidden);
- });
- times.addEventListener('mousedown',event=>{
-  if(event.target.closest('[role=option]')) event.preventDefault();
- });
- times.addEventListener('click',event=>{
-  const option=event.target.closest('[role=option]');
-  if(option) acceptTime(option);
- });
- time.addEventListener('keydown',event=>{
-  if(event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  if(event.key==='ArrowDown' || event.key==='ArrowUp'){
-   if(!times.firstElementChild) return;
-   event.preventDefault();
-   showTimes(true);
-   const active=activeTime();
-   const down=event.key==='ArrowDown';
-   const next=down ? active?.nextElementSibling : active?.previousElementSibling;
-   const option=next ?? active ?? (down ? times.firstElementChild : times.lastElementChild);
-   active?.setAttribute('aria-selected','false');
-   option.setAttribute('aria-selected','true');
-   time.setAttribute('aria-activedescendant',option.id);
-   option.scrollIntoView({block:'nearest'});
-  }else if(!times.hidden && (event.key==='Enter' || event.key==='Escape')){
-   event.preventDefault();
-   const option=activeTime();
-   if(event.key==='Enter' && option) acceptTime(option);
-   else showTimes(false);
-  }
- });
- const draw=(edited=false)=>{
-  const zone=currentZone();
-  const current=today(zone),currentText=dayText(current),selectedText=dayText(selected);
-  const step=settings().step,now=zoneParts(zone,Date.now());
-  const firstTime=(Math.floor((now.hour*60+now.minute)/step)+1)*step;
-  const clockValues=[];
-  for(let minutes=firstTime;minutes<1440;minutes+=step) clockValues.push(minutes);
-  if(selected>current) for(let minutes=0;minutes<Math.min(firstTime,1440);minutes+=step) clockValues.push(minutes);
-  showTimes(false);
-  times.replaceChildren(...clockValues.map(minutes=>{
-   const option=document.createElement('div');
-   option.id=times.id+'-'+minutes;
-   option.setAttribute('role','option');
-   option.setAttribute('aria-selected','false');
-   option.textContent=dateTimeClock(minutes);
-   return option;
-  }));
-  timeChoices.disabled=!clockValues.length;
-  month.textContent=monthText.format(display);grid.replaceChildren();
-  grid.setAttribute('aria-label',month.textContent);
-  const header=document.createElement('div');header.setAttribute('role','row');
-  ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].forEach(day=>{
-   const cell=document.createElement('span');cell.setAttribute('role','columnheader');cell.setAttribute('aria-label',day);
-   cell.textContent=day[0];header.append(cell);
-  });grid.append(header);
-  const first=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),1));
-  const count=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+1,0)).getUTCDate();
-  const last=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),count));
-  const firstEnabled=first>current ? first : current;
-  const tabDate=selected>=firstEnabled && selected<=last ? selectedText : dayText(firstEnabled);
-  previousMonth.disabled=first<=current;
-  let row;
-  for(let cell=0;cell<first.getUTCDay()+count;cell++){
-   if(cell%7===0){row=document.createElement('div');row.setAttribute('role','row');grid.append(row);}
-   const day=cell-first.getUTCDay()+1;
-   if(day<1){const blank=document.createElement('span');blank.setAttribute('role','gridcell');row.append(blank);continue;}
-   const date=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),day)),button=document.createElement('button');
-   button.type='button';button.setAttribute('role','gridcell');button.textContent=day;
-   button.dataset.date=dayText(date);button.setAttribute('aria-label',dayLabel.format(date));
-   button.setAttribute('aria-selected',String(button.dataset.date===selectedText));
-   button.tabIndex=button.dataset.date===tabDate ? 0 : -1;button.disabled=date<current;
-   if(button.dataset.date===currentText) button.setAttribute('aria-current','date');
-   button.addEventListener('click',()=>{selected=date;draw(true);focusCalendar();});row.append(button);
-  }
-  update(false,edited);
- };
+ const field=custom.querySelector('input[type="hidden"]'),save=custom.querySelector('.later-save button');
+ const time=custom.querySelector('[data-later-time]'),grid=custom.querySelector('[data-later-grid]');
+ const picker=bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSummary,retryTime});
  function choose(){
-  const zone=currentZone(),draft=parseDateTimeDraft(field.value);
-  if(draft && (Number.isFinite(retryTime()) || dateTimeEpoch(zone,draft.date,draft.minutes)>Date.now())){
-   selected=draft.date;time.value=dateTimeClock(draft.minutes);
-  }else{
-   selected=today(zone);selected.setUTCDate(selected.getUTCDate()+1);
-   time.value=dateTimeClock(settings().morning);
-  }
-  const current=today(zone);
-  display=new Date(selected<current ? current : selected);
-  custom.hidden=false;menu.dataset.choosing='true';prepareMenu();draw();
-  focusCalendar();
+  custom.hidden=false;menu.dataset.choosing='true';prepareMenu(picker);picker.reset();picker.focus();
  }
  chooseItem.addEventListener('click',choose);
- custom.querySelectorAll('[data-later-month-step]').forEach(button=>button.addEventListener('click',()=>{
-  const hadFocus=document.activeElement===button;
-  display=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+Number(button.dataset.laterMonthStep),1));
-  draw();
-  if(hadFocus && button.disabled) focusCalendar();
- }));
- time.addEventListener('input',()=>{showTimes(false);update(false,true);});
- time.addEventListener('blur',()=>{showTimes(false);update(true);});
  toggle.parentElement.addEventListener('focusout',event=>{
   if(menu.hidden) return;
   const control=toggle.parentElement;
@@ -1987,16 +2282,6 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
    });
   }
  });
- grid.addEventListener('keydown',event=>{
-  const days={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[event.key];
-  const day=event.target.dataset.date;
-  if(days===undefined || !day) return;
-  event.preventDefault();
-  const date=new Date(day+'T00:00:00Z');
-  date.setUTCDate(date.getUTCDate()+days);
-  if(date<today(currentZone())) return;
-  selected=date;display=new Date(date);draw(true);focusCalendar();
- });
  menu.addEventListener('keydown',event=>{
   if(event.defaultPrevented || event.isComposing) return;
   if(event.target===time &&
@@ -2004,7 +2289,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   if(event.key==='Escape'){event.preventDefault();closeDateTimePicker(menu,true);return;}
   if(custom.contains(event.target)){
    if(event.key==='Enter' && (event.target===time || grid.contains(event.target))){
-    event.preventDefault();update(true);if(!save.disabled) form.requestSubmit(save);
+    event.preventDefault();picker.normalize();if(!save.disabled) form.requestSubmit(save);
    }
    return;
   }
@@ -2024,3 +2309,6 @@ function dateTimePickerOpen(content){
  return [...content.querySelectorAll('[data-later-menu]:not([hidden])')].some(menu=>menu.getClientRects().length);
 }
 '''
+
+
+DATE_TIME_SCRIPT = DATE_TIME_FIELDS_SCRIPT + PARK_SCRIPT

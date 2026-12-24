@@ -8,7 +8,7 @@ from scripts.lib.process_supervisor import ManagedProcess, launch as launch_proc
 import argparse
 from datetime import datetime, timezone
 from dataclasses import replace
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 import io
 import json
 import os
@@ -34,7 +34,7 @@ from scripts.direct import step_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib import test_hang_guard
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
-from scripts.build_queue import admission_service, placement, admission_protocol as wire
+from scripts.build_queue import admission_records, admission_service, placement, admission_protocol as wire
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue.placement_test_support import placement_request
 from scripts.mac_test import claim_state, mac_test
@@ -347,6 +347,58 @@ class StopTests(unittest.TestCase):
 
 
 class StoppedCopyReleaseTests(unittest.TestCase):
+    def test_a_copy_stopped_by_a_new_test_releases_once(self) -> None:
+        for unlink_fails in (False, True):
+            with self.subTest(unlink_fails=unlink_fails), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                request = copy_watch.WatchRequest(
+                    info=root / "info", result=root / "result", runner=root / "runner.py",
+                    settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                    call_started=1.0, filter_run=False, nextest_words=(),
+                )
+                repository = eligibility.KnownRepository("repo")
+                watch = copy_watch.Watch(request, repository, root)
+                process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(143)"])
+                _ = process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                copy = copy_watch.RunningCopy(process, root / "copy.result", time.monotonic(), root / "assignment.json")
+                watch.copy = copy
+                with mock.patch.object(copy_watch, "release_stopped_copy") as release, ExitStack() as result_file:
+                    if unlink_fails:
+                        _ = result_file.enter_context(
+                            mock.patch.object(Path, "unlink", side_effect=PermissionError("result fixture")))
+                        _ = result_file.enter_context(self.assertRaisesRegex(PermissionError, "result fixture"))
+                    try:
+                        self.assertIsNone(watch.finish_copy(copy))
+                    finally:
+                        watch.close()
+                release.assert_called_once_with(copy, request, repository)
+                if not unlink_fails:
+                    self.assertEqual(watch.outcome, "gave_way")
+
+    def test_watcher_stop_releases_once_when_result_removal_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            request = copy_watch.WatchRequest(
+                info=root / "info", result=root / "result", runner=root / "runner.py",
+                settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                call_started=1.0, filter_run=False, nextest_words=(),
+            )
+            repository = eligibility.KnownRepository("repo")
+            watch = copy_watch.Watch(request, repository, root)
+            process = mock.Mock(spec=subprocess.Popen)
+            copy = copy_watch.RunningCopy(cast(subprocess.Popen[bytes], process), root / "copy.result",
+                                          time.monotonic(), root / "assignment.json")
+            watch.copy = copy
+            with mock.patch.object(process, "poll", side_effect=[None, None, 143]), \
+                 mock.patch.object(copy_watch, "release_stopped_copy") as release, \
+                 mock.patch.object(Path, "unlink", side_effect=PermissionError("result fixture")):
+                with self.assertRaisesRegex(PermissionError, "result fixture"):
+                    try:
+                        _ = watch.stop()
+                    finally:
+                        watch.close()
+            release.assert_called_once_with(copy, request, repository)
+
     @staticmethod
     def reap_copy_process(process: subprocess.Popen[bytes]) -> None:
         try:
@@ -438,7 +490,8 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.runner = self.root / "runner.py"
         _ = self.runner.write_text(RUNNER_STUB)
         _ = (self.root / "step.py").write_text(STEP_STUB)
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.repo=\n")
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.repo=\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\nlanes.mac.repo=1\n")
         busy: ClaimRecord = {
             "claim_id": "busy-claim", "episode": "busy-episode", "attempt": "busy-attempt", "submitting_session": "",
             "pid": os.getpid(),
@@ -448,8 +501,11 @@ class CopyWatchProcessTests(unittest.TestCase):
             "since": datetime.now(timezone.utc).isoformat(),
         }
         # The startup hook gives the watcher, step and runner starts the dataclass code cache, as scripts/lib/py does.
+        # The fixture queue knows no live staff row, so the watcher names a fixture owner, not the caller's.
+        caller = {name: value for name, value in os.environ.items() if name not in admission_records.OWNER_VARIABLES}
         self.environment = startup_environment({
-            **os.environ,
+            **caller,
+            "CLAUDE_SESSION_NAME": "copy-watch-fixture",
             "TEST_ROOT": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.state),
             "MAC_TEST_CONFIG": str(self.root / "mac_test.conf"), **config_environment(self.root),

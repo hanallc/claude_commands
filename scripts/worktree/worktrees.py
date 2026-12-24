@@ -14,9 +14,10 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 import errno
 import fcntl
+import hashlib
 import json
 import re
 import shlex
@@ -25,19 +26,22 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import cached_property, partial
+from importlib import import_module
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
+from scripts.buildlog.repository import checkout_git_environment
 from scripts.lib import (
-    build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
-    git_exclude, git_files, merged_branch, origin_branches, session_folder,
+    build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, file_lock,
+    finished_output, git_exclude, git_files, merged_branch, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -55,7 +59,7 @@ from scripts.worktree.worktree_records import (
     moved_destination as _moved_destination,
     moved_launch_folder as moved_launch_folder,
     read_move as read_move,
-    write_move as write_move,
+    write_move as _write_move,
     MakeStage as MakeStage,
     RecordedWorktreeOutput as RecordedWorktreeOutput,
     Refused as Refused,
@@ -71,11 +75,13 @@ from scripts.worktree.worktree_records import (
     registered_checkout,
     state_folder,
     worktree_branches,
+    worktree_list,
 )
 
 if TYPE_CHECKING:
-    from scripts.lib import land_main, scratch
+    from scripts.lib import git_merge_tree, land_main, removal_guard, scratch
     from scripts.lint import tmp_sweep
+    from scripts.mac_test import mac_transport
     from scripts.production import staff
 
 
@@ -86,6 +92,8 @@ class Landed:
 
 @dataclass(frozen=True)
 class NotLanded:
+    """The first commit, or the first changed path, that is not on the target."""
+
     commits: tuple[str, ...]
     paths: tuple[str, ...] = ()
 
@@ -94,6 +102,8 @@ class NotLanded:
 class Ended:
     path: Path
     branch: str
+    origin_kept: bool = False
+    saved: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,10 +113,20 @@ class Kept:
 
 
 @dataclass(frozen=True)
+class NotOnMain:
+    """Main lacks a branch tip; pushed tells if origin has the branch."""
+
+    path: Path
+    reason: str
+    pushed: bool
+
+
+@dataclass(frozen=True)
 class PendingWorktreeEnd:
     record: WorktreeRecord
     record_path: Path
     revision: tuple[int, int, int]
+    discard_line: str = ""
 
     def record_change(self) -> str:
         try:
@@ -156,10 +176,16 @@ class CleanupReady:
     origin: OriginBranchAbsent | OriginBranchRetained | CheckedOriginTip
 
 
-def git(repo: Path, *arguments: str, check: bool = True,
+def git(repo: Path, *arguments: str, check: bool = True, env: dict[str, str] | None = None,
         input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text,
-                            capture_output=True, text=True, check=False)
+    changing_checkout = len(arguments) >= 2 and arguments[0] == "worktree" and arguments[1] in {
+        "add", "move", "remove", "repair",
+    }
+    with build_folders.child_publication_descriptors(
+        (), repository=repo if changing_checkout else None, git_changes=(),
+    ) as descriptors:
+        result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, env=env,
+                                capture_output=True, text=True, check=False, pass_fds=descriptors)
     if check and result.returncode:
         raise Refused(1, failure_detail(result))
     return result
@@ -215,7 +241,7 @@ def cargo_liner_main(repository: Path) -> Path:
     document = owners[0].doc.path
     route = session_staff.showrunner_git(document)
     if main_checkout(repository) != route.repository:
-        raise Refused(1, f"{repository}: expected the cargo-liner production repository")
+        raise Refused(1, f"{repository}: expected {route.repository}, the repository of {document}")
     return route.repository
 
 
@@ -248,13 +274,22 @@ def retarget_cargo_liner_records(repository: Path, integration_branch: str, rece
     for original in original_records:
         updated = replace(original, merge_branch=integration_branch)
         before, after = (updated, original) if reverse else (original, updated)
+        path = Path(original.path)
+        saved_path = record_file(path)
         try:
-            current = read_record(record_file(Path(original.path)))
+            revision = worktree_record_revision(saved_path)
         except FileNotFoundError:
             continue
-        if current == before:
-            write_record(after)
-            changed += 1
+        names = checkout_publication_names(path, before.layout)
+        with build_folders.hold_publication_names(names), move_lock():
+            try:
+                current = read_record(saved_path)
+                current_revision = worktree_record_revision(saved_path)
+            except FileNotFoundError:
+                continue
+            if current_revision == revision and current == before:
+                write_record(after)
+                changed += 1
     return changed
 
 def enforce_build_folders() -> bool:
@@ -271,6 +306,8 @@ def output_record(repo: str, unit: str, short_name: str) -> RecordedWorktreeOutp
 
 
 UNIT_WORKTREE_NAME = "worktree"
+# A merge checkpoint writes this file in the Git directory of the gate checkout that it keeps between merges.
+CHECKPOINT_GATE_OWNER = "checkpoint-gate-owner"
 
 
 def main_unit_branch(unit: str) -> str:
@@ -281,6 +318,11 @@ def main_unit_branch(unit: str) -> str:
 def extra_unit_branch(unit: str, short_name: str) -> str:
     """Name a branch for an extra unit worktree."""
     return f"{unit}-{short_name}"
+
+
+def unit_rule_branch(unit: str, short_name: str, *, home: bool) -> str:
+    """Name the rule branch of a unit folder; the staff row's home folder takes the unit name."""
+    return main_unit_branch(unit) if home else extra_unit_branch(unit, short_name)
 
 
 def unit_checkout_output(path: Path, repo: str, unit: str) -> RecordedWorktreeOutput:
@@ -309,19 +351,40 @@ def checked_output(layout: RecordedWorktreeOutput) -> Path:
     return output
 
 
+def output_folder(record: WorktreeRecord) -> Path | None:
+    """The build output of the worktree when it exists."""
+    if not isinstance(record.layout, RecordedWorktreeOutput):
+        return None
+    output = checked_output(record.layout)
+    return output if os.path.lexists(output) else None
+
+
 def _target_matches(target: Path, output: Path) -> bool:
     return target.is_symlink() and target.readlink() == output
 
 
 def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = True,
-                       output_parent: int | None = None) -> None:
+                       output_parent: int | None = None,
+                       saved_target: Path | None = None,
+                       checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Create the output and repair the checkout's target link."""
+    names = build_folders.checkout_publication_names(checkout, output)
+    with build_folders.hold_publication_names(names, wait=output_parent is None):
+        if build_folders.checkout_publication_names(checkout, output) != names:
+            raise ValueError(f"{checkout}: the target changed during publication lock acquisition")
+        _ensure_target_link(checkout, output, save_existing=save_existing, output_parent=output_parent,
+                            checked_root=checked_root, saved_target=saved_target)
+
+
+def _ensure_target_link(checkout: Path, output: Path, *, save_existing: bool,
+                        output_parent: int | None, checked_root: removal_guard.CheckedBuildRoot | None,
+                        saved_target: Path | None = None) -> None:
     target = checkout / "target"
     if save_existing and not target.is_symlink() and target.exists():
-        _link_with_previous_target(checkout, output, target)
+        _link_with_previous_target(checkout, output, target, checked_root=checked_root, saved_target=saved_target)
         return
     if output_parent is None:
-        ensure_output_folder(output)
+        ensure_output_folder(output, checked_root=checked_root)
     else:
         _mkdir_output(output, output_parent)
     if _target_matches(target, output):
@@ -383,11 +446,28 @@ def _saved_targets(checkout: Path) -> tuple[Path, ...]:
     return ()
 
 
-def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> None:
+def _new_saved_target(checkout: Path) -> Path:
+    return checkout.with_name(_saved_target_prefix(checkout) + uuid4().hex[:8])
+
+
+def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *,
+                               checked_root: removal_guard.CheckedBuildRoot | None = None,
+                               saved_target: Path | None = None) -> None:
     """Use or retain the previous target while holding the output lock."""
     target = checkout / "target"
+    saved = (saved_target or _new_saved_target(checkout)) if previous == target else None
+    paths = (checkout, output, previous) if saved is None else (checkout, output, saved)
+    with build_folders.hold_path_changes(paths):
+        _link_with_held_target(checkout, output, previous, saved, checked_root)
+
+
+def _link_with_held_target(checkout: Path, output: Path, previous: Path, saved: Path | None,
+                           checked_root: removal_guard.CheckedBuildRoot | None) -> None:
+    target = checkout / "target"
+    if checked_root is not None:
+        checked_root.recheck()
     git_exclude.ensure_excluded(checkout, "/target")
-    with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent, ExitStack() as locks:
+    with _output_parent(output, checked_root) as parent, ExitStack() as locks:
         try:
             descriptor = build_folders.build_folder_lock_fd(output)
         except StopIteration:
@@ -402,6 +482,8 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> 
         build_folder_lock.mark_lock(descriptor)
         if not build_folders.allocation_parent_current(output, parent):
             raise ValueError(f"{output}: the build folder parent changed. Rerun when idle")
+        if checked_root is not None:
+            checked_root.recheck()
         _mkdir_output(output, parent)
         if stat.S_ISDIR(previous.lstat().st_mode):
             # A stop between the rename and the link leaves the checkout with no target.
@@ -420,33 +502,34 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> 
                         os.rename(output.name, previous, src_dir_fd=parent)
                         raise
                     return
-        if previous == target:
-            _save_target_and_link(target, output)
+        if saved is not None:
+            _save_target_and_link(target, output, saved)
         else:
             report_retained_folder(previous, _EARLIER_CARGO_TARGET)
             target.symlink_to(output, target_is_directory=True)
 
 
-def _save_target_and_link(target: Path, output: Path) -> None:
-    saved = Path(tempfile.mkdtemp(prefix=_saved_target_prefix(target.parent), dir=target.parent.parent)) / "target"
+def _save_target_and_link(target: Path, output: Path, folder: Path) -> None:
+    saved = folder / "target"
     with cancellation.defer_cleanup_signals():
+        folder.mkdir(mode=0o700)
         try:
             _ = target.rename(saved)
         except OSError:
-            report_retained_folder(saved.parent, "target move failed")
+            report_retained_folder(folder, "target move failed")
             raise
         try:
             target.symlink_to(output, target_is_directory=True)
         except OSError as error:
             if not os.path.lexists(target):
                 _ = saved.rename(target)
-                report_retained_folder(saved.parent, "target link creation failed")
+                report_retained_folder(folder, "target link creation failed")
             else:
-                report_retained_folder(saved.parent, _EARLIER_CARGO_TARGET)
+                report_retained_folder(folder, _EARLIER_CARGO_TARGET)
                 if isinstance(error, FileExistsError):
                     raise TargetReappeared(error, saved) from error
             raise
-    report_retained_folder(saved.parent, _EARLIER_CARGO_TARGET)
+        report_retained_folder(folder, _EARLIER_CARGO_TARGET)
 
 
 def _mkdir_output(output: Path, parent: int) -> None:
@@ -458,19 +541,37 @@ def _mkdir_output(output: Path, parent: int) -> None:
             raise ValueError(f"{output}: expected a real output folder") from None
 
 
-def ensure_output_folder(output: Path) -> None:
+def ensure_output_folder(output: Path, *, checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Create the output under the current parent without following links."""
     for _attempt in range(2):
-        with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
+        if checked_root is not None:
+            checked_root.recheck()
+        with _output_parent(output, checked_root) as parent:
+            if checked_root is not None:
+                checked_root.recheck()
+                if not build_folder_lock.parent_current(output, parent):
+                    raise FileNotFoundError(f"{output}: the build folder parent changed")
             try:
                 _mkdir_output(output, parent)
             except FileNotFoundError:
                 if build_folder_lock.parent_current(output, parent):
                     raise
                 continue
+            if checked_root is not None:
+                checked_root.recheck()
             if build_folder_lock.parent_current(output, parent):
                 return
     raise FileNotFoundError(f"{output}: the build folder parent changed")
+
+
+@contextmanager
+def _output_parent(output: Path, checked_root: removal_guard.CheckedBuildRoot | None) -> Generator[int]:
+    if checked_root is None:
+        with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
+            yield parent
+    else:
+        with build_folders.authorized_removal_parent(output, root=checked_root.path, create=True) as parent:
+            yield parent.directory
 
 
 def worktree_output(path: Path, *, require_record: bool = False) -> RecordedWorktreeOutput | UnassignedOutput:
@@ -504,12 +605,11 @@ def retire(unit: str) -> None:
     _ = build_folders.unit_folder("validation", unit)
     if not root.is_dir():
         return
+    excluded = build_folders.copy_exclusions()
     for repo in sorted(root.iterdir()):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS
-                or repo.name in ("cargo", "paths", "hana-ci")
-                or repo.name.startswith("old-") or repo.is_symlink() or not repo.is_dir()):
+        if excluded(repo.name) or repo.is_symlink() or not repo.is_dir():
             continue
-        folder = build_folders.unit_folder(repo.name, unit)
+        folder = build_folders.unit_folder(repo.name, unit, root=root)
         if folder.is_dir() and not folder.is_symlink():
             report_retained_folder(folder, "the unit retired")
 
@@ -523,7 +623,40 @@ def staff_record() -> staff.StaffSnapshot:
         return staff.StaffSnapshot(())
 
 
-def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+def make_staff_record() -> staff.StaffSnapshot:
+    from scripts.production import staff
+
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.StaffSnapshot(())
+
+
+class NoStaffCaller(Enum):
+    """The caller session has no staff row: make takes the typed unit, as it did before the staff check."""
+    SESSION = "no staff row"
+
+
+def require_make_owner(unit: str, snapshot: staff.StaffSnapshot) -> staff.StaffRow | NoStaffCaller:
+    """The caller session's row decides the unit. The working directory cannot change it."""
+    from scripts.agents import remote
+    from scripts.production import staff
+
+    owner = snapshot.owner_of(staff.caller_identity())
+    if owner is None:
+        return NoStaffCaller.SESSION
+    folder = snapshot.by_worktree(remote.local_machine(), Path.cwd())
+    folder_owner = snapshot.owner_of(folder.id) if folder is not None else None
+    if folder_owner is not None and folder_owner.id != owner.id:
+        raise Refused(1, f"make: the working directory belongs to {folder_owner.name!r}, "
+                      + f"not to the caller {owner.name!r}")
+    if unit != owner.name:
+        raise Refused(1, f"make: unit {unit!r} differs from the caller's current name {owner.name!r}")
+    return owner
+
+
+def folder_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tuple[str, str]:
+    """The owner and merge branch of the staff row whose worktree holds the caller's folder."""
     from scripts.agents import remote
     from scripts.production import session_staff
 
@@ -536,6 +669,16 @@ def caller_branch(repo: Path, caller: Path, snapshot: staff.StaffSnapshot) -> tu
     # With no merge branch, no production merge ends the tree: it stays.
     head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
     return "", head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
+
+
+def caller_branch(repo: Path, owner: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
+    from scripts.production import session_staff
+
+    branch = session_staff.RowResolver(snapshot).merge_branch(owner)
+    if isinstance(branch, session_staff.Branch):
+        return branch.name
+    head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    return head.stdout.strip().removeprefix("origin/") if head.returncode == 0 else ""
 
 
 def has_branch(repo: Path, branch: str) -> bool:
@@ -589,31 +732,27 @@ def landed(record: WorktreeRecord, target: str) -> Landed | NotLanded:
         raise Refused(1, ancestor.stderr.strip())
     equivalent = {line[2:] for line in git(repo, "cherry", target, branch).stdout.splitlines()
                   if line.startswith("- ")}
-    remaining: list[str] = []
-    for commit in git(repo, "rev-list", f"{target}..{branch}").stdout.splitlines():
-        parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
-        if commit in equivalent or len(parents) > 2:
+    for line in git(repo, "rev-list", "--parents", f"{target}..{branch}").stdout.splitlines():
+        commit, *parents = line.split()
+        if commit in equivalent or len(parents) > 1:
             continue
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit).stdout
         if all(plan_path(path) for path in paths.split("\0") if path):
             continue
-        remaining.append(commit)
+        return NotLanded((commit,))
+    # One comparison serves every path. A path that is a folder on one side differs when a file inside it differs.
+    different: set[str] = set()
+    for path in git(repo, "diff", "--name-only", "--no-renames", "-z", target, branch).stdout.split("\0"):
+        if path:
+            different.update((path, *(str(folder) for folder in Path(path).parents)))
     changed = git(repo, "diff", "--name-only", "--no-renames", "-z", record.base, branch).stdout
     last_commit = int(git(repo, "log", "-1", "--format=%ct", branch).stdout.strip())
-    unmatched: list[str] = []
     for path in changed.split("\0"):
-        if not path or plan_path(path):
+        if not path or plan_path(path) or path not in different:
             continue
-        difference = git(repo, "diff", "--quiet", target, branch, "--", path, check=False)
-        if difference.returncode == 0:
-            continue
-        if difference.returncode != 1:
-            raise Refused(1, difference.stderr.strip())
         last_change = git(repo, "log", "-1", "--format=%ct", target, "--", path).stdout.strip()
         if not last_change or int(last_change) <= last_commit:
-            unmatched.append(path)
-    if remaining or unmatched:
-        return NotLanded(tuple(remaining), tuple(unmatched))
+            return NotLanded((), (path,))
     return Landed()
 
 
@@ -653,9 +792,13 @@ def origin_retention(ref: str) -> str:
         return str(error)
 
 
-def push_destination_heads(repo: Path, url: str, *patterns: str) -> dict[str, str]:
+def check_push_destination(repo: Path, url: str) -> None:
     if git(repo, "ls-remote", "--get-url", "--", url).stdout.rstrip("\n") != url:
         raise Refused(1, "Git rewrites the resolved push destination")
+
+
+def push_destination_heads(repo: Path, url: str, *patterns: str) -> dict[str, str]:
+    check_push_destination(repo, url)
     heads = git(repo, "ls-remote", "--heads", "--", url, *patterns).stdout.splitlines()
     return {name: tip for tip, name in (line.split("\t", 1) for line in heads)}
 
@@ -707,6 +850,14 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
     if ancestor.returncode:
         raise Refused(1, ancestor.stderr.strip())
     return origin
+
+
+def ignored_files_check(path: Path) -> Kept | Clean:
+    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them."""
+    entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
+                  "--untracked-files=all").stdout.split("\0")
+    kept = checkout_safety.kept_ignored_files(entries)
+    return Kept(path, "ignored files that only the worktree holds: " + " ".join(kept)) if kept else Clean()
 
 
 def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
@@ -786,7 +937,10 @@ def cleanup(path: Path) -> CleanupReady | Kept:
 
 def release_worktree_pair(path: Path) -> None:
     try:
-        result = build_folders.release_removed_folder(path)
+        with build_folders.authorized_removal_parent(path) as parent:
+            result = build_folders.release_removed_folder(path, parent=parent)
+    except FileNotFoundError:
+        return
     except (OSError, ValueError) as error:
         print(f"Worktree pair kept for {str(path)!r}: {str(error)!r}", file=sys.stderr)
         return
@@ -796,11 +950,11 @@ def release_worktree_pair(path: Path) -> None:
         print(f"Worktree pair kept for {str(path)!r}: {result.value}", file=sys.stderr)
 
 
-def recorded_worktree_change(path: Path, repo: Path, branch: str) -> str:
+def recorded_worktree_change(path: Path, repo: Path, branch: str, *, discard: bool = False) -> str:
     if path.exists():
         if git_files.at(path).common_dir != git_files.at(repo).common_dir:
             return "the worktree belongs to a different repository"
-        if isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
+        if not discard and isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
             return dirty.reason
         head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
         expected = f"refs/heads/{branch}"
@@ -809,9 +963,40 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str) -> str:
     return ""
 
 
+def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = False) -> WorktreeRecord | Kept:
+    """Return the proposed record for a clean checkout without writing it.
+
+    An explicit discard can adopt a round branch with work outside main.
+    """
+    head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
+    ref = head.stdout.strip()
+    if head.returncode or not ref.startswith("refs/heads/") or ref == f"refs/heads/{record.branch}":
+        return record
+    if isinstance(dirty_check(path, all_untracked=True), Kept) or isinstance(ignored_files_check(path), Kept):
+        return record
+    branch = ref.removeprefix("refs/heads/")
+    prefix = f"{record.branch}-"
+    if discard and (not branch.startswith(prefix) or branch == prefix):
+        return record
+    if git_files.at(path).common_dir != git_files.at(Path(record.repo)).common_dir:
+        return record
+    adopted = replace(record, branch=branch)
+    if discard:
+        log = git(path, "reflog", "show", "--format=%gs", "HEAD", check=False)
+        move = f"checkout: moving from {record.branch} to {branch}"
+        if log.returncode or move not in log.stdout.splitlines():
+            return record
+    else:
+        found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
+        if isinstance(found, (NotOnMain, Kept)):
+            return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
+    return adopted
+
+
 def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
     """Read the saved branches from the machine that holds the worktrees."""
     from scripts.agents import remote
+    from scripts.lib import peer_reach
 
     if machine != remote.other_machine():
         raise OSError(f"machine {machine} has no configured connection")
@@ -821,10 +1006,10 @@ def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
         "print(json.dumps([record.branch if (record := checkout_record(Path(path))) else '' "
         "for path in json.load(sys.stdin)]))"
     )
-    result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(code)],
-        input=json.dumps([str(path) for path in paths]), capture_output=True, text=True, check=False, timeout=30,
-    )
+    result = peer_reach.confirmed_process(
+        machine, ("ssh", "-o", "BatchMode=yes", machine), "~/.claude/scripts/lib/py -B -c " + shlex.quote(code),
+        lambda argv: subprocess.run(argv, input=json.dumps([str(path) for path in paths]), capture_output=True,
+                                    text=True, check=False, timeout=30))
     if result.returncode:
         raise OSError(failure_detail(result))
     branches = cast(object, json.loads(result.stdout))
@@ -838,11 +1023,20 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                        retiring: staff.StaffId | None = None, removing: Path | None = None,
                        local_only: bool = False) -> str:
     """Check staff and Git for worktrees that use the branch."""
-    from scripts.agents import remote
-    from scripts.production import session_staff, staff
+    for name, reason in branch_holds(checkout, snapshot, retiring=retiring, removing=removing, local_only=local_only):
+        if not name or name == branch:
+            return reason
+    return ""
 
-    if branch == "main":
-        return "main is long-lived"
+
+def branch_holds(checkout: Path, snapshot: staff.StaffSnapshot, *,
+                 retiring: staff.StaffId | None = None, removing: Path | None = None,
+                 local_only: bool = False) -> Generator[tuple[str, str]]:
+    """Yield checks in order. An empty name protects all branches."""
+    from scripts.agents import remote
+    from scripts.production import development_roles, session_staff, staff
+
+    yield "main", "main is long-lived"
     resolver = session_staff.RowResolver(snapshot)
     local_machine = remote.local_machine()
     remote_units: dict[str, list[tuple[str, Path]]] = {}
@@ -850,47 +1044,52 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
         if row.id == retiring:
             continue
         # A producer's worktree is its launch folder; it holds no branch of this repository.
-        if row.kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+        # A test producer is a producer here too.
+        kind = development_roles.base_kind(row.kind)
+        if kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
             if local_only:
                 owner_tree = resolver.unit_worktree(row)
                 if isinstance(owner_tree, staff.PresentWorktree) and owner_tree.machine != local_machine:
                     continue
             owner_branch = resolver.unit_branch(row)
             if not isinstance(owner_branch, session_staff.Branch):
-                return f"{row.name}: owner branch is unreadable"
-            if owner_branch.name == branch:
-                return f"{row.name} has a present worktree on this branch"
-            if row.kind == "unit":
+                yield "", f"{row.name}: owner branch is unreadable"
+                return
+            if owner_branch.name:
+                yield owner_branch.name, f"{row.name} has a present worktree on this branch"
+            if kind == "unit":
                 if row.worktree.machine == local_machine:
                     saved = checkout_record(row.worktree.path)
-                    if saved is not None and saved.branch == branch:
-                        return f"{row.name} uses this unit branch"
+                    if saved is not None and saved.branch:
+                        yield saved.branch, f"{row.name} uses this unit branch"
                 else:
                     remote_units.setdefault(row.worktree.machine, []).append((row.name, row.worktree.path))
-        if (row.kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
-                and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value == branch):
-            return f"{row.name} uses this unit branch"
+        if (kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
+                and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value):
+            yield row.worktree.branch.value, f"{row.name} uses this unit branch"
     for path, name in worktree_branches(checkout).items():
-        if name == branch and path != removing:
-            return f"worktree {path} uses this branch"
-    try:
-        reject_branch_in_use(git_files.at(checkout).common_dir, branch)
-    except Refused as error:
-        return str(error)
+        if path != removing:
+            yield name, f"worktree {path} uses this branch"
+    yield from operation_branches(git_files.at(checkout).common_dir)
     for machine, units in remote_units.items():
         try:
             saved = remote_saved_branches(machine, [path for _, path in units])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            return f"{machine}: cannot read saved unit branches: {error}"
+            yield "", f"{machine}: cannot read saved unit branches: {error}"
+            return
         for (name, _), saved_branch in zip(units, saved, strict=True):
-            if saved_branch == branch:
-                return f"{name} uses this unit branch"
-    return ""
+            if saved_branch:
+                yield saved_branch, f"{name} uses this unit branch"
 
 
 def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
-                        registered: dict[Path, str]) -> Kept | None:
-    """Check the worktree and its branch before landing cleanup."""
+                        registered: dict[Path, str], *, keep_without_own_work: bool = True,
+                        discard: bool = False) -> Kept | None:
+    """Check the worktree and its branch before landing cleanup.
+
+    A scan keeps a tree with no work of its own, because a unit can use it before its first commit.
+    An explicit finish passes keep_without_own_work=False: its process check proves the tree unused.
+    """
     from scripts.agents import remote
     from scripts.production import production_doc, session_staff
 
@@ -906,12 +1105,14 @@ def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
     member = resolver.member_by_folder(remote.local_machine(), path)
     if isinstance(member, session_staff.MemberFound):
         return Kept(path, f"staff member {member.row.name} holds this worktree")
-    if reason := recorded_worktree_change(path, repo, record.branch):
+    if reason := recorded_worktree_change(path, repo, record.branch, discard=discard):
         return Kept(path, reason)
     holder = next((peer for peer, name in registered.items()
                    if peer != path and name == record.branch), None)
     if holder is not None:
         return Kept(path, f"Git registers branch {record.branch} at {holder}")
+    if not keep_without_own_work:
+        return None
     if has_branch(repo, record.branch) and not git(
             repo, "rev-list", "-n", "1", f"{record.base}..refs/heads/{record.branch}").stdout.strip():
         # A tree with no commit of its own can be in use before its first commit.
@@ -933,8 +1134,8 @@ def review_present_record(record: WorktreeRecord, heads: OriginHeads | None = No
         return origin
     if local_branch_tip(repo, record.branch) != local:
         return Kept(path, "the local branch changed after the cleanup check")
-    if isinstance(record.layout, RecordedWorktreeOutput):
-        report_retained_folder(checked_output(record.layout), "the checkout landed")
+    if (output := output_folder(record)) is not None:
+        report_retained_folder(output, "the checkout landed")
     reason = "the checkout landed and requires manual review"
     report_retained_folder(path, reason)
     return Kept(path, reason)
@@ -945,25 +1146,106 @@ def worktree_record_revision(path: Path) -> tuple[int, int, int]:
     return status.st_dev, status.st_ino, status.st_ctime_ns
 
 
-def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads) -> Ended | Kept:
+def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHeads,
+                      ) -> tuple[git_merge_tree.GitRunner, merged_branch.CleanupTips] | NotOnMain | Kept:
+    """Read the local and origin tips of the branch and require each one on main."""
+    path, branch = Path(record.path), record.branch
+    run = partial(git, Path(record.repo), "--no-replace-objects", check=False)
+    try:
+        evidence = merged_branch.read_cleanup_tips(run, branch, heads)
+        try:
+            merged_branch.require_on_main(run, evidence, heads=heads)
+        except merged_branch.NotReached as error:
+            return NotOnMain(path, f"{branch}: {error}", isinstance(evidence.push_tip, merged_branch.PresentTip))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
+    return run, evidence
+
+
+def discard_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHeads,
+                         ) -> tuple[git_merge_tree.GitRunner, merged_branch.CleanupTips] | Kept:
+    """Read the local and origin tips of a branch whose work the producer and the showrunner drop."""
+    run = partial(git, Path(record.repo), "--no-replace-objects", check=False)
+    try:
+        return run, merged_branch.read_cleanup_tips(run, record.branch, heads)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return Kept(Path(record.path), f"{record.branch}: {' '.join(str(error).splitlines())}")
+
+
+DISCARD_LOG = "discarded.log"
+
+
+def discard_log() -> Path:
+    """The file that keeps one line per discarded branch, so each branch can be made again."""
+    return state_folder().parent / DISCARD_LOG
+
+
+def discard_tips(branch: str, local: str, origin: str) -> str:
+    return f"branch={branch} local={local or '-'} origin={origin or '-'}"
+
+
+def discard_line(branch: str, local: str, origin: str) -> str:
+    """Use the same evidence for Berth and the branch log."""
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return f"{stamp} {discard_tips(branch, local, origin)}"
+
+
+def save_discard(record: WorktreeRecord, evidence: merged_branch.CleanupTips) -> str:
+    """Save the local tip and the origin tip under hidden refs, then return their line for the discard log."""
+    local, origin = discard_commits(evidence)
+    save_discard_tips(Path(record.repo), record.branch, distinct_tips(local, origin), evidence.push_url)
+    return discard_line(record.branch, local, origin)
+
+
+def discard_commits(evidence: merged_branch.CleanupTips) -> tuple[str, str]:
+    """The commits of the local branch and of the origin branch that a deletion removes; empty for no branch."""
+    local, origin = evidence.branches.local, evidence.push_tip
+    return (local.commit if isinstance(local, merged_branch.PresentTip) else "",
+            origin.commit if isinstance(origin, merged_branch.PresentTip) else "")
+
+
+def distinct_tips(*commits: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(commit for commit in commits if commit))
+
+
+def record_discard(branch: str, local: str, origin: str) -> None:
+    write_discard_line(discard_line(branch, local, origin))
+
+
+def write_discard_line(line: str) -> None:
+    path = discard_log()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _append_branch_log(path, line + "\n")
+
+
+def _append_branch_log(path: Path, line: str) -> None:
+    with path.open("a", encoding="utf-8") as log:
+        _ = log.write(line)
+        log.flush()
+        os.fsync(log.fileno())
+
+
+def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads, *,
+                      keep_without_own_work: bool = True, discard: bool = False) -> Ended | Kept:
     from scripts.lib import origin_deletion
 
     record = pending.record
     path, repo = Path(record.path), Path(record.repo)
+    if (output := output_folder(record)) is not None:
+        return Kept(path, f"{output} stays: run worktrees.py finish {shlex.quote(str(path))}")
     registered = worktree_branches(repo)
     if os.path.lexists(path) or path in registered:
         return Kept(path, "the worktree returned during cleanup")
-    if kept := check_landed_record(record, staff_record(), registered):
+    if kept := check_landed_record(record, staff_record(), registered, keep_without_own_work=keep_without_own_work):
         return kept
     branch = record.branch
     ref = f"refs/heads/{branch}"
-    run = partial(git, repo, "--no-replace-objects", check=False)
-    try:
-        evidence = merged_branch.read_cleanup_tips(run, branch, heads)
-        merged_branch.require_on_main(run, evidence, heads=heads)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
-    tips = evidence.branches
+    found = discard_cleanup_tips(record, heads) if discard else main_cleanup_tips(record, heads)
+    if isinstance(found, NotOnMain):
+        return Kept(path, found.reason)
+    if isinstance(found, Kept):
+        return found
+    run, evidence = found
 
     def protection(snapshot: staff.StaffSnapshot, *, local_only: bool = False) -> str:
         if reason := pending.record_change():
@@ -977,8 +1259,18 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     snapshot = staff_record()
     if reason := protection(snapshot):
         return Kept(path, reason)
-    local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
-    if isinstance(evidence.push_tip, merged_branch.PresentTip):
+    local, origin = discard_commits(evidence)
+    origin_kept = False
+    saved: tuple[str, ...] = ()
+    if discard:
+        if pending.discard_line.partition(" ")[2] != discard_tips(branch, local, origin):
+            return Kept(path, "the branch tips changed after the discard check")
+        saved = distinct_tips(local, origin)
+        write_discard_line(pending.discard_line)
+        origin_kept = bool(origin) and (not local or not merged_branch.is_ancestor(run, origin, local))
+        if origin_kept:
+            saved = distinct_tips(local)
+    if not origin_kept and isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
             return Kept(path, "the local branch changed after the cleanup check")
         deletion = origin_deletion.delete(repo, "origin", ref, evidence.push_tip.commit,
@@ -995,19 +1287,23 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
             deletion = run("update-ref", "--no-deref", "-d", ref, local)
             if deletion.returncode:
                 return Kept(path, "the local branch stays: " + " ".join(failure_detail(deletion).splitlines()))
-        section = f"branch.{branch}"
-        config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
-                                capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
-        if config.returncode and not (config.returncode == 128
-                                      and config.stderr == f"fatal: no such section: {section}\n"):
-            raise Refused(1, failure_detail(config))
+        _remove_branch_config(repo, branch)
         release_worktree_pair(path)
         pending.record_path.unlink()
-    return Ended(path, branch)
+    return Ended(path, branch, origin_kept, saved)
 
 
-def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
-    """Scan current records and handle the selected worktrees.
+def _remove_branch_config(repo: Path, branch: str) -> None:
+    section = f"branch.{branch}"
+    config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
+                            capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
+    if config.returncode and not (config.returncode == 128
+                                  and config.stderr == f"fatal: no such section: {section}\n"):
+        raise Refused(1, failure_detail(config))
+
+
+def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
+    """Scan current records and handle each worktree.
 
     A present worktree needs this run's merge branch. An absent one with a merge branch ends on any run of
     its repository, because its merge branch can stop running checkpoints; cleanup still proves its tips are
@@ -1049,23 +1345,53 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
             if os.path.lexists(tree_path) or tree_path in registered:
                 if record.merge_branch != merge_branch:
                     continue
-                if present is not False:
-                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
-            elif present is not True:
-                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads))
+                results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
+            else:
+                # A gone tree has no user, so a branch with no work of its own ends too.
+                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads,
+                                                    keep_without_own_work=False))
         except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as record_error:
             results.append(Kept(tree_path, " ".join(str(record_error).splitlines())))
     return results
 
 
-def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads) -> Ended | Kept:
-    """Keep a failed record for the next scan."""
+def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads, *,
+                         keep_without_own_work: bool = True, discard: bool = False) -> Ended | Kept:
+    """Keep a failed record for the next scan; discard ends a branch with work that is not on main."""
     from scripts.production import staff
 
+    path = Path(pending.record.path)
     try:
-        return end_absent_record(pending, heads)
+        names = checkout_publication_names(path, pending.record.layout)
+        with build_folders.hold_publication_names(names):
+            if reason := build_folders.publication_removal_use(names):
+                return Kept(path, reason)
+            record = staff.authority_snapshot()
+            if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+                return Kept(path, "the staff authority snapshot is incomplete")
+            return end_absent_record(pending, heads, keep_without_own_work=keep_without_own_work, discard=discard)
+    except WorktreeMoveLockHeld:
+        # end_landed reports this refusal. Only the finish command retries it.
+        raise
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
-        return Kept(Path(pending.record.path), " ".join(str(error).splitlines()))
+        return Kept(path, " ".join(str(error).splitlines()))
+
+
+def checkout_publication_names(path: Path, layout: RecordedWorktreeOutput | UnassignedOutput,
+                               ) -> tuple[build_folders.PublicationName, ...]:
+    saved = checkout_record(path)
+    outputs = tuple(assignment.output for assignment in (layout, saved.layout if saved else UnassignedOutput())
+                    if isinstance(assignment, RecordedWorktreeOutput))
+    return build_folders.checkout_publication_names(path, *outputs)
+
+
+def check_output_repository(repo: Path, layout: RecordedWorktreeOutput, *, root: Path) -> None:
+    """Check repo approval and the output parent before allocation."""
+    word = build_folders.repo_word(repo)
+    if word not in build_folders.verified_main_checkouts():
+        raise UnknownRepoWord(f"repo name is not approved: {word}")
+    if layout.output.parent != build_folders.unit_folder(word, layout.unit, root=root):
+        raise ValueError(f"{layout.output}: invalid worktree output in the record")
 
 
 def create_checkout(path: Path, source: Path,
@@ -1074,14 +1400,36 @@ def create_checkout(path: Path, source: Path,
                     owner: str = "", merge_branch: str = "", allow_empty: bool = False,
                     allow_existing: bool = False, fixed_base: bool = False,
                     use_recorded_branch: bool = False, record_adoption: bool = False,
-                    carry_envrc_permission: bool = False) -> Path:
+                    carry_envrc_permission: bool = False,
+                    planned_root: removal_guard.CheckedBuildRoot | removal_guard.MissingBuildRoot | None = None) -> Path:
     """Finish a recorded checkout or make one through the shared allocator.
 
     Unit admission opts in to setting up and recording an existing checkout.
     """
     path = path.absolute()
     repo = main_checkout(source)
-    with move_lock():
+    if isinstance(layout, RecordedWorktreeOutput):
+        root = planned_root.path if planned_root is not None else build_folders.build_root()
+        check_output_repository(repo, layout, root=root)
+    from scripts.lib.removal_guard import ChangedEntry, CheckedBuildRoot, MissingBuildRoot
+
+    with ExitStack() as allocation:
+        if isinstance(planned_root, CheckedBuildRoot):
+            planned_root.recheck()
+        elif isinstance(planned_root, MissingBuildRoot):
+            if planned_root.path.resolve() != planned_root.path or os.path.lexists(planned_root.path):
+                raise ChangedEntry("the build root changed")
+        if planned_root is not None:
+            _ = allocation.enter_context(build_folders.use_build_root(planned_root.path))
+        names = checkout_publication_names(path, layout)
+        _ = allocation.enter_context(build_folders.hold_publication_names(names, wait=True))
+        _ = allocation.enter_context(move_lock())
+        if checkout_publication_names(path, layout) != names:
+            raise ValueError(f"{path}: the worktree output changed during publication lock acquisition")
+        checked_root = planned_root.create() if isinstance(planned_root, MissingBuildRoot) else planned_root
+        if checked_root is not None:
+            descriptor = allocation.enter_context(checked_root.open())
+            _ = allocation.enter_context(build_folders.hold_checked_build_root(checked_root.path, descriptor))
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:
@@ -1105,7 +1453,7 @@ def create_checkout(path: Path, source: Path,
                         raise ValueError(f"{path}: adoption requires a worktree output assignment")
                     output = checked_output(layout)
                     base = checkout_base(path, "HEAD")
-                    ensure_target_link(path, output)
+                    ensure_target_link(path, output, checked_root=checked_root)
                     record = new_record(path, branch.name, repo, base, owner, merge_branch)
                     write_record(replace(record, layout=layout))
                 return path
@@ -1117,7 +1465,7 @@ def create_checkout(path: Path, source: Path,
             updated = replace(record, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
             if isinstance(layout, RecordedWorktreeOutput) and record.layout != layout:
                 output = checked_output(layout)
-                ensure_target_link(path, output)
+                ensure_target_link(path, output, checked_root=checked_root)
             if updated != record:
                 write_record(updated)
             return path
@@ -1144,7 +1492,7 @@ def create_checkout(path: Path, source: Path,
             record = replace(record, stage=MakeStage.MAKING)
             write_record(record)
         _finish_checkout(path, source, branch, replace(record, owner=owner, merge_branch=merge_branch),
-                         registered=registered)
+                         registered=registered, checked_root=checked_root)
     if carry_envrc_permission:
         _allow_copied_envrc(source, path)
     return path
@@ -1168,7 +1516,8 @@ def pending_checkout(path: Path, source: Path, branch: str) -> bool:
 
 def _finish_checkout(path: Path, source: Path,
                      branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
-                     record: WorktreeRecord, *, registered: bool) -> None:
+                     record: WorktreeRecord, *, registered: bool,
+                     checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Finish a saved make without replacing its checkout."""
     repo = Path(record.repo)
     try:
@@ -1183,11 +1532,13 @@ def _finish_checkout(path: Path, source: Path,
                 branch = build_folders.ExistingWorktreeBranch(record.branch)
             elif isinstance(branch, build_folders.NewWorktreeBranch):
                 branch = replace(branch, start_point=record.base)
+            if checked_root is not None:
+                checked_root.recheck()
             _ = build_folders.create_build_folder(
                 build_folders.LinkedEditableRepository(path, source, branch, allow_empty=os.path.lexists(path)))
         layout = record.layout
         if isinstance(layout, RecordedWorktreeOutput):
-            ensure_target_link(path, layout.output)
+            ensure_target_link(path, layout.output, checked_root=checked_root)
         write_record(replace(record, stage=MakeStage.DONE))
     except (OSError, ValueError, Refused):
         if os.path.lexists(path):
@@ -1255,28 +1606,46 @@ def _allow_copied_envrc(source: Path, checkout: Path) -> None:
     print(f"make: .envrc not allowed. Run direnv allow {shlex.quote(str(checkout))}", file=sys.stderr)
 
 
-def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | FrozenWorktreeSource) -> Path:
+@dataclass(frozen=True)
+class CheckedWorktreePaths:
+    checkout: Path
+    layout: RecordedWorktreeOutput
+    build_root: removal_guard.CheckedBuildRoot | removal_guard.MissingBuildRoot
+
+
+def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | FrozenWorktreeSource, *,
+         checked_paths: CheckedWorktreePaths | None = None) -> Path:
     """Make a named worktree from the selected source."""
-    path = build_folders.worktree_path(repo, unit, short_name)
+    configured = build_folders.verified_main_checkouts().get(repo)
+    if configured is None:
+        raise UnknownRepoWord(f"repo name is not approved: {repo}")
     if isinstance(snapshot, FrozenWorktreeSource):
         source = main_checkout(snapshot.checkout)
         if build_folders.repo_word(source) != repo:
             raise ValueError(f"{source}: the repo word {repo!r} differs from origin")
-        owner, merge_branch, start = unit, "", snapshot.commit
+        owner, merge_branch, start, fixed_base = unit, "", snapshot.commit, True
     else:
-        source = main_checkout_for_word(repo)
-        owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
-        start = "HEAD"
+        source = configured
+        row = require_make_owner(unit, snapshot)
+        start, fixed_base = "HEAD", False
+        if isinstance(row, NoStaffCaller):
+            owner, merge_branch = folder_branch(source, Path.cwd(), snapshot)
+        else:
+            owner, merge_branch = row.name, caller_branch(source, row, snapshot)
+    # A caller with a staff row has the typed unit as its current name.
+    path = checked_paths.checkout if checked_paths is not None else build_folders.worktree_path(repo, unit, short_name)
     branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
         refusal = origin_branches.taken_refusal(source, branch, start, origin_branches.deadline())
         if refusal:
             raise Refused(1, f"make_worktree: {refusal}")
+    layout = checked_paths.layout if checked_paths is not None else output_record(repo, unit, short_name)
     return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
-                           output_record(repo, unit, short_name), owner=owner, merge_branch=merge_branch,
-                           fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
-                           carry_envrc_permission=True)
+                           layout, owner=owner, merge_branch=merge_branch,
+                           fixed_base=fixed_base, use_recorded_branch=True,
+                           carry_envrc_permission=True,
+                           planned_root=checked_paths.build_root if checked_paths is not None else None)
 
 
 def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, retain_record: bool = False,
@@ -1299,10 +1668,11 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         raise ValueError(f"{path}: cannot remove the main checkout")
     layout = worktree_output(path)
     reason = "the checkout is selected for removal"
-    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else UnassignedOutput()
+    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else None
+    present_output = output is not None and os.path.lexists(output)
 
     def report_output() -> None:
-        if isinstance(output, Path):
+        if output is not None and present_output:
             report_retained_folder(output, reason)
 
     registered = worktree_branches(repository)
@@ -1310,17 +1680,26 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         production_doc.require_removable_checkout(path, repository, registered.get(path, ""))
     except production_doc.ProductionPathsError as error:
         raise Refused(1, str(error)) from error
+    from scripts.direct import phase_reservation
+
+    _ = phase_reservation.release_before_removal(path, repository, staff_record())
     retain_checkout = os.path.lexists(path) or _is_registered_worktree(path, repository)
     if before_report is None:
         report_output()
-    if before_report is not None and (isinstance(output, Path) or retain_checkout):
+    if before_report is not None and (present_output or retain_checkout):
         before_report()
         report_output()
     if retain_checkout:
         report_retained_folder(path, reason)
     elif not retain_record:
-        release_worktree_pair(path)
-        record_file(path).unlink(missing_ok=True)
+        names = checkout_publication_names(path, layout)
+        with build_folders.hold_publication_names(names):
+            if reason := build_folders.publication_removal_use(names):
+                raise Refused(1, f"{path}: {reason}")
+            if os.path.lexists(path) or _is_registered_worktree(path, repository):
+                raise Refused(1, f"{path}: the checkout returned during removal")
+            release_worktree_pair(path)
+            record_file(path).unlink(missing_ok=True)
 
 
 def unsaved_work(path: Path) -> Kept | Clean:
@@ -1383,12 +1762,17 @@ class UnitFolderRename:
             if os.path.lexists(folder):
                 raise FileExistsError(f"{folder}: the unit rename destination is occupied")
 
-    def hold_copy_allocations(self) -> AbstractContextManager[None]:
+    @contextmanager
+    def hold_copy_allocations(self) -> Generator[None]:
         """Exclude copy allocation through the unit rename."""
-        return build_folders.unit_allocation_lock(self.old_build, exclusive=True)
+        names = build_folders.publication_names((self.source, self.destination, self.old_build, self.new_build))
+        with (build_folders.hold_publication_names(names),
+              build_folders.hold_publication_names(self._transcript_names(), extend=True),
+              build_folders.unit_allocation_lock(self.old_build, exclusive=True)):
+            yield
 
     @contextmanager
-    def hold_outputs(self) -> Generator[None]:
+    def hold_outputs(self, *, journal: Path | None = None) -> Generator[None]:
         """Hold both names for each named output during the move."""
         old, new = self.old_build, self.new_build
         if old.is_symlink() or new.is_symlink():
@@ -1411,46 +1795,140 @@ class UnitFolderRename:
                         or (name == entry.name and not entry.is_dir())):
                     raise ValueError(f"{entry}: cannot verify the output for the unit rename")
                 names.add(name)
-        old_leases: list[tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = []
+        fields, identities = self._output_move_evidence(journal)
+        former = self._former_folders(journal, fields)
+        names.update(identities)
+        old_leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
+        destinations: dict[str, build_folders.HeldFolderRemovalLease] = {}
         with ExitStack() as locks:
             for folder in (old, new):
                 for name in sorted(names):
                     path = folder / name
+                    if folder == old:
+                        lease = locks.enter_context(build_folders.hold_move_name(path, build_folders.build_root()))
+                        if isinstance(lease, build_folders.HeldFolderRemovalLease):
+                            old_leases[name] = lease, lease.idle_sidecars()
+                        continue
                     lease = locks.enter_context(build_folders.folder_removal_lease(
                         path, root=build_folders.build_root(), create=True, wait=False))
                     if not isinstance(lease, build_folders.HeldFolderRemovalLease):
                         raise ValueError(f"{path}: the build folder lock is held. Rerun when idle")
-                    if folder == old:
-                        old_leases.append((lease, lease.idle_sidecars()))
+                    destinations[name] = lease
+            initial = identities.copy()
+            observed: set[str] = set()
+            for name, (lease, sidecars) in old_leases.items():
+                if os.path.lexists(lease.folder):
+                    found = FolderIdentity.read(lease.folder)
+                    if identities.setdefault(name, found) != found:
+                        raise ValueError(f"{lease.folder}: the output differs from the rename journal")
+                    observed.add(name)
+                elif name not in identities and (not lease.created or len(sidecars) > 1):
+                    raise ValueError(f"{lease.folder}: the old output has no move evidence")
+            for name, identity in initial.items():
+                if not os.path.lexists(old / name):
+                    _check_moved_output(destinations[name], identity)
+            if journal is not None and identities != initial:
+                fields["outputs"] = {name: [identity.device, identity.inode] for name, identity in identities.items()}
+                write_text_atomic(journal, json.dumps(fields, indent=2, sort_keys=True) + "\n")
             yield
-            for lease, sidecars in old_leases:
-                if not os.path.lexists(lease.folder):
-                    lease.release_moved_sidecars(sidecars)
-            if old.is_dir():
-                report_retained_folder(old, "the unit name changed")
+            for name, (lease, sidecars) in old_leases.items():
+                if name in identities and not os.path.lexists(lease.folder):
+                    _check_moved_output(destinations[name], identities[name])
+                    if name in observed:
+                        lease.release_moved_sidecars(sidecars)
+        for folder in (old, self.source):
+            self._remove_former_folder(folder, former.get(str(folder)))
 
+    def _former_folders(self, journal: Path | None, fields: dict[str, object]) -> dict[str, FolderIdentity]:
+        """Return the identity of each old unit folder at the first try of this rename."""
+        saved = fields.get("folders")
+        if saved is None:
+            found = {str(folder): FolderIdentity.read(folder)
+                     for folder in (self.old_build, self.source) if os.path.lexists(folder)}
+            if journal is not None:
+                fields["folders"] = {name: [identity.device, identity.inode] for name, identity in found.items()}
+                write_text_atomic(journal, json.dumps(fields, indent=2, sort_keys=True) + "\n")
+            return found
+        if not isinstance(saved, dict):
+            raise ValueError(f"{journal}: invalid unit rename journal")
+        return {str(name): _journal_identity(value, f"{journal}: invalid former unit folder")
+                for name, value in cast(dict[object, object], saved).items()}
 
-    def finish(self) -> None:
+    @staticmethod
+    def _remove_former_folder(folder: Path, moved: FolderIdentity | None) -> None:
+        """Remove the empty folder that this rename moved. Keep and report every other folder."""
+        if not folder.is_dir():
+            return
+        if moved is not None and moved.matches(folder):
+            with suppress(OSError):
+                os.rmdir(folder)
+                return
+        report_retained_folder(folder, "the unit name changed")
+
+    def _output_move_evidence(self, journal: Path | None) -> tuple[dict[str, object], dict[str, FolderIdentity]]:
+        if journal is None:
+            return {}, {}
+        fields = cast(object, json.loads(journal.read_text()))
+        if not isinstance(fields, dict):
+            raise ValueError(f"{journal}: invalid unit rename journal")
+        record = cast(dict[str, object], fields)
+        source, destination = record.get("source"), record.get("destination")
+        outputs = record.get("outputs", {})
+        if (record.get("kind") != "rename" or not isinstance(source, str) or not isinstance(destination, str)
+                or Path(source).parent != self.source or Path(destination).parent != self.destination
+                or not isinstance(outputs, dict)):
+            raise ValueError(f"{journal}: invalid unit rename journal")
+        identities: dict[str, FolderIdentity] = {}
+        for name, value in cast(dict[object, object], outputs).items():
+            if not isinstance(name, str):
+                raise ValueError(f"{journal}: invalid moved output")
+            path = self.new_build / name
+            if path.parent != self.new_build or path.name != name or name in (".", ".."):
+                raise ValueError(f"{journal}: invalid moved output")
+            identities[name] = _journal_identity(value, f"{journal}: invalid moved output")
+        return record, identities
+
+    def _checkout_names(self, sources: tuple[Path, ...]) -> set[str]:
+        checkouts = {item.name for item in sources if not item.is_symlink() and (item / ".git").is_file()}
+        if self.destination.is_dir():
+            for item in self.destination.iterdir():
+                old = self.source / item.name
+                journal = _existing_move(old)
+                if (journal is not None and journal.move.new == item and not os.path.lexists(old)
+                        and journal.destination.matches(item)):
+                    checkouts.add(item.name)
+        return checkouts
+
+    def _checkout_transcripts(self, checkout: str) -> worktree_links.TranscriptMoves:
+        return worktree_links.transcript_moves(self.source / checkout, self.destination / checkout,
+                                               existing=worktree_links.ExistingProjectFolder.KEEP_BOTH)
+
+    def _transcript_names(self) -> tuple[build_folders.PublicationName, ...]:
+        sources = tuple(self.source.iterdir()) if self.source.is_dir() else ()
+        return tuple(name for checkout in sorted(self._checkout_names(sources))
+                     for name in self._checkout_transcripts(checkout).publication_names())
+
+    def finish(self, *, director_pids: frozenset[int] = worktree_links.NO_LIVE_DIRECTOR) -> None:
         """Move the remaining source folders and repair the new output paths."""
         if self.source.is_symlink() or self.destination.is_symlink():
             raise ValueError(f"{self.source}: expected real unit folders")
-        with move_lock(), ExitStack() as locks, ExitStack() as transcript_changes:
+        with (build_folders.hold_publication_names(self._transcript_names(), extend=True),
+              move_lock(), ExitStack() as locks, ExitStack() as transcript_changes):
             sources = tuple(sorted(self.source.iterdir())) if self.source.is_dir() else ()
-            checkouts = {item.name for item in sources if not item.is_symlink() and (item / ".git").is_file()}
-            if self.destination.is_dir():
-                for item in self.destination.iterdir():
-                    old = self.source / item.name
-                    journal = _existing_move(old)
-                    if (journal is not None and journal.move.new == item and not os.path.lexists(old)
-                            and journal.destination.matches(item)):
-                        checkouts.add(item.name)
-            transcripts = [worktree_links.transcript_moves(self.source / name, self.destination / name)
-                           for name in sorted(checkouts)]
-            for change in transcripts:
-                change.require_idle()
+            observed = {item: item.lstat() for item in sources}
+            checkouts = self._checkout_names(sources)
+            transcripts = [self._checkout_transcripts(name) for name in sorted(checkouts)]
+            transcript_names = tuple(name for change in transcripts for name in change.publication_names())
+            _ = locks.enter_context(build_folders.hold_publication_names(transcript_names, extend=True))
+            if any(change.folders for change in transcripts):
+                starts = worktree_links.live_session_starts()
+                for change in transcripts:
+                    change.keep_director_folders(starts, director_pids)
             leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
             for name in sorted(checkouts):
                 old = self.source / name
+                if not os.path.lexists(old):
+                    continue
                 lease = locks.enter_context(build_folders.hold_move_name(old, Path(old.anchor)))
                 if isinstance(lease, build_folders.HeldFolderRemovalLease):
                     leases[name] = lease, lease.idle_sidecars()
@@ -1471,11 +1949,12 @@ class UnitFolderRename:
                         raise FileExistsError(f"{target}: the unit rename destination is occupied")
                     if (item / ".git").is_file() and not item.is_symlink():
                         move = WorktreeMove(item, target, self.repo, self.new_unit, item.name, MoveOutput.LIVE_UNIT)
-                        journal = _open_move(move)
+                        journal = _open_move(move, existing=worktree_links.ExistingProjectFolder.KEEP_BOTH)
                         _ = git(item, "worktree", "move", *_linked_move_options(journal.git_entry),
                                 str(item), str(target))
                     else:
-                        _ = item.rename(target)
+                        entry = observed[item]
+                        build_folders.rename_checked(item, target, (entry.st_dev, entry.st_ino))
             for change in transcripts:
                 _ = transcript_changes.enter_context(change.renaming())
             if self.destination.is_dir():
@@ -1494,13 +1973,11 @@ class UnitFolderRename:
                 if current != target:
                     relocated = replace(relocated, stage=MoveStage.FINISHED)
                 if relocated != journal:
-                    write_move(relocated)
+                    _ = _advance_move(journal, relocated.stage)
                 if old.is_symlink() and old.readlink() == target:
                     old.unlink()
                 elif os.path.lexists(old):
                     raise ValueError(f"{old}: the legacy worktree link changed")
-            if self.source.is_dir():
-                report_retained_folder(self.source, "the unit name changed")
 
     def _move_build_folder(self) -> None:
         from scripts.lib.session_move import rename_exclusive
@@ -1511,7 +1988,8 @@ class UnitFolderRename:
         _review_rename_copies(old)
         if not new.is_dir():
             return
-        root = build_folders.build_root()
+        rules = build_folders.FixedFolderRemovalRules.read()
+        root = old.parent.parent
         with (build_folder_lock.folder_parent(old / "output", root, create=False) as old_fd,
               build_folder_lock.folder_parent(new / "output", root, create=False) as new_fd):
             for path in sorted(old.iterdir()):
@@ -1535,7 +2013,13 @@ class UnitFolderRename:
                     raise ValueError(f"{path}: the output lock changed. Rerun when idle")
                 if not build_folders.may_remove_folder_tree(path):
                     raise ValueError(f"{path}: a mount prevents the unit rename")
-                rename_exclusive(old_fd, path.name, new_fd, path.name)
+                with ExitStack() as children:
+                    if build_folders.hold_child_leases(path, children, rules=rules, wait=False) is not None:
+                        raise ValueError(f"{path}: a child build folder prevents the unit rename")
+                    identity = os.stat(path.name, dir_fd=old_fd, follow_symlinks=False)
+                    rename_exclusive(old_fd, path.name, new_fd, path.name)
+                    if not os.path.samestat(identity, os.stat(path.name, dir_fd=new_fd, follow_symlinks=False)):
+                        raise ValueError(f"{destination}: the moved output changed")
 
     def _publish_checkout(self, old: Path, new: Path) -> None:
         record = checkout_record(old) or checkout_record(new)
@@ -1559,7 +2043,26 @@ class UnitFolderRename:
         if journal is not None and journal.stage is MoveStage.PLANNED and journal.move.new == new:
             if os.path.lexists(old) or not journal.destination.matches(new):
                 raise ValueError(f"{old}: cannot verify the unit rename to {new}")
-            write_move(replace(journal, stage=MoveStage.FINISHED))
+            _ = _advance_move(journal, MoveStage.FINISHED)
+
+
+def _journal_identity(value: object, problem: str) -> FolderIdentity:
+    pair = cast(list[object], value) if isinstance(value, list) else []
+    if len(pair) != 2 or type(pair[0]) is not int or type(pair[1]) is not int:
+        raise ValueError(problem)
+    return FolderIdentity(pair[0], pair[1])
+
+
+def _check_moved_output(lease: build_folders.HeldFolderRemovalLease, identity: FolderIdentity) -> None:
+    path = lease.folder
+    try:
+        current = os.stat(path.name, dir_fd=lease.directory, follow_symlinks=False)
+    except FileNotFoundError:
+        raise ValueError(f"{path}: the output from the rename journal is missing") from None
+    if (not build_folder_lock.parent_current(path, lease.directory)
+            or not build_folder_lock.lock_current(path, lease.directory, lease.descriptor)
+            or not stat.S_ISDIR(current.st_mode) or identity != FolderIdentity(current.st_dev, current.st_ino)):
+        raise ValueError(f"{path}: the output differs from the rename journal")
 
 
 class WorktreeBranchRequired(ValueError):
@@ -1583,7 +2086,8 @@ def _refresh_branch(record: WorktreeRecord, checkout: git_files.Checkout, branch
 
 def sync_worktree_branch(checkout: Path, expected: str) -> None:
     """Publish the expected branch after a unit rename."""
-    with move_lock():
+    names = checkout_publication_names(checkout, UnassignedOutput())
+    with build_folders.hold_publication_names(names), move_lock():
         record = checkout_record(checkout)
         if record is None:
             return
@@ -1597,7 +2101,8 @@ def sync_worktree_branch(checkout: Path, expected: str) -> None:
 def record_branch(checkout: Path) -> tuple[str, str]:
     """Read the old branch and record the checkout's current branch."""
     checkout = checkout.expanduser().resolve()
-    with move_lock():
+    names = checkout_publication_names(checkout, UnassignedOutput())
+    with build_folders.hold_publication_names(names), move_lock():
         record = checkout_record(checkout)
         if record is None:
             raise ValueError(f"{checkout}: no worktree record for this checkout")
@@ -1629,6 +2134,279 @@ def _worktree_path_names(path: Path, root: Path) -> WorktreePathNames | OutsideW
             case _:
                 pass
     return OutsideWorktreeLayout.PATH
+
+
+def _expected_branch(path: Path, snapshot: staff.StaffSnapshot) -> str:
+    from scripts.agents import remote
+    from scripts.production import staff
+
+    owner = snapshot.unit_by_worktree(remote.local_machine(), path)
+    if owner and isinstance(owner.worktree, staff.PresentWorktree):
+        return main_unit_branch(owner.name)
+    layout = _worktree_path_names(path, copy_record.worktree_root())
+    if not isinstance(layout, WorktreePathNames):
+        raise ValueError(f"{path}: outside the unit worktree layout")
+    return extra_unit_branch(layout.unit, layout.short_name)
+
+
+def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
+    from scripts.production import land_queue
+
+    if not isinstance(items, list):
+        raise ValueError("invalid land queue")
+    if not items:
+        return
+    pending = git(path, "--no-replace-objects", "rev-list", tip, "--not", main).stdout.splitlines()
+    for item in cast(list[object], items):
+        if not isinstance(item, dict):
+            raise ValueError("invalid land queue row")
+        row = cast(dict[str, object], item)
+        if row.get("kept_for"):
+            continue
+        label, commits, batch = row.get("label"), row.get("commits"), row.get("batch", "")
+        if (not isinstance(label, str) or not label or not isinstance(commits, list)
+                or not isinstance(batch, str) or not (commits or batch)):
+            raise ValueError("invalid land queue row")
+        if batch and not Path(batch).is_file():
+            raise ValueError(f"land queue row {label}: unreadable or invalid batch {batch}")
+        entries = land_queue.batch_commits(batch, require_all=True)
+        if batch and not entries:
+            raise ValueError(f"land queue row {label}: unreadable or invalid batch {batch}")
+        for commit in (*cast(list[object], commits), *(entry.commit for entry in entries)):
+            if not isinstance(commit, str) or not land_queue.HASH.fullmatch(commit):
+                raise ValueError(f"land queue row {label}: invalid commit")
+            if any(sha.startswith(commit) for sha in pending):
+                raise ValueError(f"{path}: land queue row {label} holds {commit}")
+
+
+@dataclass(frozen=True)
+class _OriginRename:
+    old: str
+    new: str
+    tip: str
+    remote_old: str
+    remote_new: str
+    destination: str
+    made_at: str
+    log_line: str = ""
+    replaced_tip: str = ""
+    origin_old: str = ""
+
+    def old_action(self, path: Path, old_tip: str, *, fresh: bool = False) -> Literal["delete", "keep", "-"]:
+        if not old_tip:
+            return "-"
+        if old_tip != self.remote_old or self.origin_old not in ("", "delete"):
+            return "keep"
+        if old_tip == self.tip:
+            return "delete"
+        if not fresh and not self.origin_old:
+            return "keep"
+        result = git(path, "--no-replace-objects", "merge-base", "--is-ancestor", old_tip, self.tip,
+                     check=False, env={**os.environ, "GIT_GRAFT_FILE": os.devnull})
+        return "delete" if result.returncode == 0 else "keep"
+
+    def complete(self, path: Path, pending: Path, url: str, old_tip: str, new_tip: str) -> str:
+        log = discard_log().with_name("renamed.log")
+        if self.log_line:
+            try:
+                with log.open(encoding="utf-8") as rows:
+                    logged = self.log_line in rows
+            except FileNotFoundError:
+                logged = False
+            if not logged:
+                _append_branch_log(log, self.log_line)
+        outcome = self.publish(path, url, old_tip, new_tip) if self.remote_old else ""
+        pending.unlink()
+        return outcome
+
+    def check_target(self, path: Path, old_tip: str, new_tip: str) -> None:
+        if not new_tip or new_tip == self.tip:
+            return
+        if new_tip == self.remote_new and not git(
+            path, "--no-replace-objects", "merge-base", "--is-ancestor", new_tip, self.tip, check=False,
+        ).returncode:
+            return
+        kept = f"; kept origin/{self.old} ({old_tip})" if old_tip else ""
+        raise ValueError(f"{path}: rename is pending{kept}: "
+                         + f"origin/{self.new} changed since the rename plan")
+
+    def publish(self, path: Path, url: str, old_tip: str, new_tip: str) -> str:
+        from scripts.lib import origin_deletion
+
+        self.check_target(path, old_tip, new_tip)
+        run = partial(git, path, "--no-replace-objects", check=False)
+        old_ref, new_ref = f"refs/heads/{self.old}", f"refs/heads/{self.new}"
+        outcome = f"; kept origin/{self.old} ({old_tip})" if old_tip else ""
+        try:
+            if not new_tip:
+                created = origin_deletion.create_branch(run, url, new_ref, self.tip)
+                if created.returncode:
+                    raise OSError(failure_detail(created))
+            elif new_tip != self.tip:
+                destination = f"branch-tips-origin-{uuid4().hex}"
+                pushed = run(
+                    "-c", f"remote.{destination}.url={url}", "-c", f"remote.{destination}.pushurl={url}",
+                    "-c", f"remote.{destination}.mirror=false",
+                    "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                    destination, f"{self.tip}:{new_ref}",
+                )
+                if pushed.returncode:
+                    raise OSError(failure_detail(pushed))
+            action = self.old_action(path, old_tip)
+            if origin_deletion.exact_tip(run, new_ref, url) == self.tip:
+                if action == "delete":
+                    result = origin_deletion.delete_checked(path, "origin", old_ref, old_tip, expected_push_url=url)
+                    if isinstance(result, (origin_deletion.Kept, origin_deletion.StaleLease)):
+                        raise OSError(result.reason)
+                    outcome = f"; deleted origin/{self.old} ({old_tip})" if isinstance(result, origin_deletion.Deleted) else ""
+                _ = git(path, "update-ref", "--no-deref", f"refs/remotes/origin/{self.new}", self.tip)
+                _ = git(path, "branch", "--set-upstream-to", f"origin/{self.new}", "--", self.new)
+            else:
+                outcome += f"; origin/{self.new} does not hold {self.tip}"
+            return outcome
+        except (OSError, Refused, ValueError, subprocess.SubprocessError) as error:
+            raise ValueError(f"{path}: local rename is done, origin step is pending{outcome}: {error}") from error
+
+
+def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
+    from scripts.production import land_queue
+
+    names = checkout_publication_names(path, UnassignedOutput())
+    busy = BlockingIOError(f"{path}: checkout lock is held")
+    lock = build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=not check,
+                                              busy=busy, changed=busy)
+    with build_folders.hold_publication_names(names, check_only=check), move_lock(create=not check), lock:
+        record = checkout_record(path)
+        if record is None:
+            raise ValueError(f"{path}: no worktree record for this checkout")
+        entry = git_files.at(path)
+        old = _required_branch(entry)
+        if not registered_checkout(path, Path(record.repo), old):
+            raise ValueError(f"{path}: checkout does not belong to the recorded repository {record.repo}")
+        if os.path.lexists(entry.git_dir / CHECKPOINT_GATE_OWNER):
+            raise ValueError(f"{path}: the checkpoint gate owns this checkout")
+        pending = record_file(path).with_suffix(".rename")
+        current = old
+        saved = None
+        if os.path.lexists(pending):
+            saved = _OriginRename(**cast(dict[str, str], json.loads(pending.read_text())))
+            if (current not in (saved.old, expected) or saved.new != expected or saved.old == expected
+                    or saved.made_at != record.made_at):
+                raise ValueError(f"{path}: another origin rename is pending")
+            old = saved.old
+        elif current == expected:
+            print(f"unchanged {path}: {current}")
+            return
+        if isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
+            raise ValueError(f"{path}: {dirty.reason}")
+        old_ref, new_ref = f"refs/heads/{old}", f"refs/heads/{expected}"
+        for ref in (old_ref, new_ref):
+            if git(path, "symbolic-ref", "-q", ref, check=False).returncode == 0:
+                raise ValueError(f"{ref} is a symbolic ref")
+            if reason := origin_retention(ref):
+                raise ValueError(f"{ref}: {reason}")
+        _ = git(path, "check-ref-format", "--branch", expected)
+        run = partial(git, path, "--no-replace-objects", check=False)
+        tip = merged_branch.local_tip(run, f"refs/heads/{current}")
+        if not tip:
+            raise ValueError(f"{path}: missing local tip for {current}")
+        urls = origin_push_urls(path)
+        url = single_push_url(urls) if urls else ""
+        heads = push_destination_heads(path, url, old_ref, new_ref, "refs/heads/main") if url else {}
+        destination = hashlib.sha256(url.encode()).hexdigest()
+        remote_old, remote_new = heads.get(old_ref, ""), heads.get(new_ref, "")
+        plan = saved or _OriginRename(old, expected, tip, remote_old, remote_new, destination, record.made_at)
+        if plan.tip != tip or plan.destination != destination:
+            raise ValueError(f"{path}: local tip or origin changed during the pending rename")
+        queue = land_queue.line_path()
+        if os.path.lexists(queue) and not queue.is_file():
+            raise ValueError(f"unreadable land queue: {queue}")
+        if current == expected:
+            kind = "origin" if plan.remote_old else "local"
+            with land_queue.edited(skip_unchanged=True) as items:
+                _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
+                if check:
+                    if plan.remote_old:
+                        plan.check_target(path, remote_old, remote_new)
+                    action = plan.old_action(path, remote_old)
+                    detail = f"; {action} origin/{old} ({remote_old})" if remote_old else ""
+                    print(f"pending {kind} rename {path}: {old} -> {expected}{detail}")
+                    return
+                _refresh_branch(record, entry, expected)
+                outcome = plan.complete(path, pending, url, remote_old, remote_new)
+            print(f"completed {kind} rename {path}: {old} -> {expected}{outcome}")
+            return
+        if saved is not None and plan.remote_old:
+            plan.check_target(path, remote_old, remote_new)
+        replaced = merged_branch.local_tip(run, new_ref)
+        action = "replace" if check else "replaced"
+        details = ""
+        for name, sha in ((expected, replaced), (f"origin/{expected}", remote_new)):
+            if not sha:
+                continue
+            if run("merge-base", "--is-ancestor", sha, tip).returncode:
+                raise ValueError(f"{name} ({sha}) is not a known ancestor of {old} ({tip})")
+            if name == expected:
+                details += f"; {action} {name} ({sha})"
+            elif remote_old:
+                if sha != tip:
+                    action_origin = "fast-forward" if check else "fast-forwarded"
+                else:
+                    action_origin = "keep" if check else "kept"
+                details += f"; {action_origin} {name} ({sha})"
+        registered = worktree_branches(path)
+        if any(peer != path and branch == old for peer, branch in registered.items()):
+            raise ValueError(f"{old} is in use by another worktree")
+        if expected in registered.values():
+            raise ValueError(f"{expected} is in use by another worktree")
+        reject_branch_in_use(entry.common_dir, expected)
+        with land_queue.edited(skip_unchanged=True) as items:
+            _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
+            origin_old = plan.old_action(path, remote_old, fresh=saved is None)
+            if check:
+                if remote_old:
+                    details += f"; {origin_old} origin/{old} ({remote_old})"
+                print(f"rename {path}: {old} -> {expected}{details}")
+                return
+            if (_required_branch(entry) != old or merged_branch.local_tip(run, old_ref) != tip
+                    or merged_branch.local_tip(run, new_ref) != replaced):
+                raise ValueError(f"{path}: branch changed during the check")
+            if saved is None:
+                stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+                line = (f"{stamp} old={old} new={expected} local={tip} origin={remote_old or '-'}"
+                        + f" replaced={expected if replaced else '-'} tip={replaced or '-'}"
+                        + f" origin_target={remote_new or '-'} origin_old={origin_old}\n")
+                plan = replace(plan, log_line=line, replaced_tip=replaced or "", origin_old=origin_old)
+                write_text_atomic(pending, json.dumps(asdict(plan)))
+            if replaced:
+                _ = git(path, "update-ref", "--no-deref", "-d", new_ref, replaced)
+            if replaced or plan.replaced_tip:
+                _remove_branch_config(path, expected)
+            _ = git(path, "branch", "-m", "--", old, expected)
+            _refresh_branch(record, entry, expected)
+            details += plan.complete(path, pending, url, remote_old, remote_new)
+        print(f"renamed {path}: {old} -> {expected}{details}")
+
+
+def rename_branch(path: Path | None, *, check: bool) -> int:
+    from scripts.production import staff
+
+    if path is None and not check:
+        raise ValueError("rename-branch needs a path or --check")
+    snapshot = staff.snapshot()
+    paths = worktree_branches(Path.cwd()) if path is None else {path.expanduser().resolve(): ""}
+    status = 0
+    for checkout, branch in paths.items():
+        try:
+            if path is None and not checkout.is_relative_to(copy_record.worktree_root()):
+                continue
+            expected = _expected_branch(checkout, snapshot)
+            if expected != branch or os.path.lexists(record_file(checkout).with_suffix(".rename")):
+                _rename_branch(checkout, expected, check=check)
+        except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(" ".join(str(error).splitlines()), file=sys.stderr)
+            status = 1
+    return status
 
 
 def unit_folder_rename(old: Path, new: Path) -> UnitFolderRename | None:
@@ -1668,8 +2446,11 @@ class WorktreeMoveLockHeld(Refused):
         self.lock: Path = lock
 
 
+_held_move_file: ContextVar[tuple[Path, int] | None] = ContextVar("held_move_file", default=None)
+
+
 @contextmanager
-def move_lock(*, create: bool = True) -> Generator[None]:
+def _move_file_lock(*, create: bool) -> Generator[None]:
     path = move_folder() / "move.lock"
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1685,7 +2466,27 @@ def move_lock(*, create: bool = True) -> Generator[None]:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise WorktreeMoveLockHeld(path) from error
+        token = _held_move_file.set((path, lock.fileno()))
+        try:
+            yield
+        finally:
+            _held_move_file.reset(token)
+
+
+@contextmanager
+def move_lock(*, create: bool = True) -> Generator[None]:
+    with _move_file_lock(create=create):
         yield
+
+
+@contextmanager
+def _migration_write_lock() -> Generator[None]:
+    """Check the operation lock after the caller acquires the mutation prefixes."""
+    held = _held_move_file.get()
+    path = move_folder() / "move.lock"
+    if held is None or held[0] != path or not os.path.samestat(path.stat(), os.fstat(held[1])):
+        raise WorktreeMoveLockHeld(path)
+    yield
 
 
 def _move_source(path: Path) -> Path:
@@ -1751,21 +2552,31 @@ def _worktree_copy_required(source: Path, destination: Path) -> bool:
         return os.fstat(old).st_dev != os.fstat(new).st_dev or mount_identity(old) != mount_identity(new)
 
 
-def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), require_branch: bool = False) -> MoveJournal:
+def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), require_branch: bool = False,
+               names: ExitStack | None = None,
+               existing: worktree_links.ExistingProjectFolder = worktree_links.ExistingProjectFolder.REFUSE) -> MoveJournal:
+    journal = _plan_move(move, clone_members=clone_members, require_branch=require_branch, existing=existing)
+    hold = build_folders.hold_publication_names(move_journal_names(journal), extend=True)
+    with ExitStack() as local:
+        _ = (local if names is None else names).enter_context(hold)
+        write_move(journal)
+    return journal
+
+
+def _plan_move(move: WorktreeMove, *, clone_members: tuple[Path, ...], require_branch: bool = False,
+               existing: worktree_links.ExistingProjectFolder = worktree_links.ExistingProjectFolder.REFUSE) -> MoveJournal:
     if move.new == move.old or move.new.is_relative_to(move.old) or move.old.is_relative_to(move.new):
         raise ValueError(f"{move.old}: invalid move destination {move.new}")
     if os.path.lexists(move.new):
         raise FileExistsError(f"{move.new}: worktree destination already exists")
-    _ = worktree_links.transcript_moves(move.old, move.new)
+    _ = worktree_links.transcript_moves(move.old, move.new, existing=existing)
     before = FolderIdentity.read(move.old)
     entry = git_files.at(move.old)
     _ = _git_move_options(entry)
     copy_tag = uuid4().hex if _worktree_copy_required(move.old, move.new) else ""
-    journal = MoveJournal(move, before, before, copy_tag,
-                          entry.git_dir if entry.git_dir != entry.common_dir else Path(".git"), clone_members,
-                          require_branch=require_branch)
-    write_move(journal)
-    return journal
+    return MoveJournal(move, before, before, copy_tag,
+                       entry.git_dir if entry.git_dir != entry.common_dir else Path(".git"), clone_members,
+                       require_branch=require_branch)
 
 
 type MoveNameLease = build_folders.HeldFolderRemovalLease | build_folders.UnreservedRemovalFolder
@@ -1776,8 +2587,8 @@ UNRESERVED_MOVE_NAME = build_folders.UnreservedRemovalFolder()
 
 
 @contextmanager
-def _unguarded_rename() -> Generator[Callable[[], None]]:
-    yield lambda: None
+def _check_direct_rename(path: Path) -> Generator[Callable[[], None]]:
+    yield lambda: build_folders.require_no_fixed_build_folders(path)
 
 
 def _source_signature(source: Path) -> dict[Path, tuple[int, int, int]]:
@@ -1823,7 +2634,9 @@ def _copy_worktree_source(source: Path, stage: Path) -> None:
     """Copy the checkout and leave untracked Cargo artifacts at the source."""
     if not _is_real_target(source / "target"):
         if sys.platform == "linux":
-            _ = subprocess.run(["cp", "-a", "--reflink=auto", "--", str(source), str(stage)], check=True)
+            with build_folders.child_publication_descriptors((source, stage)) as descriptors:
+                _ = subprocess.run(["cp", "-a", "--reflink=auto", "--", str(source), str(stage)],
+                                   check=True, pass_fds=descriptors)
         else:
             _ = shutil.copytree(source, stage, symlinks=True)
         return
@@ -1838,8 +2651,9 @@ def _copy_worktree_source(source: Path, stage: Path) -> None:
             return b"/" + os.fsencode(name) + b"\0"
 
         includes = b"".join(map(include_pattern, entries))
-        _ = subprocess.run(["rsync", "-aHAXS", "--from0", "--include-from=-", "--exclude=/target/***", "--",
-                            f"{source}/", str(stage)], input=includes, check=True)
+        with build_folders.child_publication_descriptors((source, stage)) as descriptors:
+            _ = subprocess.run(["rsync", "-aHAXS", "--from0", "--include-from=-", "--exclude=/target/***", "--",
+                                f"{source}/", str(stage)], input=includes, check=True, pass_fds=descriptors)
         return
 
     def ignore(folder: str, names: list[str]) -> set[str]:
@@ -1849,17 +2663,22 @@ def _copy_worktree_source(source: Path, stage: Path) -> None:
     _ = shutil.copytree(source, stage, symlinks=True, ignore=ignore)
 
 
-def _rename_copy_directory(source: Path, destination: Path) -> None:
-    from scripts.lib.session_move import open_directory, rename_exclusive
-
-    with open_directory(destination.parent) as parent:
-        try:
-            rename_exclusive(parent, source.name, parent, destination.name)
-        except FileExistsError:
-            raise FileExistsError(f"{destination}: worktree destination already exists") from None
+def _rename_copy_directory(source: Path, destination: Path, identity: FolderIdentity) -> None:
+    try:
+        build_folders.rename_checked(source, destination, (identity.device, identity.inode))
+    except FileExistsError:
+        raise FileExistsError(f"{destination}: worktree destination already exists") from None
 
 
-def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease) -> MoveJournal:
+def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
+                             names: ExitStack, *, retry_tag: str = "") -> MoveJournal:
+    save_plan = not journal.copy_tag
+    if save_plan:
+        journal = replace(journal, copy_tag=retry_tag or uuid4().hex)
+    _ = names.enter_context(build_folders.hold_publication_names(
+        build_folders.path_change_names((journal.backup, journal.staging)), extend=True))
+    if save_plan:
+        write_move(journal)
     old, new = journal.move.old, journal.move.new
     stage = journal.staging
     published = os.path.lexists(new)
@@ -1881,7 +2700,7 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
                 final_check()
                 if not journal.destination.matches(new):
                     raise ValueError(f"{new}: cannot verify the prior move destination")
-                _rename_copy_directory(new, stage)
+                _rename_copy_directory(new, stage, journal.destination)
             published = False
         if os.path.lexists(stage):
             if journal.destination == journal.source or not journal.destination.matches(stage):
@@ -1889,7 +2708,11 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
             else:
                 reason = "the prior stage can differ from the current source"
             report_retained_folder(stage, reason)
-            journal = replace(journal, destination=journal.source, copy_tag=uuid4().hex)
+            if retry_tag and journal.copy_tag == retry_tag:
+                raise MigrationPlanChanged(f"{stage}: the reserved stage became occupied")
+            journal = replace(journal, destination=journal.source, copy_tag=retry_tag or uuid4().hex)
+            _ = names.enter_context(build_folders.hold_publication_names(
+                build_folders.path_change_names((journal.backup, journal.staging)), extend=True))
             write_move(journal)
             stage = journal.staging
         with protect(old, journal, source_lease) as final_check:
@@ -1915,12 +2738,12 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
             _check_planned_clone_members(journal)
             if os.path.lexists(new):
                 raise FileExistsError(f"{new}: worktree destination already exists")
-            _ = old.rename(journal.backup)
+            _rename_copy_directory(old, journal.backup, journal.source)
     prepared = new if published else stage
     if not journal.destination.matches(prepared):
         raise ValueError(f"{prepared}: prepared worktree identity changed")
     if not published:
-        _rename_copy_directory(stage, new)
+        _rename_copy_directory(stage, new, journal.destination)
     return journal
 
 
@@ -1939,25 +2762,24 @@ def _check_former_worktree_path(old: Path, new: Path) -> None:
 
 
 def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
-                          cleanup_names: RelocatedNames) -> MoveJournal:
+                          cleanup_names: RelocatedNames, names: ExitStack, *, retry_tag: str = "") -> MoveJournal:
     old, new = journal.move.old, journal.move.new
     new.parent.mkdir(parents=True, exist_ok=True)
     destination_exists = os.path.lexists(new)
-    if not journal.copy_tag and not destination_exists:
+    copy_required = bool(journal.copy_tag)
+    if not copy_required and not destination_exists:
         if not journal.source.matches(old):
             raise ValueError(f"{old}: source identity changed during the move")
-        if _worktree_copy_required(old, new):
-            journal = replace(journal, copy_tag=uuid4().hex)
-            write_move(journal)
+        copy_required = _worktree_copy_required(old, new)
     with ExitStack() as relocation:
-        if journal.copy_tag:
-            journal = _copy_across_filesystems(journal, protect, source_lease)
+        if copy_required:
+            journal = _copy_across_filesystems(journal, protect, source_lease, names, retry_tag=retry_tag)
         elif not destination_exists:
             if journal.git_entry == Path(".git"):
                 final_check = relocation.enter_context(protect(old, journal, source_lease))
                 final_check()
                 _check_planned_clone_members(journal)
-                _ = old.rename(new)
+                _rename_copy_directory(old, new, journal.source)
             else:
                 entry = git_files.at(old)
                 if entry.git_dir != journal.git_entry:
@@ -2036,18 +2858,37 @@ def _relocate_worktree_records(journal: MoveJournal) -> WorktreeRecord:
     return record
 
 
-def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
+def _finish_worktree_move(journal: MoveJournal, transcripts: worktree_links.TranscriptMoves, *, protect: RenameGuard,
                           source_lease: MoveNameLease = UNRESERVED_MOVE_NAME,
-                          cleanup_names: RelocatedNames = lambda _: None) -> MoveJournal:
+                          cleanup_names: RelocatedNames = lambda _: None, retry_tag: str = "",
+                          saved_target: Path | None = None) -> MoveJournal:
+    with build_folders.hold_publication_names(move_journal_names(journal), extend=True), ExitStack() as names:
+        return _finish_held_worktree_move(journal, transcripts, names, protect=protect, source_lease=source_lease,
+                                          cleanup_names=cleanup_names, retry_tag=retry_tag, saved_target=saved_target)
+
+
+def move_journal_names(journal: MoveJournal) -> tuple[build_folders.PublicationName, ...]:
+    """Include the checkout, its outputs and any saved copy names."""
+    move = journal.move
+    layout = output_record(move.repo, move.unit, move.short_name) if move.output is MoveOutput.LIVE_UNIT else UnassignedOutput()
+    stages = (journal.staging, journal.backup) if journal.copy_tag else ()
+    git_entry = (journal.git_entry,) if journal.git_entry != Path(".git") else ()
+    return (*checkout_publication_names(move.old, UnassignedOutput()), *checkout_publication_names(move.new, layout),
+            *build_folders.path_change_names((move.old, move.new, *journal.clone_members, *stages, *git_entry)))
+
+
+def _finish_held_worktree_move(journal: MoveJournal, transcripts: worktree_links.TranscriptMoves, names: ExitStack, *,
+                               protect: RenameGuard, source_lease: MoveNameLease,
+                               cleanup_names: RelocatedNames, retry_tag: str = "",
+                               saved_target: Path | None = None) -> MoveJournal:
     move = journal.move
     if journal.stage is not MoveStage.PLANNED:
         _check_former_worktree_path(move.old, move.new)
     if journal.stage is MoveStage.FINISHED:
         return journal
-    transcripts = worktree_links.transcript_moves(move.old, move.new)
     transcripts.require_idle()
     if journal.stage is MoveStage.PLANNED:
-        journal = _publish_move_source(journal, protect, source_lease, cleanup_names)
+        journal = _publish_move_source(journal, protect, source_lease, cleanup_names, names, retry_tag=retry_tag)
     elif journal.destination.matches(move.new):
         cleanup_names(journal)
     else:
@@ -2058,12 +2899,35 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
         # An older journal can record the relocation before it moves the checkout record.
         record = _relocate_worktree_records(journal)
         if journal.stage is MoveStage.PLANNED:
-            journal = replace(journal, stage=MoveStage.RELOCATED)
-            write_move(journal)
-        return _finish_move_output(journal, record)
+            journal = _advance_move(journal, MoveStage.RELOCATED)
+        return _finish_move_output(journal, record, saved_target=saved_target)
 
 
-def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJournal:
+def _advance_move(journal: MoveJournal, stage: MoveStage) -> MoveJournal:
+    updated = replace(journal, stage=stage)
+    write_move(updated)
+    return updated
+
+
+def write_move(journal: MoveJournal) -> None:
+    """Retain output retirement evidence when the journal advances."""
+    if journal.stage is not MoveStage.PLANNED:
+        path = move_file(journal.source_key)
+        try:
+            fields = cast(dict[str, object], json.loads(path.read_text()))
+        except FileNotFoundError:
+            pass
+        else:
+            if "output_retirement" in fields:
+                if replace(read_move(path), stage=journal.stage) != journal:
+                    raise ValueError(f"{path}: the move journal changed before the stage update")
+                fields["stage"] = journal.stage.value
+                write_text_atomic(path, json.dumps(fields, indent=2) + "\n")
+                return
+    _write_move(journal)
+
+
+def _finish_move_output(journal: MoveJournal, record: WorktreeRecord, *, saved_target: Path | None = None) -> MoveJournal:
     move = journal.move
     retained_copy = bool(journal.copy_tag) and journal.source.matches(journal.backup)
     if retained_copy:
@@ -2088,7 +2952,7 @@ def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJou
         if has_backup_target and not os.path.lexists(target):
             _link_with_previous_target(move.new, output, backup_target)
         else:
-            ensure_target_link(move.new, output)
+            ensure_target_link(move.new, output, saved_target=saved_target)
     else:
         if has_backup_target:
             report_retained_folder(backup_target, _EARLIER_CARGO_TARGET)
@@ -2097,9 +2961,7 @@ def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJou
             target.unlink()
     if record.layout != layout:
         write_record(replace(record, layout=layout))
-    journal = replace(journal, stage=MoveStage.FINISHED)
-    write_move(journal)
-    return journal
+    return _advance_move(journal, MoveStage.FINISHED)
 
 
 class MoveRepository(Enum):
@@ -2130,42 +2992,100 @@ def _move_old_output(lease: build_folders.HeldFolderRemovalLease,
     old = lease.folder
     if expected != lease.idle_sidecars():
         raise ValueError(f"{old}: the build folder lock is held. Rerun when idle")
+    record_path = move_file(journal.source_key)
+    fields = cast(dict[str, object], json.loads(record_path.read_text()))
+    value = fields.get("output_retirement")
+    saved = cast(list[object], value) if isinstance(value, list) else []
+    occupied = os.path.lexists(old)
+    if saved == [str(old), "empty"]:
+        if occupied:
+            report_retained_folder(old, "the move journal cannot verify the current output")
+        return
+    if len(saved) == 4 and saved[:2] == [str(old), str(output)]:
+        device, inode = saved[2:]
+        if type(device) is not int or type(inode) is not int:
+            raise ValueError(f"{record_path}: invalid moved output")
+        identity = FolderIdentity(device, inode)
+        if not identity.matches(old) or os.path.lexists(output):
+            with build_folders.hold_move_name(output, build_folders.build_root()) as destination:
+                if not isinstance(destination, build_folders.HeldFolderRemovalLease):
+                    raise ValueError(f"{output}: the output from the move journal is missing")
+                _check_moved_output(destination, identity)
+            if occupied:
+                report_retained_folder(old, "the move journal cannot verify the current output")
+            return
+    if not occupied:
+        if not lease.created or len(expected) > 1:
+            report_retained_folder(old, "the move journal cannot verify the old output sidecars")
+        return
+
+    def record_retirement(evidence: list[str | int]) -> None:
+        fields["output_retirement"] = evidence
+        write_text_atomic(record_path, json.dumps(fields, indent=2) + "\n")
+
     try:
-        os.rmdir(old.name, dir_fd=lease.directory)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open(old.name, flags, dir_fd=lease.directory)
+        try:
+            if not os.listdir(descriptor):
+                record_retirement([str(old), "empty"])
+                if not os.path.samestat(os.fstat(descriptor),
+                                        os.stat(old.name, dir_fd=lease.directory, follow_symlinks=False)):
+                    raise ValueError(f"{old}: the old output changed")
+                os.rmdir(old.name, dir_fd=lease.directory)
+                lease.release_moved_sidecars(expected)
+                return
+        finally:
+            os.close(descriptor)
     except FileNotFoundError:
-        pass
+        raise ValueError(f"{old}: the old output changed") from None
     except OSError as error:
         if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY, errno.ENOTDIR):
             raise
-        target = journal.move.new / "target"
-        if (error.errno in (errno.ENOTEMPTY, errno.EEXIST)
-                and _target_matches(target, old) and not _tracked_target_paths(journal.move.new)
-                and not (journal.move.repo == "claude" and _legacy_claude_present())
-                and not os.path.lexists(output) and build_folders.may_remove_folder_tree(old)):
-            with build_folders.folder_removal_lease(output, root=build_folders.build_root(), create=True,
-                                                    wait=False, transient_lock=True) as destination:
-                if not isinstance(destination, build_folders.HeldFolderRemovalLease):
-                    raise ValueError(f"{output}: the build folder lock is held. Rerun when idle")
-                _ = destination.idle_sidecars()
-                try:
-                    rename_exclusive(lease.directory, old.name, destination.directory, output.name)
-                except OSError as rename_error:
-                    if rename_error.errno not in (errno.EXDEV, errno.EEXIST, errno.ENOTEMPTY, errno.EBUSY):
-                        raise
-                else:
-                    lease.release_moved_sidecars(expected)
-                    return
-        report_retained_folder(old, "the move could not take the old build folder")
-        return
-    lease.release_moved_sidecars(expected)
+        if error.errno in (errno.EBUSY, errno.ENOTDIR):
+            report_retained_folder(old, "the move could not take the old build folder")
+            return
+    target = journal.move.new / "target"
+    if (_target_matches(target, old) and not _tracked_target_paths(journal.move.new)
+            and not (journal.move.repo == "claude" and _legacy_claude_present())
+            and not os.path.lexists(output) and build_folders.may_remove_folder_tree(old)):
+        with (build_folders.folder_removal_lease(output, root=build_folders.build_root(), create=True,
+                                                 wait=False, transient_lock=True) as destination,
+              ExitStack() as children):
+            if not isinstance(destination, build_folders.HeldFolderRemovalLease):
+                raise ValueError(f"{output}: the build folder lock is held. Rerun when idle")
+            _ = destination.idle_sidecars()
+            rules = build_folders.FixedFolderRemovalRules.read()
+            layout = build_folders.FixedFolderRemovalLayout.from_open_parent(old, lease.directory, rules)
+            if build_folders.hold_child_leases_at(old, lease.directory, children, layout, wait=False) is not None:
+                raise ValueError(f"{old}: a child build folder prevents the move")
+            identity = os.stat(old.name, dir_fd=lease.directory, follow_symlinks=False)
+            record_retirement([str(old), str(output), identity.st_dev, identity.st_ino])
+            try:
+                rename_exclusive(lease.directory, old.name, destination.directory, output.name)
+            except OSError as error:
+                if error.errno not in (errno.EXDEV, errno.EEXIST, errno.ENOTEMPTY, errno.EBUSY):
+                    raise
+            else:
+                _check_moved_output(destination, FolderIdentity(identity.st_dev, identity.st_ino))
+                lease.release_moved_sidecars(expected)
+                return
+    report_retained_folder(old, "the move could not take the old build folder")
 
 
-def _finish_managed_move(journal: MoveJournal, *, protect: RenameGuard) -> MoveJournal:
+def _finish_managed_move(journal: MoveJournal, transcripts: worktree_links.TranscriptMoves, *,
+                         protect: RenameGuard, retry_tag: str = "",
+                         saved_target: Path | None = None) -> MoveJournal:
     if journal.stage is MoveStage.FINISHED:
-        return _finish_worktree_move(journal, protect=protect)
+        return _finish_worktree_move(journal, transcripts, protect=protect)
     move = journal.move
-    with ExitStack() as names:
-        source = names.enter_context(build_folders.hold_move_name(move.old, Path(move.old.anchor)))
+    with (build_folders.hold_publication_names(
+              (*move_journal_names(journal), *transcripts.publication_names()), extend=True),
+          ExitStack() as names):
+        if worktree_links.transcript_moves(move.old, move.new) != transcripts:
+            raise MigrationPlanChanged(f"{move.old}: the transcript paths changed before the source lease")
+        source = (names.enter_context(build_folders.hold_move_name(move.old, Path(move.old.anchor)))
+                  if journal.source.matches(move.old) else UNRESERVED_MOVE_NAME)
         source_sidecars = source.idle_sidecars() if isinstance(source, build_folders.HeldFolderRemovalLease) else {}
         old_output = _former_move_output(move)
         output = build_folders.output_path(move.repo, move.unit, move.short_name)
@@ -2181,7 +3101,8 @@ def _finish_managed_move(journal: MoveJournal, *, protect: RenameGuard) -> MoveJ
             if isinstance(former, build_folders.HeldFolderRemovalLease):
                 _move_old_output(former, old_sidecars, relocated, output)
 
-        return _finish_worktree_move(journal, protect=protect, source_lease=source, cleanup_names=cleanup)
+        return _finish_worktree_move(journal, transcripts, protect=protect, source_lease=source, cleanup_names=cleanup,
+                                     retry_tag=retry_tag, saved_target=saved_target)
 
 
 def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: str) -> Path:
@@ -2189,19 +3110,35 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
     old = _move_source(old)
     if _is_numbered_build_copy(old, build_folders.build_root().resolve()):
         raise ValueError(f"{old}: cannot move numbered build copy")
-    with move_lock():
+    saved = _existing_move(old)
+    word = (saved.move.repo if saved is not None else build_folders.repo_word(main_checkout(old)))
+    planned = _move_destination(word, unit, short_name)
+    output = output_record(word, unit, short_name)
+    def move_names() -> tuple[build_folders.PublicationName, ...]:
+        return (*checkout_publication_names(old, UnassignedOutput()), *checkout_publication_names(planned, output),
+                *build_folders.path_change_names((old, planned)))
+
+    names = move_names()
+    with build_folders.hold_publication_names(names, wait=True), move_lock(), ExitStack() as stages:
+        current = move_names()
+        if current != names:
+            raise ValueError(f"{old}: the output changed during move lock acquisition")
         journal = _existing_move(old)
+        if journal != saved:
+            raise ValueError(f"{old}: the worktree move changed during publication lock acquisition")
         if journal is None:
             checkout = git_files.at(old)
             if checkout.git_dir == checkout.common_dir:
                 raise ValueError(f"{old}: expected a linked Git worktree")
             _ = _required_branch(checkout)
             origin_repo = build_folders.repo_word(main_checkout(old))
+            if origin_repo != word:
+                raise ValueError(f"{old}: origin changed during publication lock acquisition")
             if isinstance(repo, str) and origin_repo != repo:
                 raise ValueError(f"{old}: the repo word differs from origin")
             new = _move_destination(origin_repo, unit, short_name)
             move = WorktreeMove(old, new, origin_repo, unit, short_name, MoveOutput.LIVE_UNIT)
-            journal = _open_move(move, require_branch=True)
+            journal = _open_move(move, require_branch=True, names=stages)
         else:
             request = journal.move
             repo = request.repo if isinstance(repo, MoveRepository) else repo
@@ -2213,7 +3150,9 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
             if journal.require_branch and journal.stage is MoveStage.PLANNED and journal.source.matches(old):
                 _ = _required_branch(git_files.at(old))
         try:
-            _ = _finish_managed_move(journal, protect=_direct_move_guard)
+            transcripts = (worktree_links.TranscriptMoves(()) if journal.stage is MoveStage.FINISHED
+                           else worktree_links.transcript_moves(journal.move.old, journal.move.new))
+            _ = _finish_managed_move(journal, transcripts, protect=_direct_move_guard)
         except (MigrationInUse, MigrationPlanChanged) as error:
             raise Refused(1, f"{old}: {error}") from error
     return new
@@ -2246,10 +3185,7 @@ ALL_OLD_LINKS = AllOldLinks()
 def old_worktree_links(*, remove_unused: bool = False,
                        scope: AllOldLinks | RestartedWorktrees = ALL_OLD_LINKS) -> tuple[OldWorktreeLink, ...]:
     """List old links and remove only links with no possible live session user."""
-    if remove_unused and move_folder().is_dir():
-        with move_lock():
-            return _old_worktree_links(scope, remove_unused=True)
-    return _old_worktree_links(scope, remove_unused=False)
+    return _old_worktree_links(scope, remove_unused=remove_unused)
 
 
 def _old_worktree_links(scope: AllOldLinks | RestartedWorktrees, *,
@@ -2277,9 +3213,13 @@ def _old_worktree_links(scope: AllOldLinks | RestartedWorktrees, *,
         removed = False
         if (remove_unused and journal.stage is MoveStage.FINISHED and not using and not evidence.unreadable
                 and destinations[move.old] is not None and dependent_paths == {move.old}):
-            if move.old.is_symlink() and move.old.readlink() == move.new:
-                move.old.unlink()
-                removed = True
+            with suppress(build_folders.PublicationNameHeld):
+                with build_folders.hold_path_changes((move.old, move.new)), move_lock():
+                    current = [read_move(path) for path in sorted(move_folder().glob("*.json"))]
+                    if (current == journals and _moved_destination(move.old, journal) is not None
+                            and move.old.is_symlink() and move.old.readlink() == move.new):
+                        move.old.unlink()
+                        removed = True
         result.append(OldWorktreeLink(move.old, move.new, using, evidence.unreadable, removed))
     return tuple(result)
 
@@ -2293,7 +3233,7 @@ class RegisteredTree:
 
 def linked_trees(repo: Path) -> tuple[RegisteredTree, ...]:
     """Read each linked entry, including detached and missing worktrees."""
-    sections = git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0")
+    sections = worktree_list(repo).split("\0\0")
     entries: list[RegisteredTree] = []
     for section in sections[1:]:
         fields = section.split("\0")
@@ -2638,6 +3578,10 @@ def _migration_build_keep(path: Path, folders: MigrationFolders) -> str:
             pass
         else:
             return "a build unit folder; the build folder model owns it"
+    try:
+        build_folders.require_no_fixed_build_folders(resolved)
+    except (OSError, ValueError) as error:
+        return str(error)
     return ""
 
 
@@ -2806,13 +3750,11 @@ def _live_migration_repos(units: list[staff.StaffRow], repos: dict[Path, Reposit
     return confirmed
 
 
-def _branch_worktree_names(tree: RegisteredTree, repo: RepositoryNames,
-                           short_names: MigrationShortNames) -> WorktreePathNames | UnrecognizedUnitName:
+def _branch_worktree_names(tree: RegisteredTree, repo: RepositoryNames, short_names: MigrationShortNames,
+                           homes: frozenset[Path]) -> WorktreePathNames | UnrecognizedUnitName:
     model = _worktree_path_names(tree.path, copy_record.worktree_root())
     if isinstance(model, WorktreePathNames) and model.repo == repo.word:
-        if tree.branch == extra_unit_branch(model.unit, model.short_name):
-            return model
-        if model.short_name == UNIT_WORKTREE_NAME and tree.branch == main_unit_branch(model.unit):
+        if tree.branch == unit_rule_branch(model.unit, model.short_name, home=tree.path in homes):
             return model
     short_name = short_names.for_tree(tree, repo, "")
     suffix = f"-{short_name}"
@@ -3023,6 +3965,8 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                        for path in (journal.move.old, journal.move.new, journal.source_key)}
     live_repos = _live_migration_repos(units, repos, machine, relocated_repos)
     live_names = {row.name for row in units if isinstance(row.worktree, staff.PresentWorktree)}
+    homes = frozenset(row.worktree.path for row in units
+                      if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine)
     live = {(live_repos[row.id], row.name) for row in units if row.id in live_repos}
     retired = {row.name for row in units if isinstance(row.worktree, staff.RemovedWorktree)}
     known_by_repo: dict[str, dict[str, str]] = {repo.word: {} for repo in repos.values()}
@@ -3082,7 +4026,7 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                 ):
                     resolved = UnrecognizedUnitName(resolved.name)
             if isinstance(resolved, UnrecognizedUnitName):
-                inferred = _branch_worktree_names(tree, repo, short_names)
+                inferred = _branch_worktree_names(tree, repo, short_names, homes)
                 if isinstance(inferred, UnrecognizedUnitName):
                     skipped[path] = "unit unknown"
                     continue
@@ -3750,6 +4694,8 @@ def _hold_worktree_relocation(
             uses = _migration_processes(paths, ignored_fds=frozenset(fds))
             record_process_scan(uses)
             for member, source in current.items():
+                if reason := _migration_build_keep(source, folders):
+                    raise MigrationPlanChanged(reason)
                 if reason := _migration_process_use(source, uses, ignore_stopped_pane_shells=ignore_stopped_pane_shells):
                     if member != path and not reason.startswith("unreadable process "):
                         reason = f"linked worktree {member}: {reason}"
@@ -3763,7 +4709,7 @@ def _direct_move_guard(path: Path, journal: MoveJournal,
     if journal.copy_tag:
         return _hold_worktree_relocation(path, journal, MigrationLocations({}), MigrationFolders.configured(),
                                          source_lease=source_lease)
-    return _unguarded_rename()
+    return _check_direct_rename(path)
 
 
 @dataclass
@@ -3867,9 +4813,17 @@ def _migration_journals(selection: MigrationSelection, folders: MigrationFolders
                 if journal.require_branch:
                     kept[move.old] = kept[move.new] = "resume the pending managed move with worktrees.py move"
                 elif not dry_run and selection.includes(move.old):
-                    if journal.copy_tag and os.path.lexists(journal.staging):
-                        report_retained_folder(journal.staging, "a discarded move left a staged copy")
-                    path.unlink()
+                    try:
+                        with (build_folders.hold_publication_names(move_journal_names(journal), extend=True),
+                              _migration_write_lock()):
+                            if (read_move(path) != journal
+                                    or _migration_journal_state(journal, orphaned_link=False) != state):
+                                raise ValueError("the saved move changed")
+                            if journal.copy_tag and os.path.lexists(journal.staging):
+                                report_retained_folder(journal.staging, "a discarded move left a staged copy")
+                            path.unlink()
+                    except (OSError, ValueError) as error:
+                        kept[move.old] = kept[move.new] = str(error)
             case MigrationJournalState.PUBLISHED_COPY:
                 kept[move.old] = f"review the previously published copy at {move.new} before retry"
                 kept[move.new] = f"the saved copy of {move.old} needs review"
@@ -3880,7 +4834,17 @@ def _migration_journals(selection: MigrationSelection, folders: MigrationFolders
                 if selection.includes_journal(journal):
                     finished = replace(journal, stage=MoveStage.FINISHED)
                     if not dry_run:
-                        write_move(finished)
+                        try:
+                            with (build_folders.hold_publication_names(move_journal_names(journal), extend=True),
+                                  _migration_write_lock()):
+                                current_link = orphaned_link and move.old.is_symlink() and move.old.readlink() == move.new
+                                if (read_move(path) != journal
+                                        or _migration_journal_state(journal, orphaned_link=current_link) != state):
+                                    raise ValueError("the saved move changed")
+                                _ = _advance_move(journal, MoveStage.FINISHED)
+                        except (OSError, ValueError) as error:
+                            kept[move.old] = kept[move.new] = str(error)
+                            continue
                     relocated.append(finished)
                     closed.append(move)
                     if orphaned_link:
@@ -3951,7 +4915,7 @@ def migrate_worktrees(list_file: Path | None, *, dry_run: bool, scope: Migration
                     return _unknown_repo(repo, error)
             else:
                 selection = MigrationSelection(scope, listed)
-            _ = locks.enter_context(move_lock(create=not dry_run))
+            _ = locks.enter_context(_move_file_lock(create=not dry_run))
             try:
                 status = _apply_migration(selection, snapshot, folders, dry_run=dry_run)
             finally:
@@ -3997,42 +4961,66 @@ def migrate_on_mac(repo: str, *, dry_run: bool) -> int:
 def _run_on_mac(command: str) -> int:
     """Run the command on the Mac with the configured SSH keepalive."""
     from scripts.build_targets import gate_targets, target_config
-    from scripts.mac_test import eligibility
+    from scripts.mac_test import eligibility, mac_transport
 
     connection = eligibility.read_connection_settings(target_config.configured_ssh_target("mac").settings)
-    return _run_ssh(("ssh", *gate_targets.SSH_OPTIONS, "-o", f"ConnectTimeout={gate_targets.SSH_CONNECT_TIMEOUT_SECONDS}",
-                     *eligibility.server_alive_options(connection.unreachable_wait_s), connection.host, command))
+    ssh = ("ssh", *gate_targets.SSH_OPTIONS, "-o", f"ConnectTimeout={gate_targets.SSH_CONNECT_TIMEOUT_SECONDS}",
+           *eligibility.server_alive_options(connection.unreachable_wait_s), connection.host)
+    result = mac_transport.run_mac_command(ssh, command, _run_ssh)
+    if isinstance(result, mac_transport.MacCommandExited):
+        return result.status
+    print(f"migrate on {connection.host}: {mac_transport.failure_line(result)}", file=sys.stderr)
+    return result.ssh_status or 1
 
 
-def _run_ssh(command: tuple[str, ...]) -> int:
-    """Run ssh with stops deferred until it ends, so the claim lasts while the Mac command runs."""
+def _run_ssh(command: Sequence[str]) -> mac_transport.CommandOutput:
+    """Run ssh with stops deferred until it ends, so the claim lasts while the Mac command runs.
+
+    Print each line at once, but not the exit code and the empty line before it.
+    """
+    from scripts.mac_test import mac_transport
+
+    lines: list[str] = []
+    empty = ""
     # ssh runs in its own session, so a terminal or pane signal reaches only this process, which waits.
-    with cancellation.defer_cleanup_signals():
-        return subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True, check=False).returncode
+    with (cancellation.defer_cleanup_signals(),
+          subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+                           text=True, errors="replace") as process):
+        assert process.stdout is not None
+        for line in cast(IO[str], process.stdout):
+            lines.append(line)
+            if line == "\n" and not empty:
+                empty = line
+                continue
+            if not line.startswith(mac_transport.MacStatusMarker.RC.value):
+                print(empty + line, end="", flush=True)
+            empty = ""
+        status = process.wait()
+    return mac_transport.CommandOutput(status, "".join(lines), "")
 
 
-def _hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
-    """Hold every Cargo lock in the target folder and give their descriptors, or give the lock that is held."""
-    from scripts.lint import sweep
-
-    # A Cargo build folder holds no nested build folder, so the walk stops at one; its output folders are skipped.
-    skipped = {*sweep.HASHED_DIRS, sweep.INCREMENTAL_DIR, sweep.DOC_DIR}
-    trees: list[str] = []
-    for folder, children, files in os.walk(target):
-        if any(name in files for name in sweep.LOCK_NAMES):
-            trees.append(folder)
-            children.clear()
-        else:
-            children[:] = [child for child in children if child not in skipped]
-    locks = sweep.lock_trees(sorted(trees))
-    if isinstance(locks, sweep.TargetLockBusy):
-        return f"kept: {locks.path} held"
-    _ = held.callback(sweep.release, locks.held)
-    return frozenset(locks.held)
-
-
-def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool) -> bool:
+def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool,
+                   read_output: Callable[[], Path | str]) -> bool:
     """Link the checkout's target to the output when no lock or process holds the target."""
+    if dry_run:
+        return _switch_held_output(checkout, output, progress, dry_run=True)
+    try:
+        names = build_folders.checkout_publication_names(checkout, output)
+        common = git_files.at(checkout).common_dir
+        saved = _new_saved_target(checkout)
+        extra = build_folders.path_change_names((common, saved))
+        with build_folders.hold_publication_names((*names, *extra), extend=True), _migration_write_lock():
+            if (read_output() != output or build_folders.checkout_publication_names(checkout, output) != names
+                    or git_files.at(checkout).common_dir != common):
+                raise MigrationPlanChanged(f"{checkout}: the output names changed")
+            return _switch_held_output(checkout, output, progress, dry_run=False, saved_target=saved)
+    except (OSError, ValueError, MigrationPlanChanged) as error:
+        progress.kept[checkout] = str(error)
+        return False
+
+
+def _switch_held_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool,
+                        saved_target: Path | None = None) -> bool:
     common = git_files.at(checkout).common_dir
     if reason := _migration_target_lock(checkout, common, output):
         progress.kept[checkout] = reason
@@ -4042,7 +5030,7 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
     with ExitStack() as held:
         if real:
             # The flocks come first: a cargo that waits on one keeps the lock file open, so the scan finds it.
-            locks = _hold_idle_target(target, held)
+            locks = finished_output.hold_idle_target(target, held)
             if isinstance(locks, str):
                 progress.kept[checkout] = locks
                 return False
@@ -4053,7 +5041,7 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
                 progress.kept[checkout] = f"target in use ({reason})"
                 return False
         # A target that appears after this check is not moved; the link refuses it and keeps the checkout.
-        if not dry_run and (reason := _link_output(checkout, output, save_existing=real)):
+        if not dry_run and (reason := _link_output(checkout, output, save_existing=real, saved_target=saved_target)):
             progress.kept[checkout] = reason
             return False
     return True
@@ -4078,10 +5066,10 @@ def _moved_output(checkout: Path, publication: MigrationPublication) -> Path | s
     return output
 
 
-def _link_output(checkout: Path, output: Path, *, save_existing: bool) -> str:
+def _link_output(checkout: Path, output: Path, *, save_existing: bool, saved_target: Path | None) -> str:
     """Move the target to the output and link it, or give the reason to keep the checkout."""
     try:
-        ensure_target_link(checkout, output, save_existing=save_existing)
+        ensure_target_link(checkout, output, save_existing=save_existing, saved_target=saved_target)
     except TargetReappeared as error:
         return f"rerun: a new {checkout / 'target'} appeared after the move; the earlier target is in {error.kept}"
     except (OSError, ValueError) as error:
@@ -4101,6 +5089,33 @@ def _migration_locations(journals: MigrationJournalView) -> MigrationLocations:
             raise ValueError(f"{destination}: multiple unfinished move journals")
         active_journals[destination] = journal
     return MigrationLocations(active_journals)
+
+
+def _finish_migration_move(journal: MoveJournal, protect: RenameGuard, *, new: bool) -> MoveJournal:
+    move = journal.move
+    saved_target = _new_saved_target(move.new)
+    retry = replace(journal, copy_tag=uuid4().hex)
+    transcripts = worktree_links.transcript_moves(move.old, move.new)
+    if journal.git_entry == Path(".git"):
+        stores = (move.old / ".git", move.new / ".git")
+    else:
+        stores = (journal.git_entry.parent.parent,)
+    former = _former_move_output(move) if journal.require_branch else UnassignedOutput()
+    extra = (former,) if isinstance(former, Path) else ()
+    paths = (*stores, saved_target, retry.staging, retry.backup, *extra)
+    names = (*move_journal_names(journal), *transcripts.publication_names(), *build_folders.path_change_names(paths))
+    with build_folders.hold_publication_names(names, extend=True), _migration_write_lock():
+        current = _existing_move(journal.source_key)
+        if current != (None if new else journal) or (new and not journal.source.matches(move.old)):
+            raise MigrationPlanChanged(f"{move.old}: the move changed during publication lock acquisition")
+        if new:
+            if os.path.lexists(move.new):
+                raise MigrationPlanChanged(f"{move.new}: worktree destination already exists")
+            write_move(journal)
+        if not journal.require_branch and worktree_links.transcript_moves(move.old, move.new) != transcripts:
+            raise MigrationPlanChanged(f"{move.old}: the transcript paths changed before the source lease")
+        finish = _finish_managed_move if journal.require_branch else _finish_worktree_move
+        return finish(journal, transcripts, protect=protect, retry_tag=retry.copy_tag, saved_target=saved_target)
 
 
 def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapshot,
@@ -4180,8 +5195,13 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
                 and plan.protected_showrunners.isdisjoint((journal.move.old, journal.move.new, journal.source_key))):
             if not dry_run:
                 try:
-                    finish = _finish_managed_move if journal.require_branch else _finish_worktree_move
-                    locations.record_publication(finish(journal, protect=protect))
+                    locations.record_publication(_finish_migration_move(journal, protect, new=False))
+                except build_folders.PublicationNameHeld as error:
+                    progress.in_use[journal.move.new] = str(error)
+                    continue
+                except MigrationPlanChanged as error:
+                    progress.kept[journal.move.new] = str(error)
+                    continue
                 except WorktreeBranchRequired as error:
                     branch_blocked.add(journal.move.new)
                     print(str(error), file=sys.stderr)
@@ -4209,13 +5229,14 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
             progress.kept[source] = f"linked worktree {member} requires a branch"
             continue
         if not dry_run:
-            journal = _open_move(layout, clone_members=plan.clone_members.get(source, ()))
             try:
-                completed = _finish_worktree_move(journal, protect=protect)
+                members = plan.clone_members.get(source, ())
+                journal = _plan_move(layout, clone_members=members)
+                completed = _finish_migration_move(journal, protect, new=True)
             except MigrationPlanChanged as error:
                 progress.kept[source] = str(error)
                 continue
-            except MigrationInUse as error:
+            except (MigrationInUse, build_folders.PublicationNameHeld) as error:
                 progress.in_use[source] = str(error)
                 continue
             locations.record_publication(completed)
@@ -4230,7 +5251,8 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
         if not publication.places_output(main.repo):
             print(f"defer main output {main.checkout} -> {output}")
             continue
-        if _switch_output(main.checkout, output, progress, dry_run=dry_run):
+        if _switch_output(main.checkout, output, progress, dry_run=dry_run,
+                          read_output=partial(build_folders.main_output_path, main.repo)):
             print(f"main output {main.checkout} -> {output}")
     for checkout in plan.moved:
         recorded = _moved_output(checkout, publication)
@@ -4238,7 +5260,8 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
             # A missing target with no output to link stays as it is.
             if _is_real_target(checkout / "target"):
                 progress.kept[checkout] = recorded
-        elif _switch_output(checkout, recorded, progress, dry_run=dry_run):
+        elif _switch_output(checkout, recorded, progress, dry_run=dry_run,
+                            read_output=partial(_moved_output, checkout, publication)):
             _ = progress.kept.pop(checkout, None)
             print(f"output {checkout} -> {recorded}")
     progress.print_keeps(dry_run=dry_run)
@@ -4253,21 +5276,28 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
 
 
 
-class DeletionLocalIdentity(TypedDict):
+class DeletionTarget(TypedDict):
     worktree_path: str
     repository: str
     common_dir: str
     branch_ref: str
+
+
+class DeletionLocalIdentity(DeletionTarget):
     local_commit: str
 
 
+class BranchWithoutLocalRef(DeletionTarget):
+    local_status: Literal["absent"]
+
+
 class DeletionApproval(TypedDict):
-    local: DeletionLocalIdentity
     created_at: int
     expires_at: int
 
 
 class WorktreeDeletionPreview(DeletionApproval):
+    local: DeletionLocalIdentity
     scope: Literal["worktree"]
     push_urls: list[str]
     remote_ref: str
@@ -4279,7 +5309,10 @@ class WorktreeDeletionPreview(DeletionApproval):
 
 
 class BranchOnlyDeletionPreview(DeletionApproval):
+    local: DeletionLocalIdentity | BranchWithoutLocalRef
     scope: Literal["branch-only"]
+    push_url: str
+    origin_commit: str
 
 
 DeletionPreview = WorktreeDeletionPreview | BranchOnlyDeletionPreview
@@ -4303,15 +5336,16 @@ def deletion_local_identity(path: Path, repository: Path, branch: str) -> Deleti
                                  common_dir=str(local.common_dir), branch_ref=ref, local_commit=tip)
 
 
-def branch_only_identity(path: Path, repository: Path, ref: str) -> DeletionLocalIdentity:
+def branch_only_identity(path: Path | None, repository: Path, ref: str) -> DeletionLocalIdentity | BranchWithoutLocalRef:
     from scripts.production import production_doc
 
-    try:
-        _ = path.lstat()
-    except FileNotFoundError:
-        path = path.resolve()
-    else:
-        raise Refused(1, f"{path}: the worktree path still exists")
+    if path is not None:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            path = path.resolve()
+        else:
+            raise Refused(1, f"{path}: the worktree path still exists")
     if not ref.startswith("refs/heads/"):
         raise Refused(1, "give the full local ref under refs/heads/")
     repository = main_checkout(git_files.at(repository.resolve(strict=True)).toplevel)
@@ -4320,30 +5354,64 @@ def branch_only_identity(path: Path, repository: Path, ref: str) -> DeletionLoca
     default = git(repository, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False)
     if branch == "main" or default.stdout.strip() == f"refs/remotes/origin/{branch}":
         raise Refused(1, f"{ref}: protected branch")
-    production_doc.require_removable_checkout(path, repository, branch)
+    if path is not None:
+        production_doc.require_removable_checkout(path, repository, branch)
+    else:
+        folder = state_folder()
+        try:
+            files = list(folder.iterdir())
+        except FileNotFoundError:
+            files = []
+        for file in files:
+            if file.suffix == ".json":
+                record = read_record(file)
+                if record.branch != branch or Path(record.repo).resolve() != repository:
+                    continue
+                if (record.stage is MakeStage.MAKING or os.path.lexists(record.path)
+                        or _is_registered_worktree(Path(record.path).resolve(), repository)):
+                    raise Refused(1, f"{ref}: a worktree record holds this branch")
     if branch in worktree_branches(repository).values():
         raise Refused(1, f"{ref}: a registered worktree holds this branch")
     common = git_files.at(repository).common_dir
     reject_branch_in_use(common, branch)
-    tip = git(repository, "show-ref", "--verify", "--hash", ref).stdout.strip()
-    return DeletionLocalIdentity(worktree_path=str(path), repository=str(repository),
-                                 common_dir=str(common), branch_ref=ref, local_commit=tip)
+    target = DeletionTarget(worktree_path=str(path) if path is not None else "", repository=str(repository),
+                            common_dir=str(common), branch_ref=ref)
+    result = git(repository, "show-ref", "--verify", "--hash", ref, check=False)
+    if result.returncode == 0:
+        return DeletionLocalIdentity(**target, local_commit=result.stdout.strip())
+    if path is None and git(repository, "show-ref", "--exists", ref, check=False).returncode == 2:
+        return BranchWithoutLocalRef(**target, local_status="absent")
+    raise Refused(1, failure_detail(result))
 
 
 def reject_branch_in_use(common: Path, branch: str) -> None:
+    for name, reason in operation_branches(common):
+        if name == branch:
+            raise Refused(1, reason)
+
+
+def operation_branches(common: Path) -> Generator[tuple[str, str]]:
     """Check Git operations that detach HEAD while they hold a branch."""
     try:
         linked = tuple((common / "worktrees").iterdir())
     except FileNotFoundError:
         linked = ()
     for git_dir in (common, *(path for path in linked if path.is_dir())):
+        try:
+            updates = (git_dir / "rebase-merge/update-refs").read_text().splitlines()
+        except FileNotFoundError:
+            updates = []
+        for ref in updates[::3]:
+            if ref.startswith("refs/heads/"):
+                branch = ref.removeprefix("refs/heads/")
+                yield branch, f"{branch}: a Git operation holds this branch for rebase --update-refs"
         for marker in ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"):
             try:
                 saved_branch = (git_dir / marker).read_text().strip().removeprefix("refs/heads/")
             except FileNotFoundError:
                 continue
-            if saved_branch == branch:
-                raise Refused(1, f"{branch}: a registered worktree holds this branch for a Git operation")
+            if saved_branch:
+                yield saved_branch, f"{saved_branch}: a registered worktree holds this branch for a Git operation"
 
 
 def preview_origin(repo: Path, urls: tuple[str, ...], ref: str) -> tuple[
@@ -4423,20 +5491,116 @@ def deletion_preview(path: Path, directory: Path, ttl: int) -> dict[str, object]
     }
 
 
-def branch_only_preview(path: Path, repo: Path, ref: str, directory: Path, ttl: int) -> dict[str, object]:
+@dataclass(frozen=True)
+class BranchOrigin:
+    push_url: str
+    tip: str
+    default_ref: str
+    heads: dict[str, str]
+
+    def require_holder(self, repo: Path, ref: str) -> dict[str, str]:
+        """Prove that another branch on the push destination contains the tip."""
+        if not self.tip:
+            raise Refused(1, f"{ref}: no local or origin branch")
+        environment = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
+                       "GIT_NO_LAZY_FETCH": "1"}
+        tips = sorted(set(self.heads.values()))
+        objects = git(repo, "cat-file", "--batch-check", input_text="".join(f"{tip}\n" for tip in tips),
+                      env=environment).stdout
+        missing = [tip for tip, line in zip(tips, objects.splitlines(), strict=True) if line == f"{tip} missing"]
+        if missing:
+            _ = git(repo, "-c", "fetch.bundleURI=", "fetch", "--stdin", "--no-tags", "--no-prune",
+                    "--no-prune-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
+                    "--no-auto-gc", "-q", "--", self.push_url, env=environment,
+                    input_text="".join(f"{tip}\n" for tip in missing))
+        others = sorted(self.heads.keys() - {ref}, key=lambda name: (name != self.default_ref, name))
+        checked: set[str] = set()
+        for name in others:
+            tip = self.heads[name]
+            if tip in checked:
+                continue
+            result = git(repo, "merge-base", "--is-ancestor", self.tip, tip, check=False, env=environment)
+            if result.returncode == 0:
+                return {"branch": name.removeprefix("refs/heads/"), "tip": tip}
+            if result.returncode != 1:
+                raise Refused(1, failure_detail(result))
+            checked.add(tip)
+        exclusions = "".join(f"^{tip}\n" for tip in checked)
+        count = int(git(repo, "rev-list", "--count", self.tip, "--stdin",
+                        input_text=exclusions, env=environment).stdout)
+        unit = "commit" if count == 1 else "commits"
+        raise Refused(1, f"{ref}: no other origin branch holds {count} {unit} from this branch")
+
+
+def branch_only_origin(repo: Path, ref: str, *, all_heads: bool) -> BranchOrigin:
+    if reason := origin_retention(ref):
+        raise Refused(1, reason)
+    urls = origin_push_urls(repo)
+    if not urls:
+        return BranchOrigin("", "", "", {})
+    url = single_push_url(urls)
+    check_push_destination(repo, url)
+    # A server that falls back to v0 hides symbolic refs other than HEAD.
+    output = git(repo, "-c", "protocol.version=2", "ls-remote", "--symref", "--", url,
+                 "HEAD", "refs/heads/*").stdout
+    return parse_branch_origin(url, ref, output, all_heads=all_heads)
+
+
+def parse_branch_origin(url: str, ref: str, output: str, *, all_heads: bool) -> BranchOrigin:
+    heads: dict[str, str] = {}
+    links: dict[str, str] = {}
+    for line in output.split("\n"):
+        if not line:
+            continue
+        value, name = line.split("\t", 1)
+        if value.startswith("ref: "):
+            links[name] = value.removeprefix("ref: ")
+        elif name.startswith("refs/heads/") and (all_heads or name == ref):
+            heads[name] = value
+
+    default_ref = ""
+    for start in links:
+        name = start
+        seen: set[str] = set()
+        while name in links:
+            if name in seen:
+                raise Refused(1, f"{name}: origin symbolic ref cycle")
+            seen.add(name)
+            name = links[name]
+            if start == "HEAD" and name == ref:
+                raise Refused(1, f"{ref}: protected origin default branch")
+        if start == "HEAD":
+            if not name.startswith("refs/heads/"):
+                raise Refused(1, f"{ref}: the origin default branch chain leaves refs/heads")
+            default_ref = name
+        elif all_heads:
+            _ = heads.pop(start, None)
+    return BranchOrigin(url, heads.get(ref, ""), default_ref, heads)
+
+
+def branch_only_preview(path: Path | None, repo: Path, ref: str, directory: Path, ttl: int) -> dict[str, object]:
     identity = branch_only_identity(path, repo, ref)
+    repo = Path(identity["repository"])
     branch = ref.removeprefix("refs/heads/")
-    local_only = int(git(Path(identity["repository"]), "rev-list", "--count", identity["local_commit"], "--not",
-                         f"--exclude={branch}", "--branches").stdout)
+    origin = (branch_only_origin(repo, ref, all_heads="local_status" in identity)
+              if path is None else BranchOrigin("", "", "", {}))
+    details: dict[str, object]
+    if "local_commit" in identity:
+        local = identity["local_commit"]
+        local_only = int(git(repo, "rev-list", "--count", local, "--not", f"--exclude={branch}", "--branches").stdout)
+        details = {"local_commit": local, "local_only_count": local_only}
+    else:
+        details = {"local_status": "absent", "held_by": origin.require_holder(repo, ref)}
     now = int(time.time())
     record = BranchOnlyDeletionPreview(
+        push_url=origin.push_url, origin_commit=origin.tip,
         local=identity, scope="branch-only", created_at=now, expires_at=now + ttl,
     )
     return {
         "status": "success", "preview_id": save_deletion_preview(directory, record),
         "worktree_path": identity["worktree_path"], "repository": identity["repository"],
-        "branch_ref": ref, "local_commit": identity["local_commit"],
-        "local_only_count": local_only,
+        "branch_ref": ref, **details,
+        **({"origin_commit": origin.tip, "origin_action": "delete" if origin.tip else "absent"} if path is None else {}),
     }
 
 
@@ -4495,17 +5659,210 @@ def take_deletion_preview(directory: Path, preview_id: str, *, automatic: bool) 
         used.unlink()
 
 
-def delete_branch_only(directory: Path, preview_id: str, path: Path, repo: Path, ref: str) -> None:
+def require_unused_branch(repo: Path, branch: str, tips: tuple[str, ...]) -> None:
+    """Protect unit branches even when the checkout has gone."""
+    from scripts.production import merge_group_record, staff
+
+    try:
+        snapshot = staff.authority_snapshot()
+        if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
+            raise Refused(1, "the staff authority snapshot is incomplete")
+        if reason := branch_keep_reason(repo, branch, snapshot):
+            raise Refused(1, f"{branch}: {reason}")
+    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        raise Refused(1, f"cannot check staff: {error}") from error
+
+    try:
+        for group in merge_group_record.active().values():
+            if group.step is merge_group_record.Step.DONE:
+                continue
+            for member in group.members:
+                unit = member.row.unit
+                if (branch == main_unit_branch(unit) or branch.startswith(f"{unit}-")
+                        or member.row.commit in tips):
+                    raise Refused(1, f"{branch}: {unit} has a row in unfinished merge group {group.group_id}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+        raise Refused(1, f"cannot read the merge group: {error}") from error
+
+
+def discarded_ref(branch: str, tip: str) -> str:
+    return f"refs/rescue/discarded/{branch}/{tip[:12]}"
+
+
+def restore_line(branch: str, tip: str, *, origin_kept: bool = False) -> str:
+    """Name the hidden copy of a tip and the command that makes its branch again: on origin, or here if origin stays."""
+    command = ["git", "branch", branch, tip] if origin_kept else ["git", "push", "origin", f"{tip}:refs/heads/{branch}"]
+    return f"{discarded_ref(branch, tip)}: " + shlex.join(command)
+
+
+def rescue_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Keep rescue refs and object checks in the selected repository."""
+    environment = checkout_git_environment()
+    environment.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull, GIT_NO_LAZY_FETCH="1")
+    return git(repo, *arguments, check=check, env=environment)
+
+
+def check_discard_ref(repo: Path, branch: str, tip: str) -> None:
+    ref = discarded_ref(branch, tip)
+    if (rescue_git(repo, "symbolic-ref", "-q", ref, check=False).returncode != 1
+            or rescue_git(repo, "show-ref", "--verify", "--hash", ref).stdout.strip() != tip):
+        raise Refused(1, f"{ref} does not hold {tip}")
+    if rescue_git(repo, "cat-file", "-t", tip).stdout.strip() != "commit":
+        raise Refused(1, f"{tip} is not a commit")
+    _ = rescue_git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--")
+
+
+def restore_lines(branch: str, tips: tuple[str, ...], *, origin_kept: bool = False) -> str:
+    """The restore line of each saved tip, to add after the line of the removal."""
+    return "".join(f"\n{restore_line(branch, tip, origin_kept=origin_kept)}" for tip in tips)
+
+
+def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> None:
+    """Keep each tip and its history under a hidden ref, and read each one back. Refuse if a tip is not saved."""
+    from scripts.lib import origin_deletion
+
+    if not tips:
+        return
+    require_complete_store(repo)
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return rescue_git(repo, *args)
+
+    for tip in tips:
+        if rescue_git(repo, "--no-lazy-fetch", "cat-file", "-e", tip, check=False).returncode:
+            if not url:
+                raise Refused(1, f"the repository lacks commit {tip}")
+            _ = origin_deletion.fetch_without_refs(run, url, tip)
+    for tip in tips:
+        ref = discarded_ref(branch, tip)
+        if not ref_exists(repo, ref):
+            _ = rescue_git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
+        check_discard_ref(repo, branch, tip)
+
+
+def save_tips_off_main(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> str:
+    """Save each tip that origin main, as this repository last read it, does not contain; return the restore lines."""
+    off_main = tuple(tip for tip in distinct_tips(*tips)
+                     if rescue_git(repo, "merge-base", "--is-ancestor", tip, "refs/remotes/origin/main",
+                                   check=False).returncode)
+    save_discard_tips(repo, branch, off_main, url)
+    return restore_lines(branch, off_main)
+
+
+def ref_exists(repo: Path, ref: str) -> bool:
+    result = rescue_git(repo, "show-ref", "--exists", ref, check=False)
+    if result.returncode not in (0, 2):
+        raise Refused(1, failure_detail(result))
+    return result.returncode == 0
+
+
+def require_complete_store(repo: Path) -> None:
+    if rescue_git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        raise Refused(1, "cannot verify the full history in a shallow repository")
+    if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or any(
+            line.startswith("alternate:") for line in rescue_git(repo, "count-objects", "-v").stdout.splitlines()):
+        raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
+
+
+def discard_branch(word: str, branch: str, approved: set[str]) -> None:
+    from scripts.lib import origin_deletion
+
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", word):
+        raise Refused(1, "give a repository word")
+    repo = main_checkout_for_word(word)
+    length = 64 if git(repo, "rev-parse", "--show-object-format").stdout.strip() == "sha256" else 40
+    if not approved or any(not re.fullmatch(rf"[0-9a-f]{{{length}}}", tip) or not tip.strip("0") for tip in approved):
+        raise Refused(1, "--tip needs a full commit id")
+    ref = f"refs/heads/{branch}"
+    with move_lock():
+        identity = branch_only_identity(None, repo, ref)
+        origin = branch_only_origin(repo, ref, all_heads=False)
+        local = identity.get("local_commit", "")
+        for place, commit in (("local", local), ("origin", origin.tip)):
+            if commit and commit not in approved:
+                raise Refused(1, f"{branch}: the {place} tip {commit} is not approved")
+        tips = distinct_tips(local, origin.tip)
+        require_unused_branch(repo, branch, tips)
+        require_complete_store(repo)
+        saved: list[str] = []
+        for tip in sorted(approved.difference(tips)):
+            if ref_exists(repo, discarded_ref(branch, tip)):
+                check_discard_ref(repo, branch, tip)
+                saved.append(tip)
+            elif not tips:
+                raise Refused(1, f"{branch}: no local or origin branch and no rescue ref for {tip}")
+        if not tips:
+            print(f"{branch}: no local or origin branch remains")
+        else:
+            save_discard_tips(repo, branch, tips, origin.push_url)
+            if branch_only_identity(None, repo, ref) != identity:
+                raise Refused(1, f"{branch}: the local branch changed before removal")
+            require_unused_branch(repo, branch, tips)
+            record_discard(branch, local, origin.tip)
+            if origin.tip:
+                result = origin_deletion.delete(repo, "origin", ref, origin.tip, expected_push_url=origin.push_url)
+                if isinstance(result, origin_deletion.Kept):
+                    raise Refused(1, result.reason)
+            if local:
+                if branch_only_identity(None, repo, ref) != identity:
+                    raise Refused(1, f"{branch}: the local branch changed during removal")
+                if origin.tip:
+                    require_unused_branch(repo, branch, tips)
+                check_discard_ref(repo, branch, local)
+                _ = git(repo, "update-ref", "--no-deref", "-d", ref, local)
+            print(f"Removed branch {branch}")
+        if not ref_exists(repo, ref):
+            _remove_branch_config(repo, branch)
+        for tip in (*tips, *saved):
+            print(restore_line(branch, tip))
+
+
+def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo: Path, ref: str) -> None:
     from scripts.production import production_doc
 
-    production_doc.require_removable_checkout(path, repo, ref.removeprefix("refs/heads/"))
+    if path is not None:
+        production_doc.require_removable_checkout(path, repo, ref.removeprefix("refs/heads/"))
     preview = take_deletion_preview(directory, preview_id, automatic=False)
     if preview["scope"] != "branch-only":
         raise Refused(1, "create and confirm a branch-only preview")
     identity = branch_only_identity(path, repo, ref)
     if preview["local"] != identity:
         raise Refused(1, "the local branch identity changed after preview")
-    _ = git(Path(identity["repository"]), "update-ref", "--no-deref", "-d", ref, identity["local_commit"])
+    repo = Path(identity["repository"])
+    with move_lock() if path is None else nullcontext():
+        branch = ref.removeprefix("refs/heads/")
+        tips = distinct_tips(identity.get("local_commit", ""), preview["origin_commit"])
+        require_unused_branch(repo, branch, tips)
+        saved = f"Saved the commits of {branch}." + restore_lines(branch, tips)
+        if path is not None:
+            save_discard_tips(repo, branch, tips, preview["push_url"])
+            print(saved)
+        else:
+            from scripts.lib import origin_deletion
+
+            origin = branch_only_origin(repo, ref, all_heads="local_status" in identity)
+            if (origin.push_url, origin.tip) != (preview["push_url"], preview["origin_commit"]):
+                raise Refused(1, "the origin branch or push destination changed after preview")
+            if "local_status" in identity:
+                _ = origin.require_holder(repo, ref)
+            if branch_only_identity(None, repo, ref) != identity:
+                raise Refused(1, "the local branch identity changed after preview")
+            save_discard_tips(repo, branch, tips, origin.push_url)
+            print(saved)
+            # A dash in discarded.log means that the local branch was absent.
+            record_discard(branch, identity.get("local_commit", "-"), origin.tip)
+            if origin.tip:
+                result = origin_deletion.delete(repo, "origin", ref, origin.tip, expected_push_url=origin.push_url)
+                if isinstance(result, origin_deletion.Kept):
+                    raise Refused(1, result.reason)
+                if "local_status" in identity:
+                    print(f"Deleted origin ref {ref}.")
+                    return
+                require_unused_branch(repo, branch, tips)
+                if branch_only_identity(None, repo, ref) != identity:
+                    raise Refused(1, "the local branch changed during origin deletion")
+        if "local_commit" in identity:
+            _ = git(repo, "update-ref", "--no-deref", "-d", ref, identity["local_commit"])
     print(f"Deleted local ref {ref}.")
 
 
@@ -4548,6 +5905,17 @@ def print_retirement(local: CheckedLocalTip, origin: OriginBranchAbsent | Origin
     else:
         print("absent")
 
+class _FinishedWorktrees(Protocol):
+    def make_refusal(self, repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot) -> str: ...
+
+    def finish_command(self, path: Path, *, discard: bool = False) -> int: ...
+
+
+def _finished_worktrees() -> _FinishedWorktrees:
+    """Load finished_worktrees at the time of use: it imports this module."""
+    return cast(_FinishedWorktrees, cast(object, import_module("scripts.worktree.finished_worktrees")))
+
+
 def main() -> int:
     from scripts.agents import remote
     from scripts.production import staff
@@ -4564,8 +5932,18 @@ def main() -> int:
     _ = move.add_argument("short_name", metavar="short-name")
     flat = commands.add_parser("next-flat", help="show one old worktree path and its fix")
     _ = flat.add_argument("--json", action="store_true")
+    rename = commands.add_parser("rename-branch")
+    _ = rename.add_argument("path", nargs="?", type=Path)
+    _ = rename.add_argument("--check", action="store_true")
     repair_branch = commands.add_parser("record-branch")
     _ = repair_branch.add_argument("path", type=Path)
+    finish = commands.add_parser("finish", help="remove a finished worktree, its build output and its branches")
+    _ = finish.add_argument("path", type=Path, nargs="?")
+    _ = finish.add_argument("--repo", metavar="WORD")
+    _ = finish.add_argument("--branch", metavar="NAME")
+    _ = finish.add_argument("--tip", metavar="COMMIT", action="append")
+    _ = finish.add_argument("--discard", action="store_true",
+                            help="drop the uncommitted work and the branch work that is not on main")
     remove = commands.add_parser("remove")
     _ = remove.add_argument("path", type=Path)
     _ = remove.add_argument("--repo", metavar="WORD", help="select the repository by name (default: use the path)")
@@ -4594,8 +5972,9 @@ def main() -> int:
     _ = preview.add_argument("path", type=Path)
     _ = preview.add_argument("directory", type=Path)
     _ = preview.add_argument("ttl", type=int)
+    path_help = "Omit the path to discard both local and origin refs."
     branch_preview = commands.add_parser("branch-only-preview")
-    _ = branch_preview.add_argument("path", type=Path)
+    _ = branch_preview.add_argument("path", type=Path, nargs="?", help=path_help)
     _ = branch_preview.add_argument("repository", type=Path)
     _ = branch_preview.add_argument("ref")
     _ = branch_preview.add_argument("directory", type=Path)
@@ -4603,7 +5982,7 @@ def main() -> int:
     branch_delete = commands.add_parser("delete-branch-only")
     _ = branch_delete.add_argument("directory", type=Path)
     _ = branch_delete.add_argument("preview_id")
-    _ = branch_delete.add_argument("path", type=Path)
+    _ = branch_delete.add_argument("path", type=Path, nargs="?", help=path_help)
     _ = branch_delete.add_argument("repository", type=Path)
     _ = branch_delete.add_argument("ref")
     confirm = commands.add_parser("confirm-deletion")
@@ -4633,10 +6012,10 @@ def main() -> int:
             if command == "deletion-preview":
                 print(json.dumps(deletion_preview(cast(Path, arguments.path), directory, cast(int, arguments.ttl))))
             elif command == "branch-only-preview":
-                print(json.dumps(branch_only_preview(cast(Path, arguments.path), cast(Path, arguments.repository),
+                print(json.dumps(branch_only_preview(cast(Path | None, arguments.path), cast(Path, arguments.repository),
                                                      cast(str, arguments.ref), directory, cast(int, arguments.ttl))))
             elif command == "delete-branch-only":
-                delete_branch_only(directory, cast(str, arguments.preview_id), cast(Path, arguments.path),
+                delete_branch_only(directory, cast(str, arguments.preview_id), cast(Path | None, arguments.path),
                                    cast(Path, arguments.repository), cast(str, arguments.ref))
             elif command == "confirm-deletion":
                 confirm_deletion(directory, cast(str, arguments.preview_id))
@@ -4745,14 +6124,36 @@ def main() -> int:
             case "retire":
                 retire(cast(str, arguments.unit))
             case "make":
-                path = make(cast(str, arguments.repo), cast(str, arguments.unit),
-                            cast(str, arguments.short_name), staff_record())
-                print(path)
+                repo, unit, short_name = cast(str, arguments.repo), cast(str, arguments.unit), cast(str, arguments.short_name)
+                snapshot = make_staff_record()
+                _ = require_make_owner(unit, snapshot)
+                if refusal := _finished_worktrees().make_refusal(repo, unit, short_name, snapshot):
+                    print(refusal, file=sys.stderr)
+                    return 1
+                print(make(repo, unit, short_name, snapshot))
+            case "finish":
+                finish_path = cast(Path | None, arguments.path)
+                discard = cast(bool, arguments.discard)
+                word = cast(str | None, arguments.repo)
+                name = cast(str | None, arguments.branch)
+                tips = cast(list[str] | None, arguments.tip)
+                if finish_path is not None and word is None and name is None and tips is None:
+                    return _finished_worktrees().finish_command(finish_path, discard=discard)
+                if finish_path is not None or not discard or not word or not name or not tips:
+                    finish.error("give a path or --discard --repo WORD --branch NAME --tip COMMIT")
+                try:
+                    discard_branch(word, name, {tip.lower() for tip in tips})
+                except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused,
+                        subprocess.SubprocessError) as error:
+                    print(" ".join(str(error).splitlines()), file=sys.stderr)
+                    return 1
             case "move":
                 with redirect_stdout(sys.stderr):
                     path = move_worktree(cast(Path, arguments.path), MoveRepository.FROM_ORIGIN,
                                          cast(str, arguments.unit), cast(str, arguments.short_name))
                 print(path)
+            case "rename-branch":
+                return rename_branch(cast(Path | None, arguments.path), check=cast(bool, arguments.check))
             case "record-branch":
                 old, new = record_branch(cast(Path, arguments.path))
                 print(f"branch {old!r} -> {new!r}")

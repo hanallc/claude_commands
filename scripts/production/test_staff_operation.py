@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from typing import cast
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -13,12 +18,216 @@ import fcntl
 import math
 from unittest import mock
 
+from scripts.lib import file_lock
 from scripts.production import staff
 from scripts.agents import worker_lifecycle
-from scripts.production.staff_test_support import CHECKOUT, StaffTestCase
+from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_runtime_id
 
 
 class StaffOperationTests(StaffTestCase):
+    def test_switch_owner_retries_lost_peer_replies_without_changing_the_generation_twice(self) -> None:
+        parent = fixture_member("test_showrunner", name="i1716-gomez-2-parent")
+        source = fixture_member("test_unit", name="i1716-gomez-2-owner", parent=parent.id)
+        at = datetime.now(timezone.utc)
+        source = staff.publish_owner(source, source.current_session, "claude", "natedev", started_at=at)
+        original = staff.resolve_owner(staff.snapshot(), source.id)
+        assert isinstance(original, staff.StaffOwner)
+        accepted = staff.reserve_delivery(original, "fixture-accepted-work")
+        pending = staff.reserve_delivery(original, "fixture-pending-work")
+        assert isinstance(accepted, staff.DeliveryReservation)
+        assert isinstance(pending, staff.DeliveryReservation)
+        self.assertTrue(staff.start_delivery(accepted))
+        self.assertTrue(staff.mark_delivery_proof(accepted, "accepted"))
+        self.assertTrue(staff.confirm_delivery(accepted))
+        self.assertTrue(staff.start_delivery(pending))
+        target = staff.native_id(fixture_runtime_id("i1716-gomez-2-owner-codex"))
+        proof = staff.NativeOwnerStart("codex", "mac", at + timedelta(seconds=1))
+        home = staff.SessionHome(self.root / ".codex2")
+        forward = cast(Callable[..., object], vars(staff)["_remote"])
+        lost: set[str] = set()
+
+        def lose_reply(arguments: list[str], *, input_text: str | None = None) -> object:
+            result = forward(arguments, input_text=input_text)
+            if arguments in (["owner-write", "fence-switch"], ["owner-write", "publish-switch"]):
+                operation = arguments[1]
+                if operation not in lost:
+                    lost.add(operation)
+                    raise OSError("Fixture lost the owner write reply.")
+            return result
+
+        with self.machine("mac"), mock.patch.object(staff, "_remote", side_effect=lose_reply):
+            with self.assertRaisesRegex(OSError, "lost the owner write reply"):
+                _ = staff.fence_switch_owner(source)
+            with self.assertRaisesRegex(staff.StaffRefused, "active owner changed"):
+                staff.require_current_owner(original)
+            fenced = staff.fence_switch_owner(source)
+            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), source.id), staff.OwnerFenced)
+            with self.assertRaisesRegex(OSError, "lost the owner write reply"):
+                _ = staff.publish_switch_owner(fenced, target, proof, home=home)
+            published = staff.publish_switch_owner(fenced, target, proof, home=home)
+            with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+                _ = staff.fence_switch_owner(source)
+            with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+                _ = staff.publish_switch_owner(fenced, target, proof, home=staff.SessionHome(self.root / ".codex3"))
+
+        self.assertEqual(staff.by_id(source.id), published)
+        self.assertEqual((published.id, published.parent, published.home), (source.id, source.parent, home))
+        self.assertEqual(published.ownership, staff.RecordedOwnership(original.generation + 1, "codex", "mac"))
+        self.assertEqual(published.owner_receipts, (staff.OwnerReceipt(source.id, target, "codex", "mac", proof.started_at),))
+        self.assertIsNone(staff.by_current_session(source.current_session))
+        successor = staff.resolve_owner(staff.snapshot(), source.id)
+        assert isinstance(successor, staff.StaffOwner)
+        self.assertIsInstance(staff.reserve_delivery(successor, "fixture-accepted-work"), staff.DeliveryRecorded)
+        self.assertIsInstance(staff.reserve_delivery(successor, "fixture-pending-work"), staff.DeliveryPending)
+
+    def test_switch_rollback_publishes_the_original_native_id_with_a_new_generation(self) -> None:
+        parent = fixture_member("test_showrunner", name="i1716-gomez-2-rollback-parent")
+        source = fixture_member("test_unit", name="i1716-gomez-2-rollback-unit", parent=parent.id)
+        at = datetime.now(timezone.utc)
+        source = staff.publish_owner(source, source.current_session, "claude", "natedev", started_at=at)
+        home = staff.SessionHome(self.root / ".claude3")
+        proof = staff.NativeOwnerStart("claude", "natedev", at + timedelta(seconds=1))
+        before = self.staff_file.read_bytes()
+        with self.assertRaisesRegex(staff.StaffRefused, "source is not fenced"):
+            _ = staff.publish_switch_owner(source, source.current_session, proof, home=home)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+        fenced = staff.fence_switch_owner(source)
+        restored = staff.publish_switch_owner(fenced, source.current_session, proof, home=home)
+        self.assertEqual(staff.by_current_session(source.current_session), restored)
+        self.assertEqual(restored.ownership, staff.RecordedOwnership(2, "claude", "natedev"))
+        self.assertEqual(restored.owner_receipts, (
+            staff.OwnerReceipt(source.id, source.current_session, "claude", "natedev", proof.started_at),
+        ))
+
+    def live_member(self, kind: staff.Kind) -> staff.StaffRow:
+        """Publish one live fixture member with an account and an open run."""
+        parent = fixture_member("showrunner", name=f"live-{kind}-parent").id if kind == "unit" else None
+        row = fixture_member(kind, name=f"live-{kind}", parent=parent)
+        _ = staff.set_run(row.id, staff.OpenRun(self.root / f"run-{kind}"))
+        return staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
+
+    def fenced_live_member(self, kind: staff.Kind) -> staff.StaffRow:
+        source = self.live_member(kind)
+        return staff.fence_switch_owner(staff.record_switch_source(
+            source, "claude", "natedev", started_at=datetime.now(timezone.utc)))
+
+    def saved_row(self, row: staff.StaffRow) -> dict[str, object]:
+        document = cast(dict[str, list[dict[str, object]]], json.loads(self.staff_file.read_text()))
+        return next(fields for fields in document["rows"] if fields["id"] == row.id)
+
+    def test_live_roles_repeat_each_switch_step_and_return_to_the_existing_route(self) -> None:
+        at = datetime.now(timezone.utc)
+        home = staff.SessionHome(self.root / ".codex2")
+        kinds: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                source = self.live_member(kind)
+                target = staff.native_id(fixture_runtime_id(f"live-{kind}-codex"))
+                proof = staff.NativeOwnerStart("codex", "natedev", at)
+                recorded = staff.record_switch_source(source, "claude", "natedev", started_at=at)
+                self.assertEqual(recorded, replace(source, ownership=staff.RecordedOwnership(1, "claude", "natedev")))
+                self.assertEqual(staff.resolve_owner(staff.snapshot(), source.id), staff.LegacyOwner(recorded))
+                for expected in (source, recorded):
+                    self.assertEqual(staff.record_switch_source(expected, "claude", "natedev", started_at=at), recorded)
+
+                fenced = staff.fence_switch_owner(recorded)
+                self.assertEqual(staff.StaffRow.from_json(fenced.to_json()), fenced)
+                self.assertEqual(staff.fence_switch_owner(recorded), fenced)
+                self.assertIsInstance(staff.resolve_owner(staff.snapshot(), source.id), staff.OwnerFenced)
+
+                published = staff.publish_switch_owner(fenced, target, proof, home=home)
+                self.assertEqual(staff.publish_switch_owner(fenced, target, proof, home=home), published)
+                self.assertEqual(published, replace(source, current_session=target, home=home,
+                                                    ownership=staff.RecordedOwnership(2, "codex", "natedev")))
+                self.assertEqual(staff.resolve_owner(staff.snapshot(), source.id), staff.LegacyOwner(published))
+
+                ended = staff.end_live_switch(published)
+                self.assertEqual(ended, replace(source, current_session=target, home=home))
+                for expected in (published, ended):
+                    self.assertEqual(staff.end_live_switch(expected), ended)
+                self.assertFalse(set(staff.OWNERSHIP_FIELDS) & self.saved_row(source).keys())
+                following = staff.native_id(fixture_runtime_id(f"live-{kind}-next"))
+                self.assertEqual(staff.update_current_session(target, following), replace(ended, current_session=following))
+
+    def test_live_switch_steps_refuse_a_changed_row_and_an_unproved_source(self) -> None:
+        source = self.live_member("unit")
+        at = datetime.now(timezone.utc)
+        other = replace(source, current_session=staff.native_id(fixture_runtime_id("live-unit-other")))
+        with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+            _ = staff.record_switch_source(other, "claude", "natedev", started_at=at)
+        with self.assertRaisesRegex(staff.StaffRefused, "no native owner proof"):
+            _ = staff.fence_switch_owner(source)
+        recorded = staff.record_switch_source(source, "claude", "natedev", started_at=at)
+        with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+            _ = staff.fence_switch_owner(replace(recorded, current_session=other.current_session))
+        fenced = staff.fence_switch_owner(recorded)
+        with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+            _ = staff.publish_switch_owner(replace(fenced, home=staff.SessionHome(self.root / ".claude5")),
+                                           other.current_session, staff.NativeOwnerStart("codex", "natedev", at),
+                                           home=staff.SessionHome(self.root / ".codex2"))
+        with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+            _ = staff.end_live_switch(recorded)
+        self.assertEqual(staff.by_id(source.id), fenced)
+        worker = fixture_member("worker", name="live-worker", parent=source.id)
+        with self.assertRaisesRegex(staff.StaffRefused, "outside the profile switch"):
+            _ = staff.record_switch_source(worker, "claude", "natedev", started_at=at)
+
+    def test_no_session_takes_a_fenced_live_owner(self) -> None:
+        start = staff.NativeOwnerStart("claude", "natedev", datetime.now(timezone.utc))
+        fenced = self.fenced_live_member("producer")
+        intruder = staff.native_id(fixture_runtime_id("live-intruder"))
+        folder = staff.PresentWorktree("natedev", self.root / "launch")
+        attempts: tuple[Callable[[], object], ...] = (
+            lambda: staff.update_current_session(fenced.current_session, intruder),
+            lambda: staff.update_current_session(fenced.current_session, intruder, expected_owner=fenced, owner_start=start),
+            lambda: staff.ensure("producer", name=fenced.name, runtime_id=intruder),
+            lambda: staff.transfer_producer(fenced.id, intruder, staff.SessionHome(self.root / ".claude5"), folder),
+            lambda: staff.record_switch_source(fenced, "claude", "natedev", started_at=start.started_at),
+        )
+        for number, attempt in enumerate(attempts):
+            with self.subTest(attempt=number):
+                with self.assertRaisesRegex(staff.StaffRefused, "owner (transfer is fenced|observation|changed)"):
+                    _ = attempt()
+                self.assertEqual(staff.by_id(fenced.id), fenced)
+
+    def test_a_new_conversation_ends_the_recorded_form_before_the_fence(self) -> None:
+        source = self.live_member("showrunner")
+        recorded = staff.record_switch_source(source, "claude", "natedev", started_at=datetime.now(timezone.utc))
+        following = staff.native_id(fixture_runtime_id("live-showrunner-clear"))
+        moved = staff.update_current_session(source.current_session, following)
+        self.assertEqual(moved, replace(source, current_session=following))
+        with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
+            _ = staff.fence_switch_owner(recorded)
+
+    def test_switch_writes_the_code_mode_mark_with_the_new_session(self) -> None:
+        at = datetime.now(timezone.utc)
+        home = staff.SessionHome(self.root / ".codex2")
+        fenced = self.fenced_live_member("unit")
+        proof = staff.NativeOwnerStart("codex", "natedev", at)
+        with self.machine("mac"):
+            marked = staff.publish_switch_owner(fenced, staff.native_id(fixture_runtime_id("live-unit-marked")), proof,
+                                                home=home, code_mode=staff.CodeMode())
+            self.assertEqual(marked.code_mode, staff.CodeMode())
+            ended = staff.end_live_switch(marked)
+            back = staff.fence_switch_owner(staff.record_switch_source(ended, "codex", "natedev", started_at=at))
+            kept = staff.publish_switch_owner(back, fenced.current_session, proof, home=home)
+            self.assertEqual(kept.code_mode, staff.CodeMode())
+            cleared = staff.publish_switch_owner(staff.fence_switch_owner(kept), ended.current_session, proof,
+                                                 home=home, code_mode=staff.NoCodeMode())
+        self.assertEqual(cleared.code_mode, staff.NoCodeMode())
+        self.assertEqual(staff.by_id(fenced.id), cleared)
+
+    def test_a_test_row_keeps_its_recorded_form_at_the_end_of_a_switch(self) -> None:
+        parent = fixture_member("test_showrunner", name="i1716-gomez-2-end-parent")
+        source = fixture_member("test_unit", name="i1716-gomez-2-end-unit", parent=parent.id)
+        at = datetime.now(timezone.utc)
+        recorded = staff.record_switch_source(source, "claude", "natedev", started_at=at)
+        self.assertEqual(recorded.ownership, staff.RecordedOwnership(1, "claude", "natedev"))
+        before = self.staff_file.read_bytes()
+        self.assertEqual(staff.end_live_switch(recorded), recorded)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
     def test_apply_seed_consumes_stdin_before_the_operation_lock(self) -> None:
         _ = self.tree()
         before = staff.snapshot()
@@ -34,6 +243,21 @@ class StaffOperationTests(StaffTestCase):
                 self.assertEqual(staff.main(["apply-seed", "--json"]), 0)
             begin.assert_called_once_with()
         self.assertEqual(staff.snapshot(), before)
+
+    def test_holder_text_reads_the_lock_table_again_when_one_read_omits_the_holder(self) -> None:
+        lock = self.staff_file.parent / "operation.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        # The first table read omits every line, as a read can while other locks change (L2887).
+        tables: list[dict[str, int]] = [{}, {file_lock.device_key(lock): 4242}]
+
+        def table(_locks: str = file_lock.PROC_LOCKS) -> dict[str, int]:
+            return tables.pop(0)
+
+        with mock.patch.object(file_lock, "held_flock_keys", side_effect=table) as read:
+            text = staff._operation_lock_holder(lock)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(text, "pid 4242")
+        self.assertEqual(read.call_count, 2)
 
     def test_foreign_holder_refuses_by_lock_pid_and_elapsed_wait(self) -> None:
         lock = self.staff_file.parent / "operation.lock"

@@ -55,6 +55,7 @@ class SeededCleanupFixture(OffloadCommandFixture):
 
     @override
     def setUp(self) -> None:
+        self.start_hang_budget()
         self.root: Path = self.seed.root
         self.root.mkdir()
         self.addCleanup(shutil.rmtree, self.root)
@@ -63,6 +64,7 @@ class SeededCleanupFixture(OffloadCommandFixture):
         self.unknown_directory: Path = self.seed.unknown_directory
         self.state_directory: Path = self.seed.state_directory
         self.claim_file: Path = self.seed.claim_file
+        self.build_root: Path = self.seed.build_root
         self.stub_directory: Path = self.seed.stub_directory
         self.bin_directory: Path = self.seed.bin_directory
         self.config_path: Path = self.seed.config_path

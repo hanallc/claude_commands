@@ -20,12 +20,13 @@ from unittest.mock import patch
 from scripts.lib import berth_board
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment
-from scripts.mac_test import eligibility, fix_return, offload
+from scripts.mac_test import claim_state, eligibility, fix_return, offload
 from scripts.mac_test.offload_test_commands import write_shell
 from scripts.lib import test_hang_guard
 
 HOST = "fixture-host"
 REPOSITORY = eligibility.KnownRepository("claude")
+REMOTE_CHECKOUT = Path("/Users/fixture/build/claude/mac")
 
 # Run the real rsync with the remote side mapped into a local folder.
 FAKE_RSYNC = r'''
@@ -134,8 +135,7 @@ class ReturnFixTests(unittest.TestCase):
         commit_all(self.worktree)
         (self.worktree / "target").mkdir()
         _ = (self.worktree / "target/build.txt").write_text("natedev build\n")
-        mirror_text = offload.remote_mirror(REPOSITORY, "mac", 1)
-        self.mirror = remote / mirror_text.lstrip("/") if mirror_text.startswith("/") else remote / mirror_text
+        self.mirror = remote / REMOTE_CHECKOUT.relative_to("/")
         self.mirror.parent.mkdir(parents=True)
         _ = shutil.copytree(self.worktree, self.mirror, ignore=shutil.ignore_patterns(".git", "target"))
 
@@ -161,7 +161,13 @@ class ReturnFixTests(unittest.TestCase):
         request = offload.OffloadRequest(
             self.worktree, "", "fix-call", offload.NO_RESULT_FILE, (), owner="verify",
             holder_session="fixture-session", verb="mend-fix", target="mac")
-        return offload.return_fix(offload.ProcessController(), config, request, REPOSITORY, sent)
+        controller = offload.ProcessController()
+        controller.claim_identity = claim_state.ClaimIdentity("fix-claim", "fix-episode", "fix-attempt")
+        token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(REMOTE_CHECKOUT))
+        try:
+            return offload.return_fix(controller, config, request, REPOSITORY, sent)
+        finally:
+            offload.offload_fixed_folder.reset(token)
 
     def test_mac_fix_returns_the_patch(self) -> None:
         sent = offload.read_tree_key(self.worktree)
@@ -179,6 +185,27 @@ class ReturnFixTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.worktree.glob(".*mac-fix-*")), [])
         calls = (self.root / "rsync-calls").read_text()
         self.assertIn("--files-from", calls)
+
+    def test_staging_cleanup_error_keeps_the_completed_write_result(self) -> None:
+        sent = offload.read_tree_key(self.worktree)
+        self.fix_the_mirror()
+        failures: list[Path] = []
+        rmdir = os.rmdir
+
+        def fail_cleanup(path: str, *, dir_fd: int | None = None) -> None:
+            folder = Path(path)
+            if folder.name.startswith("mac-fix-"):
+                failures.append(folder)
+                raise OSError("staging cleanup failed")
+            rmdir(path, dir_fd=dir_fd)
+
+        with patch.object(os, "rmdir", fail_cleanup):
+            result = self.return_fix(sent)
+        for folder in failures:
+            self.addCleanup(shutil.rmtree, folder)
+        self.assertTrue(failures)
+        self.assertEqual((self.worktree / "a.rs").read_text(), "pub(crate) fn a() {}\n")
+        self.assertEqual(result, fix_return.FixApplied(("a.rs", "c.rs"), ("b.rs",)))
 
     def test_changed_worktree_refuses_the_patch(self) -> None:
         sent = offload.read_tree_key(self.worktree)
@@ -214,6 +241,24 @@ class ReturnFixTests(unittest.TestCase):
         self.assertEqual((self.worktree / "a.rs").read_text(), "pub(crate) fn a() {}\n")
         self.assertFalse((self.worktree / "c.rs").exists())
         self.assertEqual((self.worktree / "b.rs").read_text(), "fn b() {}\n")
+
+    def test_withheld_symlink_removal_allows_the_held_fix(self) -> None:
+        self.board = berth_board.Board((
+            reservation("own-1", self.worktree, "mine", "file:a.rs"),
+            reservation("other-2", self.root / "other", "theirs", "file:b.rs"),
+        ))
+        link = self.worktree / "b.rs"
+        link.unlink()
+        link.symlink_to("d.rs")
+        sent = offload.read_tree_key(self.worktree)
+        _ = (self.mirror / "a.rs").write_text("pub(crate) fn a() {}\n")
+        (self.mirror / "b.rs").unlink()
+        result = self.return_fix(sent)
+        assert isinstance(result, fix_return.FixApplied), result
+        self.assertEqual((result.changed, result.removed), (("a.rs",), ()))
+        self.assertEqual([(item.path, item.holder) for item in result.withheld], [("b.rs", "other-2 (theirs)")])
+        self.assertEqual((self.worktree / "a.rs").read_text(), "pub(crate) fn a() {}\n")
+        self.assertEqual(link.readlink(), Path("d.rs"))
 
     def test_unchanged_mirror_writes_nothing(self) -> None:
         result = self.return_fix(offload.read_tree_key(self.worktree))
@@ -335,6 +380,164 @@ class RollForwardTests(unittest.TestCase):
         self.assertIn("finished a stopped Mac fix: 3 file(s) written, 1 removed", output)
         self.assertEqual(self.files(), {"a.rs": "fixed a.rs\n", "c.rs": "fixed c.rs\n", "src/b.rs": "fixed src/b.rs\n"})
         self.assertFalse(self.record().exists())
+
+    def test_recovery_keeps_newer_files_and_legacy_destinations(self) -> None:
+        original = self.files()
+        for case, summary in (
+            ("src/b.rs", "2 file(s) written, 1 removed; kept 1 newer file: src/b.rs"),
+            ("gone.rs", "3 file(s) written, 0 removed; kept 1 newer file: gone.rs"),
+            ("legacy", "1 file(s) written, 0 removed; kept 3 newer files: src/b.rs, c.rs, gone.rs"),
+        ):
+            with self.subTest(case=case):
+                for name, content in original.items():
+                    _ = (self.worktree / name).write_text(content)
+                self.stop_return("renames")
+                if case == "legacy":
+                    record = fix_return.read_record(self.record())
+                    fix_return.write_record(self.record(), fix_return.FixRecord(
+                        state="commit", renames=record["renames"], removals=record["removals"]))
+                    expected = {**original, "a.rs": "fixed a.rs\n"}
+                else:
+                    _ = (self.worktree / case).write_text("user edit\n")
+                    expected = {"a.rs": "fixed a.rs\n", "src/b.rs": "fixed src/b.rs\n", "c.rs": "fixed c.rs\n"}
+                    expected[case] = "user edit\n"
+                output = self.next_verify_start()
+                self.assertEqual(self.files(), expected)
+                self.assertFalse(self.record().exists())
+                self.assertIn("finished a stopped Mac fix: " + summary, output)
+
+    def test_edit_after_tree_check_or_during_staging_refuses_the_whole_write(self) -> None:
+        original = self.files()
+        changes = fix_return.MirrorChanges(("a.rs", "src/b.rs"), ("gone.rs",))
+        stage = fix_return.stage_file
+        for edited in ("a.rs", "gone.rs"):
+            with self.subTest(edited=edited):
+                for name, content in original.items():
+                    _ = (self.worktree / name).write_text(content)
+                checks = 0
+
+                def unchanged() -> bool:
+                    nonlocal checks
+                    checks += 1
+                    if edited == "a.rs":
+                        _ = (self.worktree / edited).write_text("user edit\n")
+                    return True
+
+                def stage_then_edit(source: Path, temporary: Path, destination: Path) -> None:
+                    stage(source, temporary, destination)
+                    if edited == "gone.rs":
+                        _ = (self.worktree / edited).write_text("user edit\n")
+
+                with patch.object(fix_return, "stage_file", stage_then_edit):
+                    result = fix_return.apply_fix(self.worktree, self.staging, changes, unchanged)
+                self.assertEqual(result, fix_return.FixRefused("the worktree changed during the write"))
+                self.assertEqual(checks, 1)
+                self.assertEqual(self.files(), {**original, edited: "user edit\n"})
+                self.assertFalse(self.record().exists())
+
+    def test_recovery_counts_a_kept_file_after_a_later_removal_fails(self) -> None:
+        self.stop_return("renames")
+        _ = (self.worktree / "src/b.rs").write_text("user edit\n")
+        unlink = Path.unlink
+
+        def fail_removal(path: Path, missing_ok: bool = False) -> None:
+            if path == self.worktree / "gone.rs":
+                raise OSError("removal failed")
+            unlink(path, missing_ok=missing_ok)
+
+        with patch.object(Path, "unlink", fail_removal), self.assertRaisesRegex(OSError, "removal failed"):
+            _ = fix_return.finish(self.worktree)
+        self.assertIn("2 file(s) written, 1 removed; kept 1 newer file: src/b.rs", self.next_verify_start())
+        self.assertEqual(self.files(), {"a.rs": "fixed a.rs\n", "src/b.rs": "user edit\n", "c.rs": "fixed c.rs\n"})
+
+    def test_second_write_preserves_the_pending_record_and_siblings(self) -> None:
+        self.stop_return("renames")
+        before = self.files()
+        pending = self.record().read_bytes()
+        result = fix_return.apply_fix(self.worktree, self.staging, fix_return.MirrorChanges(("c.rs",), ()), lambda: True)
+        self.assertEqual(result, fix_return.FixRefused("an earlier write is not complete"))
+        self.assertEqual(self.record().read_bytes(), pending)
+        self.assertEqual(self.files(), before)
+        self.assertIn("3 file(s) written, 1 removed", self.next_verify_start())
+
+    def test_legacy_removal_keeps_an_unreadable_file(self) -> None:
+        fix_return.write_record(self.record(), fix_return.FixRecord(state="commit", renames=[], removals=["gone.rs"]))
+        with patch.object(fix_return, "destination_digest", side_effect=PermissionError("unreadable")):
+            summary = fix_return.finish(self.worktree)
+        self.assertIn("0 removed; kept 1 newer file: gone.rs", summary)
+        self.assertEqual(self.files()["gone.rs"], "removed by the fix\n")
+        self.assertFalse(self.record().exists())
+
+    def test_stopped_write_reports_only_completed_changes_and_recovers(self) -> None:
+        original = self.files()
+        fixed = {"a.rs": "fixed a.rs\n", "src/b.rs": "fixed src/b.rs\n", "c.rs": "fixed c.rs\n"}
+        replace = os.replace
+        unlink = Path.unlink
+        exists = Path.exists
+
+        def deny_second_sibling(path: Path, *, follow_symlinks: bool = True) -> bool:
+            if path.name.startswith(".b.rs" + fix_return.TEMPORARY_MARK):
+                raise PermissionError("access denied")
+            return exists(path, follow_symlinks=follow_symlinks)
+
+        def rename(source: Path, destination: Path) -> None:
+            if destination == self.worktree / "src/b.rs":
+                raise OSError("rename failed")
+            replace(source, destination)
+
+        def remove(path: Path, missing_ok: bool = False) -> None:
+            if path == self.worktree / "gone.rs":
+                raise OSError("removal failed")
+            unlink(path, missing_ok=missing_ok)
+
+        for reason, failure, changes, changed, removed, total, progress in (
+            ("rename failed", patch.object(os, "replace", rename),
+             fix_return.MirrorChanges(tuple(fixed), ("gone.rs",)), ("a.rs",), (), 4, "1 of 4 files in the worktree: a.rs"),
+            ("removal failed", patch.object(Path, "unlink", remove),
+             fix_return.MirrorChanges(("a.rs",), ("c.rs", "gone.rs")), ("a.rs",), ("c.rs",), 3,
+             "2 of 3 files in the worktree: a.rs, c.rs (removed)"),
+            ("access denied", patch.object(Path, "exists", deny_second_sibling),
+             fix_return.MirrorChanges(tuple(fixed), ("gone.rs",)), ("a.rs",), (), 4, "1 of 4 files in the worktree: a.rs"),
+        ):
+            with self.subTest(reason=reason):
+                for name, content in original.items():
+                    _ = (self.worktree / name).write_text(content)
+                with failure:
+                    result = fix_return.apply_fix(self.worktree, self.staging, changes, lambda: True)
+                self.assertFalse(fix_return.fix_passed(result))
+                self.assertEqual(fix_return.fix_word(result), "failed")
+                self.assertEqual(fix_return.read_record(self.record())["state"], "commit")
+                self.assertEqual({k: v for k, v in self.files().items() if fix_return.TEMPORARY_MARK not in k},
+                                 {k: fixed[k] if k in changed else v for k, v in original.items() if k not in removed})
+                with redirect_stderr(io.StringIO()) as local, redirect_stdout(io.StringIO()) as mac:
+                    fix_return.report_copy(result)
+                    offload.report_fix(result)
+                detail = f"stopped after it changed {progress}. Cause: {reason}. The next verify.sh run completes the write"
+                self.assertEqual(local.getvalue(), f"verify.sh: the lint fix pass {detail}.\n")
+                self.assertEqual(mac.getvalue(),
+                                 f"mac_test: the Mac fix pass passed, but the write stopped after it changed {progress}. Cause: {reason}.\n")
+                self.assertEqual(result, fix_return.FixStopped(reason, changed, removed, total))
+                self.assertIn("finished a stopped Mac fix", self.next_verify_start())
+                self.assertEqual(self.files(), {k: fixed[k] if k in changes.changed else v
+                                                for k, v in original.items() if k not in changes.removed})
+                self.assertFalse(self.record().exists())
+
+    def test_first_rename_failure_does_not_count_a_missing_sibling(self) -> None:
+        replace = os.replace
+
+        def fail_first(source: Path, destination: Path) -> None:
+            if destination == self.worktree / "a.rs":
+                record = fix_return.read_record(self.record())
+                (self.worktree / record["renames"][1][0]).unlink()
+                raise OSError("first rename failed")
+            replace(source, destination)
+
+        changes = fix_return.MirrorChanges(("a.rs", "src/b.rs"), ())
+        with patch.object(os, "replace", fail_first):
+            result = fix_return.apply_fix(self.worktree, self.staging, changes, lambda: True)
+        self.assertEqual(self.files()["a.rs"], "old a.rs\n")
+        self.assertEqual(self.files()["src/b.rs"], "old src/b.rs\n")
+        self.assertEqual(result, fix_return.FixFailed("first rename failed"))
 
     def test_whole_return_leaves_no_record(self) -> None:
         changes = fix_return.MirrorChanges(("a.rs", "src/b.rs", "c.rs"), ("gone.rs",))
@@ -696,6 +899,38 @@ class LocalCopyTests(unittest.TestCase):
         status = fix_return.main(["drop-copy", "--repo-root", str(self.worktree), "--folder", str(made.folder)])
         self.assertEqual(status, 0)
         self.assertFalse(made.folder.exists())
+
+    def test_current_run_removes_both_copy_names_after_reload(self) -> None:
+        for numbered in (False, True):
+            old_copy = self.stale_copy(os.getpid()) if numbered else None
+            name = f"{fix_return.COPY_NAME}-{os.getpid()}" if numbered else fix_return.COPY_NAME
+            for command in ("return-copy", "drop-copy"):
+                with self.subTest(name=name, command=command):
+                    made = self.copy()
+                    self.assertEqual(made.folder.name, name)
+                    _ = reload(fix_return)
+                    with patch.object(fix_return, "read_board", self.read), redirect_stderr(io.StringIO()) as report:
+                        status = fix_return.main([command, "--repo-root", str(self.worktree), "--folder", str(made.folder),
+                            "--allocation-id", made.allocation_id, "--copy-identity", made.directory_identity])
+                    self.assertEqual(status, 0, report.getvalue())
+                    self.assertFalse(made.folder.exists(), report.getvalue())
+            if old_copy is not None:
+                self.assertEqual((old_copy / "stale").read_text(), "left\n")
+
+    def test_copy_identity_refuses_a_replacement_with_the_same_allocation_id(self) -> None:
+        made = self.copy()
+        original = made.folder.rename(made.folder.with_name("original"))
+        made.folder.mkdir()
+        _ = (made.folder / fix_return.ALLOCATION_NAME).write_text(made.allocation_id)
+        _ = reload(fix_return)
+        for command in ("return-copy", "drop-copy"):
+            with self.subTest(command=command), redirect_stderr(io.StringIO()) as report:
+                status = fix_return.main([command, "--repo-root", str(self.worktree), "--folder", str(made.folder),
+                    "--allocation-id", made.allocation_id, "--copy-identity", made.directory_identity])
+                self.assertEqual(status, int(command == "return-copy"), report.getvalue())
+                self.assertIn("kept for a manual removal list:", report.getvalue())
+                self.assertTrue(made.folder.is_dir())
+        self.assertTrue(original.is_dir())
 
     def assert_return_after_reload_keeps_copy(self, *, with_allocation_id: bool,
                                               with_recorded_id: bool = True) -> None:

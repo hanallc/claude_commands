@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 from typing import cast, final, override
 from unittest import mock
 from scripts.build_queue import admission_records
@@ -213,6 +214,31 @@ class MergeGateSignalsTests(GateSuitesFixture):
         self.write(folder / "module-output", "unfinished")
         recovery.folders.append(str(folder))
         return folder
+
+    def test_recovery_saves_the_token_removal_before_returning_it(self) -> None:
+        self.supply_jobserver(b"")
+        fifo = Path(self.environment["BUILDLOG_JOBSERVER_FIFO"])
+        status = fifo.stat()
+        token = gate.HeldGateToken(str(fifo), status.st_dev, status.st_ino, b"Q".hex())
+        path = self.state / "dead-token-owner.json"
+        recovery = gate.GateRecovery(path, str(self.checkout), 5_000_001, "dead", tokens=[token])
+        recovery.save()
+        save = gate.GateRecovery.save
+
+        def fail_token_save(record: gate.GateRecovery) -> None:
+            if not record.tokens:
+                raise OSError("cannot save the token removal")
+            save(record)
+
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(gate, "process_start", return_value=Gone())):
+            with (mock.patch.object(gate.GateRecovery, "save", new=fail_token_save),
+                  self.assertRaisesRegex(OSError, "cannot save the token removal")):
+                gate.recover_gate_record(path)
+            self.assertEqual(self.jobserver_tokens(), b"")
+            gate.recover_gate_record(path)
+            gate.recover_gate_record(path)
+        self.assertEqual(self.jobserver_tokens(), b"Q")
 
     def test_recovery_kills_a_term_ignoring_member_after_its_leader_ends(self) -> None:
         self.supply_jobserver(b"Q")
@@ -413,9 +439,20 @@ gate.run_suites(Path.cwd(), full=True)
         self.write(helper, program)
         shim = self.bin.parent / "scripts/lib/py"
         self.write(module, "import os\n" + f"os.execv({str(shim)!r}, [{str(shim)!r}, {str(helper)!r}])\n")
-        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True)
+        # Age the running job only after the child records both allocated folders.
+        preamble = dedent(f"""\
+            record = Path({str(record)!r})
+            reap = gate.reap_gate_job
+            def reap_timed_job(job, **options):
+                reap(job, **options)
+                if (job.path.name == "test_first.py" and not job.killed_for
+                        and record.exists() and record.read_text().endswith("]")):
+                    job.started -= 10
+            gate.reap_gate_job = reap_timed_job
+            """)
+        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True, preamble=preamble)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("killed: still running after 10 s, the module time limit", result.stdout)
+        self.assertIn("killed: still running after 10 s, the module time limit", result.stdout, result.stderr)
         paths = cast(list[str], json.loads(record.read_text()))
         self.assertEqual(len(paths), 2)
         outer, nested = (Path(value).resolve() for value in paths)
@@ -490,12 +527,13 @@ gate.run_suites(Path.cwd(), full=True)
                     recovery_scope = (gate.gate_recovery(self.checkout) if scope == "shared"
                                       else gate.private_gate_recovery(self.checkout, parent))
                     with (recovery_scope as recovery,
-                          mock.patch.object(build_folders, "may_remove_build_path", return_value=False) as remove,
+                          mock.patch.object(build_folders, "_remove_folder", return_value=False) as remove,
                           mock.patch.object(gate, "report_retained_gate_folder", side_effect=report_with_restored_mask),
                           redirect_stderr(io.StringIO()) as report):
                         with gate.gate_temporary(recovery, "merge-gate", parent) as folder:
                             self.assertTrue(folder.is_dir())
-                    remove.assert_called_once_with(folder)
+                    remove.assert_called_once()
+                    self.assertEqual(remove.call_args.args[0], folder)
                     self.assertTrue(folder.is_dir())
                     saved = cast(dict[str, object], json.loads(recovery.path.read_text()))
                     self.assertEqual(saved["folders"], [str(folder)])
@@ -655,22 +693,6 @@ with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!
         self.assertEqual(record["folders"], [])
         self.assertEqual(build_folders.temporary_allocation_entries(folder), ())
 
-    def test_nightly_skips_the_sweep_on_sigterm(self) -> None:
-        sweep_started = self.state / "nightly-sweep"
-        preamble = f"""from contextlib import nullcontext
-
-def terminate_nightly(*args):
-    signal.raise_signal(signal.SIGTERM)
-    raise AssertionError("the nightly continued after SIGTERM")
-
-gate.scratch.copy_lock = lambda checkout: nullcontext()
-gate.nightly = terminate_nightly
-gate._sweep_nightly_build_folders = lambda: Path({str(sweep_started)!r}).touch()
-"""
-        result = self.run_gate("--nightly", forked=True, preamble=preamble)
-        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
-        self.assertFalse(sweep_started.exists())
-
     @gate_suites("hooks", "lib")
     def test_stop_with_pending_modules_returns_owned_slot_and_reservation(self) -> None:
         fixture_parent = self.fixture_root.parents[3]
@@ -741,7 +763,7 @@ gate.run_gate_suites = whole_gate
                 process = subprocess.Popen(
                     [*self.gate_command(preamble=preamble), "--repo", str(self.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint, "--previous-checkpoint", self.base,
-                     "--unit", "fixture", "--phase", "repair",
+                     "--unit", "fixture", "--phase", "l4",
                      "--production", "quiet"], env=self.environment, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
@@ -830,7 +852,7 @@ gate.run_gate_suites = whole_gate
         process = subprocess.Popen(
             [*self.gate_command(), "--repo", str(self.checkout), "--merge-branch", "integration",
              "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint, "--previous-checkpoint", self.base,
-             "--unit", "fixture", "--phase", "repair",
+             "--unit", "fixture", "--phase", "l4",
              "--production", "quiet"],
             env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

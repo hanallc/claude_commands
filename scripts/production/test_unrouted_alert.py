@@ -30,6 +30,7 @@ class UnroutedAlertTests(unittest.TestCase):
     root: Path = Path()
     config: Path = Path()
     row: dict[str, str] = {}
+    recipient: str = ""
 
     @override
     def setUp(self) -> None:
@@ -38,8 +39,12 @@ class UnroutedAlertTests(unittest.TestCase):
                                                "REVIEW_LINKS_ROOT": str(self.root / "links")}))
         source_config = Path(__file__).resolve().parents[2] / "config/change_review.conf"
         _ = copy_config_file_fixture(source_config, self.root / "change_review.conf")
+        _ = write_config_fixture(self.root / "send.conf")
         self.config = self.root / "review_links.conf"
-        _ = write_config_fixture(self.config, "unrouted_alert_recipient=alert-owner\nunrouted_alert_retry_seconds=60\n")
+        holder = fixture_member("showrunner", name="alert-owner")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, holder.id)
+        self.recipient = f"staff:{holder.id}"
+        _ = write_config_fixture(self.config, "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=60\n")
         self.row = {"#": "C8", "Change": "A broken producer"}
 
     def notify(self, reason: str = "conflict") -> None:
@@ -53,6 +58,17 @@ class UnroutedAlertTests(unittest.TestCase):
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
         return cast(Callable[[str, str, str], None], module.send_message)
+
+    def test_a_send_outside_the_list_timer_has_no_limit(self) -> None:
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: ok", "")) as wire:
+            unrouted_alert.send_message(self.recipient, "fixture", "Check the alert.")
+        self.assertIsNone(cast(float | None, wire.call_args.kwargs["timeout"]))
+
+    def test_an_explicit_timeout_still_raises(self) -> None:
+        with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send.py", 4)) as wire,
+              self.assertRaises(subprocess.TimeoutExpired)):
+            unrouted_alert.send_message(self.recipient, "fixture", "Check the alert.", timeout=4)
+        self.assertEqual(wire.call_args.kwargs["timeout"], 4)
 
     def test_importing_the_alert_does_not_load_the_sender(self) -> None:
         command = """import sys
@@ -97,7 +113,7 @@ assert 'send' not in sys.modules
             self.notify()
         send.assert_called_once()
         recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
-        self.assertEqual(recipient, "alert-owner")
+        self.assertEqual(recipient, self.recipient)
         for text in ("List: top", "Row: C8", "Change: A routing conflict", "Reason: conflict", "Candidates: one, two"):
             self.assertIn(text, message)
         path = next((self.root / "links/.review-link-unrouted").glob("*.json"))

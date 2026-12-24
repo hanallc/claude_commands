@@ -1,9 +1,12 @@
 """The user's question supplies the Waiting reason for each Review type."""
 from __future__ import annotations
 
+import base64
+import json
 import unittest
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+from io import StringIO
 from dataclasses import replace
 from pathlib import Path
 from shlex import split
@@ -12,13 +15,154 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 
+from scripts.production.question_test_support import legacy_question_store
+from scripts.production import family_move, list_destination
+from scripts.production import list_records, list_settings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import file_lock
 from scripts.agents.remote import local_machine
 from scripts.production import change_review, change_routing, investigation, record_store, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import test_waiting_why as fixtures
+from scripts.review_links import answer_sources, moved_saves, reply_proofs, save_receipts
+from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
+from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_tokens, review_actions, review_items, review_page, review_submissions
+
+
+class MovedSubmissionTests(ReviewLinksServerFixture):
+    def test_question_keeps_the_form_at_the_dialog_limit(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        words = "a" * new_item_dialog.read_new_item_limits().words_chars
+        message = f"nate: Answer\n{review_page.card_url(key)}\n{words}"
+        request = new_item_dialog.NewItemRequest(f"r6-{uuid4().hex}", new_item_dialog.SubmissionKind.QUESTION, row.keeper, message,
+                                                new_item_dialog.NoEvidence(), page="studio",
+                                                page_recipient=new_item_dialog.PageRecipient.LIST_OWNER)
+        with self.assertRaisesRegex(review_submissions.SubmissionError, "Your words"):
+            _ = review_submissions.submit(request)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            url = moved_saves.file_question(case.status, key, uuid4().hex, message)
+            sent.assert_called_once()
+        question, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        self.assertIn(question.id, url)
+        self.assertEqual(question.item_type, list_records.ItemType.QUESTION)
+        assert question.conversation is not None
+        self.assertEqual(question.conversation.messages[0].words, message)
+
+    def test_replay_and_one_failed_question_keep_first_messages(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        for words in ("Check the width.", "Check the height."):
+            request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper)
+            _ = self.staged_legacy_question(replace(request, words=words, page="studio",
+                                                    page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        first, second = tuple(review_submissions.pending_initial_deliveries(case.root))
+        list_settings.write_routes(list_records.folder(row.keeper), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        save = moved_saves.save_stored_message
+
+        def interrupt(root: Path, key: str, request: str, button: str, words: str) -> str:
+            if request == first.address.request_id:
+                raise OSError("The item is busy.")
+            return save(root, key, request, button, words)
+
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
+            errors = StringIO()
+            with patch.object(moved_saves, "save_stored_message", interrupt), redirect_stderr(errors):
+                review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
+            self.assertIn(first.address.request_id, errors.getvalue())
+            self.assertIn("The item is busy.", errors.getvalue())
+            self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [first])
+            sent.assert_called_once()
+            review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
+            self.assertEqual(sent.call_count, 2)
+        self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
+        self.assertNotEqual(first.address, second.address)
+
+    def test_moved_investigation_retries_only_the_missing_first_message(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        assignee = fixture_member("producer", name="study-assignee").id
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, row.keeper),
+                          page="review", page_recipient=new_item_dialog.PageRecipient.PRODUCER,
+                          assignment=new_item_dialog.ChosenAssignee(assignee))
+        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        original = saved.path.read_bytes()
+        key = review_items.submission_review_key(saved)
+        _ = the_list.link(row.keeper, row.item.id, (key,), source="nate")
+        family = list_settings.Family.INVESTIGATIONS
+        planned = family_move.PlannedRecord(key=key, path=str(saved.path), digest="", item=row.item.id,
+                                            open=True, group="history")
+        plan = family_move.Plan(family, row.keeper, (planned,))
+        family_move.write_plan(plan)
+        family_move.missing_words(plan)[row.item.id].save()
+        list_settings.write_routes(list_records.folder(row.keeper), {family: list_settings.Route.MOVED})
+        with review_submissions.submission_for_delivery(saved.address) as located:
+            assert isinstance(located, review_submissions.LocatedSubmission)
+            self.assertTrue(located.saved().awaiting_reply)
+        body = json.dumps({"request_id": saved.request_id}).encode()
+
+        def receipt() -> save_receipts.Receipt:
+            return save_receipts.check(new_item_dialog.NEW_ITEM_PATH, {}, body, saved.request_id)
+
+        def save_only(root: Path, source: str, identity: str, button: str, words: str) -> str:
+            return moved_saves.save_message(change_page.DeliveryStatus(root), source, identity, button, words,
+                                            deliver=lambda _: None)
+
+        with patch.object(moved_saves, "save_stored_message", save_only):
+            review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
+        self.assertEqual([entry.address for entry in review_submissions.pending_initial_deliveries(case.root)], [saved.address])
+        self.assertEqual(receipt(), save_receipts.Partly("owner-message"))
+        # A previous server could remove the marker while the item still needed delivery.
+        review_submissions.clear_initial_delivery(saved.address)
+        self.assertEqual(receipt(), save_receipts.Partly("owner-message"))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            with (patch.object(review_actions, "claim_saved_assignee_copy", side_effect=OSError("Server stopped.")),
+                  self.assertRaisesRegex(OSError, "Server stopped")):
+                _ = review_actions.prepare_submission_delivery(saved, saved.words, case.status)
+            self.assertEqual(receipt(), save_receipts.Partly("assignee-message"))
+            for _ in range(2):
+                _ = review_actions.prepare_submission_delivery(saved, saved.words, change_page.DeliveryStatus(case.root))
+                self.assertIsInstance(receipt(), save_receipts.Done)
+            owner = row.item.producer if isinstance(row.item.owner, list_records.UnassignedOwner) else row.item.owner
+            self.assertEqual([call.args[0] for call in sent.call_args_list], [owner, assignee])
+            for call in sent.call_args_list:
+                self.assertIn(saved.words, cast(str, call.args[2]))
+        self.assertEqual(saved.path.read_bytes(), original)
+
+    def test_registered_delivery_and_late_screenshot_with_inline_proof(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        saved = self.staged_legacy_question(request)
+        review_actions.ensure_submission_list_item(saved.address)
+        proof, _, _ = self.put_legacy_reply_proof_in_note(saved)
+        original = saved.path.read_bytes()
+        record = update_registration.read_question_record(saved.path)
+        item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        destination = list_destination.ListDestination(row.keeper, item.number)
+        moved = answer_sources.moved_question(record, item, destination, staff.snapshot(), was_open=True)
+        the_list.save_moved_history(row.keeper, item.id, moved)
+        list_settings.write_routes(list_records.folder(row.keeper), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        run = reply_proofs.ProofMoveRun(dry_run=False, configured_vaults=lambda: ())
+        self.assertEqual(update_registration.move_reply_proof(saved.path, run=run), 0)
+        scoped = new_item_dialog.read_submission_key(saved.key)
+        self.assertIs(review_submissions.attach_submission_screenshot(scoped, base64.b64decode(PNG)),
+                      review_submissions.ScreenshotAttachment.ATTACHED)
+        path = list_records.item_store(row.keeper).path(item.id)
+        current = update_registration.read_question_record(path)
+        self.assertIn(review_submissions.PAGE_SCREENSHOT, update_registration.review_submission(current).images)
+        self.assertEqual(reply_proofs.read(saved.details.proof_identity(saved.id)).reply, proof)
+        self.assertEqual(saved.path.read_bytes(), original)
+        delivery = review_actions.prepare_submission_delivery(saved, saved.words, case.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.page.review_list, path)
+        body = json.dumps({"request_id": saved.request_id}).encode()
+        self.assertEqual(save_receipts.check(new_item_dialog.NEW_ITEM_PATH, {}, body, saved.request_id),
+                         save_receipts.Partly("owner-message"))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            change_page.deliver(delivery, case.status)
+            sent.assert_called_once()
+        self.assertIsInstance(save_receipts.check(new_item_dialog.NEW_ITEM_PATH, {}, body, saved.request_id),
+                              save_receipts.Done)
 
 
 class WaitingActionTests(unittest.TestCase):
@@ -35,17 +179,19 @@ class WaitingActionTests(unittest.TestCase):
         row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: ''}
         key = f"page-owner/{row['#']}"
         item = the_list.add(keeper, 'Existing change', owner=owner, source='test',
-                            changes={'state': the_list.ItemState.NEEDS_ME})
+                            changes={'state': list_records.ItemState.WORKING,
+                                     'marks': frozenset({list_records.ItemMark.NEEDS_ME}),
+                                     'needs_me_sentence': 'Check the change.'})
         item = the_list.link(keeper, item.id, (key,), source='test')
         assignment = change_routing.ChangeAssignment(
             change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
         destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', 'Check the margin.')
-        self.assertEqual(destination, investigation.ListDestination(keeper, item.number))
+        self.assertEqual(destination, list_destination.ListDestination(keeper, item.number))
         words = 'Check the other margin.'
         self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
         saved, = the_list.records(keeper, include_closed=True)
-        self.assertEqual((saved.id, saved.state), (item.id, the_list.ItemState.WORKING))
-        self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual((saved.id, saved.state), (item.id, list_records.ItemState.WORKING))
+        self.assertEqual(saved.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, words))
 
     def test_does_not_work_files_on_the_closed_item_saved_in_the_row(self) -> None:
         fixture = self.fixture.fixture
@@ -61,9 +207,9 @@ class WaitingActionTests(unittest.TestCase):
         for words in ('Check the left margin.', 'Check the right margin.'):
             with self.subTest(words=words):
                 destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', words)
-                self.assertEqual(destination, investigation.ListDestination(keeper, item.number))
+                self.assertEqual(destination, list_destination.ListDestination(keeper, item.number))
                 saved, = the_list.records(keeper, include_closed=True)
-                self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+                self.assertEqual(saved.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, words))
                 self.assertEqual(saved.state, closed.state)
                 self.assertEqual(saved.state_entered, closed.state_entered)
                 self.assertEqual(saved.closed, closed.closed)
@@ -74,7 +220,7 @@ class WaitingActionTests(unittest.TestCase):
         route = the_list.report_route(owner, staff.snapshot())
         row = change_review.pending(fixture.review_list)[0]
         key = f"page-owner/{row['#']}"
-        report = the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Original words.')
+        report = list_records.ListReport(list_records.ReportKind.CHANGE, key, 'Original words.')
         original = the_list.file_report(route.keeper, report, 'Original work', owner=owner, producer=route.producer,
                                         unit=route.unit, source='test')
         identity = f'L{original.number}'
@@ -89,8 +235,8 @@ class WaitingActionTests(unittest.TestCase):
 
         self.assertNotEqual(destination, original)
         self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
-        self.assertEqual(the_list.load(route.keeper, identity), closed)
-        self.assertEqual(the_list.load(route.keeper, f'L{destination.number}').report, replace(report, words=words))
+        self.assertEqual(list_records.load(route.keeper, identity), closed)
+        self.assertEqual(list_records.load(route.keeper, f'L{destination.number}').report, replace(report, words=words))
 
     def test_does_not_work_locks_images_before_the_list(self) -> None:
         fixture = self.fixture.fixture
@@ -115,7 +261,7 @@ class WaitingActionTests(unittest.TestCase):
         with patch.object(record_store, 'exclusive', side_effect=list_lock):
             destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', 'Check the margin.')
 
-        self.assertEqual(destination, investigation.ListDestination(keeper, item.number))
+        self.assertEqual(destination, list_destination.ListDestination(keeper, item.number))
         self.assertEqual(change_review.pending(fixture.review_list)[0][change_review.ITEM], item.id)
         self.assertEqual(probes, [file_lock.LockAvailability.HELD])
 
@@ -123,7 +269,7 @@ class WaitingActionTests(unittest.TestCase):
         fixture = self.fixture.fixture
         owner = fixture.unit.id
         route = the_list.report_route(owner, staff.snapshot())
-        original = the_list.ListReport(the_list.ReportKind.CHANGE, 'page-owner/C2', 'Keep these words.')
+        original = list_records.ListReport(list_records.ReportKind.CHANGE, 'page-owner/C2', 'Keep these words.')
         destination = the_list.file_report(route.keeper, original, 'Original work', owner=owner, producer=route.producer,
                                            unit=route.unit, source='test')
         item_id = f'L{destination.number}'
@@ -135,7 +281,7 @@ class WaitingActionTests(unittest.TestCase):
             self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
         saved, = the_list.records(route.keeper, include_closed=True)
         self.assertEqual(saved.report, original)
-        verdict, = [entry.what for entry in saved.log if isinstance(entry.what, the_list.ChangeVerdict)]
+        verdict, = [entry.what for entry in saved.log if isinstance(entry.what, list_records.ChangeVerdict)]
         self.assertEqual((verdict.evidence_key, verdict.words), ('page-owner/C1', words))
 
     def test_does_not_work_does_not_duplicate_a_legacy_report_on_another_item(self) -> None:
@@ -144,10 +290,10 @@ class WaitingActionTests(unittest.TestCase):
         route = the_list.report_route(owner, staff.snapshot())
         row = change_review.pending(fixture.review_list)[0]
         key = f"page-owner/{row['#']}"
-        report = the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Original words.')
+        report = list_records.ListReport(list_records.ReportKind.CHANGE, key, 'Original words.')
         original = the_list.file_report(route.keeper, report, 'Original work', owner=owner, producer=route.producer,
                                         unit=route.unit, source='test')
-        record = the_list.folder(route.keeper) / f'L{original.number}.md'
+        record = list_records.folder(route.keeper) / f'L{original.number}.md'
         _ = record.write_text(''.join(line for line in record.read_text().splitlines(keepends=True)
                                       if not line.startswith('reviews: ')))
         item = the_list.add(route.keeper, 'Selected work', owner=owner, source='test', changes={})
@@ -155,10 +301,10 @@ class WaitingActionTests(unittest.TestCase):
             change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
         destination = review_actions.file_change_work(fixture.page, row | {change_review.ITEM: item.id},
                                                       assignment, 'not works', 'Check the margin.')
-        self.assertEqual(destination, investigation.ListDestination(route.keeper, item.number))
-        self.assertEqual(the_list.load(route.keeper, f'L{original.number}').report, report)
-        saved = the_list.load(route.keeper, item.id)
-        self.assertIs(saved.report, the_list.NoListReport.ABSENT)
+        self.assertEqual(destination, list_destination.ListDestination(route.keeper, item.number))
+        self.assertEqual(list_records.load(route.keeper, f'L{original.number}').report, report)
+        saved = list_records.load(route.keeper, item.id)
+        self.assertIs(saved.report, list_records.NoListReport.ABSENT)
         self.assertIn('Check the margin.', str(saved.log[-1].what))
 
     def test_interrupted_mark_read_recovers_words_from_the_native_log(self) -> None:
@@ -167,7 +313,7 @@ class WaitingActionTests(unittest.TestCase):
         words = 'Keep the saved explanation.  \n'
         for recovery in ('startup', 'retry'):
             with self.subTest(recovery=recovery):
-                record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+                record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
                 _ = investigation.answer(owner, record.id, 'The cause is known.')
                 key = review_items.investigation_record_key(record)
                 item = next(item for item in review_items.read(root) if item.key == key)
@@ -202,7 +348,7 @@ class WaitingActionTests(unittest.TestCase):
     def test_unsaved_mark_read_cannot_claim_a_later_requests_words(self) -> None:
         owner = self.fixture.fixture.unit.id
         root = self.fixture.root
-        record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+        record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
         key = review_items.investigation_record_key(record)
         words = 'Keep this explanation.'
 
@@ -243,7 +389,7 @@ class WaitingActionTests(unittest.TestCase):
     def test_startup_releases_an_unsaved_mark_read_for_the_same_form(self) -> None:
         owner = self.fixture.fixture.unit.id
         root = self.fixture.root
-        record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+        record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
         key = review_items.investigation_record_key(record)
         _ = change_page.console_folder(root)
         snapshot = review_page.build_snapshot(root)
@@ -312,9 +458,11 @@ class WaitingActionTests(unittest.TestCase):
 
         owner = self.fixture.fixture.unit.id
         for report_kind in investigation.InvestigationKind:
-            record = investigation.file(owner, f'Check the {report_kind}', 'What caused this?',
+            record = investigation.write_record(owner, f'Check the {report_kind}', 'What caused this?',
                                         waiting_why=fixtures.WHY, kind=report_kind)
-            _ = investigation.answer(owner, record.id, 'The cause is known.')
+            # Keep the answer on Review to exercise its own Waiting reason.
+            with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
+                _ = investigation.answer(owner, record.id, 'The cause is known.')
         for kind in review_items.REVIEW_TYPES:
             with self.subTest(kind=kind):
                 item = next(item for item in review_items.read(self.fixture.root) if item.type == kind)
@@ -342,6 +490,7 @@ class WaitingActionTests(unittest.TestCase):
                 self.assertEqual(current.state, review_items.ReviewState.WAITING)
                 self.assertEqual(current.waiting_why, words)
 
+    @legacy_question_store()
     def test_review_sends_a_followup_with_trailing_spaces_and_a_newline(self) -> None:
         doc = self.fixture.fixture.production
         _ = doc.write_text(doc.read_text() + '\n> **Status: PRODUCTION — running.**\n')

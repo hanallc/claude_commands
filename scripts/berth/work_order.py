@@ -26,7 +26,11 @@ PENDING_DECISION_HEADING = re.compile(
     r"^\*\*Pending decision:\s*(?P<subject>[^*\n]+)\*\*\s*$", re.MULTILINE
 )
 WORK_ORDER_HEADING = re.compile(r"^#### Work Order\s*$", re.MULTILINE)
-PHASE_HEADING = re.compile(r"^### Phase\s+(?P<identifier>\d+[a-z]?)\b(?P<title>.*)$", re.MULTILINE)
+PHASE_ID = r"[A-Z]?\d+(?:\.\d+[a-z]{0,2}|[a-z]{1,2}\d*)?"
+PHASE_HEADING = re.compile(
+    rf"^###[ \t]+(?:(?:Phase|Item)[ \t]+(?P<identifier>{PHASE_ID})\b(?!\.\d)|Item[ \t]+(?=—))(?P<title>.*)$",
+    re.MULTILINE,
+)
 SECTION_HEADING = re.compile(r"^## ", re.MULTILINE)
 CODE_SPAN = re.compile(r"`([^`]+)`")
 LINE_REFERENCE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?)$")
@@ -202,23 +206,28 @@ def _phase_for_offset(document: str, offset: int) -> tuple[str, str]:
     matches = [match for match in PHASE_HEADING.finditer(document, 0, offset)]
     if not matches:
         raise WorkOrderValidationError(
-            ["Work Order heading is not contained by a numbered Phase heading"]
+            ["Work Order heading is not contained by a numbered Phase or Item heading"]
         )
     match = matches[-1]
-    return match.group("identifier"), match.group(0)
+    return match.group("identifier") or "", match.group(0)
 
 
 def _bounded_work_orders(document: str) -> tuple[WorkOrderSource, ...]:
-    headings = list(WORK_ORDER_HEADING.finditer(document))
+    # plan_history imports PHASE_ID from this module.
+    from scripts.direct.plan_history import MARKDOWN_FENCE_PATTERN
+
+    # Hide fenced headings during the search. Keep the offsets for the original Markdown.
+    outline = MARKDOWN_FENCE_PATTERN.sub(lambda fence: fence[0].replace("#", "x"), document)
+    headings = list(WORK_ORDER_HEADING.finditer(outline))
     sources: list[WorkOrderSource] = []
     for index, heading in enumerate(headings):
         next_work_order = headings[index + 1].start() if index + 1 < len(headings) else len(document)
-        next_phase_match = PHASE_HEADING.search(document, heading.end())
+        next_phase_match = PHASE_HEADING.search(outline, heading.end())
         next_phase = next_phase_match.start() if next_phase_match else len(document)
-        next_section_match = SECTION_HEADING.search(document, heading.end())
+        next_section_match = SECTION_HEADING.search(outline, heading.end())
         next_section = next_section_match.start() if next_section_match else len(document)
         end = min(next_work_order, next_phase, next_section)
-        phase, phase_heading = _phase_for_offset(document, heading.start())
+        phase, phase_heading = _phase_for_offset(outline, heading.start())
         sources.append(
             WorkOrderSource(
                 phase=phase,
@@ -237,13 +246,9 @@ def _select_work_orders(
     if isinstance(selection, EveryWorkOrderSelection):
         return sources
     phase_selection = selection.phase
-    # An exact phase identifier wins outright. The heading substring match is a
-    # convenience for selecting by title, and on its own it makes every
-    # single-digit selector ambiguous once a plan reaches ten phases ("1" is a
-    # substring of "Phase 10"). Falling back to it only when nothing matched
-    # exactly keeps both spellings usable.
+    # Match a phase ID in full. Allow a heading substring for title searches.
     selected = tuple(source for source in sources if source.phase == phase_selection)
-    if not selected:
+    if not selected and re.fullmatch(PHASE_ID, phase_selection) is None:
         selected = tuple(
             source
             for source in sources
@@ -475,13 +480,15 @@ def _read_document(document: str, repository_root: Path) -> tuple[Path, str, str
     absolute = requested if requested.is_absolute() else repository_root / requested
     absolute = absolute.resolve()
     root = repository_root.resolve()
-    try:
+    if absolute.is_relative_to(root):
         relative = absolute.relative_to(root).as_posix()
-    except ValueError as error:
+        _ = validate_lexical_path(relative, "plan document")
+    elif requested.is_absolute():
+        relative = requested.as_posix()
+    else:
         raise WorkOrderValidationError(
             [f"plan document is outside the repository: {absolute}"]
-        ) from error
-    _ = validate_lexical_path(relative, "plan document")
+        )
     try:
         contents = absolute.read_text(encoding="utf-8")
     except OSError as error:

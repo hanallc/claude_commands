@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -9,16 +10,50 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+from typing import override
+from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import build_folders, conf, conf_fixture, removal_approval, removal_proof
+from scripts.lib.git_test_support import fixture_git_environment
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
 LINUX_CHECKOUT = Path("/home/removal-source")
 MAC_BACKEND = Path("/usr/bin/sandbox-exec")
 CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "folder_state_dir", "holds_file"))
 ROOT_CONFIGS = ("build_folders.conf", "lint.conf", "mac_test.conf", "scratch.conf")
+
+
+class ProvedRule(removal_proof.RemovalProof):
+    """A sweep rule whose proof record always exists."""
+
+    @override
+    def proved(self) -> bool:
+        return True
+
+
+def proved_build_output() -> AbstractContextManager[object]:
+    """Let a test in this process remove build output, as if the live proof record exists."""
+    from scripts.lint import sweep
+
+    rule = sweep.BUILD_OUTPUT_RULE
+    return mock.patch.object(sweep, "BUILD_OUTPUT_RULE", ProvedRule(rule.rule, rule.record, rule.reasons))
+
+
+def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
+    """List each entry, its mode, and its file contents or link text."""
+    entries: dict[Path, tuple[int, bytes | str]] = {}
+    for path in root.rglob("*"):
+        mode = path.lstat().st_mode
+        payload: bytes | str = ""
+        if stat.S_ISLNK(mode):
+            payload = str(path.readlink())
+        elif stat.S_ISREG(mode):
+            payload = path.read_bytes()
+        entries[path.relative_to(root)] = (mode, payload)
+    return entries
 
 
 def run_mac_fixture_command(command: list[str], *, timeout: int, cwd: Path | None = None,
@@ -109,7 +144,10 @@ class RemovalSandbox:
         return True
 
     def configure(self) -> None:
-        """Write the private roots and staff record."""
+        """Write the private roots, the staff record, each approval and the build output proof."""
+        from scripts.lint import sweep
+
+        self.fixture.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in (self.build, self.temporary, self.home / ".claude" / "sessions"):
             self.host_path(path).mkdir(parents=True, exist_ok=True)
         config = self.host_path(self.home / "config")
@@ -118,16 +156,48 @@ class RemovalSandbox:
             self.configure_mac(config)
         else:
             (self.fixture / LINUX_CHECKOUT.relative_to("/")).mkdir()
+        source = self.home / "rust" / "proof"
+        local_source = self.host_path(source)
+        git_environment = fixture_git_environment(self.fixture)
+        _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(local_source)],
+                           env=git_environment, check=True, capture_output=True, timeout=10)
+        _ = subprocess.run(["git", "-C", str(local_source), "remote", "add", "origin",
+                            "https://example.invalid/proof.git"],
+                           env=git_environment, check=True, capture_output=True, timeout=10)
+        with (config / "build_folders.conf").open("a", encoding="utf-8") as stream:
+            _ = stream.write("\n" + conf_fixture.main_checkout_setting("proof", source))
         producer = "11111111-1111-4111-8111-111111111111"
         showrunner = "33333333-3333-4333-8333-333333333333"
         unit = "22222222-2222-4222-8222-222222222222"
         _ = (self.host_path(self.home) / "staff.json").write_text(json.dumps({"schema": 2, "rows": [
             {"id": producer, "parent": None, "kind": "producer", "name": "proof",
-             "worktree": {"machine": "natedev", "path": str(self.home / "rust" / "proof"), "state": "present"}},
+             "worktree": {"machine": "natedev", "path": str(source), "state": "present"}},
             {"id": showrunner, "parent": None, "kind": "showrunner", "name": "proof"},
             {"id": unit, "parent": showrunner, "kind": "unit", "name": "unit", "unit_type": "direct"},
         ]}))
         _ = self.outside.write_text("outside the removal fixture\n")
+        self.approve(*removal_approval.RemovalKind)
+        self.write_proof(sweep.BUILD_OUTPUT_RULE.record)
+
+    def write_proof(self, record: str) -> None:
+        """Write the proof record of one sweep rule, with three list names."""
+        path = self.host_path(self.home / "sweep" / record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"removal_lists": [f"sweep-{index:032x}.jsonl" for index in range(3)]}))
+
+    def approve(self, *kinds: removal_approval.RemovalKind) -> None:
+        """Write the sandbox approval record of each kind. In a user namespace the sweep trusts its own user."""
+        folder = self.host_path(self.home / removal_approval.SANDBOX_APPROVALS)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for kind in kinds:
+            _ = (folder / f"{kind.value}.json").write_text(json.dumps(
+                {"kind": kind.value, "words": "bubblewrap proof fixture", "first_run_sha256": "0" * 64}))
+
+    def withdraw(self, *kinds: removal_approval.RemovalKind) -> None:
+        """Remove the sandbox approval record of each kind."""
+        folder = self.host_path(self.home / removal_approval.SANDBOX_APPROVALS)
+        for kind in kinds:
+            (folder / f"{kind.value}.json").unlink(missing_ok=True)
 
     def configure_mac(self, config: Path) -> None:
         for name in ROOT_CONFIGS:
@@ -190,10 +260,16 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
         return self.run(str(checkout / "scripts/lib/py"), str(checkout / script), *arguments)
 
     def run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        git = shutil.which("git")
+        if git is None:
+            raise AssertionError("removal proof requires git on PATH")
+        run = self.temporary / ".removal-run" if sys.platform == "linux" else self.fixture
         env = {
             "HOME": str(self.home), "CONF_DIR": str(self.home / "config"), "TMPDIR": str(self.temporary),
+            build_folders.GATE_MODULE_TEMP_DIR: str(run),
             "STAFF_FILE": str(self.home / "staff.json"), "BUILD_HOLD_DIR": str(self.home / "holds"),
-            "PATH": "/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8",
+            "PATH": f"{Path(git).resolve().parent}:/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "CLAUDE_PYTHON": str(Path(sys.executable).resolve()), "USER_ZONE": "UTC",
             "PYTHONDONTWRITEBYTECODE": "1", "LINT_SWEEP_BUDGET_GIB": "24",
             "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1",
@@ -221,6 +297,7 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
             folder = self.host_path(location)
             folder.mkdir(parents=True, exist_ok=True)
             command.extend(("--bind", str(folder), str(location)))
+        command.extend(("--bind", str(self.fixture), str(run)))
         if self.mount is BuildMount.BIND_UNIT:
             command.extend(("--bind", str(self.bind_source), str(self.build / "proof/unit")))
         command.extend(("--ro-bind", str(self.checkout), str(LINUX_CHECKOUT), "--chdir", str(self.home)))

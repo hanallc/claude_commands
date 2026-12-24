@@ -13,6 +13,24 @@ from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.production import behavior_check, behavior_review
 
 
+_CFG_TWINS = """mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_rows_keep_the_content_width() {
+        assert_eq!(width(), 10);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn gpu_rows_keep_the_content_width() {
+        assert_eq!(width(), 20);
+    }
+}
+"""
+_MAC_TEST = 'tests::gpu_rows_keep_the_content_width[cfg(target_os = "macos")]'
+_OTHER_TEST = 'tests::gpu_rows_keep_the_content_width[cfg(not(target_os = "macos"))]'
+
+
 class BehaviorCheckTests(ScriptRepositoryTestCase):
     @override
     def setUp(self) -> None:
@@ -102,6 +120,73 @@ class BehaviorCheckTests(ScriptRepositoryTestCase):
         self.assertEqual([test.test for test in result.tests], ["src/lib.rs::tests::plain", "src/lib.rs::tests::qualified"])
         self.assertIn('let braces = r#"}"#;', result.tests[0].new)
         self.assertIn('assert!(false)', result.tests[0].new)
+
+    def test_rust_cfg_test_without_twin_keeps_plain_name(self) -> None:
+        source = """#[cfg(test)]
+mod tests {
+    #[test]
+    fn foo() {}
+}
+"""
+        path = "src/pane.rs"
+        lines, spans = behavior_check.test_lines(path, source.encode())
+        texts = behavior_check.test_texts(path, lines, spans, {span.name for span in spans})
+        self.assertEqual(list(texts), [f"{path}::tests::foo"])
+
+    def test_rust_cfg_twin_functions_have_distinct_keys(self) -> None:
+        path = "src/pane.rs"
+        lines, spans = behavior_check.test_lines(path, _CFG_TWINS.encode())
+        texts = behavior_check.test_texts(path, lines, spans, {span.name for span in spans})
+        self.assertEqual(list(texts), [f"{path}::{_MAC_TEST}", f"{path}::{_OTHER_TEST}"])
+
+    def test_rust_cfg_duplicates_still_raise(self) -> None:
+        path = "src/pane.rs"
+        duplicate = _CFG_TWINS.replace('not(target_os = "macos")', '  target_os="macos"  ')
+        lines, spans = behavior_check.test_lines(path, duplicate.encode())
+        with self.assertRaises(behavior_check.BehaviorCheckError) as error:
+            _ = behavior_check.test_texts(path, lines, spans, {span.name for span in spans})
+        self.assertEqual(str(error.exception), f"more than one definition of {path}::{_MAC_TEST}")
+
+    def test_rust_cfg_twin_edit_reports_only_the_edited_test(self) -> None:
+        path = self.write(self.repo / "src/pane.rs", _CFG_TWINS)
+        base = self.commit_files()
+        _ = self.write(path, _CFG_TWINS.replace("width(), 10", "width(), 11"))
+        change, = self.changes(base, self.commit_files()).tests
+        self.assertEqual(change.test, f"src/pane.rs::{_MAC_TEST}")
+        self.assertIn("width(), 10", change.old)
+        self.assertEqual(change.new, change.old.replace("width(), 10", "width(), 11"))
+
+    def test_rust_cfg_twin_move_matches_both_tests_by_text(self) -> None:
+        source_tail = "const OLD_VALUE: u32 = 1;\n"
+        destination_head = "const NEW_VALUE: u32 = 2;\n"
+        source = self.write(self.repo / "src/old.rs", _CFG_TWINS + source_tail)
+        destination = self.write(self.repo / "src/new.rs", destination_head)
+        base = self.commit_files()
+        _ = self.write(source, source_tail)
+        _ = self.write(destination, destination_head + _CFG_TWINS)
+        head = self.commit_files()
+        self.assertIs(behavior_check.changed_tests(behavior_check.GitRange(self.repo, base, head)),
+                      behavior_check.NoChangedTests.EMPTY)
+
+    def test_rust_cfg_twin_modules_have_distinct_keys(self) -> None:
+        source = """#[cfg( target_os="macos" )]
+mod tests {
+    #[test]
+    fn width() {}
+}
+mod tests {
+    #![cfg(not(target_os = "macos"))]
+    #[test]
+    fn width() {}
+}
+"""
+        path = "src/pane.rs"
+        lines, spans = behavior_check.test_lines(path, source.encode())
+        texts = behavior_check.test_texts(path, lines, spans, {span.name for span in spans})
+        self.assertEqual(list(texts), [
+            f'{path}::tests[cfg(target_os = "macos")]::width',
+            f'{path}::tests[cfg(not(target_os = "macos"))]::width',
+        ])
 
     def test_the_same_patch_keeps_its_key_across_a_merge_and_reword(self) -> None:
         test = self.repo / "test_example.py"

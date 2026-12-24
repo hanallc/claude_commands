@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.style import approved_renames
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import subprocess
@@ -12,13 +13,13 @@ from typing import final
 from unittest import mock
 
 
-from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_plan
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
 from scripts.style import rules
+from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.production.issues import Issue, frontmatter
 
@@ -27,59 +28,105 @@ from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_i
 
 @final
 class StylePlanTests(StylePlanFixture):
-    def test_secondary_structure_findings_cannot_lower_the_line_cap_below_the_primary_batch(self) -> None:
-        primary = self.rule("a-renames")
-        secondary = self.rule("b-structure")
-        files = self.sources[:2]
-        self.commit_files({path: "fn work() {}\n" * 2000 for path in files})
-        first = self.approved_decision(primary, files, "rename", name="a-first")
-        second = self.approved_decision(secondary, files, "restructure", name="b-second")
-        candidates = self.buildable_decisions((first, second))
-        batch = style_plan.fill_decision_batch(self.repo, self.tip, candidates, "names")
-        self.assertEqual(batch.files, files)
-        self.assertEqual(batch.decisions, (first,))
-        self.assertEqual({finding.rule for finding in batch.findings}, {primary})
+    def test_refill_releases_a_dropped_slice_and_builds_each_structure_file_once(self) -> None:
+        rule = self.rule("decision", "tier: C\nfamily: names\ninput_scope: file\nmode: propose\n")
+        files = tuple(f"crates/alpha/src/piece_{index:02}.rs" for index in range(40))
+        for path in files:
+            self.write(path, "fn work() {}\n")
+        self.tip = self.commit()
+        _ = self.git("merge", "--ff-only", "main", cwd=self.unit)
+        _ = self.git("merge", "--ff-only", "main", cwd=self.style)
+        self.sync()
+        folder = self.root / "issues"
+        folder.mkdir()
+        issue = folder / "decision.md"
+        ledger = self.ledger()
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        for path in files:
+            finding = ledger.hold(rule, path, 1, "split", "restructure", "before", "after", blob, "outside")
+            ledger.file_held(finding.finding_id, issue)
+        _ = issue.write_text(f"---\nstatus: open\ntags: [proposal, style]\nunit: {unit_staff_id('names')}\nplan: approved\nstyle_rule: {rule}\nstyle_crate: crates/alpha\nstyle_rule_blob: {blob}\n---\n")
+        self.proposals_field(folder)
+        first_slice = style_plan.read_slices(self.repo, self.tip, files, style_plan.BatchLimits(6, 3000, 5))[0]
+        with (mock.patch.object(berth_board, "read_board", return_value=self.board(*first_slice)),
+              mock.patch.object(style_proposals, "proposal_command")):
+            code, _, errors = self.run_next()
+        self.assertEqual(code, 0, errors)
+        first_ticket = ledger.ticket_open(ticket_owner_id("names"))[0]
+        self.assertLessEqual(len(first_ticket["files"]), 6)
+        self.assertFalse(set(first_ticket["files"]) & set(first_slice))
+        ledger.ticket_drop(first_ticket["id"])
+        self.assertTrue(all(isinstance(finding.build_ticket, style_ledger.NoBuildTicket)
+                            for finding in ledger.proposal_findings(issue)))
+        built: set[str] = set()
+        with mock.patch.object(style_proposals, "proposal_command"):
+            for _ in range(len(files)):
+                code, _, errors = self.run_next()
+                self.assertEqual(code, 0, errors)
+                ticket = ledger.ticket_open(ticket_owner_id("names"))[0]
+                self.assertEqual(ticket["kind"], "proposal")
+                self.assertLessEqual(len(ticket["files"]), 6)
+                self.assertFalse(built & set(ticket["files"]))
+                built.update(ticket["files"])
+                ledger.ticket_checkpoint(ticket["id"], self.tip)
+                not_built = ledger.ticket_merge(ticket["id"])
+                self.assertEqual(not_built, tuple(style_ledger.FindingNotBuilt(identity, approved_renames.NoAppliedCheck("restructure"))
+                                                  for identity in sorted(ticket["finding_ids"])))
+                for identity in ticket["finding_ids"]:
+                    ledger.mark_built(identity)
+                if len(built) == 40:
+                    break
+        self.assertEqual(built, set(files))
+        self.assertTrue(all(isinstance(finding.state, style_ledger.Built) for finding in ledger.proposal_findings(issue)))
+
+    def test_proposal_phase_checks_cells_without_preparing_all_blob_facts(self) -> None:
+        rule = self.rule("proposal-phase", "tier: C\nfamily: names\ninput_scope: file\n")
+        self.sync()
+        issue = self.approved_decision(rule, self.sources[:1], "restructure")
         with self.ledger() as ledger:
-            self.assertTrue(all(isinstance(finding.build_ticket, style_ledger.NoBuildTicket)
-                                for finding in ledger.proposal_findings(second)))
-        later = style_plan.fill_decision_batch(self.repo, self.tip, candidates[1:], "names")
-        self.assertEqual(later.files, files[:1])
-        self.assertEqual(later.decisions, (second,))
+            finding, = ledger.proposal_findings(issue)
+            ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha",
+                              [finding.path], [rule], proposal=str(issue), finding_ids=(finding.finding_id,))
+            ledger.ticket_assign("1", "main")
+        read_tip = style_ledger._tip  # pyright: ignore[reportPrivateUsage]
 
-    def test_secondary_findings_count_shared_files_and_lines_once(self) -> None:
-        primary = self.rule("a-renames")
-        secondary = self.rule("b-structure")
-        files = self.sources[:2]
-        self.commit_files({path: "fn work() {}\n" * 1500 for path in files})
-        first = self.approved_decision(primary, files, "rename", name="a-first")
-        second = self.approved_decision(secondary, files, "restructure", name="b-second")
-        batch = style_plan.fill_decision_batch(self.repo, self.tip, self.buildable_decisions((first, second)), "names")
-        self.assertEqual(batch.files, files)
-        self.assertEqual(batch.decisions, (first, second))
-        self.assertEqual(len(batch.findings), 4)
+        def tree(repo: Path, commit: str, *, reader_source: style_config.ReaderSource) -> style_ledger.RepositoryTip:
+            self.assertEqual(reader_source, style_config.ReaderSource.RUST)
+            return read_tip(repo, commit, reader_source=style_config.ReaderSource.PYTHON)
 
-    def test_unselected_structure_finding_does_not_limit_selected_rename_files(self) -> None:
-        rule = self.rule("mixed")
-        secondary_rule = self.rule("other-structure")
-        files = tuple(f"crates/alpha/src/piece_{index}.rs" for index in range(7))
-        last = "crates/alpha/src/z.rs"
-        self.commit_files({**{path: "fn work() {}\n" for path in files}, last: "fn work() {}\n" * 6000})
-        first = self.approved_decision(rule, files, "rename", name="a-first")
-        second = self.approved_decision(rule, (last,), "restructure", name="b-second")
-        third = self.approved_decision(secondary_rule, files, "restructure", name="c-third")
-        batch = style_plan.fill_decision_batch(self.repo, self.tip, self.buildable_decisions((first, second, third)), "names")
-        self.assertEqual(batch.files, files)
-        self.assertEqual(batch.decisions, (first,))
+        with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
+              self.ledger() as ledger,
+              mock.patch.object(style_ledger, "_tip", side_effect=tree),
+              mock.patch.object(ledger, "prepare_blob_facts", side_effect=AssertionError("cells need the tree only"))):
+            self.assertEqual(ledger.proposal_cells("1"), (style_ledger.ProposalCell(rule, finding.path),))
 
-    def test_oversized_first_file_forms_a_batch_alone(self) -> None:
-        rule = self.rule("structure")
-        files = self.sources[:2]
-        self.commit_files({files[0]: "fn work() {}\n" * 3001, files[1]: "fn work() {}\n"})
-        issue = self.approved_decision(rule, files, "restructure")
-        batch = style_plan.fill_decision_batch(self.repo, self.tip, self.buildable_decisions((issue,)), "names")
-        self.assertEqual(batch.files, files[:1])
-        self.assertEqual(tuple(finding.path for finding in batch.findings), files[:1])
-        self.assertEqual(batch.decisions, (issue,))
+    def test_structure_phase_reads_its_findings_and_keeps_waived_manifest_sites(self) -> None:
+        manifest = self.rule("manifest-structure", "tier: D\nfamily: modules\ninput_scope: manifest\n")
+        file_rule = self.rule("file-structure", "tier: D\nfamily: modules\ninput_scope: file\n")
+        plan = self.modules_unit()
+        self.sync()
+        blobs = {definition.rule_id: definition.blob for definition in rules.load_rules(self.repo)}
+        with self.ledger() as ledger:
+            held = ledger.hold(file_rule, self.sources[0], 1, "Hold the file site", "restructure",
+                               "before", "after", blobs[file_rule], "outside")
+            waived = ledger.hold(manifest, self.sources[1], 1, "Waive the crate site", "restructure",
+                                 "before", "after", blobs[manifest], "outside")
+            excluded = ledger.hold(manifest, self.sources[2], 1, "Waive another crate site", "restructure",
+                                   "before", "after", blobs[manifest], "outside")
+            for finding in (waived, excluded):
+                ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("user"))
+            ledger.ticket_add("1", ticket_owner_id("modules"), "structure", "modules", "crates/alpha",
+                              [self.sources[0]], [file_rule, manifest],
+                              cells=((file_rule, self.sources[0]), (manifest, "crates/alpha")))
+            ledger.ticket_assign("1", "main")
+            with mock.patch.object(ledger, "held_findings", side_effect=AssertionError("Read only phase findings")):
+                style_plan.write_phase(ledger, ledger.ticket_get("1"), plan, plan.read_text())
+        text = plan.read_text()
+        held_section, marker, waived_section = text.partition("Waived by the user:")
+        self.assertEqual(marker, "Waived by the user:")
+        self.assertIn(held.finding_id, held_section)
+        self.assertIn(waived.finding_id, waived_section)
+        self.assertNotIn(excluded.finding_id, text)
 
     def test_capped_ticket_excludes_a_later_decision_without_selected_findings(self) -> None:
         rule = self.rule("types")
@@ -134,6 +181,20 @@ class StylePlanTests(StylePlanFixture):
                     with self.subTest(decision=issue.name):
                         self.assertTrue(style_proposals.close_finished_decision(ledger, issue))
                         command.assert_any_call("close", str(issue), "--reason", f"built in {ticket_id}")
+
+    def test_refill_reads_ticket_ids_and_files_by_state(self) -> None:
+        _, ticket_id = self.combined_decision_ticket()
+        owner = ticket_owner_id("names")
+        with self.ledger() as ledger:
+            files = frozenset(ledger.ticket_get(ticket_id)["files"])
+            self.assertTrue(files)
+            self.assertEqual(ledger.assigned_ticket_ids(owner), (ticket_id,))
+            self.assertEqual(ledger.open_ticket_files(owner), files)
+            ledger.ticket_checkpoint(ticket_id, self.tip)
+            self.assertEqual(ledger.assigned_ticket_ids(owner), ())
+            self.assertEqual(ledger.open_ticket_files(owner), files)
+            _ = ledger.ticket_merge(ticket_id)
+            self.assertEqual(ledger.open_ticket_files(owner), frozenset())
 
     def test_combined_ticket_holds_each_decision_during_migration(self) -> None:
         issues, ticket_id = self.combined_decision_ticket()
@@ -284,57 +345,6 @@ class StylePlanTests(StylePlanFixture):
             with self.assertRaisesRegex(style_ledger.LedgerError, "changed during check"):
                 _ = style_plan.verify_ticket(self.unit, ticket_id)
             runner.assert_called_once_with(self.unit, "check", "alpha")
-
-    def test_decision_refill_slices_forty_restructure_files_and_releases_dropped_slice(self) -> None:
-        rule = self.rule("decision", "tier: C\nfamily: names\ninput_scope: file\nmode: propose\n")
-        files = tuple(f"crates/alpha/src/piece_{index:02}.rs" for index in range(40))
-        for path in files:
-            self.write(path, "fn work() {}\n")
-        self.tip = self.commit()
-        _ = self.git("merge", "--ff-only", "main", cwd=self.unit)
-        _ = self.git("merge", "--ff-only", "main", cwd=self.style)
-        self.sync()
-        folder = self.root / "issues"
-        folder.mkdir()
-        issue = folder / "decision.md"
-        ledger = self.ledger()
-        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
-        for path in files:
-            finding = ledger.hold(rule, path, 1, "split", "restructure", "before", "after", blob, "outside")
-            ledger.file_held(finding.finding_id, issue)
-        _ = issue.write_text(f"---\nstatus: open\ntags: [proposal, style]\nunit: {unit_staff_id('names')}\nplan: approved\nstyle_rule: {rule}\nstyle_crate: crates/alpha\nstyle_rule_blob: {blob}\n---\n")
-        self.proposals_field(folder)
-        first_slice = style_plan.read_slices(self.repo, self.tip, files, style_plan.BatchLimits(6, 3000, 5))[0]
-        with (mock.patch.object(berth_board, "read_board", return_value=self.board(*first_slice)),
-              mock.patch.object(style_proposals, "proposal_command")):
-            code, _, errors = self.run_next()
-        self.assertEqual(code, 0, errors)
-        first_ticket = ledger.ticket_open(ticket_owner_id("names"))[0]
-        self.assertLessEqual(len(first_ticket["files"]), 6)
-        self.assertFalse(set(first_ticket["files"]) & set(first_slice))
-        ledger.ticket_drop(first_ticket["id"])
-        self.assertTrue(all(isinstance(finding.build_ticket, style_ledger.NoBuildTicket)
-                            for finding in ledger.proposal_findings(issue)))
-        built: set[str] = set()
-        with mock.patch.object(style_proposals, "proposal_command"):
-            for _ in range(40):
-                code, _, errors = self.run_next()
-                self.assertEqual(code, 0, errors)
-                ticket = ledger.ticket_open(ticket_owner_id("names"))[0]
-                self.assertEqual(ticket["kind"], "proposal")
-                self.assertLessEqual(len(ticket["files"]), 6)
-                self.assertFalse(built & set(ticket["files"]))
-                built.update(ticket["files"])
-                ledger.ticket_checkpoint(ticket["id"], self.tip)
-                not_built = ledger.ticket_merge(ticket["id"])
-                self.assertEqual(not_built, tuple(style_ledger.FindingNotBuilt(identity, approved_renames.NoAppliedCheck("restructure"))
-                                                  for identity in sorted(ticket["finding_ids"])))
-                for identity in ticket["finding_ids"]:
-                    ledger.mark_built(identity)
-                if len(built) == 40:
-                    break
-        self.assertEqual(built, set(files))
-        self.assertTrue(all(isinstance(finding.state, style_ledger.Built) for finding in ledger.proposal_findings(issue)))
 
 if __name__ == "__main__":
     _ = unittest.main()

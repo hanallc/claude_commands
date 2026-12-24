@@ -16,6 +16,11 @@ from unittest import mock
 from scripts.style import rules
 from scripts.style import style_rules
 from scripts.style.candidate_generators import CandidatesSpecError, read_candidates_spec
+from scripts.style.style_reader_test_support import python_reader
+
+
+def setUpModule() -> None:
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @final
@@ -72,10 +77,10 @@ class RuleTests(unittest.TestCase):
         failure = PermissionError("manifest unreadable")
         original = Path.read_text
 
-        def read(source: Path) -> str:
+        def read(source: Path, encoding: str | None = None) -> str:
             if source.name == "Cargo.toml":
                 raise failure
-            return original(source)
+            return original(source, encoding=encoding)
 
         with mock.patch.object(Path, "read_text", read):
             with self.assertRaises(PermissionError) as refused:

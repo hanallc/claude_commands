@@ -51,6 +51,7 @@ Use `/showrunner:units` for production status.
 The root is `$NOTIFIER_STATE_DIR`, default `~/.local/state/notifier`. Each instance is a directory named `^[A-Za-z0-9][A-Za-z0-9._-]*$` holding:
 
 - `conf`: `TARGET`, `EVERY`, `COMMAND` or `PROMPT=scheduled`, `RUN`, `FROM`, `CHECK`, `HOLD`, `ALIGN`, and `TIMEOUT`.
+- A scheduled test timer also stores `TEST_ROLE` in `conf`.
   A scheduled showrunner target is `session:<staff-id>`.
   `COMMAND` holds fixed message text; `PROMPT=scheduled` selects a prompt built at delivery.
   `RUN` holds a command for an instance that sends no message.
@@ -59,13 +60,16 @@ The root is `$NOTIFIER_STATE_DIR`, default `~/.local/state/notifier`. Each insta
   Scheduled showrunner instances store no `FROM`; delivery derives the sender from staff.
   `CHECK` can be empty.
   `HOLD` and `ALIGN` use 0 or 1.
-- `state`: `ENABLED`, `NEXT_DUE`, `LAST_SENT`, `LAST_RESTART`, `LAST_TARGET` (the socket of the last send).
+- `state`: `ENABLED`, `NEXT_DUE`, `LAST_SENT`, `LAST_RESTART`, and `LAST_TARGET`.
+- `LAST_TARGET` stores the last socket for a live role or the last staff address and generation for a test role.
+- `NOTICE_ID` holds a test timer's delivery ID until the send outcome ends the tick.
 - `lock`: the instance's flock. Every read-modify-write of `conf` or `state` holds it, and each file is rewritten whole (temp file, then `mv`).
 - `fire.log` records attempts in local time and UTC.
   - A send logs `<stamp> | exit <rc> | to <target> uds:<socket> | <send.py output>`.
   - A skip logs `<stamp> | skip <reason>`. Reasons include `check timeout`, `check exit <rc>`, `session not running`, `session lookup exit <rc>`, and `hold`.
   - A hold release logs `<stamp> | hold released: socket changed|two intervals`.
   - A run logs `<stamp> | run result exit <rc>` or `<stamp> | run result timeout`. Exit `0` records success.
+  - A line that a run prints with the mark `fire-log: ` logs `<stamp> | <line without the mark>` before its result. `run.log` holds the latest run only.
 
 At the root: `.tick.lock`, `.last_tick` (epoch of the latest tick) and `notifier.log` (instance removals and lock or tick failures). `tick` creates the root only when it is absent.
 
@@ -94,6 +98,9 @@ job (15 s) → notifier.sh tick
   wait for every subshell, release .tick.lock
 ```
 
+After the lock, the tick starts the job `unit-run-end-recovery` (`progress_history.py recover-run-ends`).
+This job also recovers detached runs whose waiter died. See “Detached run recovery” in `long-lived-workers.md`.
+
 A run-only instance (`RUN`) is not run inside the tick. `launch_run` starts `notifier.sh run-due <name>` in its own transient service (`systemd-run --user --collect --quiet --no-block --unit session-notifier-<name>-<pid>-<random>` on Linux; on the Mac a `launchctl submit` job that runs `run-due-and-remove`, which removes its own label). The Mac job is then started with `launchctl kickstart gui/<uid>/<label>`: on macOS 27 a submitted job is only registered and never runs on its own (measured 2026-10-16). With neither launcher, or when the Mac kickstart fails (the tick then removes the label), the tick logs `run launcher unavailable: <name>; waiting after tick` to `notifier.log` and runs the job once it has released `.tick.lock`.
 The job claims its slot and replaces `<instance>/run.log` with the command output. The `zselect` watchdog sends TERM at `TIMEOUT`.
 A background child of the tick would die with the tick's cgroup or launchd job.
@@ -102,7 +109,7 @@ The slot is claimed before the check runs, so a concurrent tick or `fire` cannot
 
 ### Delivery
 
-The notifier resolves `TARGET` through `sessions.py member-socket` for every send.
+For a live role, the notifier resolves `TARGET` through `sessions.py member-socket`.
 For `session:<staff-id>`, the staff row supplies the current session.
 A restarted session can therefore receive messages at its current socket.
 
@@ -121,8 +128,16 @@ Scheduled delivery ignores a stored legacy `FROM` value.
 The next configuration rewrite removes that value.
 
 The notifier sends the prompt with `send.py --text`.
-The key `notifier-<instance>` limits each instance to one queued tick.
+For a live role, the key `notifier-<instance>` limits each instance to one queued tick.
 An undelivered tick replaces the previous queued tick for that instance.
+
+A scheduled test timer stores the staff kind in `TEST_ROLE`.
+A nonempty `TEST_ROLE` enables the `send.py scheduled-target` lookup.
+The notifier reads the staff address and owner generation from standard output.
+It sends to the staff address when the lookup returns a recorded owner.
+Each such tick has its own delivery ID.
+A retry after a lost acknowledgment uses the same delivery ID.
+An uncertain delivery ends that tick, and the next tick uses a new delivery ID.
 
 ### CLI
 
@@ -142,12 +157,12 @@ An undelivered tick replaces the previous queued tick for that instance.
 | `remove <instance>` | Deletes the instance directory. Exits 0 when it is already gone. |
 | `status <instance>` | Target, interval, enabled or stopped, `next_due`, `last_sent`, `last_restart`, `last_tick`, last five `fire.log` lines. |
 | `status` | One line per instance (`<name> every N min next HH:MM enabled\|stopped`), then `last_tick`. |
-| `health <instance>` | Exit 1 if the instance is missing, the last tick is missing or older than 120 s, or the last two results failed. Print the reason. Otherwise exit 0 with `ok` or `ok: stopped`. |
+| `health <instance>` | Exit 1 if the instance is missing or the last tick is missing or older than 120 s. Print `ok: stopped` for a stopped instance. Check the results of an enabled instance as described below. |
 | `tick` | The job's verb. Always exits 0. |
 
-For a send job, health reports `failing: last two sends exit a, b` when both sends exit nonzero.
-For a run-only job, health reports both results, for example `failing: last two runs exit 3, timeout`.
-Health uses `run result` lines because older run logs omit successes.
+For a send job, health exits 1 with `failing: last two sends exit a, b` when the last two sends exit nonzero.
+For a run-only job, health uses the latest `run result` line. It exits 1 with `failing: last run exit <N>` for a nonzero exit or `failing: last run timeout` for a timeout.
+Health exits 0 with `ok` when the results pass these checks or a run-only job has no `run result` line.
 
 `restart`, `start`, `resume`, `interval`, `fire` and a fresh `new` print exactly one line `next_due=<epoch> (<YYYY-MM-DD HH:MM TZ>)`, in local time.
 
@@ -179,6 +194,7 @@ With `HOLD=1`, a tick skips (`skip hold`) while `LAST_SENT > LAST_RESTART`, that
 `update_registration.py register` creates or retargets `showrunner-<staff id>` and stops it.
 The timer retains its owner's fixed staff id for discovery.
 Its configuration stores `PROMPT=scheduled` and targets `session:<staff id>`.
+For a test role, registration also passes `--test-role <kind>`.
 It stores no sender name.
 Registration creates no prompt file.
 The staff id preserves the instance across production renames and session changes.
@@ -230,12 +246,14 @@ A row without a run produces no health check.
 - Every message, `--help` text, comment and docstring under `scripts/` that names a run of `/unit:direct` calls it a "unit run" (`Unit run`, `unit run`, `mid-unit-run`) (user, 2026-10-08); `phase_table.py --help` reads `Show or refresh a unit run's plan phases.` Nothing is called "delegate" (user, 2026-10-20): the directories are `scripts/direct/` and `docs/direct/`, the config is `config/direct.conf`, the variables are `UNIT_*`, the hook module is `scripts/hooks/direct_run.py`, a run's directory is the "unit session directory" (the session-start hook prints `Unit session directory:`), and the agent that receives the work is a "worker". Stored data moves to new names: the history folder is `~/.local/state/unit-history` and the run archive `usage-model/unit-archive` once `unit_runs.py move-history` moves them on each machine; the buildlog field is `unit_session`, renamed in the log files on their next index read; findings record `--caught-by worker`. Until then, and for records already written, these readers keep the old word: the `plan-delegate` and `delegate-archive` folder names, the `plan-delegate` skill in old events, the `delegate_session` field rename, `--caught-by delegate` (accepted and stored as `worker`, and counted in old history), the `delegate.` task names in the history ledger, a phase's `delegated_phase_reservation_state.json`, `/tmp/claude/delegate` and the `delegate-` notifier prefix. The last three go with the old run folder. The roles audit still matches `/unit:delegate` in old transcripts and text.
   The dated review `docs/direct_footprint_review.md` also retains the name. The check: `git grep -niwE 'delegates?' -- scripts commands docs ':!docs/plans'`; any hit outside that list breaks the rule.
 
-- **Run folders and staff.** A new run goes in its director's session folder, `/session/<name>/run/<run id>/`
-  (user decision 8, 2026-11-15); before the session root exists it goes in `/tmp/claude/unit/<run id>/`.
-  Each `run` folder in a session folder is a run root, so a run keeps its id.
+- **Run folders and staff.** A unit has one run folder, `/session/<name>/unit/`, and one folder beside it for each piece of work
+  (user, 2026-12-20, List 5699). The recorder state in that folder holds the run id of the current start.
+  A new start moves the state of the ended run to `unit/ended_runs/<run id>.json`.
+  Without the director's session folder, `prepare_session.sh` exits 2 and starts no run.
+  An older open run stays in `/session/<name>/run/<run id>/` until it ends.
   `scripts/lib/unit_runs.py` reads all run roots at each call, the former `delegate` root included.
   The director's staff row stores the open run in `run`.
-  `prepare_session.sh` sets the pointer.
+  `prepare_session.sh` sets the pointer. With an open run, it prints the folder of that run.
   `end_session.sh` clears the pointer only while it still names that run.
 
 - `prepare_session.sh`'s last line is `Session ready at <dir>`; the `next_due=` or `notifier instance not created:` line comes before it.

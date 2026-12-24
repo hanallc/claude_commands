@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.console_text.test_support import accepting_console_text
+from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents.remote import local_machine
 from scripts.notify import review
 from scripts.production import proposal_issue
@@ -74,6 +74,7 @@ class ProposalIssueTests(unittest.TestCase):
         self.runtime = home / ".local/state/proposal-issue/locks"
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=home))
         self.enterContext(accepting_console_text())
+        _ = self.enterContext(mock.patch("scripts.review_links.decision_items.file_proposal"))
         _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
         self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York", "XDG_RUNTIME_DIR": str(self.runtime),
                                                      "XDG_STATE_HOME": str(home / "key-state"),
@@ -102,14 +103,11 @@ class ProposalIssueTests(unittest.TestCase):
         token = "r" + "b" * 42
         details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
             reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken(token))))
-        with self.assertRaisesRegex(proposal_issue.Refusal, "omit-file-path: /tmp/layout.png"):
-            _ = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Read /tmp/layout.png.",
-                                                    "hana answers this", details)
-        self.assertEqual(list(folder.glob("*.md")), [original])
-        issue = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Words",
+        issue = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Read /tmp/layout.png.",
                                                     "hana answers this", details)
         self.assertEqual(issue.value("proposal_id"), "P2")
         note = issue.path.read_text(encoding="utf-8")
+        self.assertTrue(note.endswith("\n\nRead /tmp/layout.png.\n"))
         self.assertFalse(token in note)
         self.assertFalse("reply_token_sha256" in note)
         self.assertEqual(proposal_issue.number([issue.path], date(2026, 11, 17)), ["number next proposal.md: P2"])
@@ -120,6 +118,19 @@ class ProposalIssueTests(unittest.TestCase):
         assert saved is not None
         self.assertEqual(saved.path, archived)
         self.assertEqual(proposal_issue.review_submission(saved), details)
+
+    def test_browser_proposal_saves_the_words_without_a_text_check(self) -> None:
+        folder = self.root / "issues"
+        folder.mkdir()
+        recipient = next(row.id for row in staff.snapshot().rows if row.name == "hana")
+        title = "the new item tool must not refuse you"
+        words = f"{title}\n\nThe List keeps the original words."
+        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
+            reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken("r" * 43))))
+        with mock.patch.object(review, "review_question") as text_check:
+            issue = proposal_issue.file_review_proposal(folder, recipient, title, words, "hana answers this", details)
+        text_check.assert_not_called()
+        self.assertTrue(issue.path.read_text().endswith(f"\n\n{words}\n"))
 
     def test_f099_proposal_filing_reports_the_missing_document_before_writing(self) -> None:
         recipient, other, *_ = staff.snapshot().find(kind="showrunner")
@@ -399,6 +410,26 @@ class ProposalIssueTests(unittest.TestCase):
             saved_body = destination.read_text().split("\n---\n", 1)[1]
             self.assertEqual(reviewed, "## new proposal\n\n" + saved_body)
             self.assertEqual(draft.read_text(), initial)
+            fields = frontmatter(destination)
+            self.assertEqual(fields["proposed_by"], [fixture_runtime_id("build-report")])
+            self.assertEqual(fields["production_id"], [fixture_runtime_id("hana")])
+
+    def test_number_refuses_a_draft_without_one_proposer(self) -> None:
+        draft = self.root / "draft.md"
+        destination = self.root / "new proposal.md"
+        members = staff.snapshot()
+        member = next(row for row in members.rows if row.name == "build-report")
+        duplicate_id = staff.StaffId(fixture_runtime_id("other-build-report"))
+        duplicate = replace(member, id=duplicate_id, current_session=duplicate_id)
+        with mock.patch.object(staff, "snapshot", return_value=replace(members, rows=(*members.rows, duplicate))):
+            for reference in ("", "absent", member.name):
+                with self.subTest(reference=reference):
+                    _ = draft.write_text(VAULT_ISSUE.replace('proposed_by: "build-report"', f'proposed_by: "{reference}"'))
+                    code, _, errors = self.run_cli("number", "--draft-file", str(draft), str(destination))
+                    self.assertEqual(code, 2)
+                    self.assertIn("proposed_by must identify one staff member", errors)
+                    self.assertFalse(destination.exists())
+        self.assertFalse((record_store.state_root() / "record-ids/proposal.water").exists())
 
     def test_native_proposal_reply_uses_the_named_state(self) -> None:
         today = date(2026, 11, 25)
@@ -421,12 +452,13 @@ class ProposalIssueTests(unittest.TestCase):
         _ = self.issue.write_text(draft)
         with (mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               mock.patch.object(review, "review_question",
-                                return_value=review.QuestionAccepted("Use the new layout.")) as reader):
+                                return_value=review.QuestionReviewFailed("", ("Name the layout.",))) as reader):
             code, _, errors = self.run_cli("number", str(self.issue))
             self.assertEqual(code, 2)
-            self.assertIn("Revise the proposal draft. omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("Name the layout.", errors)
             self.assertEqual(self.issue.read_text(), draft)
-            reader.assert_not_called()
+            reader.assert_called_once()
 
             _ = self.issue.write_text(VAULT_ISSUE + "\nUse the new layout.\n")
             code, _, errors = self.run_cli("number", str(self.issue))
@@ -611,6 +643,27 @@ class ProposalIssueTests(unittest.TestCase):
         before = newer.read_bytes()
         self.assertEqual(self.run_cli("number", str(newer)), (0, "number newer.md: P6\n", ""))
         self.assertEqual(newer.read_bytes(), before)
+
+    def test_number_does_not_offer_a_rewrite_that_changes_the_file_stem(self) -> None:
+        original = VAULT_ISSUE.replace("# body", "Check the panel.")
+        for file, quote in (("Review phase 4.md", "phase 4"), ("Check the layout.md", "Check the panel.")):
+            with self.subTest(quote=quote):
+                path = self.root / file
+                _ = path.write_text(original)
+                title = path.stem
+                body = original.partition("\n---\n")[2]
+                response = {"verdict": "rewrite", "title": "", "action": None,
+                            "body": f"## {title}\n\n{body}", "questions": [],
+                            "failed_rules": [{"rule": "console-standard-5", "quote": quote}]}
+                revised = {"title": "Review the panel", "text": "## Review the panel\n\nCheck the panel now."}
+                runner = ConsoleEditingReviewer((response, revised))
+                with (using_console_reviewer(runner, self.root),
+                      self.assertRaises(proposal_issue.Refusal) as held):
+                    _ = proposal_issue.number([path], date(2026, 11, 17))
+                self.assertIn(f"console-standard-5: {quote}", str(held.exception))
+                self.assertNotIn("The Console check rewrote the draft.", str(held.exception))
+                self.assertEqual(path.read_text(), original)
+                self.assertEqual(len(runner.prompts), 1 if quote == "phase 4" else 2)
 
     def test_create_numbers_a_new_decision(self) -> None:
         template = self.root / "template.yaml"

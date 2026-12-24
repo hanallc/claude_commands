@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -110,6 +111,16 @@ def _unit_problem(unit: str, reason: str) -> None:
     _problem_reporter.get()(unit, reason)
 
 
+def _branch_changes(repo: Path, branch: str, merge_branch: str) -> frozenset[str]:
+    exists = run_git(("git", "-C", str(repo), "show-ref", "--verify", "--quiet",
+                      "refs/heads/" + branch.removeprefix("refs/heads/")),
+                     answers=GitExitAnswers(frozenset({0, 1})))
+    if exists.returncode != 0:
+        return frozenset()
+    return frozenset(filter(None, git(repo, "diff", "--name-only", "--no-renames", "-z",
+                                      f"{merge_branch}...{branch}").split("\0")))
+
+
 def unit_file_holders(repo: Path, doc: Path, ledger: style_ledger.Ledger, own_unit: str = "") -> dict[str, frozenset[str]]:
     resolver = ledger.staff_resolver()
     record = resolver.record
@@ -118,24 +129,26 @@ def unit_file_holders(repo: Path, doc: Path, ledger: style_ledger.Ledger, own_un
     units = _unit_file_sources(owner, resolver)
     if parent is not None:
         units = (*_unit_file_sources(parent, resolver), *units)
+    worktrees = dict.fromkeys(row.worktree for row in units if not isinstance(row, UnitTicketsOnly))
+    branches = dict.fromkeys((row.branch, row.merge_branch) for row in units
+                             if isinstance(row, UnitWorktree) and "HEAD" not in (row.branch, row.merge_branch))
     holders: dict[str, frozenset[str]] = {}
-    for row in units:
-        busy: set[str] = set()
-        if isinstance(row, UnitWorktree) and "HEAD" in (row.branch, row.merge_branch):
-            source = "unit" if row.branch == "HEAD" else "production"
-            _unit_problem(row.unit, f"the {source} worktree has a detached HEAD")
-        elif isinstance(row, UnitWorktree):
-            exists = run_git(("git", "-C", str(repo), "show-ref", "--verify", "--quiet",
-                              "refs/heads/" + row.branch.removeprefix("refs/heads/")),
-                             answers=GitExitAnswers(frozenset({0, 1})))
-            if exists.returncode == 0:
-                busy.update(filter(None, git(repo, "diff", "--name-only", "--no-renames", "-z", f"{row.merge_branch}...{row.branch}").split("\0")))
-        if not isinstance(row, UnitTicketsOnly) and (row.worktree / ".git").exists():
-            busy.update(changed_files(row.worktree))
-        if str(row.staff_id) != own_unit:
-            for ticket in ledger.ticket_open(str(row.staff_id)):
-                busy.update(ticket["files"])
-        holders[row.unit] = holders.get(row.unit, frozenset()) | frozenset(busy)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        dirty = {worktree: executor.submit(changed_files, worktree)
+                 for worktree in worktrees if (worktree / ".git").exists()}
+        committed = {pair: executor.submit(_branch_changes, repo, *pair) for pair in branches}
+        for row in units:
+            busy: set[str] = set()
+            if isinstance(row, UnitWorktree) and "HEAD" in (row.branch, row.merge_branch):
+                source = "unit" if row.branch == "HEAD" else "production"
+                _unit_problem(row.unit, f"the {source} worktree has a detached HEAD")
+            elif isinstance(row, UnitWorktree):
+                busy.update(committed[row.branch, row.merge_branch].result())
+            if not isinstance(row, UnitTicketsOnly) and row.worktree in dirty:
+                busy.update(dirty[row.worktree].result())
+            if str(row.staff_id) != own_unit:
+                busy.update(ledger.open_ticket_files(str(row.staff_id)))
+            holders[row.unit] = holders.get(row.unit, frozenset()) | frozenset(busy)
     return holders
 
 

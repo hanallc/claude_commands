@@ -29,6 +29,7 @@ from types import ModuleType
 from typing import ClassVar, TextIO, TypedDict, cast, override
 from unittest.mock import patch
 
+from scripts.direct import work_record
 from scripts.direct.recorder_fixture import LauncherFixture, configure_launcher_fixture, launcher_environment, prepare_launcher_runtime
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
@@ -60,7 +61,7 @@ def changed_files(root: Path, before: dict[Path, bytes]) -> tuple[FirstDispatchA
                  if before.get(relative) != content)
 
 
-CLAUDE_REGISTRY = registry_text({'assignments': {'direct': 'claude'}, 'direct.claude': {'impl': 'opus:high', 'test': 'opus:high', 'fix': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
+CLAUDE_REGISTRY = registry_text({'roles': {'worker': 'claude:opus:high', 'worker.review': None}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
 
 @contextmanager
 def direct_launcher_helpers() -> Generator[None]:
@@ -339,8 +340,8 @@ class AssignClaudeLauncherFixture(LauncherFixture):
         _ = (self.root / "scripts/__init__.py").write_text(
             "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n")
         # Keep each copied module in the fixture checkout.
-        for relative in ("astra/astra_roles.py", "astra/astra_work.py", "astra/design_roles.py",
-                     "direct/simplify_daily.py", "lib/nix_env.py", "lib/scratch.py",
+        for relative in ("agents/staff_record.py", "astra/astra_work.py",
+                     "lib/nix_env.py", "lib/scratch.py",
                      "message/relay_identity.py", "message/repeat_guard.py",
                      "production/showrunners.py", "production/staff.py", "whoami/account.py"):
             destination = self.root / "scripts" / relative
@@ -428,6 +429,11 @@ class AssignClaudeLauncherFixture(LauncherFixture):
             directory = session / "phases"
             directory.mkdir(exist_ok=True)
             phase = directory / "3"
+            # The recorder keeps the work record in the phase folder. The link moves it to the run folder.
+            record = phase / work_record.FILE
+            if not phase.is_symlink() and list(phase.glob("*")) == [record]:
+                _ = record.replace(session / work_record.FILE)
+                phase.rmdir()
             if not phase.exists():
                 phase.symlink_to("..", target_is_directory=True)
         command = ["bash", str(self.assign_script), "--role", "implement" if kind == "impl" else kind,
@@ -536,7 +542,9 @@ printf '%s\\n' '{answer}'
                        for path in (self.root / "sessions").glob("*.json")]
             session_id = next((str(row["sessionId"]) for row in records if row["name"] == to), "")
             if session_id:
-                transcript = next((self.root / ".claude/projects").rglob(f"{session_id}.jsonl"))
+                transcript = next((path for home in (".claude2", ".claude")
+                                   for path in (self.root / home / "projects").rglob(f"{session_id}.jsonl")), None)
+                assert transcript is not None, f"Missing fixture transcript for {session_id}"
                 environment.update({"STUB_TRANSCRIPT": str(transcript),
                                     "CLAUDE_PROJECTS_DIR": str(transcript.parent.parent),
                                     "CLAUDE_WORKER_SEND_SCRIPT": str(self.root / "send"),
@@ -640,7 +648,7 @@ if len(_probe_sys.argv) > 1 and _probe_sys.argv[1] in {commands!r}:
         self, session_dir: Path, registry_row: str, *, kind: str = "impl"
     ) -> subprocess.CompletedProcess[str]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"direct.claude": {"impl": registry_row}}, base_text=CLAUDE_REGISTRY)
+        _ = write_registry(registry, {"roles": {"worker.implement": "claude:" + registry_row}}, base_text=CLAUDE_REGISTRY)
         environment = self.launch_environment(session_dir)
         return self.run_assignment(self.assign_command(session_dir, kind=kind), environment)
 

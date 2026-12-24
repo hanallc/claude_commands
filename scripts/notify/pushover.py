@@ -18,6 +18,11 @@ The keys are in KEYS_FILE (PUSHOVER_USER, PUSHOVER_TOKEN; 0600, filled in by the
 user). Nothing here prints them. (user, 2026-10-05) Each LOG_FILE JSON line
 holds the local time, source, priority, posted title and message, and outcome.
 
+The phone message and its delivery log show one empty line between the action and the body.
+Kept and held messages use a single line break before the body.
+The aws.snapshot_failed template names the refused read and its region.
+Its action points to For you on the console. Its body includes the For you link when available.
+
 Every posted push ends with one line after review: "Sent by: <sender> · Template: <text id>",
 or "Sent by: <sender> · Template: none (free text)" for a legacy kept push. The
 sender is the source; "send.py in hana" shows as "hana". A long body is cut so that last line
@@ -57,6 +62,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import ClassVar, NotRequired, TypedDict, cast
 
+from scripts.production import list_records
+from scripts.alerts import registry, switch
 from scripts.lib import conf
 from scripts.message import session_send
 from scripts.notify import review
@@ -67,8 +74,7 @@ from scripts.notify import silence
 from scripts.notify import decision_priority
 from scripts.notify.phone_footer import MESSAGE_MAX, phone_footer, sender_name
 from scripts.notify.push_catalog import (NATE_ADHOC_TEXT_ID, NEEDS_GO_ASK, NEEDS_GO_TEXT,
-                                         PAID_CREDIT_ACTION_PREFIX, RESTART_FAILED_TEXT_ID,
-                                         remaining_credit_accounts)
+                                         PAID_CREDIT_ACTION_PREFIX, remaining_credit_accounts)
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionAllowed, ActionRefused,
                          ActionRequired, ActionUnstated, UserAction, notification_body, notification_header,
                          notification_message, parse_user_action, phone_message, read_notification, refused_at,
@@ -81,7 +87,6 @@ CANCEL_URL = "https://api.pushover.net/1/receipts/cancel_by_tag/{tag}.json"
 KEYS_FILE = Path.home() / ".config" / "pushover" / "env"
 LOG_FILE = Path.home() / ".local" / "state" / "notify" / "pushover.jsonl"
 PRIORITIES = ("0", "1", "2")
-TOKEN_ALERT_IDS = token_expiry.ALERT_IDS | {token_expiry.LEGACY_MAC_EXPIRY_ID}
 TOKEN_APPROVAL_REQUIRED = "Token alert template needs current approval"
 PAID_CREDIT_TEXT_IDS = frozenset({"quota.paid_credits", "quota.paid_credits_queued"})
 PAID_CREDIT_ACCOUNT = re.compile(r"codex[1-9][0-9]*")
@@ -276,28 +281,25 @@ def validate_needs_go_values(values: dict[str, str]) -> None:
         raise GoPushRefused(f"{NEEDS_GO_TEXT} takes session, item and optional ask. Missing {sorted(missing)}. Extra {sorted(extra)}.")
     if not re.fullmatch(r"[1-9][0-9]*", values["item"]):
         raise GoPushRefused(f"{NEEDS_GO_TEXT} needs a positive List item number in --value item")
-    if "ask" in values and not the_list.ASK_ID.fullmatch(values["ask"]):
+    if "ask" in values and not list_records.ASK_ID.fullmatch(values["ask"]):
         raise GoPushRefused(f"{NEEDS_GO_TEXT} needs a List ask ID such as A1 in --value ask")
     session = values["session"]
     if not session.strip() or session.splitlines() != [session]:
         raise GoPushRefused(f"{NEEDS_GO_TEXT} needs one nonempty line in --value session")
 
 
-def _answerable_go_asks(item: str) -> tuple[the_list.Ask, ...]:
+def _answerable_go_asks(item: str) -> tuple[list_records.Ask, ...]:
     try:
         members = staff.snapshot()
-        row = record_store.list_keeper(conf.read_or_repository("console"), members)
+        keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members).id
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot find the List record for L{item}: {error}") from error
-    if row is None:
-        raise GoListReadFailed(f"Cannot find the List record for L{item}: the List keeper is unavailable")
-    keeper = row.id
-    path = the_list.folder(keeper) / f"L{item}.md"
+    path = list_records.folder(keeper) / f"L{item}.md"
     try:
-        record = the_list.load(keeper, f"L{item}")
+        record = list_records.load(keeper, f"L{item}")
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot read List record {path}: {error}") from error
-    return tuple(ask for ask in the_list.answerable_asks(record, members) if ask.kind == the_list.AskKind.GO)
+    return the_list.go_requests(record, members)
 
 
 def _resolve_go_ask(values: dict[str, str]) -> tuple[GoAskReference, str]:
@@ -484,6 +486,13 @@ def refuse(source: str, priority: str, title: str, message: str, reason: str) ->
     return 2
 
 
+def _switched_off_reason(text_id: str) -> str:
+    number = registry.NIXOS_ALERT_NUMBERS.get(text_id)
+    if number is not None and not switch.allowed(number):
+        return f"the Alerts page switched alert {number} off"
+    return ""
+
+
 def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -> int:
     if "--text-id" not in argv:
         print("pushover: " + push_texts.TEMPLATE_REQUIRED, file=sys.stderr)
@@ -501,6 +510,9 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
     if not arguments["text_id"]:
         print("pushover: " + push_texts.TEMPLATE_REQUIRED, file=sys.stderr)
         return 2
+    if reason := _switched_off_reason(arguments["text_id"]):
+        print(f"pushover: skipped: {reason}")
+        return 0
     priority = arguments["priority"]
     source = arguments["source"] if arguments["source"] is not None else parent_source()
     title = arguments["title"][:TITLE_MAX]
@@ -544,7 +556,7 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
     approved = push_texts.approval_date(arguments["text_id"]) if registered_text else ""
     if arguments["text_id"] == "quota.claude_expiry" and not approved:
         return refuse(source, priority, title, message, "Claude expiry template needs current approval")
-    if arguments["text_id"] in TOKEN_ALERT_IDS and not approved:
+    if arguments["text_id"] in token_expiry.ALERT_IDS and not approved:
         return refuse(source, priority, title, message, TOKEN_APPROVAL_REQUIRED)
     if user_asked:
         detail = "user asked"
@@ -631,7 +643,7 @@ def send(argv: list[str], keys_file: Path = KEYS_FILE, post: Post = http_post) -
 def request_template_fix(record: ReviewedPushRecord) -> None:
     """Direct timer callers use the sender's daily repair-notice handler too."""
     try:
-        _ = subprocess.Popen(session_send.send_argv("template-fix", json.dumps(record)),
+        _ = subprocess.Popen(session_send.send_argv("template-fix", json.dumps(record), urgent=False),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as error:
@@ -726,7 +738,7 @@ def deliver_here(push: silence.KeptPush, keys_file: Path = KEYS_FILE, post: Post
 
 
 def _can_keep(push: silence.KeptPush) -> bool:
-    return (push["priority"] != "2" and push["text_id"] not in TOKEN_ALERT_IDS | {"quota.claude_expiry"}
+    return (push["priority"] != "2" and push["text_id"] not in token_expiry.ALERT_IDS | {"quota.claude_expiry"}
             and push.get("silence_policy", silence.SilencePolicy.KEEP_DURING_SILENCE) == silence.SilencePolicy.KEEP_DURING_SILENCE)
 
 
@@ -734,7 +746,7 @@ def _deliver_here(push: silence.KeptPush, identity: push_reference.PushIdentity,
                   keys_file: Path, post: Post, *, locked: bool = False) -> int:
     source, priority, title, message = push["source"], push["priority"], push["title"], push["message"]
     detail, _ = paid_credit_details(push)
-    if push["text_id"] == "quota.claude_expiry" or push["text_id"] in TOKEN_ALERT_IDS:
+    if push["text_id"] == "quota.claude_expiry" or push["text_id"] in token_expiry.ALERT_IDS:
         if silence.active_locked() if locked else silence.active():
             return refuse(source, priority, title, message, "silence is active")
     elif _can_keep(push):
@@ -747,24 +759,6 @@ def _deliver_here(push: silence.KeptPush, identity: push_reference.PushIdentity,
             return 0
     return _post_message(identity, priority, title, message, keys_file, post, detail, push["text_id"],
                          header=push.get("header")).exit_code
-
-
-def _update_kept_restart_failure(action: UserAction, body: str) -> push_texts.RenderedPush | None:
-    """Read the session and account from the saved legacy text."""
-    prefix = "In the Claude session named natedev on the natedev computer, run /agents restart "
-    if not isinstance(action, ActionRequired) or not action.text.startswith(prefix) or not action.text.endswith("."):
-        return None
-    account = action.text[len(prefix):-1]
-    prefix = "After your restart request, "
-    if not body.startswith(prefix):
-        return None
-    session, found, _ = body[len(prefix):].partition(f" on Claude account {account} did not restart on ")
-    if not found or re.match(r"(?:one|[0-9]+) sessions?\b", session, re.IGNORECASE):
-        return None
-    try:
-        return push_texts.render(RESTART_FAILED_TEXT_ID, session=session, account=account, identity="")
-    except ValueError:
-        return None
 
 
 def refresh_paid_credit_action(push: silence.KeptPush, account: str, action: UserAction) -> UserAction:
@@ -788,27 +782,18 @@ def refresh_paid_credit_action(push: silence.KeptPush, account: str, action: Use
 
 
 def post_kept(push: silence.KeptPush, keys_file: Path = KEYS_FILE, post: Post = http_post) -> int:
-    """Drop settled requests and retired alerts before posting kept pushes."""
+    """Check if each kept push still qualifies before posting it."""
     reference = push.get("reference", push_reference.NO_REFERENCE)
     text_id = push["text_id"]
-    reason = ""
+    reason = _switched_off_reason(text_id)
     confirmed_open = False
     identity = silence.push_identity(push)
     title = push["title"]
     action, body, session = read_notification(push["message"], push.get("header"))
-    if text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
+    if not reason and text_id and not any(entry.id == text_id for entry in push_texts.catalog()):
         reason = f"retired template {text_id}"
-    else:
-        if text_id == RESTART_FAILED_TEXT_ID and (
-                title == "Claude coding work remains stopped"
-                or (isinstance(action, ActionRequired) and "/agents restart " in action.text)):
-            rendered = _update_kept_restart_failure(action, body)
-            if rendered is None:
-                reason = "restart failure lacks saved resume values"
-            else:
-                title = rendered.posted_title
-                action, body, session = rendered.action, rendered.posted_body, rendered.session
-        if text_id in TOKEN_ALERT_IDS and not push_texts.approval_date(text_id):
+    elif not reason:
+        if text_id in token_expiry.ALERT_IDS and not push_texts.approval_date(text_id):
             reason = TOKEN_APPROVAL_REQUIRED
         if reference["kind"] == "question":
             try:
@@ -900,7 +885,7 @@ def _post_message(identity: push_reference.PushIdentity, priority: str, title: s
                   keys_file: Path, post: Post, detail: str, text_id: str, *, header: str | None = None) -> PostResult:
     """Every push to the phone goes out here, with its sender and template on one last line."""
     source = identity.sender
-    if text_id in TOKEN_ALERT_IDS and not push_texts.approval_date(text_id):
+    if text_id in token_expiry.ALERT_IDS and not push_texts.approval_date(text_id):
         _ = refuse(source, priority, title, message, TOKEN_APPROVAL_REQUIRED)
         return PostRejected(TOKEN_APPROVAL_REQUIRED, 2)
     suffix = f", {detail}" if detail else ""

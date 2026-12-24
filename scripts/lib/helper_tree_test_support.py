@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import cache
+import importlib.util
 from itertools import takewhile
 from pathlib import Path
 import os
@@ -10,12 +11,14 @@ import shutil
 from time import perf_counter
 from typing import NamedTuple
 
+from scripts.lib import testing_folders
+
 SOURCE = Path(__file__).resolve().parents[2]
 COPY_HELPERS = (
     "scripts/lib", "scripts/buildlog", "scripts/copies", "scripts/mac_test", "scripts/message",
     "scripts/production", "scripts/agents", "scripts/direct", "scripts/hooks", "scripts/lint", "scripts/herdr",
     "scripts/build_hold", "scripts/build_queue", "scripts/build_targets", "scripts/test_times", "scripts/aws_target",
-    "scripts/worktree",
+    "scripts/worktree", "scripts/alerts", "scripts/berth",
 )
 VERIFY_HELPERS = (*COPY_HELPERS, "scripts/whoami", "scripts/notify")
 VERIFY_TEST_ENVIRONMENT = frozenset({
@@ -30,6 +33,8 @@ FIXTURE_OWNER = "test fixture"
 def verify_test_environment() -> dict[str, str]:
     """Read the allowed caller settings, set the fixture locale, and name the fixture owner."""
     environment = {name: value for name, value in os.environ.items() if name in VERIFY_TEST_ENVIRONMENT}
+    # A verify pin publishes its folder, so the fixture keeps this test run's marker.
+    environment.update(testing_folders.run_environment())
     environment["LANG"] = environment["LC_ALL"] = "C"
     environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
     return environment
@@ -69,6 +74,30 @@ def helper_files(folders: tuple[str, ...]) -> tuple[Path, ...]:
     selected = tuple(Path(name).parts for name in ("scripts/lib", *folders))
     return tuple(relative for relative in runtime_files()
                  if any(relative.parts[:len(folder)] == folder for folder in selected))
+
+
+@cache
+def verify_bytecode_files() -> dict[Path, list[str]]:
+    """Group the gate's compiled helpers once for all private homes."""
+    files: dict[Path, list[str]] = {}
+    for relative in helper_files(VERIFY_HELPERS):
+        if relative.suffix != ".py":
+            continue
+        folder = relative.parent / "__pycache__"
+        names = files.setdefault(folder, [])
+        name = Path(importlib.util.cache_from_source(relative.name)).name
+        if (SOURCE / folder / name).is_file():
+            names.append(name)
+    return files
+
+
+def link_verify_bytecode(home: Path) -> None:
+    """Keep cache folders private so a child can replace a link without changing the checkout."""
+    for folder, names in verify_bytecode_files().items():
+        destination = home / ".claude" / folder
+        destination.mkdir()
+        for name in names:
+            (destination / name).symlink_to(SOURCE / folder / name)
 
 
 def copy_helpers(home: Path, *folders: str) -> Path:

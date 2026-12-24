@@ -1,17 +1,13 @@
 """Admission socket client, with bounded queries and replay-safe acquisitions."""
 from __future__ import annotations
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
 
 import argparse
 from collections import deque
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from enum import Enum, auto
 from importlib import import_module
 import errno
@@ -19,20 +15,55 @@ import json
 import math
 import os
 from pathlib import Path
+from runpy import run_path
 from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE, SelectorKey
 import socket
 import shlex
 import subprocess
 import sys
+import time
 from types import TracebackType
-from typing import TYPE_CHECKING, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Callable, IO, Protocol, TextIO, cast
 import uuid
+
+
+def _placement_startup_lock() -> int | None:
+    """Restart the place-step CLI with its read lock held."""
+    if __name__ != "__main__" or sys.argv[1:2] != ["place-step"]:
+        return None
+    marker = "DEVTOOLS_PLACEMENT_MOVE_LOCK_FD"
+    inherited = os.environ.pop(marker, "")
+    if inherited:
+        fd = int(inherited)
+        os.set_inheritable(fd, False)
+        return fd
+    root = Path(__file__).resolve().parents[2]
+    lock_file = root / "scripts/lib/checkout_move_lock.py"
+    shared = cast(Callable[[], AbstractContextManager[int]], run_path(str(lock_file))["shared"])
+    with shared() as fd:
+        os.set_inheritable(fd, True)
+        environment = {**os.environ, marker: str(fd)}
+        if __spec__ is not None:
+            inherited_path = environment.get("PYTHONPATH", "")
+            startup = str(root / "scripts/lib/python_startup")
+            environment["PYTHONPATH"] = os.pathsep.join(filter(None, (startup, inherited_path)))
+        os.execve(sys.executable, sys.orig_argv, environment)
+
+
+_startup_move_lock = _placement_startup_lock()
+
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
+from scripts.build_queue.admission_wire import parse_run_identity as parse_run_identity
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
 from scripts.build_hold import owning_session
@@ -48,9 +79,10 @@ from scripts.build_queue.system_clock import SystemClock
 from scripts.lib import conf, process_stat
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 
-BUILDS_SESSION = "builds"
+ITEM_ENV = "BUILDLOG_ITEM"
+ITEM_SOURCE_ENV = "BUILDLOG_ITEM_SOURCE"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
-LOADED_ADMISSION_CODE_VERSION = os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code.admission_code_version()
+LOADED_ADMISSION_CODE_VERSION = admission_code.caller_code_version()
 
 class ClientClock(Protocol):
     def now(self) -> float: ...
@@ -65,7 +97,8 @@ class PlacementConstraintBuilder(Protocol):
                  kind: placement.CommandKind,
                  command: tuple[str, ...], session: placement.SubmittingSession,
                  source_key: execution_identity.SourceIdentity, routing: target_config.Routing,
-                 selection: step_selection.TargetSelection, *, writes_tree: bool) -> placement.PlacementConstraints: ...
+                 selection: step_selection.TargetSelection, *, writes_tree: bool,
+                 gpu_test_targets: tuple[str, ...] = ()) -> placement.PlacementConstraints: ...
 
 
 def placement_constraint_builder() -> PlacementConstraintBuilder:
@@ -87,6 +120,63 @@ class CheckerFailure(ValueError):
 
 class _QueueUnreachable(Exception):
     pass
+
+
+# place-step --no-retry exits with this status in an outage; the caller's shell waits and calls again.
+PLACEMENT_OUTAGE_STATUS = 69
+
+
+class OutageHandOff(Exception):
+    """The service is unreachable and the caller's shell waits out the outage, so no Python process stays open in it."""
+
+    def __init__(self, since: float, reconnect_seconds: float, noticed: float) -> None:
+        super().__init__(since, reconnect_seconds, noticed)
+        self.since: float = since
+        self.reconnect_seconds: float = reconnect_seconds
+        self.noticed: float = noticed
+
+
+@dataclass
+class _NoRetry:
+    """The wall times of the outage start and of its last outage line; None when this call is the first."""
+    since: float | None
+    noticed: float | None = None
+
+
+_no_retry: _NoRetry | None = None
+
+
+def _continues_outage() -> bool:
+    return _no_retry is not None and _no_retry.since is not None
+
+
+def _outage_last_line() -> float | None:
+    """The wall time of the last outage line when this call continues an outage; None otherwise."""
+    if _no_retry is None or _no_retry.since is None:
+        return None
+    return _no_retry.noticed if _no_retry.noticed is not None else _no_retry.since
+
+
+@contextmanager
+def outage_hand_off(since: float | None, noticed: float | None) -> Generator[None]:
+    """A placement call in this scope raises OutageHandOff in an outage, so no Python process waits it out (List 2710).
+
+    since and noticed continue an outage that an earlier call handed off; None starts a new one.
+    """
+    global _no_retry
+    previous = _no_retry
+    _no_retry = _NoRetry(since, noticed)
+    try:
+        yield
+    finally:
+        _no_retry = previous
+
+
+def _end_outage() -> None:
+    """A reply ends the outage, so later calls of this process print no second reconnect line."""
+    global _no_retry
+    if _continues_outage():
+        _no_retry = _NoRetry(None)
 
 
 def _whole_seconds(key: str, fallback: int) -> int:
@@ -146,7 +236,7 @@ type DeadlineStop = AcquisitionDeadline | CheckerFailure
 type CheckDeadline = Callable[[], DeadlineStop | None]
 type AdmissionRequest = wire.AdmitRequest | wire.LaunchRequest | wire.ServiceEstimateRequest
 type AdmissionReply = wire.Admitted | wire.LaunchAdmitted | wire.Refused
-type CallReply = AdmissionReply | wire.Ok | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
+type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
 
 
 @dataclass
@@ -398,9 +488,9 @@ def _waits_for_live_service(request: wire.Request) -> bool:
         isinstance(request, status_wire.PlacementStatusRequest) and not request.include_permission)
 
 
-def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.PlacementRequest
+def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.MachinePinRequest | wire.PlacementRequest
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
-           | wire.CancelPlacement | wire.SettlementRequest
+           | wire.CancelPlacement | wire.SettlementRequest | wire.EndStepPlanRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
     if wait_for_service and _waits_for_live_service(request):
         reply = _call(request, lambda _wait: None, report_refusal=False)
@@ -489,6 +579,11 @@ def _print_placement_status(episode: str, attempt: str) -> int:
 def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = True
                       ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus:
     """Request a durable destination without selecting a fallback in the caller."""
+    from scripts.build_queue.admission_records import NoStepPlan
+
+    if (isinstance(request.plan, NoStepPlan) and isinstance(request.run, wire.RunIdentity)
+            and isinstance(request.purpose, placement.NormalStep)):
+        request = replace(request, plan=caller_step_plan())
     reply = _call(request, lambda _wait: None, report_refusal=report_refusal)
     if isinstance(reply, LeftQueue):
         raise _QueueLeft()
@@ -497,6 +592,8 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
             raise RunReplaced(line)
         if reply.reason.startswith(NAMED_MACHINES_RULE):
             raise NamedMachinesRefused(reply.reason)
+        if reply.reason.startswith("--replace "):
+            raise PlacementRefused(reply.reason)
         raise wire.AdmissionUnavailable(reply.reason)
     if isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted, wire.PlacementWait, wire.DispatchStatus)):
         return reply
@@ -521,6 +618,8 @@ def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", rep
     if isinstance(reply, wire.Refused):
         if (line := replaced_line(reply.reason, unit)) is not None:
             raise RunReplaced(line)
+        if reply.reason.startswith("--replace "):
+            raise PlacementRefused(reply.reason)
         if not report_refusal:
             raise wire.AdmissionUnavailable(reply.reason)
     raise wire.AdmissionUnavailable("invalid prerequisite answer")
@@ -812,7 +911,11 @@ class RunReplaced(wire.AdmissionUnavailable):
     """A newer run of the unit took the place of this run."""
 
 
-class NamedMachinesRefused(wire.AdmissionUnavailable):
+class PlacementRefused(wire.AdmissionUnavailable):
+    """The service refused the request and gave the caller a reason."""
+
+
+class NamedMachinesRefused(PlacementRefused):
     """The queue refused the named machines of a caller that is not a showrunner (List 845)."""
 
 
@@ -873,11 +976,11 @@ def _has_live_ancestor(owner_pid: int, owner_start: str) -> bool:
     return False
 
 
-def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoOuterReservation:
-    """Find the live parent reservation for this queue or the shared CPU pool."""
+def _outer_row(*, match_cpu_pool: bool) -> tuple[OuterReservation, dict[str, object]] | None:
+    """Find the live parent reservation for this queue or the shared CPU pool, with its state row."""
     marker = os.environ.get(RESERVED_STEP_ENV, "")
     if not marker:
-        return NoOuterReservation()
+        return None
     from scripts.build_queue import admission_records as records
     from scripts.buildlog import store
 
@@ -885,7 +988,7 @@ def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoO
         reservation, raw_pid, directory, *resources = marker.split("\t")
         pid = int(raw_pid)
         if not reservation or pid <= 0 or len(resources) > 2:
-            return NoOuterReservation()
+            return None
         if resources:
             socket_path, *cpu_pool = resources
             parent_socket = Path(socket_path or DEFAULT_ADMISSION_SOCKET)
@@ -895,18 +998,18 @@ def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoO
             same_queue = Path(directory).resolve() == (store.root() / "admission").resolve()
             same_cpu_pool = False
         if not (same_queue or same_cpu_pool):
-            return NoOuterReservation()
+            return None
         start = records.process_start_time(pid)
         if start is None or not _has_live_ancestor(pid, start):
-            return NoOuterReservation()
+            return None
         state = cast(object, json.loads((Path(directory) / "state.json").read_text()))
     except (OSError, ValueError):
-        return NoOuterReservation()
+        return None
     if not isinstance(state, dict):
-        return NoOuterReservation()
+        return None
     reservations = cast(dict[str, object], state).get("reservations")
     if not isinstance(reservations, dict):
-        return NoOuterReservation()
+        return None
     for value in cast(dict[str, object], reservations).values():
         if not isinstance(value, dict):
             continue
@@ -917,8 +1020,41 @@ def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoO
                 and isinstance(owner, dict)
                 and cast(dict[str, object], owner).get("pid") == pid
                 and cast(dict[str, object], owner).get("start_time") == start):
-            return OuterReservation(reservation, pid)
-    return NoOuterReservation()
+            return OuterReservation(reservation, pid), row
+    return None
+
+
+def outer_reservation(*, match_cpu_pool: bool = False) -> OuterReservation | NoOuterReservation:
+    """Find the live parent reservation for this queue or the shared CPU pool."""
+    found = _outer_row(match_cpu_pool=match_cpu_pool)
+    return NoOuterReservation() if found is None else found[0]
+
+
+SELF_CGROUP = Path("/proc/self/cgroup")
+
+
+def in_reservation(reservation: str) -> bool:
+    """This process runs in the scope of reservation, the live outer reservation of this queue.
+
+    The reservation sidecar names the scope. A scope in the detached run slice counts only when
+    BUILDLOG_STEP_SCOPE names it.
+    """
+    found = _outer_row(match_cpu_pool=False)
+    if found is None or found[0].reservation != reservation:
+        return False
+    sidecar = found[1].get("sidecar")
+    if not isinstance(sidecar, str) or not sidecar:
+        return False
+    try:
+        scope = Path(sidecar).read_text().strip()
+        lines = SELF_CGROUP.read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        if line.startswith("0::") and "/builds.slice/" in line and f"/sys/fs/cgroup{line[3:]}" == scope:
+            return ("/builds.slice/builds-detached.slice/" not in line
+                    or os.environ.get("BUILDLOG_STEP_SCOPE") == scope)
+    return False
 
 
 def nested_reservation_reason() -> str:
@@ -937,7 +1073,7 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
           refresh: Callable[[], wire.AdmitRequest | wire.LaunchRequest] | None = None,
           *, attempt: Callable[[], None] = _no_attempt_hook, report_refusal: bool = True,
           configuration: records.MemoryConfig | wire.AcquisitionTiming | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE
-          ) -> wire.Admitted | wire.LaunchAdmitted | wire.Refused | wire.Ok | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply:
+          ) -> CallReply:
     def refuse(reason: str, *, checker: bool = False) -> wire.Refused:
         return _refused(reason, checker=checker) if report_refusal else wire.Refused(reason)
 
@@ -946,6 +1082,14 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
         reason = nested_reservation_reason()
         if reason:
             return refuse(reason)
+        try:
+            if isinstance(request, wire.ServiceEstimateRequest):
+                if request.item is None and (item := _request_item()) is not None:
+                    request = replace(request, item=item)
+            elif request.identity.item is None and (item := _request_item()) is not None:
+                request = replace(request, identity=replace(request.identity, item=item))
+        except ValueError as error:
+            return refuse(str(error), checker=True)
     acquisition = _is_placement_control(request) or isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest,
         wire.BuildHistoryRequest, wire.PlacementRequest, wire.PrerequisiteReport))
     retry = _ACQUISITION_RETRY.get() if acquisition else None
@@ -973,6 +1117,9 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
             reply = _run_admission(request, on_wait, refresh, attempt, retry, resolved, refuse)
         else:
             reply = _control_reply(request, retry, resolved, refuse)
+        if (isinstance(request, wire.PlacementRequest) and isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted))
+                and reply.item is None and request.identity.item is not None):
+            reply = replace(reply, item=request.identity.item)
         if not report_refusal and not isinstance(reply, wire.Refused) and isinstance(resolved, records.MemoryConfig):
             records.warn_configuration_diagnostics(resolved.diagnostics)
         return reply
@@ -998,8 +1145,9 @@ def _unreachable(configuration: records.MemoryConfig | wire.AcquisitionTiming, *
 def _begin_unreachable(retry: AcquisitionRetry, configuration: records.MemoryConfig | wire.AcquisitionTiming) -> None:
     if retry.unreachable_deadline == float("inf"):
         retry.unreachable_deadline = CLOCK.monotonic() + configuration.unreachable_limit_seconds
-        duration = _unreachable_duration(configuration.unreachable_limit_seconds)
-        print(f"build queue not reachable; trying for {duration}", file=sys.stderr)
+        if not _continues_outage():
+            duration = _unreachable_duration(configuration.unreachable_limit_seconds)
+            print(f"build queue not reachable; trying for {duration}", file=sys.stderr)
 
 
 @dataclass
@@ -1039,15 +1187,21 @@ def _transport_failure(error: OSError, retry: AcquisitionRetry,
                        *, bound_outage: bool) -> bool:
     restarted = isinstance(error, TransportUnavailable) or error.errno in (errno.ECONNRESET, errno.EPIPE)
     if bound_outage and not isinstance(configuration, wire.CleanupTiming) and (
-            restarted or isinstance(error, (FileNotFoundError, ConnectionRefusedError))):
+            restarted or isinstance(error, (FileNotFoundError, ConnectionRefusedError, TimeoutError))):
         _begin_unreachable(retry, configuration)
     if not restarted:
         interval = (configuration.outage_notice_seconds if not isinstance(configuration, (wire.AcquisitionTiming, wire.CleanupTiming))
                     else configuration.silence_seconds)
-        if CLOCK.monotonic() - retry.last_outage_line >= interval:
+        # A call that continues an outage has no earlier line in this process: it reads the last line time from the shell.
+        last_line = _outage_last_line()
+        due = (time.time() - last_line >= interval if last_line is not None
+               else CLOCK.monotonic() - retry.last_outage_line >= interval)
+        if due:
             reason = "no socket" if isinstance(error, FileNotFoundError) else "connect refused" if isinstance(error, ConnectionRefusedError) else str(error)
             print(f"admission service unavailable: {reason}; waiting again", file=sys.stderr)
             retry.last_outage_line = CLOCK.monotonic()
+            if _no_retry is not None:
+                _no_retry.noticed = time.time()
     return restarted
 
 
@@ -1070,11 +1224,18 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
     def deadline_reply(expired: DeadlineStop = AcquisitionDeadline.LAUNCH) -> wire.Refused:
         if expired is AcquisitionDeadline.UNREACHABLE:
             assert not isinstance(configuration, wire.CleanupTiming)
+            if isinstance(configuration, records.MemoryConfig):
+                from scripts.lib import limit_stops
+
+                work = request.identity.step if isinstance(request, wire.PlacementRequest) else ""
+                limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                                   configuration.unreachable_limit_seconds, work or type(request).__name__)
             raise _unreachable(configuration, holds_step=not placement_control)
         return wire.Refused(LAUNCH_WAIT_LIMIT_REASON) if generation_query else refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
 
     last_valid = last_notice = CLOCK.monotonic()
-    reconnect = ReconnectNotice()
+    # A call after an outage hand-off prints the reconnect line when the queue answers.
+    reconnect = ReconnectNotice(pending=_continues_outage())
     while True:
         if retry.left_queue():
             return LeftQueue()
@@ -1092,10 +1253,11 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                     connection.settimeout(send_timeout)
                 connection.sendall(outgoing)
                 pending = bytearray()
+                read_start = CLOCK.monotonic()
                 while True:
-                    deadline = max(last_valid, last_notice) + configuration.silence_seconds
-                    if generation_query:
-                        deadline = min(deadline, CLOCK.monotonic() + configuration.reconnect_seconds)
+                    # A build history try waits from its own start, so an old call still reads the answer.
+                    deadline = (read_start + interval if generation_query
+                                else max(last_valid, last_notice) + configuration.silence_seconds)
                     try:
                         line = _line(connection, pending, min(deadline, retry.deadline, retry.next_leave,
                                                              retry.unreachable_deadline))
@@ -1119,6 +1281,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                     if CLOCK.monotonic() > retry.deadline:
                         return deadline_reply()
                     _ = reconnect.reached(reply)
+                    _end_outage()
                     retry.unreachable_deadline = (CLOCK.monotonic() + configuration.unreachable_limit_seconds
                         if isinstance(configuration, wire.AcquisitionTiming) else float("inf"))
                     if isinstance(reply, wire.Refused):
@@ -1143,8 +1306,14 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                         if isinstance(reply, wire.BuildHistoryReply):
                             return reply
                         if isinstance(reply, wire.Wait):
+                            read_start = CLOCK.monotonic()
                             continue
                         raise CheckerFailure("invalid build history generation answer")
+                    if isinstance(request, wire.MachinePermissionRequest):
+                        # The service saves the permission, then answers with its end (builds 17:50, the producer's allow-machines).
+                        if isinstance(reply, wire.MachinePermissionGranted):
+                            return reply
+                        raise CheckerFailure("invalid machine permission answer")
                     if isinstance(reply, wire.Ok):
                         return reply
                     raise CheckerFailure("invalid admission answer")
@@ -1164,6 +1333,15 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                 reconnect.disconnected(restarted=restarted)
             if restarted:
                 continue
+            outage: _NoRetry | None = _no_retry
+            if (outage is not None and bound_outage and isinstance(request, wire.PlacementRequest)
+                    and not isinstance(configuration, wire.CleanupTiming)):
+                since: float = outage.since if outage.since is not None else time.time()
+                if time.time() - since >= configuration.unreachable_limit_seconds:
+                    return deadline_reply(AcquisitionDeadline.UNREACHABLE)
+                noticed: float = outage.noticed if outage.noticed is not None else since
+                # The first line of an outage prints before since is read; the outage starts at that line.
+                raise OutageHandOff(min(since, noticed), configuration.reconnect_seconds, noticed)
             CLOCK.sleep(retry.bound(configuration.reconnect_seconds))
 
 
@@ -1271,6 +1449,14 @@ def _acquire(request: AdmissionRequest, on_wait: Callable[[wire.Wait], None],
     if cause is AcquisitionDeadline.LAUNCH:
         return refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
     if cause is AcquisitionDeadline.UNREACHABLE:
+        from scripts.build_queue import admission_records as records
+
+        if isinstance(configuration, records.MemoryConfig):
+            from scripts.lib import limit_stops
+
+            work = request.job if isinstance(request, wire.ServiceEstimateRequest) else request.identity.step
+            limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                               configuration.unreachable_limit_seconds, work or type(request).__name__)
         raise _unreachable(configuration, holds_step=True)
     if isinstance(cause, _QueueUnreachable):
         raise cause
@@ -1606,7 +1792,7 @@ def _silence_notice(last_valid: float) -> None:
     print(f"admission service not answering since {since}", file=sys.stderr)
 
 
-def _mutation(request: wire.ReleaseRequest | wire.WidthRequest | wire.PrioritySetRequest | wire.PriorityClearRequest | wire.TokenWaitRequest,
+def _mutation(request: wire.ReleaseRequest | wire.WidthRequest | wire.TokenWaitRequest,
               configuration: records.MemoryConfig | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE) -> wire.Ok | wire.Refused:
     return cast(wire.Ok | wire.Refused, _call(request, lambda waiting: None, configuration=configuration))
 
@@ -1664,6 +1850,21 @@ def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
                                               lambda waiting: None, report_refusal=False))
 
 
+def _view_after_reload() -> records.QueueRead | wire.CloudQueueRead:
+    """Read the queue from the new service, which answers only when it is ready."""
+    from scripts.build_queue import admission_protocol as wire, admission_records as records
+
+    configuration = records.read_memory_config()
+    deadline = CLOCK.monotonic() + configuration.unreachable_limit_seconds
+    while True:
+        try:
+            return view()
+        except wire.AdmissionUnavailable:
+            if CLOCK.monotonic() >= deadline:
+                raise
+            CLOCK.sleep(configuration.query_timeout_seconds)
+
+
 def _print_reload(words: str | wire.WordsNotGiven) -> int:
     """Reload the service, then show the reload time and the queue counts before and after it."""
     from scripts.build_queue import admission_records as records
@@ -1683,7 +1884,7 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
         print(f"Refused: {answer.reason}.", file=sys.stderr)
         return 2
     # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
-    after = view().view
+    after = _view_after_reload().view
     seconds = CLOCK.monotonic() - started
     zone = user_zone.user_zone()
     revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
@@ -1702,13 +1903,45 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
     return 0
 
 
-def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
-    return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
+def allow_machine(member: str, machine: str, until: float, words: str) -> wire.MachinePermissionGranted | wire.Refused:
+    """Ask the service to pin the next run of one staff member to one machine; only a producer can (List 2602)."""
+    return cast(wire.MachinePermissionGranted | wire.Refused,
+                _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machine, until, words),
+                      lambda waiting: None, report_refusal=False))
 
 
-def priority_clear(actor: str, unit: str = "",
-                   why: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN) -> wire.Ok | wire.Refused:
-    return _mutation(wire.PriorityClearRequest(uuid.uuid4().hex, actor, unit, why))
+def permission_end(clock_time: str, now: datetime) -> datetime | None:
+    """HH:MM today or YYYY-MM-DD HH:MM in the user's zone, or None when the text is not such a time."""
+    day, _, time_of_day = clock_time.strip().rpartition(" ")
+    try:
+        hour, minute = (int(part) for part in time_of_day.split(":"))
+        end = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if day:
+            end = datetime.combine(date.fromisoformat(day.strip()), end.timetz())
+    except ValueError:
+        return None
+    return end
+
+
+def _print_machine_permission(member: str, machine: str, until: str, words: str) -> int:
+    """Give the permission, then say whose next run goes to which machine and when an unused permission ends."""
+    from scripts.lib import user_zone
+
+    end = permission_end(until, datetime.now(user_zone.user_zone()))
+    if end is None:
+        print(f"Refused: --until needs HH:MM or YYYY-MM-DD HH:MM in the user's zone, not {until}.", file=sys.stderr)
+        return 2
+    if end <= datetime.now(user_zone.user_zone()):
+        print(f"Refused: --until {until} is in the past; give a later time, or a date and a time.", file=sys.stderr)
+        return 2
+    answer = allow_machine(member, machine, end.timestamp(), words)
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    ends = datetime.fromtimestamp(answer.until, UTC).astimezone(user_zone.user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+    print(f"Allowed: the next run of {answer.member} goes to {answer.machine}. "
+          + f"The permission ends at {ends} if no run uses it.")
+    return 0
 
 
 def token_wait(reservation: str, configuration: records.MemoryConfig | wire.CleanupTiming) -> wire.Ok | wire.Refused:
@@ -1722,17 +1955,16 @@ def wait_reasons(result: records.AdmissionWaitSnapshot) -> tuple[str, ...]:
     if isinstance(cause, records.MemoryPressure) and cause.condition == "some":
         return ("some memory pressure",)
     if isinstance(cause, records.BehindHead):
-        return (f"behind {snapshot_codec.select_queue_name(cause.head_name)}",)
+        return (records.blocking_waiter_text(snapshot_codec.select_queue_name(cause.head_name)),)
     if isinstance(cause, records.ReadyForAdmission):
         return ("admission refresh",)
     return (records.reason_phrase(cause, ()),)
 
 
-def blocking_waiter_text(place: str, label: str, need_gib: float) -> str:
-    """Show the blocking step's position and memory need."""
-    if place == "behind #1":
-        label = f"head {label} needs {need_gib:.1f} GiB"
-    return " · ".join(part for part in (place, label) if part)
+def memory_safety_floor_text(reserve: int) -> str:
+    from scripts.build_queue.admission_records import GIB
+
+    return f"memory safety floor ({reserve / GIB:.1f} GiB)"
 
 
 @dataclass(frozen=True)
@@ -1750,11 +1982,12 @@ class PlacementWaitNotice:
     started: float
     last_reasons: tuple[str, ...]
     last_position: int
-    last_reply: wire.Wait | wire.PlacementResourceWait
+    last_reply: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait
     elapsed_memory_seconds: float = 0.0
     provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
     sampled_at: float | None = None
     episode: str = ""
+    exclusion_line: str = ""
 
 
 def first_hana_image_notice() -> bool:
@@ -1814,11 +2047,49 @@ class TeamRunsHint:
     run: wire.RunIdentity
 
     def __call__(self) -> list[str]:
+        from scripts.lint.memory_admit import gpu_floor_waits
+
         try:
-            waiting = view().view.waiting
+            reading = view()
         except (wire.AdmissionUnavailable, OSError, ValueError):
             return []
+        outside_line = gpu_floor_waits(reading)
+        waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in outside_line)
         return team_runs_lines(waiting, self.run)
+
+
+@dataclass(frozen=True)
+class TerminalOutput[Data: (str, bytes)]:
+    """Close the status line before a write to the terminal."""
+
+    stream: IO[Data]
+    end_status: Callable[[], None]
+
+    def write(self, data: Data) -> int:
+        if data:
+            self.end_status()
+        return self.stream.write(data)
+
+    def writelines(self, lines: Iterable[Data]) -> None:
+        for line in lines:
+            _ = self.write(line)
+
+    def fileno(self) -> int:
+        self.end_status()
+        return self.stream.fileno()
+
+    @property
+    def buffer(self) -> TerminalOutput[bytes]:
+        return TerminalOutput(cast(IO[bytes], getattr(self.stream, "buffer")), self.end_status)
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(self.stream, name))
+
+
+def _status_stderr() -> IO[str]:
+    """Give status updates access to stderr through the status line owner."""
+    stream = cast("TextIO | TerminalOutput[str]", sys.stderr)
+    return stream.stream if isinstance(stream, TerminalOutput) else stream
 
 
 @dataclass
@@ -1827,6 +2098,7 @@ class WaitOutput:
     deadline_reached: bool = False
     held: bool = False
     last_reasons: tuple[str, ...] = ()
+    exclusion_line: str = ""
     last_position: int = 0
     last_holder: records.WaitHolder | UnseenWaitHolder = field(default_factory=UnseenWaitHolder)
     on_event: Callable[[str], None] = field(default=lambda _event: None)
@@ -1841,6 +2113,24 @@ class WaitOutput:
     team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
     team_shown: bool = False
 
+    def terminal_stream(self, stream: TextIO) -> TextIO:
+        """Keep the stream interface and close the status line before writes."""
+        return cast(TextIO, cast(object, TerminalOutput(stream, self.end_status)))
+
+    @contextmanager
+    def placement_wait(self) -> Generator[None]:
+        """Keep the status line open only until output or the end of the placement wait."""
+        if not sys.stderr.isatty():
+            yield
+            return
+        stderr = self.terminal_stream(sys.stderr)
+        stdout = self.terminal_stream(sys.stdout) if sys.stdout.isatty() else sys.stdout
+        with redirect_stderr(stderr), redirect_stdout(stdout):
+            try:
+                yield
+            finally:
+                self.end_status()
+
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
             if retry.target not in self.announced_retries:
@@ -1850,7 +2140,6 @@ class WaitOutput:
                 if placement_events:
                     self.on_event("retry " + text)
                 else:
-                    self.end_status()
                     print(text, file=sys.stderr, flush=True)
                 self.announced_retries.add(retry.target)
 
@@ -1860,7 +2149,6 @@ class WaitOutput:
         for diagnostic in diagnostics:
             if diagnostic not in self.last_provider_diagnostics:
                 since = datetime.fromisoformat(diagnostic.since).astimezone(user_zone()).strftime("%H:%M")
-                self.end_status()
                 print(f"busy: {diagnostic.what} since {since}", file=sys.stderr)
                 self.on_event("provider " + json.dumps({"target": diagnostic.target, "what": diagnostic.what}, separators=(",", ":")))
         self.last_provider_diagnostics = diagnostics
@@ -1877,15 +2165,24 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
+            # The spending check ends in seconds, so the line before it stays the reason.
+            if not any(isinstance(candidate.eligibility, placement.TemporaryExclusion)
+                       and candidate.eligibility.reason == placement.AWS_SPENDING_CHECK_WAIT
+                       for candidate in reply.eligibility):
+                excluded = placement.all_targets_excluded(reply.eligibility, name_full_cloud_slots=True)
+                line = f"queue: {excluded.text()}" if excluded else ""
+                if line and line != self.exclusion_line:
+                    self.status(line)
+                self.exclusion_line = line
         elif (isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted)) and reply.hana_image_stale
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
             if first_hana_image_notice():
-                self.end_status()
                 print(placement.HANA_IMAGE_STALE, file=sys.stderr, flush=True)
 
     def resource_wait(self, reply: wire.PlacementResourceWait) -> None:
         from scripts.build_queue import placement
+        from scripts.build_queue.admission_records import aws_gate_state_text
 
         previous = self.last_resource
         changed = not isinstance(previous, wire.PlacementResourceWait) or (
@@ -1902,26 +2199,31 @@ class WaitOutput:
                       if isinstance(reply.holder, placement.ResourceHolderUnit) else {"kind": "none"})
             self.on_event("resource " + json.dumps({"resource": reply.resource, "reason": reply.reason,
                 "holder": holder}, separators=(",", ":")))
-            if self.local_reason:
-                self.status(f"waiting for {reply.resource}: {reply.reason}; runs on natedev: {self.local_reason}")
-            elif reply.reason == placement.MAC_OUTAGE_WAIT:
-                self.status(f"waiting for {reply.resource}: {reply.reason}")
+            aws = aws_gate_state_text(reply.aws_gate_refusal)
+            aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
+            if not self.exclusion_line and (self.local_reason or aws or aws_changed
+                  or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
+                  or (reply.resource, reply.reason) == ("mac", "busy")):
+                parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
+                         f"runs on natedev: {self.local_reason}" if self.local_reason else "")
+                self.status("; ".join(part for part in parts if part))
         self.held = True
         self.last_resource = reply
 
     def status(self, text: str) -> None:
         """Print one wait status line; on a terminal, write it over the last status line."""
-        if sys.stderr.isatty():
-            print("\r\x1b[K" + text, end="", file=sys.stderr, flush=True)
+        stream = _status_stderr()
+        if stream.isatty():
+            print("\r\x1b[K" + text, end="", file=stream, flush=True)
             self.status_open = True
         else:
-            print(text, file=sys.stderr, flush=True)
+            print(text, file=stream, flush=True)
 
     def end_status(self) -> None:
         """End a status line that a terminal holds open, before other output."""
         if self.status_open:
-            print(file=sys.stderr, flush=True)
             self.status_open = False
+            print(file=_status_stderr(), flush=True)
 
     def __call__(self, reply: wire.Wait, *, since: float | None = None) -> None:
         from scripts.build_queue import admission_records as records
@@ -1952,9 +2254,15 @@ class WaitOutput:
             what = snapshot_codec.row_what(blocker.get("what", ""), blocker.get("step", ""))
             label = snapshot_codec.wait_line_name(blocker.get("unit", ""), blocker.get("session_name", ""),
                 blocker.get("folder", ""), what, fallback_name=cause.head_name)
-            reasons = (blocking_waiter_text(reply.text, label, blocker["need"] / records.GIB),)
+            # The service omits the free-memory phrase for a blocker in place one.
+            phrase = snapshot.blocker_phrase or (records.LOCAL_MEMORY_WAIT if reply.text == "behind #1" else "")
+            reasons = (records.blocking_waiter_text(label, phrase),)
         else:
             reasons = wait_reasons(snapshot)
+        floor = ""
+        if isinstance(cause, records.NeedsMemory) and cause.reserve > 0 and cause.free < cause.need + cause.reserve:
+            floor = memory_safety_floor_text(cause.reserve)
+            reasons = (floor,) if reply.position == 0 else (*reasons, floor)
         behind = isinstance(cause, records.BehindHead)
         if first:
             self.held = True
@@ -1966,14 +2274,17 @@ class WaitOutput:
                        {"kind": "unit", "unit": holder.unit} if isinstance(holder, records.UnitHolder) else {"kind": "none"})
             self.on_event("holder " + json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
             self.last_holder = reply.snapshot.holder
-        if not first and reasons == self.last_reasons and reply.position == self.last_position:
+        aws = records.aws_gate_state_text(snapshot.aws_gate_refusal)
+        reported_reasons = (*reasons, aws) if aws else reasons
+        if not first and reported_reasons == self.last_reasons and reply.position == self.last_position:
             return
-        self.last_reasons, self.last_position = reasons, reply.position
+        self.last_reasons, self.last_position = reported_reasons, reply.position
         if first:
             arrival = CLOCK.now() if since is None else since
-            prefix = "waiting for memory since " + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z")
+            prefix = (f"waiting for {records.wait_subject(snapshot)} since "
+                      + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z"))
         else:
-            prefix = f"still waiting for memory ({int(CLOCK.monotonic() - self.started) // 60} min)"
+            prefix = f"still waiting for {records.wait_subject(snapshot)} ({int(CLOCK.monotonic() - self.started) // 60} min)"
         place = ("this build is the queue head" if reply.position == 1 else
                  f"place {reply.position} in line" if reply.position > 1 else "")
         subject = " ".join(name for value in (snapshot.repo, snapshot.step)
@@ -1982,10 +2293,12 @@ class WaitOutput:
             if isinstance(snapshot.head_reason, records.HeadAdmissionStatus) else
             records.pressure_text(snapshot.decision.pressure)
             if isinstance(snapshot.decision.pressure, records.MemoryPressure) else "reason: " + "; ".join(reasons))
+        if floor and isinstance(snapshot.head_reason, records.HeadAdmissionStatus):
+            reason += " · " + floor
         head = (f"head {snapshot_codec.select_queue_name(snapshot.head_label)} needs {snapshot.head_need / records.GIB:.1f} GiB"
                 if not behind and snapshot.head_need and reply.position != 1 else "")
         parts = (place, f"{subject} needs {snapshot.peak.bytes / records.GIB:.1f} GiB",
-                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head,
+                 f"{snapshot.available / records.GIB:.1f} GiB free", reason, head, aws,
                  f"runs on natedev: {self.local_reason}" if self.local_reason else "",
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
@@ -2003,6 +2316,7 @@ class WaitOutput:
         return int(self.elapsed_memory_seconds + (CLOCK.monotonic() if at is None else at) - self.started)
 
     def finished(self, *, left: bool = False, placement_events: bool = False) -> None:
+        self.end_status()
         if not self.held:
             return
         if isinstance(self.last_resource, wire.PlacementResourceWait):
@@ -2013,21 +2327,44 @@ class WaitOutput:
             seconds = self.elapsed_seconds()
             text = (f"another machine is free after {seconds // 60} min {seconds % 60} s: leaving the memory wait" if left else
                     f"memory free after {seconds // 60} min {seconds % 60} s: starting")
-        self.end_status()
         if left and placement_events:
             self.on_event("left " + text)
         else:
             print(text, file=sys.stderr, flush=True)
 
 
-def parse_run_identity(value: str) -> wire.RunIdentity | wire.NoRun:
-    """Parse the run identity at the client boundary."""
-    if sys.platform == "darwin":
-        return wire.NO_RUN
-    pid, separator, start = value.partition(":")
-    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
-        return wire.RunIdentity(int(pid), start)
-    return wire.NO_RUN
+def read_wait_notice(path: Path) -> PlacementWaitNotice | None:
+    """The wait lines of the earlier checks of this placement; None when there are none."""
+    if not path.exists():
+        return None
+    try:
+        return wire.parse_record(path.read_text(), PlacementWaitNotice)
+    except (ValueError, TypeError):
+        path.unlink(missing_ok=True)
+        return None
+
+
+def resume_wait_output(output: WaitOutput, saved: PlacementWaitNotice) -> None:
+    """Continue the wait lines of an earlier check, so a new check prints no second first line."""
+    output.started, output.last_reasons = saved.started, saved.last_reasons
+    output.last_position = saved.last_position
+    output.elapsed_memory_seconds = saved.elapsed_memory_seconds
+    output.last_provider_diagnostics = saved.provider_diagnostics
+    output.exclusion_line = saved.exclusion_line
+    if isinstance(saved.last_reply, wire.Wait):
+        output.last_holder = saved.last_reply.snapshot.holder
+    else:
+        output.last_resource = saved.last_reply
+    output.held = not isinstance(saved.last_reply, wire.PlacementEvidenceWait)
+
+
+def save_wait_notice(path: Path, output: WaitOutput,
+                     last_wait: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait,
+                     sampled_at: float, episode: str) -> None:
+    notice = PlacementWaitNotice(output.started, output.last_reasons, output.last_position, last_wait,
+                                 output.elapsed_memory_seconds, output.last_provider_diagnostics,
+                                 sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line)
+    write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
 
 
 @dataclass(frozen=True)
@@ -2084,18 +2421,74 @@ def verify_call() -> records.VerifyStep:
     return records.NotVerifyCall()
 
 
+STEP_PLAN_ENV = "BUILDLOG_STEP_PLAN"
+STEP_PLAN: ContextVar[records.StepPlan] = ContextVar("step_plan")
+
+
+def caller_step_plan() -> records.StepPlan | records.NoStepPlan:
+    from scripts.build_queue.admission_records import NoStepPlan, StepPlan
+
+    try:
+        return STEP_PLAN.get()
+    except LookupError:
+        pass
+    if value := os.environ.get(STEP_PLAN_ENV):
+        number, _, count = value.partition("/")
+        return StepPlan(int(number), int(count))
+    return NoStepPlan()
+
+
+@contextmanager
+def declared_step(plan: records.StepPlan) -> Generator[None]:
+    token = STEP_PLAN.set(plan)
+    try:
+        yield
+    finally:
+        STEP_PLAN.reset(token)
+
+
+def end_step_plan(run: wire.RunIdentity) -> None:
+    """Tell the service that the caller has no more steps."""
+    try:
+        _ = _query(wire.EndStepPlanRequest(run), wait_for_service=False)
+    except (OSError, ValueError, conf.Unusable, wire.AdmissionUnavailable):
+        # A service from before step plans has no planned hold.
+        pass
+
+
+def _request_item(item: records.ItemRecord | str | None = None) -> records.ItemRecord | None:
+    if item is None:
+        item = os.environ.get(ITEM_ENV)
+        if not item:
+            return None
+        source = os.environ.get(ITEM_SOURCE_ENV, "SUBMITTED")
+    elif isinstance(item, str):
+        source = "SUBMITTED"
+    else:
+        if item.source == "MISSING":
+            raise ValueError("Use --item L<number> to name the List item.")
+        return item
+    from scripts.build_queue.admission_records import ItemRecord
+
+    return ItemRecord.from_source(item, source)
+
+
 def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sidecar: str,
                  episode: str, profile: records.InferFromArgv | wire.Profile | InferProfileAtUse = INFER_PROFILE_AT_USE,
-                 *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN
+                 *, run: wire.RunIdentity | wire.NoRun = wire.NO_RUN, item: records.ItemRecord | str | None = None
                  ) -> wire.AdmitRequest:
     from scripts.build_queue import step_estimator, admission_records as records
     from scripts.buildlog import store
 
+    recorded_item = _request_item(item)
     if isinstance(run, wire.NoRun):
         run = parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
+    plan = caller_step_plan()
+    if isinstance(run, wire.NoRun) and isinstance(plan, records.StepPlan) and sys.platform != "darwin":
+        run = wire.RunIdentity(owner.pid, owner.start_time)
     if isinstance(profile, InferProfileAtUse):
         profile = records.INFER_FROM_ARGV
-    config = records.read_memory_config()
+    config = records.read_memory_config(registry=records.StepRequestWithoutLocalLanes())
     estimate = step_estimator.step_estimate(argv, cwd, profile, lambda: datetime.fromtimestamp(CLOCK.now(), UTC),
                                   store.root(), config.policy, first_peak_bytes=config.program_first_peaks["cargo"],
                                   build_history_generation=lambda: build_history_generation(config))
@@ -2106,19 +2499,27 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     call = os.environ.get("BUILDLOG_CALL_ID", "")
     caller = records.request_owner(estimate.profile.worktree or os.getcwd())
     refuse_unowned(caller)
-    identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller), verify=verify_call())
+    verify = verify_call()
+    # A merge test marks each step that it queues: a verify step and a plain cargo step alike (List 2714).
+    run_kind = (placement.merge_test_run(os.environ) if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
+                else placement.STANDARD_RUN)
+    identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
+                       verify=verify, item=recorded_item, run_kind=run_kind)
     if isinstance(estimate.profile, records.ProgramProfile):
         identity = replace(identity, folder=estimate.profile.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,
         identity,
         records.CallRecord(call) if call else records.NoCallRecord(), width_value_typed, estimate.profile,
         isinstance(estimate.cache, records.FreshTest), float(os.environ.get("BUILDLOG_MEM_TOKEN_BACK_AT", "0")), run,
-        route=records.direct_cargo_route(), session=owning_session.owning_session())
+        route=records.direct_cargo_route(), session=owning_session.owning_session(), plan=plan)
 
 
-def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int) -> None:
-    """Write assignments in the client process; the shell parses no protocol data."""
-    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed)}
+def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, elapsed: int, unit: str = "") -> None:
+    """Write assignments in the client process; the shell parses no protocol data.
+
+    A unit name tells the shell to run the step as that transient unit, so the queue reads its status (List 2681).
+    """
+    values = {"BUILDLOG_MEM_OUTCOME": "Granted", "BUILDLOG_MEM_WAIT_S": str(elapsed), "BUILDLOG_STEP_UNIT": unit}
     if isinstance(grant, wire.Admitted):
         values.update(BUILDLOG_MEM_RESERVATION=grant.reservation, BUILDLOG_MEM_MAX_PATH=grant.max_path,
             BUILDLOG_MEM_WAVE_PATH=grant.wave_path, BUILDLOG_MEM_SAMPLING_CONTEXT=wire.encode_record(grant.sampling_context),
@@ -2126,11 +2527,28 @@ def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, el
     _ = path.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items()))
 
 
+def write_local_shell_grant(path: Path, granted: wire.LocalPlacementGranted, command: Sequence[str],
+                            elapsed: int) -> None:
+    """Write the shell grant of a local placement; a lint command runs as its own transient unit (List 2681)."""
+    # Inside the function, as before this function existed: only a local grant needs the unit name.
+    from scripts.build_queue import step_unit
+
+    unit = step_unit.unit_name(granted.assignment) if target_config.command_is_lint(command) else ""
+    write_shell_grant(path, granted.grant, elapsed, unit)
+
+
+# The Queue service down row on the Alerts page (scripts/alerts/registry.py).
+DOWN_ALERT = 15
+
+
 def down_alert() -> int:
+    """Report a queue service outage to the duty holder, with a phone fallback."""
     from scripts.accounts import outage_alerts
+    from scripts.alerts import switch
     from scripts.build_queue import admission_records as records
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
+    from scripts.production import duty_alert, staff
     configuration = records.read_memory_config()
     started = CLOCK.monotonic()
     while True:
@@ -2141,6 +2559,8 @@ def down_alert() -> int:
             if CLOCK.monotonic() - started >= configuration.silence_seconds:
                 break
             CLOCK.sleep(configuration.reconnect_seconds)
+    if not switch.allowed(DOWN_ALERT):
+        return 0
     settings = conf.read("lint")
     claimed = outage_alerts.claim("build-admission")
     if not isinstance(claimed, outage_alerts.AlertClaim):
@@ -2167,7 +2587,13 @@ def down_alert() -> int:
         message = (f"The build queue service has not answered for {configuration.silence_seconds:g} seconds. Builds wait.\n"
                    "The service restarts by itself. Read journalctl -u build-admission.service.\n"
                    f"If the user must act, push the phone with this command: {restart}")
-        session_outcome = send(session_send_argv(BUILDS_SESSION, sender="build-admission", lint_settings=settings), message)
+        try:
+            recipient = duty_alert.recipient(staff.Duty.BUILD_QUEUE_ALERTS)
+            session_outcome = send(session_send_argv(recipient.address, sender="build-admission", lint_settings=settings, urgent=False),
+                                   recipient.message(message))
+        except (OSError, ValueError) as error:
+            print(f"build admission: outage alert failed: {error}", file=sys.stderr)
+            session_outcome = "failed"
         release_outcomes = ("failed", "refused", "retry")
         retained = session_outcome not in release_outcomes
         if session_outcome not in ("sent", "kept"):
@@ -2175,7 +2601,7 @@ def down_alert() -> int:
             command = push_texts.user_send_argv(push_texts.render("alert.blocked",
                 sender="build-admission", title="Build queue service is down",
                 action=f"On natedev, run: {restart}",
-                body="The builds session did not take the message. Builds wait until the service answers."))
+                body="The duty holder did not take the message. Builds wait until the service answers."))
             scripts = Path(__file__).resolve().parents[1]
             command.extend(["--clears-when", shlex.join([str(scripts / "lib/py"), str(Path(__file__).resolve()), "view"])])
             phone_outcome = send(command)
@@ -2203,10 +2629,12 @@ def saved_cleanup_timing() -> wire.CleanupTiming:
 class ClientArguments(argparse.Namespace):
     command: str = ""
     session_id: str = ""
+    words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
     reservation: str = ""
     value: int = 0
-    words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
-    unit: str = ""
+    member: str = ""
+    machine: str = ""
+    until: str = ""
     pid: int = 0
     since: float = 0.0
     sidecar: str = ""
@@ -2221,36 +2649,47 @@ class ClientArguments(argparse.Namespace):
     package: str = ""
     kind: str = ""
     source_key: str = ""
-    target: str = ""
+    gpu_targets: bool = False
+    region: str = ""
     run: str = ""
+    replaces: list[wire.RunIdentity] = []
+    item: str | None = None
     parent_episode: str = ""
     call_started: float = 0.0
     assignment_file: Path = Path()
     token: str = "none"
     writes_tree: bool = False
     memory_kill_retry: bool = False
-    local_only: bool = False
-    local_reason: str = ""
-    mac_only: bool = False
-    mac_queue: bool = False
+    needs: list[target_config.StepFact] = []
     pinned_refusals: bool = False
     once: bool = False
+    no_retry: bool = False
+    outage_since: float | None = None
+    outage_noticed: float | None = None
     reason: str = ""
     status: int = 0
     request_file: Path | None = None
 
 
-def constrained_step_route(route: target_config.StepRoute,
-                           constraints: placement.PlacementConstraints) -> target_config.StepRoute:
-    """Show the fixed local reason when every remote candidate is excluded."""
-    if not isinstance(route, target_config.AnyEligibleTarget):
-        return route
-    remote = tuple(candidate for candidate in constraints.candidates if candidate.destination.provider != "local")
-    if not remote or any(not isinstance(candidate.eligibility, placement.FixedExclusion) for candidate in remote):
-        return route
-    reasons = dict.fromkeys(candidate.eligibility.reason for candidate in remote
-                            if isinstance(candidate.eligibility, placement.FixedExclusion))
-    return target_config.LocalRequired("; ".join(reasons))
+def replacement_run(value: str) -> wire.RunIdentity:
+    run = parse_run_identity(value)
+    if not isinstance(run, wire.RunIdentity):
+        raise argparse.ArgumentTypeError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
+    return run
+
+
+def step_facts(args: ClientArguments) -> tuple[wire.StepFactWord, ...]:
+    """What the step needs, as the code of the step says: --needs, --writes-tree and --gpu-targets (List 2760).
+
+    No caller names a machine (L2602 part a): --needs macos selects the Mac, and --needs linux-only any Linux machine.
+    """
+    facts: list[wire.StepFactWord] = [
+        "macos" if need == target_config.StepFact.MACOS else "linux-only" for need in dict.fromkeys(args.needs)]
+    if args.writes_tree:
+        facts.append("tree-write")
+    if args.gpu_targets:
+        facts.append("gpu")
+    return tuple(facts)
 
 
 def _print_placement_refusal(reason: str) -> int:
@@ -2258,8 +2697,31 @@ def _print_placement_refusal(reason: str) -> int:
     return 2
 
 
+# The modules place-step loads after startup; the move lock covers their load, never a wait (List 617).
+PLACEMENT_MODULES = (
+    "scripts.aws_target.gate_pin", "scripts.build_hold.override_guard", "scripts.build_hold.owning_session",
+    "scripts.build_queue.admission_protocol", "scripts.build_queue.admission_records", "scripts.build_queue.placement",
+    "scripts.build_queue.step_estimator", "scripts.build_targets.build_targets", "scripts.buildlog.step_context",
+    "scripts.buildlog.store", "scripts.lib.build_steps", "scripts.lib.limit_stops", "scripts.lib.ssh_command",
+    "scripts.lint.tmp_sweep",
+)
+
+
+def _release_placement_startup_lock() -> None:
+    """Load the place-step modules, then free the checkout move lock before the first service call."""
+    global _startup_move_lock
+    if _startup_move_lock is None:
+        return
+    for module in PLACEMENT_MODULES:
+        _ = import_module(module)
+    os.close(_startup_move_lock)
+    _startup_move_lock = None
+
+
 def _place_step(args: ClientArguments, output: WaitOutput) -> int:
-    output.local_reason = args.local_reason or output.local_reason
+    global _no_retry
+    _release_placement_startup_lock()
+    _no_retry = _NoRetry(args.outage_since, args.outage_noticed) if args.no_retry else None
     if args.command == "cancel-placement":
         from scripts.build_queue import placement, admission_records as records
         from scripts.buildlog import store
@@ -2277,7 +2739,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
     pinned_refusal_reported = False
     wait_result = os.environ.get("BUILDLOG_PLACEMENT_WAIT_RESULT", "") if args.wait_events else ""
     reported_elapsed = 0
-    last_wait: wire.Wait | wire.PlacementResourceWait | None = None
+    last_wait: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait | None = None
     finished_elapsed: int | None = None
 
     try:
@@ -2291,28 +2753,21 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 
         step_argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        placement_argv = tuple(step_argv)
+        if placement_argv[:2] in (
+            ("env", "HANA_GPU_TEST_MODE=only"), ("env", "HANA_GPU_TEST_MODE=none"),
+        ):
+            step_argv = step_argv[2:]
         episode = args.episode or f"{args.pid}-{start}-{args.source_key}"
-        if placement_wait_state.exists():
-            try:
-                saved = wire.parse_record(placement_wait_state.read_text(), PlacementWaitNotice)
-            except (ValueError, TypeError):
-                placement_wait_state.unlink(missing_ok=True)
-            else:
-                last_wait = saved.last_reply
-                output.started, output.last_reasons = saved.started, saved.last_reasons
-                output.last_position = saved.last_position
-                output.elapsed_memory_seconds = saved.elapsed_memory_seconds
-                output.last_provider_diagnostics = saved.provider_diagnostics
-                if isinstance(saved.last_reply, wire.Wait):
-                    output.last_holder = saved.last_reply.snapshot.holder
-                else:
-                    output.last_resource = saved.last_reply
-                output.held = True
-                if saved.sampled_at is not None:
-                    reported_elapsed = output.elapsed_seconds(at=saved.sampled_at)
-                    if saved.episode != episode:
-                        # The lint judgment starts a new episode after formatting.
-                        output.started += CLOCK.monotonic() - saved.sampled_at
+        if (saved := read_wait_notice(placement_wait_state)) is not None:
+            last_wait = saved.last_reply
+            resume_wait_output(output, saved)
+            if saved.sampled_at is not None:
+                reported_elapsed = output.elapsed_seconds(at=saved.sampled_at)
+                if saved.episode != episode:
+                    # The lint judgment starts a new episode after formatting.
+                    output.exclusion_line = ""
+                    output.started += CLOCK.monotonic() - saved.sampled_at
         if queued_episode_state.exists():
             try:
                 queued = wire.parse_record(queued_episode_state.read_text(), QueuedPlacementEpisode)
@@ -2329,7 +2784,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 already_queued = already_queued or assigned.assignment.episode == episode
         def refresh_local() -> wire.AdmitRequest:
             return step_request(step_argv, os.getcwd(), wire.Owner(args.pid, start), args.since,
-                                args.sidecar, episode, run=parse_run_identity(args.run))
+                                args.sidecar, episode, run=parse_run_identity(args.run), item=args.item)
 
         cargo_folder: placement.CargoFolder | placement.NoCargoFolder = placement.NoCargoFolder()
         if args.cargo_folder is not None:
@@ -2339,14 +2794,17 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
 
         local = refresh_local()
         # Read the caller's own text before a placement replaces the assignment file.
-        identity = replace(local.identity, what=assignment_what(args.assignment_file))
         session = OwningSession(args.session_id) if args.session_id else NoOwningSession()
-        # A Mac-only step is pinned to the Mac, so the routing rule lets a build leave natedev.
-        selection = (step_selection.Pinned(target_config.MAC_TARGET) if args.mac_queue else
-                     step_selection.Pinned(args.target) if args.target else
-                     step_selection.Pinned("mac") if args.mac_only else step_selection.ROUTED)
-        routing = (target_config.LocalRequired(args.local_reason) if args.local_reason else
-                   target_config.LOCAL_CALLER if args.local_only else target_config.ANY_ELIGIBLE_TARGET)
+        mac_only = target_config.StepFact.MACOS in args.needs
+        # A GPU-only test step keeps the configured GPU targets; the caller cannot name machines (List 2602).
+        gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
+        registry = conf.read("build_targets") if mac_only else None
+        identity = replace(local.identity, what=assignment_what(args.assignment_file), facts=step_facts(args),
+                           replaces=tuple(args.replaces))
+        # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
+        selection = (step_selection.Pinned(target_config.macos_target(registry)) if registry is not None
+                     else step_selection.ROUTED)
+        routing = target_config.ANY_ELIGIBLE_TARGET
         kind = args.kind or local.profile.step
         if kind == "nextest":
             kind = "test"
@@ -2354,99 +2812,105 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             kind = "lint"
         builder = placement_constraint_builder()
         constraints = builder(Path(args.repo_root or os.getcwd()), args.package,
-            cast(placement.CommandKind, kind), tuple(step_argv), session,
+            cast(placement.CommandKind, kind), placement_argv, session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
-            writes_tree=args.writes_tree)
+            writes_tree=args.writes_tree, gpu_test_targets=gpu_test_targets)
+        if gpu_test_targets and not constraints.candidates:
+            raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)
-        if args.mac_only and not args.writes_tree:
+        if args.region:
+            from scripts.aws_target.gate_pin import gate_pin
+
+            constraints = replace(constraints, hana_gpu_region=gate_pin("", args.region).region)
+        if mac_only and not args.writes_tree:
             constraints = replace(constraints, selection=placement.MacOnlyHost())
         prerequisite = (placement.TokenRequired(placement.TokenReadinessUnchecked())
                         if args.token in TOKEN_REQUIRED_CHOICES and args.once and not already_queued else
                         token_prerequisite(args.token) if args.token in TOKEN_REQUIRED_CHOICES else
                         placement.TokenHeld() if args.token == "held" else placement.TokenNotRequired())
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
-            identity=identity, run=local.run,
+            identity=identity, run=local.run, plan=local.plan if not args.parent_episode else records.NoStepPlan(),
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
                 local.test_width, local.fresh_test, local.token_back_at,
                 memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
-                if args.parent_episode else placement.NormalStep(),
-            route=constrained_step_route(target_config.step_route(
-                local=args.local_only, mac_only=args.mac_only, target=args.target,
-                writes_tree=args.writes_tree, local_reason=args.local_reason, mac_queue=args.mac_queue), constraints))
+                if args.parent_episode else placement.NormalStep())
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0
         report_refusal = not args.pinned_refusals
-        if already_queued:
-            _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
-                                    unit=identity.unit, report_refusal=report_refusal)
-        while True:
-            answer = request_placement(request, report_refusal=report_refusal)
-            output.placement_notices(answer, placement_events=args.wait_events)
-            if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+        with output.placement_wait():
+            if already_queued:
                 _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
                                         unit=identity.unit, report_refusal=report_refusal)
+            while True:
                 answer = request_placement(request, report_refusal=report_refusal)
+                if isinstance(answer, wire.PlacementWait) and isinstance(answer.wait, wire.Wait):
+                    output.placement_notices(answer, placement_events=args.wait_events)
+                    _ = report_prerequisite(wire.PrerequisiteReport(uuid.uuid4().hex, episode, owner, prerequisite),
+                                            unit=identity.unit, report_refusal=report_refusal)
+                    answer = request_placement(request, report_refusal=report_refusal)
+                if not isinstance(answer, wire.PlacementWait):
+                    break
                 output.placement_notices(answer, placement_events=args.wait_events)
-            if not isinstance(answer, wire.PlacementWait):
-                break
-            if _leave_queue():
-                _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
-                    "the caller left before placement"), unit=identity.unit)
-                finished_elapsed = output.elapsed_seconds()
-                raise _QueueLeft()
-            # The first pass only lets a free remote target take the step; it is no memory wait.
-            token_check = (isinstance(prerequisite, placement.TokenRequired)
-                           and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
-            if isinstance(answer.wait, wire.Wait) and not token_check:
-                output(answer.wait, since=answer.since)
-                last_wait = answer.wait
-            elif isinstance(answer.wait, wire.PlacementResourceWait):
-                output.resource_wait(answer.wait)
-                last_wait = answer.wait
-            sampled_at = CLOCK.monotonic()
-            if last_wait is not None:
-                notice = PlacementWaitNotice(output.started, output.last_reasons,
-                    output.last_position, last_wait, output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                    sampled_at=sampled_at, episode=episode)
-                write_text_atomic(placement_wait_state, wire.encode_record(notice), new_file_mode=0o600)
-            if isinstance(answer.wait, wire.Wait):
-                cause = answer.wait.reason
-                if isinstance(cause, records.HeadAdmissionStatus):
-                    cause = cause.cause
-                if isinstance(cause, records.EstimateExpired):
-                    local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
-                    request = replace(request, profile=local.profile,
-                        local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                            local.test_width, local.fresh_test, local.token_back_at,
-                            memory_kill_retry=args.memory_kill_retry))
-                    continue
-            if args.once:
-                if answer.eligibility:
-                    write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
-                                      new_file_mode=0o600)
-                keep_wait = True
-                if not args.wait_events:
-                    print(wire.encode_reply(answer), end="")
-                finished_elapsed = output.elapsed_seconds(at=sampled_at)
-                return 78
-            CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+                if _leave_queue():
+                    _ = cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, episode, owner,
+                        "the caller left before placement"), unit=identity.unit)
+                    finished_elapsed = output.elapsed_seconds()
+                    raise _QueueLeft()
+                # The first pass only lets a free remote target take the step; it is no memory wait.
+                token_check = (isinstance(prerequisite, placement.TokenRequired)
+                               and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
+                if isinstance(answer.wait, wire.Wait) and not token_check:
+                    output(answer.wait, since=answer.since)
+                    last_wait = answer.wait
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                    last_wait = answer.wait
+                elif isinstance(answer.wait, wire.PlacementEvidenceWait) and output.exclusion_line and last_wait is None:
+                    last_wait = answer.wait
+                sampled_at = CLOCK.monotonic()
+                if last_wait is not None:
+                    save_wait_notice(placement_wait_state, output, last_wait, sampled_at, episode)
+                if isinstance(answer.wait, wire.Wait):
+                    cause = answer.wait.reason
+                    if isinstance(cause, records.HeadAdmissionStatus):
+                        cause = cause.cause
+                    if isinstance(cause, records.EstimateExpired):
+                        local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
+                        request = replace(request, profile=local.profile,
+                            local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
+                                local.test_width, local.fresh_test, local.token_back_at,
+                                memory_kill_retry=args.memory_kill_retry))
+                        continue
+                if args.once:
+                    if answer.eligibility:
+                        write_text_atomic(queued_episode_state, wire.encode_record(QueuedPlacementEpisode(episode)),
+                                          new_file_mode=0o600)
+                    keep_wait = True
+                    finished_elapsed = output.elapsed_seconds(at=sampled_at)
+                    break
+                CLOCK.sleep(records.read_memory_config().waiting_pass_seconds)
+        if isinstance(answer, wire.PlacementWait):
+            if not args.wait_events:
+                print(wire.encode_reply(answer), end="")
+            return 78
+        output.placement_notices(answer, placement_events=args.wait_events)
         finished_elapsed = output.elapsed_seconds()
         if isinstance(answer, wire.DispatchStatus):
             reason = answer.state.reason if isinstance(answer.state, placement.ClosedAssignment) else answer.reason
             if args.pinned_refusals:
                 pinned_refusal_reported = True
                 return _print_placement_refusal(reason)
-            if args.mac_only:
+            if target_config.StepFact.MACOS in args.needs:
                 print("refused\t" + reason)
             else:
                 print(wire.encode_reply(answer), end="")
             return 2
         write_assignment(args.assignment_file, answer)
         if isinstance(answer, wire.LocalPlacementGranted) and args.shell_state is not None:
-            write_shell_grant(args.shell_state, answer.grant, finished_elapsed)
+            write_local_shell_grant(args.shell_state, answer, placement_argv, finished_elapsed)
         if finished_elapsed and args.wait_events and not wait_result:
             output.on_event(f"memory-seconds {finished_elapsed}")
         output.finished(left=isinstance(answer, wire.Assignment), placement_events=args.wait_events)
@@ -2457,6 +2921,11 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         print("\t".join((destination.provider, destination.target, destination.host, str(destination.slot),
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
+    except OutageHandOff as outage:
+        # The episode stays queued; the shell calls again after the reconnect interval.
+        keep_wait = True
+        print(f"outage\t{outage.since:.6f}\t{outage.reconnect_seconds:g}\t{outage.noticed:.6f}")
+        return PLACEMENT_OUTAGE_STATUS
     finally:
         if not keep_wait:
             if output.held:
@@ -2482,13 +2951,19 @@ def main(argv: list[str] | None = None) -> int:
     subcommands = parser.add_subparsers(dest="command", required=True)
     for name in ("view", "explain", "down-alert", "code-version", "check-nested"):
         _ = subcommands.add_parser(name)
+    end_plan_parser = subcommands.add_parser("end-step-plan")
+    _ = end_plan_parser.add_argument("--run", default="")
     status_parser = subcommands.add_parser("placement-status")
     _ = status_parser.add_argument("--episode", required=True)
     _ = status_parser.add_argument("--attempt", required=True)
     _ = status_parser.add_argument("--launch-only", action="store_true")
     placement_parser = subcommands.add_parser("place-step")
-    for name in ("episode", "repo-root", "package", "kind", "source-key", "target", "session-id", "run", "sidecar", "parent-episode"):
+    for name in ("episode", "repo-root", "package", "kind", "source-key", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
+    _ = placement_parser.add_argument("--replace", dest="replaces", action="append", type=replacement_run, default=[])
+    _ = placement_parser.add_argument("--region", default="")
+    _ = placement_parser.add_argument("--item", metavar="LNNNN")
+    _ = placement_parser.add_argument("--gpu-targets", action="store_true")
     _ = placement_parser.add_argument("--cargo-folder", type=Path)
     _ = placement_parser.add_argument("--pid", type=int, default=os.getppid())
     _ = placement_parser.add_argument("--since", type=float, required=True)
@@ -2499,12 +2974,16 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--token", choices=(*TOKEN_REQUIRED_CHOICES, "held", "none"), default="none")
     _ = placement_parser.add_argument("--writes-tree", action="store_true")
     _ = placement_parser.add_argument("--memory-kill-retry", action="store_true")
-    _ = placement_parser.add_argument("--local-only", action="store_true")
-    _ = placement_parser.add_argument("--local-reason", default=os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
-    _ = placement_parser.add_argument("--mac-only", action="store_true")
+    # A step fact names what the step needs, not a machine; the queue derives the place (List 2602).
+    _ = placement_parser.add_argument("--needs", action="append", type=target_config.StepFact,
+                                      choices=tuple(target_config.StepFact), default=[])
     # mac_queue_run.py: the Mac queue route, pinned to the Mac target (List 845).
-    _ = placement_parser.add_argument("--mac-queue", action="store_true")
     _ = placement_parser.add_argument("--once", action="store_true")
+    # List 2710: in an outage, exit with PLACEMENT_OUTAGE_STATUS and let the shell wait; --outage-since continues it.
+    _ = placement_parser.add_argument("--no-retry", action="store_true")
+    _ = placement_parser.add_argument("--outage-since", type=float)
+    # The wall time of the last outage line, so a long outage still prints one at each outage_notice_seconds.
+    _ = placement_parser.add_argument("--outage-noticed", type=float)
     _ = placement_parser.add_argument("--wait-events", action="store_true")
     _ = placement_parser.add_argument("--pinned-refusals", action="store_true")
     _ = placement_parser.add_argument("argv", nargs=argparse.REMAINDER)
@@ -2532,12 +3011,16 @@ def main(argv: list[str] | None = None) -> int:
         _ = mutation.add_argument("reservation")
         if name != "token-wait":
             _ = mutation.add_argument("value", type=int)
-    priority_parser = subcommands.add_parser("priority-set")
-    _ = priority_parser.add_argument("unit")
-    clear_parser = subcommands.add_parser("priority-clear")
     reload_parser = subcommands.add_parser("reload", help="reload the service in place (a producer or a showrunner)")
-    for words_parser in (priority_parser, clear_parser, reload_parser):
-        _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
+    _ = reload_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
+    allow_parser = subcommands.add_parser(
+        "allow-machine", help="a producer pins the next run of one staff member to one machine (List 2602)")
+    _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine: a staff id, a current session id or one exact name")
+    _ = allow_parser.add_argument("machine", help="the machine name")
+    _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
+    _ = allow_parser.add_argument("words", help="the reason in words")
+    _ = subcommands.add_parser(
+        "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
@@ -2550,6 +3033,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     if args.command == "code-version":
         print(LOADED_ADMISSION_CODE_VERSION)
+        return 0
+    if args.command == "end-step-plan":
+        if isinstance(run := parse_run_identity(args.run), wire.RunIdentity):
+            end_step_plan(run)
         return 0
     output = WaitOutput(on_event=(lambda event: print(event, flush=True))
                         if args.wait_events else lambda _event: None)
@@ -2588,15 +3075,18 @@ def main(argv: list[str] | None = None) -> int:
             return _place_step(args, output)
         if args.command == "reload":
             return _print_reload(args.words)
-        def command_actor() -> str:
-            from scripts.build_queue import admission_records as records
-            return records.queue_command_actor()
+        if args.command == "machine-pin":
+            pin = machine_pin()
+            if pin.machine:
+                print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
+            return 0
+        if args.command == "allow-machine":
+            return _print_machine_permission(args.member, args.machine, args.until,
+                                             "" if isinstance(args.words, wire.WordsNotGiven) else args.words)
 
         result = (view() if args.command == "view" else explain() if args.command == "explain" else
                   mine(args.session_id) if args.command == "mine" else width(args.reservation, args.value)
-                  if args.command == "width" else token_wait(args.reservation, saved_cleanup_timing()) if args.command == "token-wait" else
-                  priority_set(args.unit, args.words, command_actor()) if args.command == "priority-set" else
-                  priority_clear(command_actor(), why=args.words))
+                  if args.command == "width" else token_wait(args.reservation, saved_cleanup_timing()))
         if isinstance(result, wire.Refused):
             return 2
         print(wire.encode_record(result))
@@ -2607,9 +3097,9 @@ def main(argv: list[str] | None = None) -> int:
                 + str(output.elapsed_seconds()) + "\n")
         return 75
     except (_QueueUnreachable, wire.AdmissionUnavailable, ValueError, OSError) as error:
-        if isinstance(error, (RunReplaced, NamedMachinesRefused)):
+        if isinstance(error, (RunReplaced, PlacementRefused)):
             reason = error.reason
-            if isinstance(error, NamedMachinesRefused) and not args.pinned_refusals:
+            if isinstance(error, PlacementRefused) and not args.pinned_refusals:
                 # The refusal handler already printed this line.
                 return 2
         elif isinstance(error, wire.AdmissionUnavailable):

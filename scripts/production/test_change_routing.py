@@ -23,6 +23,7 @@ from scripts.lib import conf, git_files
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes
 from scripts.production import change_review, change_routing, showrunners, staff, unrouted_alert
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.production.test_change_review import ProducerFixture, producer_rows
@@ -100,6 +101,8 @@ class StaffRoutingTests(unittest.TestCase):
         self.enterContext(routing_fixture_environment(self.root))
         self.alert = cast(mock.Mock, self.enterContext(mock.patch.object(unrouted_alert, "notify")))
         self.top = fixture_member("showrunner", name="top")
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, self.top.id)
+        self.top = staff.snapshot().by_id(self.top.id) or self.top
         self.child = fixture_member("showrunner", name="child", parent=self.top.id)
         self.unit = fixture_member("unit", name="builder", parent=self.child.id,
             worktree=staff.PresentWorktree(remote.local_machine(), self.root / "builder"))
@@ -111,7 +114,7 @@ class StaffRoutingTests(unittest.TestCase):
         doc = self.root / "top-production.md"
         _ = doc.write_text("# Top")
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
-        _ = write_config_fixture(self.root / "fixture-config/review_links.conf", "unrouted_alert_recipient=top\n")
+        _ = write_config_fixture(self.root / "fixture-config/review_links.conf", "unrouted_alert_recipient=unrouted-alerts\n")
         return doc
 
     def test_a_stored_unit_id_routes_without_history_and_ignores_production_and_merge(self) -> None:
@@ -135,7 +138,7 @@ class StaffRoutingTests(unittest.TestCase):
         row = {"#": "C1", "Production": self.unit.id}
         _ = staff.rename(self.unit.id, "renamed")
         _ = staff.move(self.unit.id, staff.ReportsTo(self.top.id))
-        _ = fixture_member("unit", name="builder", parent=self.child.id,
+        _ = fixture_member("unit", name="replacement-builder", parent=self.child.id,
                            runtime_id=fixture_runtime_id("replacement-builder"))
         self.assertEqual(self.router().owner(row, self.root / "change-review - child.md"),
                          change_routing.StaffRoutedChange(self.unit.id, self.top.id, "top"))
@@ -247,6 +250,32 @@ class StaffRoutingTests(unittest.TestCase):
                                    expected=self.unit.worktree)
         self.assertEqual(self.router().owner(row, self.root / "change-review - top.md"), before)
 
+    def test_a_producer_id_routes_to_its_current_session(self) -> None:
+        from scripts.review_links import change_page
+
+        doc = self.configured_root_document()
+        producer = fixture_member("producer", name="writer")
+        current = staff.StaffId(fixture_runtime_id("new-writer-session"))
+        record = staff.StaffSnapshot((self.top, replace(producer, current_session=current)))
+        row = {"#": "C1", "Producer": producer.id}
+        assignment = self.router().owner_and_production(self.root / "change-review - top.md", row)
+        self.assertEqual(assignment.owner.showrunner_recipients, (producer.id,))
+        self.assertEqual(assignment.production, doc)
+        recipient, = change_page.verdict_recipients(assignment.owner, "not works")
+        with (mock.patch.object(staff, "snapshot", return_value=record),
+              mock.patch.object(staff, "authority_snapshot", return_value=record),
+              mock.patch.object(change_page, "send_message") as send):
+            _ = change_page.send_to_staff(recipient, "review", "Try again")
+            send.assert_called_once_with(f"session:{current}", "review", "Try again")
+        cast(mock.Mock, self.alert).assert_not_called()
+
+    def test_a_producer_without_a_session_stays_unrouted(self) -> None:
+        producer = fixture_member("producer", name="writer")
+        record = staff.StaffSnapshot((self.top, replace(producer, current_session=staff.StaffId(""))))
+        row = {"#": "C1", "Producer": producer.id}
+        owner = self.router(record).owner(row, self.root / "change-review - top.md")
+        self.assertIsInstance(owner, change_routing.UnroutedChange)
+
     def test_a_showrunner_producer_owns_its_change(self) -> None:
         self.assertEqual(self.router().owner({"#": "C1", "Producer": self.child.id}, self.root / "change-review - top.md"),
                          change_routing.ShowrunnerOwnChange(self.child.id, "child"))
@@ -330,7 +359,7 @@ class StaffRoutingTests(unittest.TestCase):
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         row = {"#": "C1", "Producer": self.unit.id}
         stale = self.root / "stale-child.md"
@@ -360,6 +389,16 @@ class StaffRoutingTests(unittest.TestCase):
         self.assertEqual(assignment.production, change_routing.UnavailableProduction(listing))
         self.assertEqual(assignment.owner, change_routing.StaffRoutedChange(self.unit.id, self.child.id, "child"))
 
+    def test_a_document_read_that_fails_on_the_mac_stays_unverified(self) -> None:
+        document = staff.LiveDoc("mac", self.root / "child-on-mac.md")
+        for reply in (answer(1, "", "no such file\n"), subprocess.CompletedProcess(["ssh"], 0, "# Child", "")):
+            with (self.subTest(reply=reply), hidden_exit_codes(),
+                  mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+                  mock.patch.object(subprocess, "run", return_value=reply)):
+                route = change_routing._remote_document_route(  # pyright: ignore[reportPrivateUsage]
+                    document, production_record=True)
+            self.assertIs(route, change_routing.ReviewDocumentRoute.REMOTE_UNVERIFIED)
+
     def test_an_orphan_list_routes_to_the_configured_root_with_an_available_document(self) -> None:
         listing = self.root / "change-review - orphan.md"
         doc = self.root / "top-production.md"
@@ -368,7 +407,7 @@ class StaffRoutingTests(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         setting = config / "review_links.conf"
-        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         router = self.router()
         row = {"#": "C1"}
@@ -395,14 +434,30 @@ class StaffRoutingTests(unittest.TestCase):
         assignment = stamped.owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(expected, doc))
         self.assertEqual(stamped.owner(row, listing), assignment.owner)
-        _ = setting.write_text("unrouted_alert_recipient=missing\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=backup-alerts\npage_typing_quiet_seconds=2\n")
         self.assertEqual(router.owner_and_production(listing, row).owner, expected)
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))
-        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = setting.write_text("unrouted_alert_recipient=unrouted-alerts\npage_typing_quiet_seconds=2\n")
         doc.unlink()
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))
+
+    def test_an_orphan_list_uses_the_console_owner_when_a_non_showrunner_holds_the_duty(self) -> None:
+        doc = self.configured_root_document()
+        console = self.root / "fixture-config/console.conf"
+        _ = write_config_fixture(console, f"owner.default={self.top.id}\n")
+        producer = fixture_member("producer", name="alert-producer")
+        listing = self.root / "change-review - orphan.md"
+        for holder in (self.unit, producer):
+            with self.subTest(holder=holder.kind):
+                _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, holder.id)
+                sources: list[Path] = []
+                router = change_routing.StaffRouting(staff.snapshot(), {}, sources=sources)
+                self.assertEqual(router.owner_and_production(listing, {"#": "C1"}),
+                                 change_routing.ChangeAssignment(
+                                     change_routing.ShowrunnerOwnChange(self.top.id, self.top.name), doc))
+                self.assertIn(console, sources)
 
     def test_an_orphan_list_keeps_an_unknown_producer_unrouted_with_the_root_document(self) -> None:
         self.enterContext(production_staff_record())
@@ -647,7 +702,7 @@ class StaffRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with routing_fixture_environment(root):
-                _ = write_config_fixture(root / "fixture-config/review_links.conf", "delivery_pause_seconds=0\n")
+                _ = write_config_fixture(root / "fixture-config/review_links.conf")
                 listing = root / "change-review - natedev.md"
                 _ = listing.write_text("## To review\n\n| # | Change | Production |\n| --- | --- | --- |\n| C1 | Known | natedev |\n")
                 checkout = root / "checkout"

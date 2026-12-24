@@ -57,7 +57,9 @@ call_record() {
 (( $# == 6 )) || { echo "stub agent: 6 arguments expected, $# received" >&2; exit 1; }
 working=$3 prompt_file=$4 findings=$5 log=$6
 session=${UNIT_RUN_DIR?}
-cp -- "$prompt_file" "$session/agent_prompt_received.txt"
+# Two stubs can share one session. GNU cp opens an absent target with O_EXCL, so the
+# second copy fails with "File exists". A redirection truncates and writes, as before.
+cat -- "$prompt_file" > "$session/agent_prompt_received.txt"
 [[ -z "${STUB_AGENT_CALLS:-}" ]] || call_record "$@" >> "$STUB_AGENT_CALLS"
 if [[ -n "${STUB_EXPECT_PREPARED_STYLE:-}" ]]; then
   diff_line=""
@@ -65,7 +67,7 @@ if [[ -n "${STUB_EXPECT_PREPARED_STYLE:-}" ]]; then
     if [[ "$text" == "- Diff "* ]]; then diff_line=$text; break; fi
   done < "$prompt_file"
   [[ "$diff_line" == *": "* ]] || { echo "stub agent: the prompt has no '- Diff <name>: <path>' line" >&2; exit 1; }
-  cp -- "${diff_line#*": "}" "$session/prepared_at_dispatch.diff"
+  cat -- "${diff_line#*": "}" > "$session/prepared_at_dispatch.diff"
 fi
 if [[ -n "${STUB_FINDINGS+set}" ]]; then printf '%s' "$STUB_FINDINGS"; else printf 'No findings.\n'; fi > "$findings"
 printf 'stub agent log\n' > "$log"
@@ -100,8 +102,7 @@ ProgressState = TypedDict("ProgressState", {"pass": dict[str, OpenPass]})
 
 
 MODELS_REGISTRY = registry_text({
-    "assignments": ExactRows({"direct": "claude"}),
-    "direct.claude": {"review": "opus:high"},
+    "roles": ExactRows({"worker.review": "claude:opus:high"}),
 })
 
 
@@ -178,7 +179,7 @@ class ReviewLauncherFixture(LauncherFixture):
             _ = shutil.copy2(DIRECT_DIR.parent / "production" / name,
                              self.root / "scripts/production" / name)
         for directory, names in (("usage", ("agents_log.py",)),
-                                 ("herdr", ("place.py", "pane_launch.py")),
+                                 ("herdr", ("place.py", "pane_launch.py", "pane_env.py")),
                                  ("agents", ("remote.py",))):
             destination = self.root / "scripts" / directory
             destination.mkdir(exist_ok=True)

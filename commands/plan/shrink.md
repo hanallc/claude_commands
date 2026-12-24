@@ -30,6 +30,13 @@ requires exactly one `--phases` id plus that phase's
 shrinks only that phase, uses no dependency-index or verification subagent, and
 must leave every earlier `done` phase and remaining `todo` phase byte-identical.
 
+**Sequenced plan.** For `### Item` headings, follow “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
+
+- Use the number in `### Item <number> — <title>` as the phase ID.
+- Treat Delivered and Closed items as `done`. Treat all other items as `todo`.
+- Keep the heading, `**Owner:**` and `**After:**` for each result.
+- Edit the document in place. Run `plan_tool.py save --plan <document>` after each edit.
+
 Parse `--phases` and `--closeout` before <ResolvePlan/> and remove them from the
 path arguments. Set `${CLOSEOUT_DIR}` only when closeout was supplied; reject a
 missing directory, multiple phase ids, or closeout without `--phases`.
@@ -185,20 +192,21 @@ self-defeating. Map its structure instead:
 
 ```
 wc -l <plan>
-grep -nE '^#{2,4} ' <plan>
+grep -nE '^#{2,4}[[:blank:]]+' <plan>
 ```
 
-From the heading map alone, classify:
+Classify the headings in the map.
 
-- **Phase headings** — lines matching `^#{3,4}\s+Phase\b.*·\s*status:\s*(done|todo)`.
-  The `· status:` marker is what distinguishes a phase heading from a
-  `### Phase N Review` heading, which sits at the same level. Match on it, never
-  on the `Phase` prefix alone.
+- **Phase headings** match `^#{3,4}\s+Phase\b.*·\s*status:\s*(done|todo)`.
+  Use the status mark to distinguish a phase from a `### Phase N Review` heading.
+- **Item headings** match `^###[ \t]+Item[ \t]+[1-9][0-9]*[ \t]+—[ \t]+\S`.
+  Treat each Item heading as a phase boundary. Read its state from the List.
+  Only Delivered and Closed items count as `done`. Treat all other items as `todo`.
 - **Section headings** — `^## `.
 - **Phase-body headings** — `Work Order`, `Retrospective`, `Phase <id> Review`,
   `As-built`, at any level.
 
-For each `done` phase compute its **span**: `start` = its heading line;
+For each `done` phase or item compute its **span**: `start` = its heading line;
 `end` = the line before the next phase heading or the next `^## ` heading,
 whichever comes first, else EOF.
 
@@ -397,7 +405,10 @@ Assemble the doc deterministically. The orchestrator does not read or rewrite th
 plan by hand — a script replaces each span bottom-up, so earlier line numbers stay
 valid as later spans shrink.
 
-`Write` a manifest to `${SCRATCH}/shrink_manifest.json`:
+For a sequenced plan, include only items that the List shows as Delivered or Closed.
+The splice checks the Item heading. The heading has no status mark.
+
+Write a manifest to `${SCRATCH}/shrink_manifest.json`:
 
 ```json
 {"plan": "<abs plan path>",
@@ -413,12 +424,15 @@ m = json.loads(pathlib.Path(sys.argv[1]).read_text())
 plan = pathlib.Path(m["plan"])
 lines = plan.read_text().splitlines(keepends=True)
 head = re.compile(r"^#{2,4}\s")
-phase = re.compile(r"^#{3,4}\s+Phase\b.*·\s*status:\s*done")
+phase = re.compile(
+    r"^#{3,4}\s+Phase\b.*·\s*status:\s*done"
+    r"|^###[ \t]+Item[ \t]+[1-9][0-9]*[ \t]+—[ \t]+\S"
+)
 
 for s in sorted(m["spans"], key=lambda s: s["start"], reverse=True):
     start, end = s["start"], s["end"]
     original = lines[start - 1]
-    assert phase.match(original), f"span {s['id']} does not start at a done-phase heading"
+    assert phase.match(original), f"span {s['id']} does not start at a done Phase or an Item heading"
     assert end >= len(lines) or head.match(lines[end]), f"span {s['id']} does not end at a heading"
     body = pathlib.Path(s["file"]).read_text().splitlines(keepends=True)
     assert body and body[0].rstrip("\n") == original.rstrip("\n"), \
@@ -432,11 +446,13 @@ print(f"spliced {len(m['spans'])} phases")
 
 Run `python3 ${SCRATCH}/splice.py ${SCRATCH}/shrink_manifest.json`.
 
-The three assertions are the structural guarantee: a span that does not begin at
-a `done` phase heading, does not end at a heading boundary, or whose replacement
-does not open with that exact heading aborts the whole splice before anything is
-written. Everything outside the listed spans — the live zone, Delegation Context,
-every other section — is untouched by construction.
+The script checks each span before it writes the document.
+
+- The span starts at a `done` Phase heading or an Item heading.
+- The span ends before a heading or at the end of the document.
+- The replacement starts with the original heading.
+
+The script keeps all text outside these spans.
 
 If an assertion fires, fix the span (usually a boundary miscomputed from the
 heading map) and re-run. Do not edit the plan by hand to work around it.
@@ -451,7 +467,7 @@ intended.
 **Structural, orchestrator-run, no tokens:**
 
 ```
-grep -nE '^#{2,4} ' <plan>
+grep -nE '^#{2,4}[[:blank:]]+' <plan>
 wc -l <plan>
 ```
 

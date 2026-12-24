@@ -2,7 +2,7 @@
 
 > **Status: IMPLEMENTATION PLAN — phased, delegate-ready; long-running.** Own the phase process: measure how a `/unit:direct` phase runs from start to end and how design and documentation docs are made before a plan exists, find where time and tokens go, propose changes, then build and measure one approved change at a time.
 
-> **Production: sdlc** — unit `phases-unit`; production doc `docs/plans/sdlc-production.md`
+> **Production: sdlc** — unit `phases-unit`; production doc `docs/plans/sdlc-production-live.md`
 
 ## Source
 
@@ -50,7 +50,7 @@ For active process redesigns, as we are currently undergoing with promotions and
   - `scripts/lib/user_zone.py` — user-facing times
   - `~/.claude/docs/decision_criteria.md` — what reaches the user
 - **Test lanes:** `scripts/direct/` — `test_*.py` beside the script.
-- **Test:** `python3 -m unittest discover -s scripts/direct -p 'test_phase_process.py'`, from the worktree root. Gate: `env HERDR_BIN=/nonexistent/herdr python3 scripts/production/merge_gate.py --repo . --tests-only` from the worktree root (memory `shared-module-full-gate`).
+- **Test:** `python3 -m unittest discover -s scripts/direct -p 'test_phase_process.py'`, from the worktree root. Gate: `env HERDR_BIN=/nonexistent/herdr python3 scripts/production/gate.py --repo . --tests-only` from the worktree root (memory `shared-module-full-gate`).
 - **Lint:** `basedpyright scripts/direct scripts/production` passes when its output has the `0 errors, 0 warnings` line; the exit status says nothing.
 - **Invariants:**
   - Measuring reads every source read-only. It sends no message, push or alert, and starts no session (plan author: a measure must not add traffic).

@@ -14,7 +14,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 
 from scripts.lib import conf, models_registry, registry_rows
-from scripts.whoami import agent_accounts, run_out, usage_store  # noqa: E402
+from scripts.whoami import agent_accounts, note_file, run_out, usage_store  # noqa: E402
 
 @dataclass(frozen=True)
 class KnownReset:
@@ -122,6 +122,40 @@ def _reading_window(window: usage_store.StoredWindow) -> ReadingWindow:
     return ReadingWindow(window["left"], reset, at)
 
 
+@dataclass(frozen=True)
+class SharedClaudeWeeklyReading:
+    window: usage_store.StoredWindow
+
+
+@dataclass(frozen=True)
+class NoSharedClaudeWeeklyReading:
+    pass
+
+
+def newer_shared_claude_weekly(label: str, login: str, local: usage_store.StoredWindow | None,
+                              now: datetime) -> SharedClaudeWeeklyReading | NoSharedClaudeWeeklyReading:
+    """Use a newer weekly observation for the same login from the shared account note."""
+    parsed = note_file.parse_account_label(label)
+    if not isinstance(parsed, note_file.NumberedAccountLabel) or parsed.tool != "claude" or not login:
+        return NoSharedClaudeWeeklyReading()
+    try:
+        note = note_file.read_note(note_file.note_path(parsed.label))
+    except conf.Unusable:
+        return NoSharedClaudeWeeklyReading()
+    if not isinstance(note, note_file.Note) or (note.get("login") or "").casefold() != login.casefold():
+        return NoSharedClaudeWeeklyReading()
+    left = note_file.remaining(note)
+    observed = agent_accounts.parse_reset(note.get("weekly_usage_checked_at"))
+    reset = agent_accounts.parse_reset(note.get("weekly_usage_resets_at"))
+    if (left is None or not 0 <= left <= 100 or observed is None or observed.tzinfo is None
+            or reset is None or reset.tzinfo is None or not reset - run_out.WEEK <= observed <= now < reset):
+        return NoSharedClaudeWeeklyReading()
+    local_at = agent_accounts.parse_reset(local["at"]) if local is not None else None
+    if local_at is not None and local_at.tzinfo is not None and observed <= local_at:
+        return NoSharedClaudeWeeklyReading()
+    return SharedClaudeWeeklyReading(usage_store.StoredWindow(left=left, resets=reset.isoformat(), at=observed.isoformat()))
+
+
 def stored_reading(tool: Literal["claude", "codex"], login: str, now: datetime) -> FreshReading | StaleReading | NoReading:
     """Read saved usage with the configured age limit."""
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
@@ -193,7 +227,7 @@ def window_name(window: RefusalWindow) -> RefusalWindowName:
 
 
 def move_window(window: RefusalWindow) -> Literal["weekly", "five_hour", "unknown"]:
-    """Use the weekly category in the existing move record format."""
+    """Use the weekly category in a Codex move record."""
     if isinstance(window, UnknownWindow):
         return "unknown"
     return "weekly" if isinstance(window, FableWeeklyWindow) else window.name
@@ -378,12 +412,16 @@ def resolved(refusal: AccountRefusal, reading: FreshReading | StaleReading | NoR
     return all(window.at > refusal.at and window.left > 0 for window in windows)
 
 
+def applies_to_family(scope: ModelFamily | AllModels, family: ModelFamily | UnknownFamily) -> bool:
+    return isinstance(scope, AllModels) or isinstance(family, UnknownFamily) or scope == family
+
+
 def applicable(held: Mapping[str, AccountRefusal], tool: str, login: str,
                family: ModelFamily | UnknownFamily) -> tuple[AccountRefusal, ...]:
     """The account's refusals that apply to work of this family; an unknown family takes every refusal."""
     return tuple(refusal for refusal in held.values()
                  if key(refusal.tool, refusal.login) == key(tool, login)
-                 and (isinstance(refusal.family, AllModels) or isinstance(family, UnknownFamily) or refusal.family == family))
+                 and applies_to_family(refusal.family, family))
 
 
 def blocking(held: Mapping[str, AccountRefusal], tool: str, login: str, family: ModelFamily | UnknownFamily,

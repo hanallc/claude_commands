@@ -77,7 +77,7 @@ def running_detached_work(record: staff.StaffSnapshot, *, additional_runs: Seque
     live_evidence = cast(Callable[..., RunEvidence],
                          import_module("scripts.agents.detached_runs").live_run_evidence_in_folders)
     worker_directories = cast(Callable[[staff.StaffSnapshot], LauncherRunDirectories],
-                              import_module("scripts.herdr.worker_panes").worker_run_directories)
+                              import_module("scripts.herdr.worker_panes").worker_detached_directories)
 
     # Workers of one parent share folders; resolve each folder once.
     resolved: dict[Path, Path] = {}
@@ -94,9 +94,12 @@ def running_detached_work(record: staff.StaffSnapshot, *, additional_runs: Seque
             if isinstance(row.run, staff.OpenRun):
                 owned(row.run.path).add(row.id)
     directories = worker_directories(record) if worker_runs is None else worker_runs
+    workers_by_folders: dict[tuple[Path, ...], set[staff.StaffId]] = {}
     for identity, folders in directories.by_worker.items():
+        workers_by_folders.setdefault(folders, set()).add(identity)
+    for folders, workers in workers_by_folders.items():
         for folder in folders:
-            owned(folder).add(identity)
+            owned(folder).update(workers)
     identities = directories.by_worker.keys()
     for folder in additional_runs:
         owned(folder).update(identities)
@@ -128,15 +131,13 @@ def running_detached_work(record: staff.StaffSnapshot, *, additional_runs: Seque
 def classify(member: staff.StaffRow | UnrecordedStaff,
              activity: LiveActivity | NoLiveSession, *,
              detached: RunningDetachedWork = NO_DETACHED_WORK) -> SessionState:
-    """Staff exit and pause records take precedence; a start, a background shell or a detached run counts as busy.
-
-    Claude Code writes `shell` when the turn has ended and a background command still runs.
-    """
-    hold = staff_state(member)
-    if hold != "active":
-        return hold
+    """Keep the pause hold and use live activity before the saved exit."""
+    if isinstance(member, staff.StaffRow) and isinstance(member.paused, staff.Paused):
+        return "paused"
     if isinstance(activity, LiveActivity) and activity.status in ("busy", "starting", "shell"):
         return "busy"
+    if isinstance(activity, NoLiveSession) and isinstance(member, staff.StaffRow) and isinstance(member.exited, staff.Exited):
+        return "exited"
     if isinstance(member, staff.StaffRow) and member.id in detached.staff_ids:
         return "busy"
     if isinstance(activity, NoLiveSession):

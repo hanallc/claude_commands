@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
 
-from scripts.lib import build_folders, limit_stops
+from scripts.lib import build_folders, limit_stops, testing_marker
 from scripts.lint.memory_test_support import write_config_fixture
 
 ZONE = "America/New_York"
@@ -69,7 +69,9 @@ class LimitStopsTests(unittest.TestCase):
     def test_this_machine_is_the_configured_alias_of_this_platform_read_with_no_warning(self) -> None:
         config = self.root / "config"
         _ = write_config_fixture(config / "machines.conf",
-                                 "aliases=desk laptop\ndesk.platform=linux\nlaptop.platform=darwin\n")
+                                 "aliases=desk laptop\n"
+                                 + "desk.platform=linux\ndesk.hosts=desk\n"
+                                 + "laptop.platform=darwin\nlaptop.hosts=laptop\n")
         errors = io.StringIO()
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}), redirect_stderr(errors),
               patch.object(limit_stops, "_this_machine", new=LIVE_THIS_MACHINE)):
@@ -87,7 +89,7 @@ class LimitStopsTests(unittest.TestCase):
                   self.assertRaisesRegex(limit_stops.LiveRecordInTest, "Give the test its own XDG_STATE_HOME")):
                 limit_stops.record(limit, 2, "session a still ran")
             self.assertFalse(home.exists())
-            with patch.object(build_folders, "active_test_run_folder", return_value=None):
+            with patch.object(testing_marker, "active_test_run_folder", return_value=None):
                 limit_stops.record(limit, 2, "session a still ran")
         self.assertTrue((home / ".local/state" / limit_stops.RECORD_NAME).is_file())
 
@@ -110,7 +112,7 @@ class LimitStopsTests(unittest.TestCase):
         remote = {**old, "time": "2026-12-01T09:30:00-05:00", "machine": "mac",
                   "limit": "mac_test.conf abandoned_session_minutes", "value": 30, "work": "sessions ended", "count": 2}
         ssh = self.root / "ssh"
-        _ = ssh.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(remote)}'\n", encoding="utf-8")
+        _ = ssh.write_text(f"#!/bin/sh\nprintf '%s\\n\\nrc=0\\n' '{json.dumps(remote)}'\n", encoding="utf-8")
         ssh.chmod(ssh.stat().st_mode | stat.S_IXUSR)
         output = io.StringIO()
         with patch.dict(os.environ, {"LIMIT_STOPS_SSH": str(ssh)}), redirect_stdout(output):
@@ -131,6 +133,16 @@ class LimitStopsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(output.getvalue(), "no stops\n")
         self.assertEqual(errors.getvalue(), "mac: record unreadable: ssh: connect to host mac: No route to host\n")
+
+    def test_a_read_that_fails_behind_an_ssh_exit_of_zero_gives_the_reason(self) -> None:
+        since = datetime.fromisoformat("2026-12-01T09:00:00-05:00")
+        ssh = self.root / "ssh"
+        for script, reason in (("echo 'no such file' >&2\nprintf '\\nrc=2\\n'", "no such file"),
+                               ("printf '\\nrc=2\\n'", "exit 2"), (":", "the exit code is missing")):
+            with self.subTest(script=script), patch.dict(os.environ, {"LIMIT_STOPS_SSH": str(ssh)}):
+                _ = ssh.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+                ssh.chmod(0o755)
+                self.assertEqual(limit_stops.read_remote("mac", since), reason)
 
 
 if __name__ == "__main__":

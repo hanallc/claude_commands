@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import conf_reads, process_supervisor
+from scripts.lib import build_folders, conf_reads, process_supervisor
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -657,6 +657,27 @@ raise SystemExit(23)
             waiter.join(TEST_HANG_GUARD_SECS)
             self.assertEqual(results, [0])
 
+    def test_close_keeps_descriptors_open_only_after_keyboard_interrupt(self) -> None:
+        command = [sys.executable, "-c", PAUSE]
+        for failure in (KeyboardInterrupt(), subprocess.TimeoutExpired(command, 0)):
+            with self.subTest(error=type(failure).__name__), launch(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as workload:
+                guardian = workload._guardian  # pyright: ignore[reportPrivateUsage]
+                status = workload.status_descriptor
+                streams = (workload.stdin, workload.stdout, workload.stderr)
+                with patch.object(guardian, "wait", side_effect=failure):
+                    with self.assertRaises(type(failure)):
+                        workload.close()
+                if isinstance(failure, KeyboardInterrupt):
+                    _ = os.fstat(status)
+                    self.assertTrue(all(stream is not None and not stream.closed for stream in streams))
+                    workload.close()
+                with self.assertRaises(OSError):
+                    _ = os.fstat(status)
+                self.assertTrue(all(stream is not None and stream.closed for stream in streams))
+                _ = guardian.wait(timeout=TEST_HANG_GUARD_SECS)
+
     def test_startup_failure_reports_the_failed_executable(self) -> None:
         with self.assertRaises(FileNotFoundError) as failure:
             _ = process_supervisor.launch(["/nonexistent/workload-fixture"])
@@ -683,12 +704,18 @@ raise SystemExit(23)
         _ = fixture.write_text(RUNNER_FIXTURE)
         python = str(ROOT / "scripts/lib/py")
         runner = str(ROOT / "scripts/test_times/module_run.py")
-        for arguments, abort in (([python, "-m", "unittest", fixture.stem], False),
-                                 ([python, runner, str(folder), fixture.name], False),
-                                 ([python, runner, str(folder), fixture.name], True)):
+        for timed, abort in ((False, False), (True, False), (True, True)):
+            environment = {**os.environ, "PYTHONPATH": str(folder)}
+            if timed:
+                arguments = [python, runner, str(folder), fixture.name]
+                # The gate assigns each module runner its own folder.
+                lease = Path(self.enterContext(tempfile.TemporaryDirectory(dir=folder, prefix="module-")))
+                environment[build_folders.GATE_MODULE_FOLDER_ENV] = str(lease)
+            else:
+                arguments = [python, "-m", "unittest", fixture.stem]
             with self.subTest(arguments=arguments, abort=abort), process_supervisor.launch(
                     arguments, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    env={**os.environ, "PYTHONPATH": str(folder)}) as process:
+                    env=environment) as process:
                 pid, guardian = self.line(process)
                 if abort:
                     process.send_group_signal(signal.SIGKILL)

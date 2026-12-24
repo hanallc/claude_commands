@@ -54,6 +54,7 @@ class InstallCodexAgentsTests(unittest.TestCase):
                 "from pathlib import Path",
                 f"with Path({str(self.ssh_log)!r}).open('a', encoding='utf-8') as log:",
                 "    log.write(json.dumps({'arguments': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')",
+                "print('\\npeer_exit=0')",
             ]) + "\n",
             encoding="utf-8",
         )
@@ -65,7 +66,8 @@ class InstallCodexAgentsTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(SCRIPT), *arguments],
             input="", capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-            env={"HOME": str(self.home), "PATH": str(self.bin), "LC_ALL": "C"},
+            env={"HOME": str(self.home), "PATH": str(self.bin), "LC_ALL": "C",
+                 "CODEX_HOME": str(self.root / "inherited-account")},
             preexec_fn=preexec_fn,
         )
 
@@ -100,11 +102,15 @@ class InstallCodexAgentsTests(unittest.TestCase):
         self.assertEqual(self.ssh_calls(), [])
 
     def test_explicit_destination_is_created_without_writing_the_default_file(self) -> None:
-        self.assert_success(self.run_cli("--agents-file", str(self.target)))
-
-        self.assert_installed_block(self.target.read_bytes())
-        self.assertFalse((self.home / ".codex").exists())
-        self.assertEqual(self.ssh_calls(), [])
+        for option, destination, target in (
+            ("--agents-file", self.target, self.target),
+            ("--codex-home", self.root / "private-account", self.root / "private-account/AGENTS.md"),
+        ):
+            with self.subTest(option=option):
+                self.assert_success(self.run_cli(option, str(destination)))
+                self.assert_installed_block(target.read_bytes())
+                self.assertFalse((self.home / ".codex").exists())
+                self.assertEqual(self.ssh_calls(), [])
 
     def test_replacing_the_marked_block_keeps_every_outside_byte(self) -> None:
         prefix = b"# Rust rules\r\nKeep caf\xc3\xa9 examples.\r\n\r\n"
@@ -240,6 +246,14 @@ class InstallCodexAgentsTests(unittest.TestCase):
                 )
                 if arguments:
                     self.assertIn(str(self.target), calls[0]["arguments"][-1])
+
+    def test_an_install_that_fails_on_the_mac_or_gives_no_exit_code_fails_here(self) -> None:
+        for output, reason in (("\\npeer_exit=1\\n", "cannot write"), ("", "The Mac printed no exit code.")):
+            with self.subTest(output=output):
+                _ = (self.bin / "ssh").write_text(f"#!/bin/sh\nprintf '{output}'\necho 'cannot write' >&2\n", encoding="utf-8")
+                result = self.run_cli("--machine", "mac")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(reason, result.stderr)
 
     def test_remote_install_runs_without_a_peer_checkout_and_preserves_existing_rules(self) -> None:
         peer_home = self.root / "peer home"

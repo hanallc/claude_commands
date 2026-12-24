@@ -4,6 +4,7 @@
 codex/AGENTS-messaging.md supplies the generated messaging block and its registered phone paths.
 That source requires a filed question and --question for decision.choices.
 After editing either, run this installer once here and once with --machine mac.
+Use --codex-home for a private account.
 """
 
 from __future__ import annotations
@@ -65,30 +66,35 @@ def install_agents(agents_file: Path, text: bytes) -> bool:
 
 def install_remote(host: str, text: bytes, arguments: list[str]) -> int:
     """Run the same installer on the host without needing a remote checkout."""
+    # The host runs this file as text, so only this function can import from the checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from scripts.lib import peer_reach
+
     source = Path(__file__).read_text(encoding="utf-8")
     command = ('"$HOME/.claude/scripts/lib/py" -c ' + shlex.quote(source)
                + " " + shlex.join(["--from-stdin", *arguments]))
     try:
-        done = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", host, command],
-            input=text, capture_output=True, timeout=20, check=False,
-        )
+        done = peer_reach.confirmed_process(host, ("ssh", "-o", "BatchMode=yes", host), command, lambda argv: subprocess.run(
+            argv, input=text.decode("utf-8"), capture_output=True, encoding="utf-8", timeout=20, check=False))
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"install_codex_agents.py: ssh {host}: {error}", file=sys.stderr)
         return 1
-    _ = sys.stdout.buffer.write(done.stdout)
-    _ = sys.stderr.buffer.write(done.stderr)
+    print(done.stdout, end="")
+    print(done.stderr, end="", file=sys.stderr)
     return 0 if done.returncode == 0 else 1
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--machine", help="install on this SSH host instead")
-    _ = parser.add_argument("--agents-file", type=Path, help="target file (default: ~/.codex/AGENTS.md)")
+    destination = parser.add_mutually_exclusive_group()
+    _ = destination.add_argument("--agents-file", type=Path, help="target file (default: ~/.codex/AGENTS.md)")
+    _ = destination.add_argument("--codex-home", type=Path, help="private Codex account home")
     _ = parser.add_argument("--from-stdin", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args(argv)
     host = cast(str | None, options.machine)
     agents_file = cast(Path | None, options.agents_file)
+    account = cast(Path | None, options.codex_home)
     from_stdin = cast(bool, options.from_stdin)
     if host is not None and from_stdin:
         parser.error("--from-stdin cannot be used with --machine")
@@ -96,9 +102,21 @@ def main(argv: list[str]) -> int:
         text = (sys.stdin.buffer.read() if from_stdin else
                 (Path(__file__).resolve().parents[2] / "codex" / "AGENTS-messaging.md").read_bytes())
         if host is not None:
-            arguments = [] if agents_file is None else ["--agents-file", str(agents_file)]
+            arguments: list[str] = []
+            if agents_file is not None:
+                arguments = ["--agents-file", str(agents_file)]
+            if account is not None:
+                arguments = ["--codex-home", str(account)]
             return install_remote(host, text, arguments)
-        target = agents_file if agents_file is not None else Path.home() / ".codex" / "AGENTS.md"
+        if agents_file is not None:
+            target = agents_file
+        elif account is None:
+            target = Path.home() / ".codex" / "AGENTS.md"
+        else:
+            home = account.expanduser().resolve()
+            target = (home / "AGENTS.md").resolve()
+            if not target.is_relative_to(home):
+                raise ValueError(f"AGENTS.md is outside the selected home: {target}")
         changed = install_agents(target, text)
     except (OSError, ValueError) as error:
         print(f"install_codex_agents.py: {error}", file=sys.stderr)

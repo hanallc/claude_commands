@@ -12,6 +12,7 @@ from scripts.buildlog import store
 
 from scripts.lib.intervals import union_seconds
 from scripts.lib.user_zone import user_zone
+from scripts.production import hold_words
 
 HoldTarget = Literal["mac", "natedev"]
 MICROSECOND = timedelta(microseconds=1)
@@ -23,6 +24,8 @@ class CurrentHold:
     holder: str
     reason: str
     since: datetime
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded
+    waiting: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,14 +60,15 @@ def read_current_holds() -> CurrentHolds:
     try:
         holders = build_hold.home_holds(build_hold.holder_directory())
         natedev = NatedevHoldsNow(
-            tuple(CurrentHold(item.key, item.name, item.purpose, item.since) for item in holders.in_force),
+            tuple(CurrentHold(item.key, item.name, item.purpose, item.since, item.words) for item in holders.in_force),
         )
     except (OSError, UnicodeError, mac_test.StateReadError) as error:
         natedev = HoldStateUnreadable(str(error))
     try:
         block = mac_test.read_claim_block(mac_test.state_paths())
         mac = MacHoldsNow(()) if isinstance(block, mac_test.NoMacBlock) else MacHoldsNow((
-            CurrentHold(block.since.isoformat(), mac_test.holder_name(block.holder), block.reason, block.since),
+            CurrentHold(block.since.isoformat(), mac_test.holder_name(block.holder), block.reason, block.since, block.words,
+                        mac_test.kept_run_wait(block) if isinstance(block, mac_test.PendingMacBlock) else ""),
         ))
     except (OSError, UnicodeError, mac_test.StateReadError) as error:
         mac = HoldStateUnreadable(str(error))
@@ -81,12 +85,17 @@ def now_lines(current: CurrentHolds) -> list[str]:
         lines.append(f"Now: Mac state unreadable: {current.mac.detail}")
     else:
         for hold in current.mac.in_force:
-            lines.append(f"Now: Mac blocked by {hold.holder} for {hold.reason} since {shown_time(hold.since)}")
+            waiting = f", {hold.waiting}" if hold.waiting else ""
+            lines.append(f"Now: Mac blocked by {hold.holder} for {hold.reason} since {shown_time(hold.since)}{waiting}")
+            if line := hold_words.saved_words(hold.words):
+                lines.append(line)
     if isinstance(current.natedev, HoldStateUnreadable):
         lines.append(f"Now: natedev state unreadable: {current.natedev.detail}")
     else:
         for hold in current.natedev.in_force:
             lines.append(f"Now: natedev held by {hold.holder} for {hold.reason} since {shown_time(hold.since)}")
+            if line := hold_words.saved_words(hold.words):
+                lines.append(line)
     return lines
 
 

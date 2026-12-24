@@ -221,7 +221,6 @@ const element=()=>({hidden:false,textContent:'',dataset:{},value:'',
 let notice=null;
 const empty=element();empty.after=value=>{notice=value;};
 const search=element();
-const actionNotices={...element(),children:[]};
 const makeChips=values=>values.map(filterValue=>{
  const count=element();
  return {...element(),dataset:{filterValue},
@@ -251,7 +250,7 @@ const content={
  dataset:{},addEventListener(){},
  querySelector:selector=>({'[data-filter-row="owner"]':owner,'[data-filter-row="show"]':show,
   '[data-filter-row="type"]':type,'#list-search':search,
-  '[data-empty]':empty,'table':table,'[data-missing-keys]':notice,'[data-for-you-notices]':actionNotices})[selector],
+  '[data-empty]':empty,'table':table,'[data-missing-keys]':notice})[selector],
  querySelectorAll:selector=>selector==='[data-list-item]' ? rows : [],
 };
 const document={createElement:element,getElementById:()=>null};
@@ -263,7 +262,7 @@ const loadBodies=()=>{},rememberItem=()=>{};
 const createTable=createRecordTable;
 {
 const createRecordTable=options=>createTable({...options,entries:undefined,mount:undefined});
-''' + review_page.REVIEW_QUEUE_SCRIPT + table_script + r'''
+''' + review_page.REVIEW_CARD_BODY_SCRIPT + review_page.REVIEW_QUEUE_SCRIPT + table_script + r'''
 view.place();view.apply(false);
 if(parkOpenCard){
  view.opened.add('sdlc/C1830');view.apply(false);

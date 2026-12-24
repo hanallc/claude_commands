@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
 import subprocess
+from typing import Literal, cast
 
 from scripts.buildlog import store
 from scripts.lib import git_files
+from scripts.lib.conf import ConfigurationStamp, UnstampedConfiguration, file_stamp
+from scripts.lib.build_folder_names import (
+    BUILD_FOLDER_SIDECAR as BUILD_FOLDER_SIDECAR,
+    CLAIM_LOCKS as CLAIM_LOCKS,
+    UNIT_LOCKS as UNIT_LOCKS,
+    InvalidFolderForm as InvalidFolderForm,
+    build_folder_component as build_folder_component,
+    check_build_folder_component as check_build_folder_component,
+    metadata_folder_name as metadata_folder_name,
+)
 
 GIT_TIMEOUT_S = 5
+# The environment values that select the system and account configuration files of Git.
+_GIT_CONFIG_VARIABLES = ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "HOME", "XDG_CONFIG_HOME")
 MANIFEST_IDENTITY_PREFIX = "manifest-path:"
 LINT_COPY_FOLDER_STEM = "verify-lint-copy"
 LINT_COPY_TREE_NAME = "tree"
@@ -147,6 +161,73 @@ def _git_checkout(directory: str) -> git_files.Checkout | None:
         return None
 
 
+def build_repository_name(name: str) -> str:
+    """Apply the configured alias to a repository name."""
+    from scripts.lib import conf
+
+    word = build_folder_component(name)
+    if word != word.lower():
+        return word
+    key = f"repo_word.{word}"
+    return build_folder_component(conf.read_or_repository("build_folders").values(key).get(key, word))
+
+
+def checkout_git_environment() -> dict[str, str]:
+    """Prevent inherited Git variables from overriding the selected repository."""
+    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+
+
+def repository_git_timeout() -> float:
+    """Read the Git timeout for repository operations."""
+    from scripts.lib import conf
+
+    return conf.read_or_repository("copies").number("git_timeout_seconds")
+
+
+def word_from_git_directory(git_directory: Path) -> str:
+    """Read the origin and apply its alias for the specified Git directory."""
+    return _read_repository_word(git_directory, source="git-directory")
+
+
+def word_from_checkout(repository: Path) -> str:
+    """Read the origin and apply its alias using Git discovery from this path."""
+    return _read_repository_word(repository, source="checkout")
+
+
+def _read_repository_word(directory: Path, *, source: Literal["git-directory", "checkout"]) -> str:
+    try:
+        timeout = repository_git_timeout()
+    except (OSError, ValueError) as error:
+        raise InvalidFolderForm(f"{directory}: cannot read the Git timeout setting for the origin URL: {error}") from error
+    git_location = ["--git-dir", str(directory)] if source == "git-directory" else ["-C", str(directory)]
+    try:
+        origin = subprocess.run(
+            ["git", *git_location, "remote", "get-url", "origin"],
+            env=checkout_git_environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+            timeout=timeout,
+        ).stdout.rstrip("\n")
+    except subprocess.CalledProcessError as error:
+        detail = (cast(str | None, error.stderr) or "").strip() or str(error)
+        raise InvalidFolderForm(f"{directory}: Git could not read the origin URL: {detail}") from error
+    except subprocess.TimeoutExpired as error:
+        stderr = error.stderr
+        detail = stderr.decode(errors="replace").strip() if stderr else ""
+        message = f"{directory}: Git timed out after {timeout:g} s while reading the origin URL"
+        raise InvalidFolderForm(f"{message}: {detail}" if detail else message) from error
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise InvalidFolderForm(f"{directory}: cannot run Git to read the origin URL: {error}") from error
+    try:
+        if "://" in origin:
+            from urllib.parse import urlsplit
+
+            location = urlsplit(origin).path
+        else:
+            location = re.sub(r"^(?:[^/:]+@)?(?:\[[^\]]+\]|[^/:]+):", "", origin, count=1)
+    except ValueError as error:
+        raise InvalidFolderForm(f"{directory}: invalid origin URL: {error}") from error
+    return build_repository_name(location.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
+
+
 @dataclass(frozen=True)
 class MacSourceRepository:
     """The source Git folder and key from the shared origin."""
@@ -237,7 +318,53 @@ def _mac_rewrites_without_worktree(common: Path) -> str:
     return result.stdout
 
 
+@dataclass(frozen=True)
+class _GitConfigFiles:
+    """The stamps of the files that Git reads for one repository."""
+
+    files: tuple[tuple[Path, ConfigurationStamp | UnstampedConfiguration], ...]
+
+
+@lru_cache(maxsize=4)
+def _account_git_config_files(_variables: tuple[str | None, ...]) -> tuple[Path, ...]:
+    """Name the system and account files for these environment values."""
+    paths: list[Path] = []
+    for variable in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"):
+        result = subprocess.run(["git", "--git-dir", os.devnull, "var", variable], capture_output=True,
+                                text=True, timeout=GIT_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        if result.returncode != 1:
+            result.check_returncode()
+            paths.extend(map(Path, result.stdout.splitlines()))
+    return tuple(paths)
+
+
 def _mac_origin(common: Path) -> str:
+    """Read the origin again only after a change to a Git configuration file."""
+    paths = (*_account_git_config_files(tuple(map(os.environ.get, _GIT_CONFIG_VARIABLES))),
+             common / "config", common / "config.worktree")
+    # An included file has no stamp here, and a relative path depends on the working directory.
+    if not all(path.is_absolute() for path in paths) or any(map(_includes_git_config, paths)):
+        return _read_mac_origin(common)
+    return _saved_mac_origin(common, _GitConfigFiles(tuple((path, file_stamp(path)) for path in paths)))
+
+
+def _includes_git_config(path: Path) -> bool:
+    return _stamped_includes(path, file_stamp(path))
+
+
+@lru_cache(maxsize=1024)
+def _stamped_includes(path: Path, stamp: ConfigurationStamp | UnstampedConfiguration) -> bool:
+    if isinstance(stamp, UnstampedConfiguration):
+        return False
+    return re.search(r"\[\s*include", path.read_text(errors="replace"), re.IGNORECASE) is not None
+
+
+@lru_cache(maxsize=256)
+def _saved_mac_origin(common: Path, _files: _GitConfigFiles) -> str:
+    return _read_mac_origin(common)
+
+
+def _read_mac_origin(common: Path) -> str:
     urls: list[str] = []
     if (common / "config.worktree").exists():
         # A worktree origin can activate a conditional include in another scope.

@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import cast
 
 from scripts.agents import remote
-from scripts.lib import conf
-from scripts.production import delivery_state, record_store, staff, unrouted_alert
+from scripts.lib import conf, peer_reach
+from scripts.production import delivery_state, duty_alert, record_store, staff, unrouted_alert
+from scripts.production.development_roles import base_kind
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal, production_field
 
@@ -99,6 +100,11 @@ class ShowrunnerOwnChange:
 
 
 @dataclass(frozen=True)
+class ProducerOwnChange(ShowrunnerOwnChange):
+    """The producer receives the change through the list's production document."""
+
+
+@dataclass(frozen=True)
 class UnroutedChange:
     note: str
     tab: str = "unrouted"
@@ -112,15 +118,15 @@ ChangeOwner = StaffRoutedChange | ShowrunnerOwnChange | UnroutedChange
 
 
 def producer_row(record: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | UnroutedChange:
-    """Find the unit or showrunner that a Producer cell names.
+    """Find the staff member that a Producer cell names.
 
     An old row with a removed worktree still gives its parent.
     """
     producer = record.by_id(identity)
     if producer is None:
         return UnroutedChange(f"No staff record for {identity}")
-    if producer.kind not in ("showrunner", "unit"):
-        return UnroutedChange(f"Producer {identity} is not a staff unit or showrunner")
+    if base_kind(producer.kind) not in ("producer", "showrunner", "unit"):
+        return UnroutedChange(f"Staff member {identity} cannot own a change")
     return producer
 
 
@@ -128,17 +134,23 @@ def _route_producer(record: staff.StaffSnapshot, identity: staff.StaffId) -> Cha
     producer = producer_row(record, identity)
     if isinstance(producer, UnroutedChange):
         return producer
-    if producer.kind == "showrunner":
+    if base_kind(producer.kind) == "producer":
+        owner = staff.resolve_owner(record, identity)
+        if (not isinstance(owner, (staff.LegacyOwner, staff.StaffOwner)) or not producer.current_session
+                or isinstance(producer.exited, staff.Exited)):
+            return UnroutedChange(f"No current session for producer {identity}")
+        return ProducerOwnChange(producer.id, producer.name)
+    if base_kind(producer.kind) == "showrunner":
         return ShowrunnerOwnChange(producer.id, producer.name)
     parent = producer
     seen: set[staff.StaffId] = set()
-    while parent.kind != "showrunner" and isinstance(parent.parent, staff.ReportsTo) and parent.id not in seen:
+    while base_kind(parent.kind) != "showrunner" and isinstance(parent.parent, staff.ReportsTo) and parent.id not in seen:
         seen.add(parent.id)
         ancestor = record.by_id(parent.parent.id)
         if ancestor is None:
             break
         parent = ancestor
-    if parent.kind != "showrunner":
+    if base_kind(parent.kind) != "showrunner":
         return UnroutedChange(f"No staff showrunner for {producer.name}")
     return StaffRoutedChange(producer.id, parent.id, parent.name)
 
@@ -209,8 +221,9 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             if isinstance(machine, remote.MachineNameRefused):
                 return ReviewDocumentRoute.REMOTE_UNVERIFIED
             remote_read = shlex.join(["cat", "--", str(document.path)])
-            result = subprocess.run(["ssh", "-o", "BatchMode=yes", machine.alias, remote_read],
-                                    capture_output=True, text=True, timeout=2, check=False)
+            result = peer_reach.confirmed_process(
+                machine.alias, ("ssh", "-o", "BatchMode=yes", machine.alias), remote_read,
+                lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=2, check=False))
             if result.returncode:
                 return ReviewDocumentRoute.REMOTE_UNVERIFIED
             content = result.stdout
@@ -222,6 +235,20 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             else ReviewDocumentRoute.REMOTE_LEGACY)
 
 
+class UnroutedAlertPolicy(Enum):
+    SEND_WHEN_UNTRACKED = "send alerts when routing does not track sources"
+    LOG_ONLY = "log without sending alerts"
+
+
+unrouted_alert_policy: UnroutedAlertPolicy = UnroutedAlertPolicy.SEND_WHEN_UNTRACKED
+
+
+def set_unrouted_alert_policy(policy: UnroutedAlertPolicy) -> None:
+    """Set the alert policy for this process."""
+    global unrouted_alert_policy
+    unrouted_alert_policy = policy
+
+
 class StaffRouting:
     """Read fixed producer identities and staff parent edges."""
 
@@ -231,7 +258,9 @@ class StaffRouting:
         self.record: staff.StaffSnapshot = record
         self.runners: dict[staff.StaffId, staff.StaffRow] = {
             row.id: row for row in record.rows if row.kind == "showrunner"}
-        self.runners_by_name: dict[str, staff.StaffRow] = {row.name: row for row in self.runners.values()}
+        self.runners_by_name: dict[str, staff.StaffRow] = {
+            row.name: row for row in record.rows if row.kind == "test_showrunner"}
+        self.runners_by_name.update((row.name, row) for row in self.runners.values())
         self.supplied_documents: dict[str, Path] = dict(documents)
         self.list_documents: dict[str, list[Path]] = {
             name: _list_document_paths(text) for name, text in lists if name not in documents}
@@ -282,7 +311,7 @@ class StaffRouting:
     def documents(self) -> dict[str, Path]:
         """Read candidates for a legacy list that has no owner in its name."""
         return {name: path for name in dict.fromkeys(
-            (*self.supplied_documents, *self.runners_by_name, *self.list_documents))
+            (*self.supplied_documents, *(row.name for row in self.runners.values()), *self.list_documents))
                 if (path := self.production(name)) is not None}
 
     @cached_property
@@ -295,8 +324,20 @@ class StaffRouting:
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
-        name = routing_setting("review_links", "unrouted_alert_recipient", sources=self.sources)
-        return self.runners_by_name.get(name)
+        if not self.runners:
+            return None
+        key = "unrouted_alert_recipient"
+        duty = duty_alert.parse(key, routing_setting("review_links", key, sources=self.sources))
+        try:
+            holder = staff.duty_holder(self.record, duty)
+            if isinstance(holder, staff.StaffRow) and holder.kind == "showrunner":
+                return holder
+            owner = routing_setting("console", "owner.default", sources=self.sources)
+        except (conf.Unusable, staff.StaffRefused) as error:
+            print(f"staff: {error}", file=sys.stderr)
+            return None
+        member = self.record.resolve_member_reference(owner)
+        return self.runners.get(member.id) if isinstance(member, staff.StaffRow) else None
 
     @cached_property
     def document_lines(self) -> dict[Path, list[str]]:
@@ -352,7 +393,7 @@ class StaffRouting:
             identity = recorded_owner
         if not identity:
             runner = self.runners_by_name.get(list_owner)
-            if runner is not None and runner.kind == "showrunner":
+            if runner is not None:
                 return ShowrunnerOwnChange(runner.id, runner.name)
             return ShowrunnerOwnChange(MissingShowrunner(list_owner), list_owner)
         owner = _route_producer(self.record, staff.StaffId(identity))
@@ -364,8 +405,9 @@ class StaffRouting:
         """Read the producer and its showrunner's current production document."""
         name = self.list_owner(review_list)
         owner = self._staff_owner(row, review_list)
-        production_name = (name if isinstance(owner, UnroutedChange) or isinstance(owner.showrunner_id, MissingShowrunner)
-                           else owner.tab)
+        use_list = (isinstance(owner, (UnroutedChange, ProducerOwnChange))
+                    or isinstance(owner.showrunner_id, MissingShowrunner))
+        production_name = name if use_list else owner.tab
         document = self.production(production_name)
         missing_owner = isinstance(owner, ShowrunnerOwnChange) and isinstance(owner.showrunner_id, MissingShowrunner)
         route = self._document_route(production_name)
@@ -376,25 +418,27 @@ class StaffRouting:
                 # Assign the change to the root using the root's own local document.
                 root_document = record_store.local_document(root)
                 if root_document is not None and self.production(root.name) == root_document:
-                    return ChangeAssignment(owner if isinstance(owner, UnroutedChange)
+                    return ChangeAssignment(owner if isinstance(owner, (UnroutedChange, ProducerOwnChange))
                                             else ShowrunnerOwnChange(root.id, root.name), root_document)
         return ChangeAssignment(owner, document if document is not None else UnavailableProduction(review_list))
 
     def unrouted(self, review_list: Path, row: dict[str, str], note: str, producer: str) -> UnroutedChange:
         list_owner = self.list_owner(review_list)
         print(f"staff: {note[0].lower() + note[1:]} (change {list_owner}/{row['#']})", file=sys.stderr)
-        if self.sources is None and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder) and self.record.production:
+        if (unrouted_alert_policy is UnroutedAlertPolicy.SEND_WHEN_UNTRACKED and self.sources is None
+                and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder)
+                and self.record.production):
             root = self._review_root
             if not waits_for_user(review_list, row, root):
                 return UnroutedChange(note + "; no message goes out")
             identity = staff.StaffId(producer)
 
-            def still_unrouted() -> bool:
+            def still_unrouted() -> staff.StaffSnapshot | bool:
                 try:
                     fresh = staff.authority_snapshot()
                 except staff.StaffUnreadable:
                     return True
-                return isinstance(_route_producer(fresh, identity), UnroutedChange)
+                return fresh if isinstance(_route_producer(fresh, identity), UnroutedChange) else False
 
             member = self.record.by_id(identity)
             names = (member.name if member is not None else producer,)
@@ -546,6 +590,7 @@ def _remap_unrouted_alerts(folder: Path, names: ListRowRemap, report: list[str])
         for row, producer in names.producers[source].items():
             moved = rows[row]
             for reason in (f"No staff record for {producer}", f"Producer {producer} is not a staff unit or showrunner",
+                           f"Staff member {producer} cannot own a change", f"No current session for producer {producer}",
                            f"No staff showrunner for {producer}"):
                 current = hashlib.sha256(json.dumps([owner, row, reason]).encode()).hexdigest() + ".json"
                 if current not in entries:

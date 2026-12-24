@@ -6,6 +6,13 @@ Redistribute one band of open issues in the Hanadocs Obsidian vault by re-rating
 
 This command replaced the retired full-backlog multi-agent audit (2026-07-21). There are no reviewer or calibrator agent waves, no session manifests, and no hash-validated apply scripts: the primary agent reads the band, proposes ratings, the user corrects, and the frontmatter is edited directly. The background watcher owns all score and rank mechanics.
 
+After the proposal move, exclude stored proposals from the vault ranking.
+Do not edit their files. Each List item holds its proposal ranking values in `record_details`.
+Use `scripts/production/proposal_issue.py` to change those values.
+A link to a stored proposal uses the state of its List item.
+The ranking tool ignores closed items. An open item stays a dependency outside the vault order.
+The dependent issue keeps its rank and score.
+
 ## Fixed scope
 
 - Vault: `~/rust/hanadocs`

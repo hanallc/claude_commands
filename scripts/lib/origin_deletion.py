@@ -1,12 +1,6 @@
 """Delete an origin branch only at its expected commit."""
 from __future__ import annotations
 
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
-
-import argparse
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
@@ -15,7 +9,6 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-import sys
 from uuid import uuid4
 
 from scripts.lib import cancellation, git_merge_tree, merged_branch, process_group
@@ -112,6 +105,18 @@ def _ref_is_absent(repository: Path, timeout: float, destination: str, ref: str)
     return result.returncode in (0, 2) and not advertised_commits(result.stdout, ref)
 
 
+def create_branch(run: git_merge_tree.GitRunner, push_url: str, ref: str,
+                  commit: str) -> subprocess.CompletedProcess[str]:
+    """Push a commit to a branch with a lease that requires the branch to be absent."""
+    destination = f"branch-tips-origin-{uuid4().hex}"
+    return run(
+        "-c", f"remote.{destination}.url={push_url}", "-c", f"remote.{destination}.pushurl={push_url}",
+        "-c", f"remote.{destination}.mirror=false",
+        "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:",
+        destination, f"{commit}:{ref}",
+    )
+
+
 def delete(repository: Path, destination: str, ref: str, expected: str, *,
            timeout: float = 30, expected_push_url: str = "") -> Deleted | Absent | Kept:
     """Read current staff authority just before the push. Use a lease on the expected commit."""
@@ -180,35 +185,3 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
         return Kept(detail, RetentionCause.GIT_FAILURE)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return Kept(str(error), RetentionCause.GIT_FAILURE)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("repository", type=Path)
-    _ = parser.add_argument("destination")
-    _ = parser.add_argument("ref")
-    _ = parser.add_argument("expected")
-    _ = parser.add_argument("--expected-push-url", default="")
-    class Arguments(argparse.Namespace):
-        repository: Path = Path()
-        destination: str = ""
-        ref: str = ""
-        expected: str = ""
-        expected_push_url: str = ""
-
-    args = parser.parse_args(namespace=Arguments())
-    result = delete(args.repository, args.destination, args.ref, args.expected,
-                    expected_push_url=args.expected_push_url)
-    if isinstance(result, Kept):
-        failed = result.cause is RetentionCause.GIT_FAILURE
-        print(f"Kept origin ref {args.ref}: {result.reason}", file=sys.stderr if failed else sys.stdout)
-        return int(failed)
-    if isinstance(result, Deleted):
-        print(f"Deleted origin ref {args.ref}.")
-    else:
-        print(f"Origin ref {args.ref} is absent.")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

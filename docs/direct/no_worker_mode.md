@@ -11,6 +11,9 @@ Apply <PrepareSession/> when no run remains.
 
 The no-capacity broadcast stops every Codex worker on the machine; you stop none yourself.
 `worker_capacity.py` sends you one stop report when it changed a worker of yours.
+While the mode stays on, the stop runs again every `no_worker_stop_repeat_minutes`.
+You get a new report only when its text changes. A worker that ends later has its pane closed.
+A dead worker's pane that waits only for its DONE line closes too, unless a detached run is live. Its result records stay.
 - `Stopped` names each worker whose process it stopped.
 - `Passes ended as canceled` names each worker whose open pass it ended. Continue that work from the worktree as a director activity; do not redispatch the pass.
 - `Pass stays open` names a pass that it could not end, with the cause. Tell your showrunner.
@@ -31,6 +34,8 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    "$PY" "$DIRECT/phase_reservation.py" claim --session-dir "${SESSION_DIR}" --phase "<id>" --repo "${WORKING_DIR}"
    ```
 
+   For a sequenced plan, use `start-phase --phase-id <number> --phase-title "<title>" --item L<number>`.
+   Keep `--session-dir` and `--work-order-file`. Omit `--plan-doc`.
    Keep the Work Order and authorized paths in `${PHASE_DIR}/implementation_prompt.md` and `${PHASE_DIR}/files` before the claim.
    `claim` records `phase_baseline` and `progress_baseline_status` without a worker pass.
    Retain any baseline from an earlier launch of this phase.

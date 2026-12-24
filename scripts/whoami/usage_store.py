@@ -20,20 +20,20 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
 
+from scripts.lib import conf
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
 from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
 from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
-from scripts.whoami.agent_accounts import ClaudeCreditsCanPay
+from scripts.whoami.agent_accounts import ClaudeCreditsCanPay, ClaudeResetCounts, decode_claude_reset_count
 from scripts.whoami.note_file import canonical_label
-
-
-class StoredWindow(TypedDict):
-    # Percent of the window left.
-    left: float
-    # When the window resets, ISO 8601 with an offset. Empty when no window is open.
-    resets: str
-    # When this was read, ISO 8601 with an offset.
-    at: str
+from scripts.whoami.weekly_windows import (
+    StoredWindow as StoredWindow,
+    decode_window as _window,
+    saved_document,
+    saved_weekly_windows as saved_weekly_windows,
+    store_file as store_file,
+    weekly_reset_passed as weekly_reset_passed,
+)
 
 
 class StoredCredits(TypedDict):
@@ -60,6 +60,9 @@ class StoredUsage(TypedDict, total=False):
     weekly: StoredWindow
     # Claude only: the scoped weekly window for Fable.
     weekly_fable: StoredWindow
+    # Claude only. Each count is absent when it is unknown.
+    weekly_reset_count: int
+    fable_reset_count: int
     # Codex only: the credits that carry work once an allowance is used up.
     credits: StoredCredits
     claude_credits: StoredClaudeCredits
@@ -118,10 +121,7 @@ class LabelWindow(TypedDict):
 class LabelUsage(TypedDict, total=False):
     five_hour: LabelWindow
     weekly: LabelWindow
-
-
-def store_file() -> Path:
-    return Path.home() / ".local" / "state" / "agent-notes" / "usage.json"
+    weekly_fable: LabelWindow
 
 
 @dataclass(frozen=True)
@@ -164,7 +164,7 @@ def save_timer_usage(signature: str, reports: list[Report], at: datetime) -> Non
             usage["weekly_fable"] = window
         if report.credit_balance is not None:
             usage["credits"] = StoredCredits(balance=report.credit_balance, at=at.isoformat())
-        _ = _merge_claude_credits(usage, report, at)
+        _ = _merge_claude_usage_details(usage, report, at)
         usage["read_outcome"] = report.usage_read_outcome
         directory = (str(report.source.directory) if isinstance(report.source, ClaudeDirectorySource)
                      else str(report.source.home) if isinstance(report.source, CodexHomeSource) else "")
@@ -173,7 +173,13 @@ def save_timer_usage(signature: str, reports: list[Report], at: datetime) -> Non
     _replace(timer_file(), json.dumps({"signature": signature, "at": at.isoformat(), "reports": encoded}) + "\n")
 
 
-def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | TimerUsageDue:
+def usage_stale_after() -> timedelta:
+    return timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+
+
+def recent_timer_usage(signature: str, now: datetime, max_age: timedelta) -> RecentTimerUsage | TimerUsageDue:
+    if max_age <= timedelta():
+        return TimerUsageDue()
     try:
         decoded = cast(object, json.loads(timer_file().read_text(encoding="utf-8")))
         if not isinstance(decoded, dict):
@@ -182,7 +188,7 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
         if saved.get("signature") != signature or not isinstance(saved.get("at"), str):
             return TimerUsageDue()
         at = datetime.fromisoformat(cast(str, saved["at"]))
-        if at.tzinfo is None or not timedelta(0) <= now - at < timedelta(minutes=10):
+        if at.tzinfo is None or not timedelta() <= now - at < max_age:
             return TimerUsageDue()
         rows = saved.get("reports")
         if not isinstance(rows, list):
@@ -228,8 +234,12 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
                         report.weekly_fable = Quota(FABLE_WEEKLY_QUOTA_LABEL, 100 - fable["left"], reset)
             credits = _credits(entry["usage"].get("credits"))
             report.credit_balance = credits["balance"] if credits is not None else None
-            if report.tool == "Claude" and (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
-                report.claude_credits = stored_claude_credit_usage(claude_credits)
+            if report.tool == "Claude":
+                if (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
+                    report.claude_credits = stored_claude_credit_usage(claude_credits)
+                report.claude_reset_counts = ClaudeResetCounts(
+                    weekly=decode_claude_reset_count(entry["usage"].get("weekly_reset_count")),
+                    fable=decode_claude_reset_count(entry["usage"].get("fable_reset_count")))
             reports.append(report)
         return RecentTimerUsage(reports, at)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
@@ -274,7 +284,12 @@ def claim_read(login: str, now: datetime) -> UsageReadClaim | UsageReadHeld:
             at = None
         if at is not None and at.tzinfo is not None:
             age = (now - at).total_seconds()
-            if age < READ_INTERVAL_SECONDS.get() or (age < 600 and usage.get("attempt_outcome") == UsageReadOutcome.RATE_LIMITED_429):
+            outcome = usage.get("attempt_outcome")
+            if age < 600 and outcome == UsageReadOutcome.RATE_LIMITED_429:
+                return UsageReadHeld()
+            if age < READ_INTERVAL_SECONDS.get() and not (
+                    outcome is not None and "weekly" in usage
+                    and weekly_reset_passed(usage["weekly"], at.timestamp(), now.timestamp())):
                 return UsageReadHeld()
         usage["attempted_at"] = now.isoformat()
         # The claim replaces the previous attempt. A prior 429 cannot extend it.
@@ -302,16 +317,6 @@ def label_file() -> Path:
     and not its login, and runs too often to look one up. It holds no login.
     """
     return store_file().with_name("by-label.json")
-
-
-def _window(value: object) -> StoredWindow | None:
-    if not isinstance(value, dict):
-        return None
-    held = cast(dict[str, object], value)
-    left, resets, at = held.get("left"), held.get("resets"), held.get("at")
-    if isinstance(left, bool) or not isinstance(left, (int, float)) or not isinstance(resets, str) or not isinstance(at, str):
-        return None
-    return StoredWindow(left=float(left), resets=resets, at=at)
 
 
 def _credits(value: object) -> StoredCredits | None:
@@ -371,20 +376,30 @@ def _merge_claude_credits(usage: StoredUsage, report: Report, at: datetime) -> b
     return True
 
 
+def _merge_claude_usage_details(usage: StoredUsage, report: Report, at: datetime) -> bool:
+    # Credits and reset grants share the same response and observation time.
+    if not _merge_claude_credits(usage, report, at):
+        return False
+    if isinstance(weekly_count := decode_claude_reset_count(report.claude_reset_counts.weekly), int):
+        usage["weekly_reset_count"] = weekly_count
+    else:
+        _ = usage.pop("weekly_reset_count", None)
+    if isinstance(fable_count := decode_claude_reset_count(report.claude_reset_counts.fable), int):
+        usage["fable_reset_count"] = fable_count
+    else:
+        _ = usage.pop("fable_reset_count", None)
+    return True
+
+
 def load() -> UsageReadings:
     """Every login's stored readings, keyed by `key`. Empty when the file cannot be read."""
-    try:
-        decoded = cast(object, json.loads(store_file().read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return UsageReadings()
-    if not isinstance(decoded, dict):
-        return UsageReadings()
+    decoded = saved_document(store_file())
     stored = UsageReadings()
-    links = cast(dict[str, object], decoded).get("_directory_logins")
+    links = decoded.get("_directory_logins")
     if isinstance(links, dict):
         stored.directory_logins.update({directory: login for directory, login in
             cast(dict[str, object], links).items() if isinstance(login, str) and login})
-    for login, value in cast(dict[str, object], decoded).items():
+    for login, value in decoded.items():
         if login == "_directory_logins" or not isinstance(value, dict):
             continue
         held = cast(dict[str, object], value)
@@ -395,8 +410,13 @@ def load() -> UsageReadings:
             usage["five_hour"] = five_hour
         if (weekly := _window(held.get("weekly"))) is not None:
             usage["weekly"] = weekly
-        if not login.startswith("codex:") and (fable := _window(held.get("weekly_fable"))) is not None:
-            usage["weekly_fable"] = fable
+        if not login.startswith("codex:"):
+            if (fable := _window(held.get("weekly_fable"))) is not None:
+                usage["weekly_fable"] = fable
+            if isinstance(weekly_count := decode_claude_reset_count(held.get("weekly_reset_count")), int):
+                usage["weekly_reset_count"] = weekly_count
+            if isinstance(fable_count := decode_claude_reset_count(held.get("fable_reset_count")), int):
+                usage["fable_reset_count"] = fable_count
         if (credits := _credits(held.get("credits"))) is not None:
             usage["credits"] = credits
         if not login.startswith("codex:") and (claude_credits := _claude_credits(held.get("claude_credits"))) is not None:
@@ -486,7 +506,7 @@ def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) ->
             continue
         usage = stored.setdefault(login, StoredUsage())
         changed = _merge_login_end(usage, report) or changed
-        changed = _merge_claude_credits(usage, report, read_at) or changed
+        changed = _merge_claude_usage_details(usage, report, read_at) or changed
         if isinstance(report.weekly_read_skip, StaleTokenSkip):
             usage = stored.setdefault(login, StoredUsage())
             if "weekly_read_skip" not in usage:
@@ -566,6 +586,8 @@ def by_label(stored: dict[str, StoredUsage], logins: dict[str, str]) -> dict[str
             entry["five_hour"] = five_hour
         if "weekly" in usage and (weekly := _label_window(usage["weekly"])) is not None:
             entry["weekly"] = weekly
+        if "weekly_fable" in usage and (fable := _label_window(usage["weekly_fable"])) is not None:
+            entry["weekly_fable"] = fable
         if entry:
             labelled[canonical_label(label)] = entry
     return labelled
