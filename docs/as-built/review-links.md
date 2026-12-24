@@ -5793,6 +5793,20 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   It defers the restart while an attempt is live and keeps the old stamps for the next check.
   When no attempt is live, an exception leaves the serve loop and the listening socket stays open.
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
+  Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
+  - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
+    A row holds the item number, After numbers, Related numbers, tags, dependencies and the answers that name a new item.
+    The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
+    When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
+    While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
+  - `<unit history>/delivery_records.json` holds the text of each readable file in the `merge_records` folder beside it.
+    `delivery_store.py` makes the records from this text and from the record files with one function.
+  - Each row holds the full stamp of its file: mode, device, inode, size, modification time and change time.
+    A reader compares each stamp, and reads each new or changed file again. A row of a removed file is not used.
+  - Only the server writes these files, and only when a row differs. Each write replaces the file, so one of each exists.
+    A lock file with the added suffix `.lock` stays beside each one. The files go when their state folder goes.
+  - A missing, damaged or old file gives a full read. A failed write gives one journal line, and the restart continues.
+  - A stop or a crash writes nothing. The next start then uses the files of the last code restart.
   It passes the listening socket's descriptor in `REVIEW_LINKS_LISTEN_FD`.
   It passes the time of the exec in `REVIEW_LINKS_EXEC_NS`.
   It passes the descriptor of the kept Studio page in `REVIEW_LINKS_STUDIO_PAGE_FD`. If the replacement fails, it closes that memory file and releases the save lock.
