@@ -122,7 +122,7 @@ def budget() -> str:
 
 def go() -> str:
     return setting_controls.go_button("limit-go", "Set the limit to 1.50 for gate jobs",
-                                      page="aws_machines", key="faster_box_max_cost_ratio")
+                                      page="aws", key="faster_box_max_cost_ratio")
 
 
 GO_PROBE = r"""<script>
@@ -190,7 +190,7 @@ GO_PROBE = r"""<script>
   check(line.hidden && controls.every(control=>!control.disabled) && now.textContent==='Now 1.50',
    'Confirm moves the live mark at the press and keeps the controls on during the post.');
   await post;
-  check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='aws_machines' && posted.get('key')==='faster_box_max_cost_ratio'
+  check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='aws' && posted.get('key')==='faster_box_max_cost_ratio'
    && posted.get('value')==='1.5','Confirm sends the current choice once.');
   finish({ok:true,json:async()=>({state:'saved',live_value:'1.50'})});
   await saved;
@@ -282,7 +282,7 @@ DAYS_PROBE = r"""<script>
 class SettingControlsTests(unittest.TestCase):
     def test_all_console_pages_use_the_shared_switch(self) -> None:
         from scripts.accounts import accounts
-        from scripts.aws_target import aws_page, machines_page as aws_machines_page
+        from scripts.aws_target import aws_page
         from scripts.aws_target.ledger_test_support import CostFixture
         from scripts.build_queue import memory_feed, memory_files
         from scripts.disks import disks_page
@@ -323,7 +323,6 @@ class SettingControlsTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("disks"), f"output_folder={disks_folder}\n")
         _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={root / 'rebuilds'}\n")
         _ = write_config_fixture(conf.path("workflow"))
-        _ = shutil.copyfile(testdata / "aws-machines.html", aws_folder / aws_machines_page.PAGE_NAME)
 
         def render_switches(render: Callable[[], bytes]) -> tuple[bytes, int]:
             with patch.object(setting_controls, "switch", wraps=setting_controls.switch) as shared:
@@ -367,7 +366,6 @@ class SettingControlsTests(unittest.TestCase):
         fixture_markers = {
             "placement_disk": b"<h1>Placement disk</h1>",
             "jack_panel": b"<h1>Jack panel</h1>",
-            "aws_machines": b'<script type="application/json" id="machines-model">',
             "machines": b'<h1 class="page-title">Machines</h1>',
         }
         documents: list[tuple[str, str]] = []
@@ -449,7 +447,7 @@ class SettingControlsTests(unittest.TestCase):
         self.assertIn('<span>$</span>', budget())
         self.assertIn('min="0" step="0.01" value="31.36"', budget())
         self.assertIn('more a month to go faster.', budget())
-        self.assertIn('data-page="aws_machines" data-key="faster_box_max_cost_ratio"', go())
+        self.assertIn('data-page="aws" data-key="faster_box_max_cost_ratio"', go())
         self.assertIn('Set the limit to 1.50 for gate jobs</button>', go())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the shared controls.")
@@ -458,7 +456,7 @@ class SettingControlsTests(unittest.TestCase):
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
             + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + cost_limit("1.50", "1.00") + budget() + go()
             + unlock_days("30", "30") + GO_PROBE + '</body></html>',
-            "AWS Machines", "aws_machines")
+            "AWS", "aws")
         self.assertEqual(markup.count(setting_controls.SCRIPT), 1)
         self.assertEqual(markup.count(setting_controls.STYLE), 1)
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
@@ -472,5 +470,5 @@ class SettingControlsTests(unittest.TestCase):
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
             + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + days + go_days
             + '<script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + DAYS_PROBE + '</body></html>',
-            "AWS Machines", "aws_machines")
+            "AWS", "aws")
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])

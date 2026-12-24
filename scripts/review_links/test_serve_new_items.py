@@ -41,7 +41,7 @@ from unittest.mock import ANY, Mock, call, patch
 from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
-from scripts.aws_target import aws_page, machines_page
+from scripts.aws_target import aws_page
 from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -777,9 +777,9 @@ addEventListener('DOMContentLoaded', async () => {
         builds = fixture_member("showrunner", name="builds", doc=staff.LiveDoc(local_machine(), builds_doc))
         aws = fixture_member("unit", name="aws", parent=builds.id)
         config = conf.path("console")
-        _ = write_config_fixture(config, f"page.review.owner={owner.id}\npage.aws_machines.owner={aws.id}\n"
+        _ = write_config_fixture(config, f"page.review.owner={owner.id}\npage.aws.owner={aws.id}\n"
                                  + f"page.list.owner={other.id}\npage.review.label=Review\n"
-                                 + "page.aws_machines.label=AWS Machines\npage.studio.label=Studio\n")
+                                 + "page.aws.label=AWS\npage.studio.label=Studio\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         with patch.object(self.server, "review_cache", cache):
             review = self.request(review_page.PAGE_PATH)
@@ -797,8 +797,8 @@ addEventListener('DOMContentLoaded', async () => {
                     {"id": other.id, "name": other.name, "proposal": True}]
         for page, default, reason in (
                 ("review", owner, f"(why {owner.name}? because {owner.name} owns the Review page!)"),
-                ("aws_machines", builds,
-                 "(why builds? because aws owns the AWS Machines page and builds is its showrunner!)"),
+                ("aws", builds,
+                 "(why builds? because aws owns the AWS page and builds is its showrunner!)"),
                 ("list", other, f"(why {other.name}? because {other.name} owns the Studio page!)")):
             with self.subTest(page=page):
                 options = self.new_item_http(query=f"?page={page}")
@@ -1126,14 +1126,12 @@ addEventListener('DOMContentLoaded', async () => {
             folder.mkdir()
             _ = write_config_fixture(conf.path(name), f"output_folder={folder}\n")
             _ = (folder / leaf).write_bytes(change_page.document(f"<h1>{name}</h1>"))
-        _ = (self.root / "aws_page" / machines_page.PAGE_NAME).write_bytes(change_page.document("<h1>aws_machines</h1>"))
         _ = change_page.console_folder(self.root)
         document = change_page.document("<h1>Console page</h1>")
         pages = {
             "accounts": accounts_page.PAGE_PATH,
             "alerts": alerts_page.PAGE_PATH,
             "aws": f"/aws_page/{aws_page.PAGE_NAME}",
-            "aws_machines": f"/aws_page/{machines_page.PAGE_NAME}",
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
             "disks": f"/disks/{disks_page.PAGE_NAME}",
             "images": images.PAGE_PATH,
@@ -1382,8 +1380,7 @@ addEventListener('DOMContentLoaded', async () => {
         published = self.root / "published"
         published.mkdir()
         static_routes = {
-            aws_page.PAGE_NAME: "aws", machines_page.PAGE_NAME: "aws_machines",
-            disks_page.PAGE_NAME: "disks", memory_files.PAGE_NAME: "builds",
+            aws_page.PAGE_NAME: "aws", disks_page.PAGE_NAME: "disks", memory_files.PAGE_NAME: "builds",
         }
         for filename in static_routes:
             _ = (published / filename).write_bytes(change_page.document("<h1>Fixture</h1>"))
@@ -1411,7 +1408,6 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(staff, "authority_snapshot", return_value=current_members),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(aws_page, "output_folder", return_value=published),
-              patch.object(machines_page, "output_folder", return_value=published),
               patch.object(disks_page, "output_folder", return_value=published),
               patch.object(memory_files, "configured_output_folder", return_value=published),
               patch.object(self.server.accounts_cache, "get", return_value=change_page.document("<h1>Accounts</h1>"))):
@@ -4622,16 +4618,16 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(len(body), 0, "HEAD sent a response body")
         self.assertEqual(len(set(versions)), 2)
 
-    def test_only_the_published_aws_machines_path_matches_the_console_page(self) -> None:
+    def test_only_the_published_aws_path_matches_the_console_page(self) -> None:
         output = self.root / "AWS reports"
         output.mkdir()
-        leaf = machines_page.PAGE_NAME
-        _ = (output / leaf).write_text("<h1>AWS Machines</h1>", encoding="utf-8")
+        leaf = aws_page.PAGE_NAME
+        _ = (output / leaf).write_text("<h1>AWS</h1>", encoding="utf-8")
         _ = write_config_fixture(conf.path("aws_page"), f"output_folder={output}\n")
-        self.assertEqual(serve.published_console_page(self.root, f"/AWS reports/{leaf}"), "aws_machines")
-        self.assertEqual(serve.capture_page_key(self.root, f"/AWS%20reports/{leaf}"), "aws_machines")
+        self.assertEqual(serve.published_console_page(self.root, f"/AWS reports/{leaf}"), "aws")
+        self.assertEqual(serve.capture_page_key(self.root, f"/AWS%20reports/{leaf}"), "aws")
         self.assertEqual(self.request(f"/AWS%20reports/{leaf}").body,
-                         page_frame.complete_detail(b"<h1>AWS Machines</h1>"))
+                         page_frame.complete_detail(b"<h1>AWS</h1>"))
         for path in (f"/{leaf}", f"/elsewhere/{leaf}", "/AWS reports/other.html"):
             with self.subTest(path=path):
                 self.assertEqual(serve.published_console_page(self.root, path), "")

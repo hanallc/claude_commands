@@ -144,7 +144,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.server.verified_tailscale_address = self.server.bound_address
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         kill = {"reference": "a" * 64, "handle": "b" * 64, "words": "", "kill_number": "1"}
-        for path, form in ((console_tune.PAGE_PATH, {"page": "aws_machines", "key": "limit", "value": "1.50"}),
+        for path, form in ((console_tune.PAGE_PATH, {"page": "aws", "key": "limit", "value": "1.50"}),
                            (for_you_page.CLEAR_PATH, {"card": "card"}), (kill_action.PATH, kill)):
             for token in ("", "wrong", self.server.new_item_token):
                 with (self.subTest(path=path, token=token),
@@ -222,7 +222,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def check_tune_save(self, identified: bool, after: bool) -> None:
         document, key = "console_tune_test", "faster_box_max_cost_ratio"
-        setting = console_tune.TunableSetting(document, "AWS Machines", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
+        setting = console_tune.TunableSetting(document, "AWS", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         config = conf.path(document)
         _ = config.write_text(f"{key}=1.00\n")
 
@@ -231,8 +231,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = conf.path(file).write_text(f"{field}={value}\n")
             return console_tune.Saved()
 
-        body = urlencode(dict(page="aws_machines", key=key, value="1.50", token=self.server.new_item_token)).encode()
-        with patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}):
+        body = urlencode(dict(page="aws", key=key, value="1.50", token=self.server.new_item_token)).encode()
+        with patch.dict(console_tune.SETTINGS, {("aws", key): setting}):
             self.check_direct_reply(console_tune.PAGE_PATH, body, identified, after, console_tune, "publish_setting", publish)
         self.assertEqual(conf.read(document).text(key), "1.50")
 
@@ -2656,11 +2656,11 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
 
     def test_console_tune_requires_the_origin_and_token(self) -> None:
         key = "faster_box_max_cost_ratio"
-        setting = console_tune.TunableSetting("console_tune_test", "AWS Machines",
+        setting = console_tune.TunableSetting("console_tune_test", "AWS",
             Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         origin = f"http://127.0.0.1:{self.port}"
-        form = {"page": "aws_machines", "key": key, "value": "1.50"}
-        with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
+        form = {"page": "aws", "key": key, "value": "1.50"}
+        with (patch.dict(console_tune.SETTINGS, {("aws", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(subprocess, "run") as publish):
             token_reply = self.request(console_tune.PAGE_PATH)
@@ -2869,7 +2869,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         config = conf.path(document)
         self.addCleanup(config.unlink, missing_ok=True)
         _ = config.write_text(f"{key}=1.00\n", encoding="utf-8")
-        setting = console_tune.TunableSetting(document, "AWS Machines", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
+        setting = console_tune.TunableSetting(document, "AWS", Decimal("1.00"), Decimal("3.00"), Decimal("0.05"))
         origin = f"http://127.0.0.1:{self.port}"
         token = self.server.new_item_token
 
@@ -2877,15 +2877,15 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             _ = config.write_text(f"{key}=1.50\n", encoding="utf-8")
             return subprocess.CompletedProcess(["tune"], 2, stderr="two lines\nThe setting stays live.\n")
 
-        with (patch.dict(console_tune.SETTINGS, {("aws_machines", key): setting}, clear=True),
+        with (patch.dict(console_tune.SETTINGS, {("aws", key): setting}, clear=True),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(subprocess, "run", side_effect=fail_after_change) as publish):
             for page, field, value, reason, live in (
-                ("aws", key, "1.50", "This page cannot change that setting.", None),
-                ("aws_machines", "other", "1.50", "This page cannot change that setting.", None),
-                ("aws_machines", key, "3.05", "Enter a value from 1.00 to 3.00.", "1.00"),
-                ("aws_machines", key, "1.52", "Use steps of 0.05 from 1.00.", "1.00"),
-                ("aws_machines", key, "NaN", "Enter a decimal number.", "1.00"),
+                ("disks", key, "1.50", "This page cannot change that setting.", None),
+                ("aws", "other", "1.50", "This page cannot change that setting.", None),
+                ("aws", key, "3.05", "Enter a value from 1.00 to 3.00.", "1.00"),
+                ("aws", key, "1.52", "Use steps of 0.05 from 1.00.", "1.00"),
+                ("aws", key, "NaN", "Enter a decimal number.", "1.00"),
             ):
                 with self.subTest(page=page, field=field, value=value):
                     form = urlencode({"page": page, "key": field, "value": value, "token": token})
@@ -2903,7 +2903,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             with holds._lock:  # pyright: ignore[reportPrivateUsage]
                 self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
                     lambda: not holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
-            form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
+            form = urlencode({"page": "aws", "key": key, "value": "1.50", "token": token})
             # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")
             with patch.object(send_hold, "result_wait", return_value=0):
@@ -2919,8 +2919,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             assert isinstance(result, send_hold.HeldResponse), result
             self.assertEqual((result.status, json.loads(result.body)), (200, {"state": "saved", "live_value": "1.50"}))
             publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
-                "--why", "The user confirmed the change with Go on the AWS Machines page.",
-                "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page",
+                "--why", "The user confirmed the change with Go on the AWS page.",
+                "--user-words", f"{key} set to 1.50 with Go on the AWS page",
                 "--changed-by", tune.ON_THE_CONSOLE),
                 capture_output=True, text=True, check=False)
             publish.side_effect = None
