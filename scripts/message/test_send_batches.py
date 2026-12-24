@@ -5860,7 +5860,8 @@ class SendTests(SendFixture):
                     self.assertIn(str(archive), cast(str, rows[-1]["detail"]))
                     with mock.patch.object(send, "relay", new=self.relay):
                         self.assertEqual(self.send_producer("Second report.").outcome, "kept")
-                        self.release_producer_batch(at + timedelta(minutes=4))
+                        # Release the group before its late notice is due.
+                        self.release_producer_batch(at + timedelta(minutes=3))
                     second, = self.relayed
                     self.assertIn("Second report.", self.batch_text(second))
                     self.assertNotIn("Producer report.", self.batch_text(second))

@@ -3980,7 +3980,11 @@ class PaneWorkerMessageTests(unittest.TestCase):
     def test_refused_owner_does_not_escalate_to_a_failed_broadcast_recipient(self) -> None:
         reader = self.row
         alternate = self.fixture.parent
-        with (mock.patch.object(staff, "require_duty_holder", side_effect=[reader, alternate]),
+
+        def require(_membership: staff.StaffSnapshot, duty: staff.Duty) -> staff.StaffRow:
+            return {staff.Duty.MESSAGE_OWNER_NOTICES: reader, staff.Duty.UNROUTED_ALERTS: alternate}[duty]
+
+        with (mock.patch.object(staff, "require_duty_holder", side_effect=require),
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_kept", return_value=send.Result("refused", "Offline."))):
             targets = f"session:other, mac session:{alternate.current_session}"
