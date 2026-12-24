@@ -111,12 +111,15 @@ class Duty(StrEnum):
     KEPT_BRANCHES = "kept-branches"
     # The showrunner whose name fills the agent values of push text examples (List 3021).
     SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
+    # The producer that answers a New item question when the asked agent and its producer are gone (List 5816).
+    MISSING_AGENT_QUESTIONS = "missing-agent-questions"
     # The unit that delivers urgent messages to each family (List 6211).
     CLAUDE_DELIVERY = "claude-delivery"
     CODEX_DELIVERY = "codex-delivery"
 
 
-SHOWRUNNER_DUTIES = frozenset((Duty.SAMPLE_ALERT_MESSAGE_AGENT,))
+# Only one kind of staff can hold each of these duties.
+DUTY_KINDS: Mapping[Duty, Kind] = {Duty.SAMPLE_ALERT_MESSAGE_AGENT: "showrunner", Duty.MISSING_AGENT_QUESTIONS: "producer"}
 # The holder of a delivery duty runs on the family that it delivers to.
 DELIVERY_FAMILY: Mapping[Duty, NativeFamily] = {Duty.CLAUDE_DELIVERY: "claude", Duty.CODEX_DELIVERY: "codex"}
 
@@ -7257,8 +7260,8 @@ class DutyMove(NamedTuple):
 
 
 def _duty_kinds(duty: Duty) -> tuple[Kind, ...]:
-    if duty in SHOWRUNNER_DUTIES:
-        return ("showrunner",)
+    if kind := DUTY_KINDS.get(duty):
+        return (kind,)
     return ("unit",) if duty in DELIVERY_FAMILY else ("unit", "showrunner", "producer")
 
 

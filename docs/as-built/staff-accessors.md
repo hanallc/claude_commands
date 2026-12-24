@@ -29,7 +29,7 @@ The staff writer permits one current row per known duty. `staff.duty_holder` fin
 It lists each unknown duty and its holder after the known duties.
 Retirement of a row with unknown duties requires a copy that recognizes those duties.
 An exit keeps the duties on their current row. An exited row cannot receive duties.
-`staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. A duty in `SHOWRUNNER_DUTIES` allows only a showrunner.
+`staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. `DUTY_KINDS` names each duty that only one kind of staff can hold.
 
 `DELIVERY_FAMILY` names the family of each delivery duty. `staff.can_take_duty` and `staff.move_duty` allow only a unit that runs on that family.
 `models_registry.member_family` gives the family of the unit. An unknown family is refused.
@@ -84,6 +84,7 @@ Review retries if neither recipient can receive the alert.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
+| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available (`the_list.question_route`). Only a producer can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |

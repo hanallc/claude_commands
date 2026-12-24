@@ -1463,7 +1463,8 @@ A dev build uses `ceil(base × dev_size_factor + margin_bytes)`.
 The Phase 39 replay uses the original 126-build cohort and the 64 measured builds from the latest three days.
 The cargo-berth increase sets the margin. The measured S2 build sets the factor.
 The S2 history peak of 6.3 GiB gives a promise of 8.03 GiB without truncation.
-Release builds use `release_headroom`, currently 1.314. A build without same-shape history retains the same-profile fallback without headroom.
+Release builds use `release_headroom`, currently 1.314. Release test runs also use it until they have release history
+(see [Test selection and fresh-build evidence](#test-selection-and-fresh-build-evidence)). A build without same-shape history retains the same-profile fallback without headroom.
 The retry after a memory kill stays unchanged.
 
 Each estimate stores its history rule, factors, and failed-peak floor.
@@ -1500,7 +1501,8 @@ Nested registered scopes enter the subtraction once. Process subtraction exclude
 An unavailable reading keeps the full accepted need aside and makes the cap unavailable.
 The service freezes `TestPhaseNeed` and its margin when it writes a nextest reservation need.
 A width update selects history again at the recorded width.
-`test_phase_need` uses the existing history selector through `store.locked_rows`.
+`test_phase_need` reads the history window through `step_estimator.nextest_history`, which keeps release rows apart.
+A release run uses the finished release rows. Without such a row, it uses the normal test-phase need times `release_headroom`.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
 When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
 It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
@@ -4017,6 +4019,23 @@ The repository fallback ranks each step separately and uses indexed peaks when t
 The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or it has no estimate.
 A full-suite estimate does not cap this compile estimate.
 The recorded package, filters, and scope take priority over values recovered from argv.
+
+A test row in `anon_peaks.jsonl` stores the Cargo build profile of its command in `cargo_profile`.
+The row has no such field when the command does not prove a profile.
+`test_cargo_profile` reads the profile from the arguments before `--`.
+For nextest, `--cargo-profile`, `--release`, and `-r` select it. The nextest `--profile` and `-P` do not.
+For `cargo test`, `--profile`, `--release`, and `-r` select it.
+A command without these flags, or with the `test` profile, has the profile `dev`.
+A row without the field takes its profile from the indexed arguments. A row without that proof stays in the normal history.
+A release test run reads only the rows of finished release runs. All other test runs read only the rows without the release profile.
+A finished run has status 0 or 100. Status 100 means that nextest ran the tests and a test failed.
+A release run with another status, or without a status, counts in no history: `in_test_history`.
+This includes status 101 of `cargo test`, which can be a compile error.
+This applies to exact-filter, package, full-scope, fresh, indexed, workspace, and test-phase history.
+Without a finished release row, a release test run uses the normal need times `release_headroom`.
+A finished release row of the workspace can raise that first need for a filtered nextest run, but it cannot lower it.
+Release rows of other repositories do not supply or cap the need of a release run.
+Compile rows do not change.
 
 `is_fresh_test` reads the last completed nextest step for the same worktree, package, and scope.
 That step must have the same `test_build_key` and either status 0 or a positive test count.

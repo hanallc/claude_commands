@@ -158,6 +158,8 @@ class ReservationRecord:
     plan: records.StepPlan | records.NoStepPlan = records.NoStepPlan()
     plan_ended: bool = False
     landing_merge: bool = field(default=False, kw_only=True)
+    # Empty for a step that is not a test, and for a reservation saved before this field.
+    cargo_profile: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
