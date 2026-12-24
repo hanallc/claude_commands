@@ -1919,12 +1919,15 @@ If the page got no answer, the next read of the moves shows if the server has th
 The server sends a fault to the `save-faults` duty only for an error that is not a refusal. A good move closes the fault.
 The page service does not restart for new code while a move runs. A stop of the service ends the move.
 The row then shows **Pending** if the controller has the request, or the old values.
-For a scheduled move, the row shows **Pending** until the server answers.
-If the save fails, the window opens again with the choices and the reason.
+A scheduled save closes the window at once, and the row shows **Saving**.
+If the save fails, the row shows **Not saved:** and the reason. Click it to open the window with the saved choices.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.
 A role default change keeps each member’s own profile.
-The pilot registry keeps role moves for test members.
+**Move** on a role row changes the role default, names each session that restarts and offers the three times.
+The role row shows **Moving**, then the new default, or **Not moved:** and the reason.
+It shows **Pending:** and the reason while a session of the role did not confirm its restart.
+On the pilot registry, a role move changes only test members.
 Test members keep both model families and the timing choices.
 
 The **GitHub access** card shows one line per machine that needs attention.
@@ -6265,7 +6268,7 @@ One document listener also handles code blocks from page updates.
 
 ### Builds queue moves
 
-The Builds page requests a token, `highlight_seconds` and `undo_seconds` with `GET /console/builds/queue-move`.
+The Builds page requests a token, `highlight_seconds`, `undo_seconds`, `reply_seconds` and `repeat_seconds` with `GET /console/builds/queue-move`.
 The page requests these values when it opens and when the operator lifts a row.
 A drop uses the latest reply and sends the move immediately.
 For a positive Undo time, `heldFetch.showSaved` adds the move to the shared stack of fading messages.
@@ -6288,6 +6291,14 @@ An Undo sends the original move ID in addition to the common fields.
 The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
+Only the open page holds a move that waits for an answer. The page and the server do not store it.
+After a 5xx reply, no reply or an incomplete reply, the page sends the same request again after `frame_retry_seconds`.
+The page stops a request that has no reply after `page_request_timeout_seconds`.
+Both settings are in `config/review_links.conf`.
+While a move waits, `queue-status` shows "The queue could not confirm the move."
+The answer removes that line, and a refusal shows its reason. A page does not reload for a new version before each move has its answer.
+A closed or loaded page sends no old move, and a server restart repeats none.
+The server refuses a stored move of an older version with HTTP 409.
 The console returns HTTP 409 with the current order when it detects a conflict.
 
 ## Old investigation forms after release
@@ -6306,7 +6317,7 @@ If a temporary fault interrupts a stored save, these routes return HTTP 202 with
 
 - The List, Studio List actions and Go
 - Mockups and both New item paths
-- Kill and queue moves on Builds
+- Kill on Builds
 - Settings at `/console/tune`
 
 The server supplies an ID when the browser omits it.
@@ -6353,7 +6364,7 @@ Saves that must keep their order give one alert, for the oldest open save.
 A save that waited behind another starts its time limit when it becomes the oldest.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
-Queue moves, Kill and settings are such saves.
+Kill and settings are such saves.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
