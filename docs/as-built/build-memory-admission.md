@@ -4084,7 +4084,13 @@ A move sends the drop target.
 A drop above the first shown row uses the head anchor, ahead of unnamed and absent waits.
 Other drops use their neighbor in the full order.
 An Undo request identifies the move to restore. The service reads the saved anchor from the replay ledger.
-The page shows a move at once.
+The page shows and sends a move of a wait or a kept place at once.
+Each move on this page has its own fading message with the old and new places.
+The message offers **Undo** for the console Undo time. Zero seconds hides the message.
+**Undo** shows the row at its old place at once.
+The page sends the Undo request only after the service confirms the move.
+If the service refuses Undo, the page removes the preview and shows “Undo not available”.
+If the move fails, the page closes its message and cancels any pending Undo for that move.
 It sends moves to the service in the order the person made them.
 A drag can start while an earlier move is still sending.
 The move answer carries `answered_at`, the time the page server got the answer.

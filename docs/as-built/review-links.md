@@ -5710,7 +5710,7 @@ A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
 A confirmed send clears only the draft that it sent.
 Review and the List keep newer words in the card or in a copy beside a notice.
-**Undo** posts `/send-hold/<id>/undo`. The server replaces the saved request with an undone mark and answers 200.
+For a held send, **Undo** posts `/send-hold/<id>/undo`. The server replaces the saved request with an undone mark and answers 200.
 A repeated Undo, after a lost answer, also gets 200.
 The page then shows "Undone. Edit and send again." and keeps the draft.
 **Undo** restores the item. If the item is still open, **Undo** focuses its editable draft field.
@@ -6124,7 +6124,13 @@ One document listener also handles code blocks from page updates.
 
 ### Builds queue moves
 
-The Builds page requests a token with `GET /console/builds/queue-move`.
+The Builds page requests a token, `highlight_seconds` and `undo_seconds` with `GET /console/builds/queue-move`.
+The page requests these values when it opens and when the operator lifts a row.
+A drop uses the latest reply and sends the move immediately.
+For a positive Undo time, `heldFetch.showSaved` adds the move to the shared stack of fading messages.
+The **Undo** button calls the move handler with the original move ID.
+Other callers can supply a hold ID for the shared button to send to `/send-hold/<hold>/undo`.
+When the message expires, the move stays in effect.
 The token request, Move requests and Undo requests use the shared `builds_operator(peer)` check.
 The check uses the TCP peer and rejects tagged nodes.
 The `operator_login` setting in `config/review_links.conf` names the operator.

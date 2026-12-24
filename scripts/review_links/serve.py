@@ -5408,7 +5408,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": "Queue moves require the operator's Tailscale account."})
             return
         server = cast(ReviewLinksServer, self.server)
-        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight})
+        seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
+        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight, "undo_seconds": seconds})
 
     def queue_move_post(self, query: str) -> None:
         settings = conf.read_or_repository("build_queue")
