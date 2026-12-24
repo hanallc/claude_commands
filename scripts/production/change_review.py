@@ -5671,8 +5671,8 @@ def _caller_name() -> str:
 def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path, *, off_item: bool = False) -> bool:
     """Close a row as withdrawn and keep its earlier verdict in the log.
 
-    A withdrawn row stays on its List item as withdrawn. off_item also takes the link off the item:
-    a take-back and the repair of an entry on the wrong item use it.
+    A withdrawn row stays on its List item as withdrawn. While the change tables hold the changes,
+    off_item also takes the link off the item. A take-back and the repair of an entry on the wrong item use it.
     """
     reason = _words("reason", words)
     event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)
