@@ -5,7 +5,7 @@ import html
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -249,6 +249,15 @@ def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
 def undo(root: Path, undo_id: str) -> send_hold.UndoResult:
     """Restore the previous Undo time."""
     return UNDO_TIME.undo(root, undo_id)
+
+
+def copy_choices(root: Path, saved: Mapping[str, object]) -> None:
+    """Keep the theme and the Undo time that natedev saved, for the pages that stay on the Mac."""
+    if isinstance(name := saved.get("theme"), str):
+        _ = save_theme(root, name)
+    if (seconds := _seconds(saved.get("seconds"))) is not None:
+        # natedev has the Undo receipt, so the copy has only the time.
+        atomic_file.write_text_atomic(root / SETTINGS_FILE, json.dumps({UNDO_TIME.key: seconds}) + "\n", new_file_mode=0o600)
 
 
 class SavedZone(TypedDict):

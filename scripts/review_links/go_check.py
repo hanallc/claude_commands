@@ -3,36 +3,56 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from http.client import HTTPConnection
 from typing import cast
 from urllib.parse import urlencode
 
 from scripts.lib import conf
-from scripts.production import staff
-from scripts.review_links import go_ledger, review_link
+from scripts.production import list_records, staff
+from scripts.review_links import for_you, go_ledger
 
 
 def server_address() -> tuple[str, int]:
-    """Find the running review-links server."""
-    return review_link.link_host(), conf.read("review_links").whole("server_port")
+    """Find the console server. The Mac has its own review-links server, which does not hold the ledger."""
+    try:
+        address = for_you.console_address()
+    except subprocess.SubprocessError as error:
+        raise OSError(f"cannot find the console server address: {error}") from error
+    return address.host, address.port
 
 
 def ask_server(go_id: str, caller: str) -> go_ledger.GoCheckAnswer:
     """Send one GET; the server marks the Go used when it says yes."""
+    return _get(go_ledger.GO_CHECK_PATH, {"id": go_id, "caller": caller})
+
+
+def give_back(item: str, ask: str, reason: str, caller: staff.StaffId) -> str:
+    """Tell the server that the action of a Go did not start; return the new state of the request."""
+    try:
+        answer = _get(go_ledger.GO_RETURN_PATH, {"item": item, "ask": ask, "result": reason, "caller": caller})
+    except (OSError, ValueError) as error:
+        raise list_records.ListError(f"the server is not available ({error}). Run the same command again") from error
+    if not answer["ok"]:
+        raise list_records.ListError(answer["text"])
+    return answer["text"]
+
+
+def _get(path: str, query: dict[str, str]) -> go_ledger.GoCheckAnswer:
     host, port = server_address()
     connection = HTTPConnection(host, port, timeout=conf.read("review_links").whole("page_request_timeout_seconds"))
     try:
-        connection.request("GET", go_ledger.GO_CHECK_PATH + "?" + urlencode({"id": go_id, "caller": caller}))
+        connection.request("GET", path + "?" + urlencode(query))
         response = connection.getresponse()
         payload = cast(object, json.loads(response.read()))
     finally:
         connection.close()
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
-    ok, text = fields.get("ok"), fields.get("text", fields.get("reason"))
-    if not isinstance(ok, bool) or not isinstance(text, str):
+    text = fields.get("text", fields.get("reason"))
+    if not isinstance(text, str):
         return {"ok": False, "text": f"the server gave HTTP {response.status}."}
-    return {"ok": ok, "text": text}
+    return {"ok": fields.get("ok") is True, "text": text}
 
 
 def main(argv: list[str] | None = None) -> int:

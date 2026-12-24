@@ -269,8 +269,6 @@ def guard_source(path: Path, sources: list[Path] | None, *,
         raise
     except Exception as error:
         source = error.path if isinstance(error, change_routing.ProductionPathUnreadable) else path
-        if isinstance(sources, LinkedReviewSourceStamps) and isinstance(error, change_review.ChangeReviewError):
-            raise
         if isinstance(sources, ReviewSourceStamps):
             sources.skipped(source, entry, error, stage=stage, guard_path=path)
         elif change_list and isinstance(error, (change_review.ChangeReviewError, OSError, UnicodeError)):
@@ -2061,7 +2059,13 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             if owner in scopes.values() and selection.includes(saved.path):
                 on_list.append(saved)
     paths_by_scope: dict[Path, list[Path | staff.StaffId]] = {}
-    if own is None and not proposal_issue.moved():
+    on_disk = own is None and not proposal_issue.moved()
+    linked = isinstance(selection, ReviewRecordPaths)
+    if on_disk and linked:
+        # A List link holds the path, so this read searches no folder and no history. A prerequisite is in the same folder.
+        paths_by_scope = {path: list(scopes) for path in selection.paths
+                          if path.suffix == '.md' and record_store.in_record_scope(path)}
+    elif on_disk:
         folders: dict[Path, list[Path | staff.StaffId]] = {}
         for scope, owner in scopes.items():
             if exact:
@@ -2082,16 +2086,9 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                                                          strict=sources is not None, sources=sources,
                                                          history_scope=history_scope):
                     folders.setdefault(folder, []).append(scope)
-        if isinstance(selection, ReviewRecordPaths):
-            linked_scopes = {scope for folder, owners in folders.items()
-                             if any(path.parent == folder or any(path.is_relative_to(archive)
-                                    for archive in record_store.archive_folders((folder,))) for path in selection.paths)
-                             for scope in owners}
-            folders = {folder: [scope for scope in owners if scope in linked_scopes]
-                       for folder, owners in folders.items() if not linked_scopes.isdisjoint(owners)}
         for folder, owners in folders.items():
             for path in store_paths((folder,), sources):
-                if isinstance(selection, ReviewRecordPaths) or selection.includes(path):
+                if selection.includes(path):
                     paths_by_scope.setdefault(path, []).extend(owners)
 
     proposers = {owner:{owner, *(member.id for member in members.find(kind='unit', parent=owner))}
@@ -2102,7 +2099,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     linked_issues: list[Issue] = []
 
     def add_issue(issue: Issue, candidates: Iterable[Path | staff.StaffId]) -> None:
-        if (isinstance(selection, ReviewRecordPaths) and selection.includes(issue.path)
+        if (linked and selection.includes(issue.path)
                 and issue.value('record_type') != 'question'):
             linked_issues.append(issue)
         sent = isinstance(sent_proposal_origin(issue, sources), new_item_dialog.ReviewSubmission)
@@ -2130,6 +2127,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     fields = record_store.read_index_header(path, sources)
                 else:
                     fields = record_store.read_header(path, sources=sources, strict=sources is not None)
+                if linked and not {PROPOSAL_TAG, 'issue'}.intersection(fields.get('tags', ())):
+                    continue  # The path in a link can name a file that is no Proposal.
                 issue = Issue(path, fields)
                 add_issue(issue, candidates)
     else:
@@ -2143,7 +2142,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 if not readable:
                     continue
                 def prerequisite(path: Path, dependency: str) -> str:
-                    if exact:
+                    if exact or linked and on_disk:
                         return read_proposal_prerequisite(path, dependency, owner, proposers[owner],
                                                           retained_prerequisite, sources, members)
                     matching = references[scope].get(dependency, set())

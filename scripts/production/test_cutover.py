@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.lib import ssh_command
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.list_stop.admission import StopRecord, StopState
@@ -180,6 +181,22 @@ class CutoverTests(unittest.TestCase):
             cutover.LivePrograms().restart()
         self.assertIn("Local restart failed. Service missing", str(failed.exception))
         self.assertIn("Mac restart failed. No connection", str(failed.exception))
+
+    def test_a_failed_mac_restart_behind_an_ssh_exit_of_zero_is_a_failure(self) -> None:
+        for output, reason in (("\nrc=113\n", "Mac command failed with exit code 113. No such service"),
+                               ("", "The Mac gave no exit code. No such service"),
+                               ("\nrc=x\n", "The Mac gave no exit code. No such service")):
+            reply = subprocess.CompletedProcess(["ssh"], 0, output, "No such service\n")
+            with (self.subTest(output=output), patch.object(cutover, "_command", return_value=""),
+                  patch.object(ssh_command, "run_command", return_value=reply) as run,
+                  self.assertRaises(RuntimeError) as failed):
+                cutover.LivePrograms().restart()
+            self.assertEqual(str(failed.exception), "Mac restart failed. " + reason)
+            run.assert_called_once()
+        reply = subprocess.CompletedProcess(["ssh"], 0, "\nrc=0\n", "")
+        with (patch.object(cutover, "_command", return_value=""),
+              patch.object(ssh_command, "run_command", return_value=reply)):
+            cutover.LivePrograms().restart()
 
     def test_list_page_notice(self) -> None:
         notice = list_page.list_read_notice(["List rows", "A & B"]).encode()

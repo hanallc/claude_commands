@@ -43,12 +43,26 @@ def send_message(recipient: str, sender: str, message: str, *, timeout: float | 
 
 
 class TimerSendStopped(send_result.UnconfirmedSendOutcome):
-    """The List timer stopped the command before it returned a result."""
+    """The time limit of a List send stopped the command before it returned a result."""
 
 
-_list_timer = ContextVar("list_timer", default=False)
+_list_send = ContextVar("list_send", default=False)
 timer_round: ContextVar[TimerRound | None] = ContextVar("timer_round", default=None)
 _saved_status: ContextVar[dict[str, bool]] = ContextVar("saved_status", default={})
+_retry_words = ContextVar("retry_words", default=False)
+
+
+def retry_requested() -> bool:
+    return _retry_words.get()
+
+
+@contextmanager
+def retry_saved_words() -> Generator[None]:
+    token = _retry_words.set(True)
+    try:
+        yield
+    finally:
+        _retry_words.reset(token)
 
 
 @contextmanager
@@ -65,26 +79,35 @@ def status_unchanged(person: str, reason: str) -> bool:
 
 
 @contextmanager
-def list_timer_sends(evidence: TimerRound | None = None) -> Generator[None]:
-    token = _list_timer.set(True)
-    active = timer_round.set(evidence)
+def limited_list_sends() -> Generator[None]:
+    """The timer and the page use the same limit for each List send."""
+    token = _list_send.set(True)
     try:
         yield
     finally:
+        _list_send.reset(token)
+
+
+@contextmanager
+def list_timer_sends(evidence: TimerRound | None = None) -> Generator[None]:
+    active = timer_round.set(evidence)
+    try:
+        with limited_list_sends():
+            yield
+    finally:
         timer_round.reset(active)
-        _list_timer.reset(token)
 
 
 def message_outcome(recipient: str, sender: str, message: str, *options: str, timeout: float | None = None
                     ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
-    """Only the List timer supplies a limit when the caller omits one."""
+    """Only a List send supplies a limit when the caller omits one."""
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
     command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
     limit = timeout
     if limit is None:
         remaining = operation_deadline.remaining()
-        if _list_timer.get():
+        if _list_send.get():
             settings = conf.read("send")
             remaining = min(remaining, settings.number("delivery_timeout") + settings.number("caller_margin_seconds"))
         limit = None if math.isinf(remaining) else remaining
@@ -92,7 +115,7 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=limit,
                                 env=session_send.notice_environment())
     except subprocess.TimeoutExpired:
-        if timeout is not None or not _list_timer.get():
+        if timeout is not None or not _list_send.get():
             raise
         return TimerSendStopped(), "The sender did not confirm delivery before the time limit."
     error = (result.stderr or result.stdout).strip() or "message delivery failed"
