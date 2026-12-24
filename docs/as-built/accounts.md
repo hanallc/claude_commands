@@ -1899,7 +1899,10 @@ A repeat of a saved request changes nothing. If the server refuses the save, the
 A new Accounts page shows a save that still waits.
 If a different page gets the refusal, the next Accounts page shows it one time.
 The browser also keeps and repeats **Cancel move**, **Clear** in **Earlier moves**, and **Save** of a group's next move.
-The server knows a repeat of **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
+It also keeps and repeats a **Now** move of a group, **Stop move**, **Move back** and **Move <unit> again**.
+The server does each of these four actions one time. If the server stops during the action, it does not run the action again.
+It answers 409, and the page shows **The console did not finish this action. Read the page, then try again if it is necessary.**
+The server knows a repeat of these actions, **Clear** or a group save by its request ID. It keeps that mark for `save.result_keep_days` (30 days). A repeat of **Cancel move** changes nothing.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.

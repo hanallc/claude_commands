@@ -1970,7 +1970,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 detach.assert_not_called()
                 detach.side_effect = subprocess.CalledProcessError(1, ["fixture"], stderr="fixture launch failed\nfixture detail")
                 status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
-                self.assertEqual((status, json.loads(content)), (503, words))
+                self.assertEqual((status, json.loads(content)), (409, words))
             log_lines = [line for line in errors.getvalue().splitlines() if line.startswith("review-links: could not start")]
             self.assertEqual(log_lines, ["review-links: could not start the move retry: " + detail for detail in (
                 "Open the retry button on this console.",
@@ -2225,9 +2225,11 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_accounts_repeats_an_action_after_a_lost_reply_and_does_it_one_time(self) -> None:
         from scripts.accounts import accounts, next_moves
+        from scripts.agents import stop_resume
         from scripts.review_links.test_accounts_page import sort_reading
 
         _ = write_config_fixture(conf.path("accounts"))
+        batch, member = "b" * 32, "c278a59b-8f28-4b73-9e28-32dbfca17648"
         entries = [next_moves.new_next_move("units", percent, "claude2") for percent in (9, 4)]
         first, second = entries
         url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}"
@@ -2245,13 +2247,19 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(next_moves, "remove_next_move", side_effect=remove_first) as remove,
               patch.object(next_moves, "cancel_profile_next_move") as cancel,
               patch.object(moves, "clear_moves", return_value=1) as clear,
+              patch.object(accounts, "claude_account_dir", return_value=self.root / ".claude1"),
+              patch.object(accounts, "stored_hand_move_capacity_refusal", return_value=None),
+              patch.object(moves, "read_tracked_move", return_value=Mock()),
+              patch.object(stop_resume, "detach", return_value=self.root / "move.log") as start,
+              patch.object(stop_resume, "start_console_retry", return_value=stop_resume.ConsoleRetryStarted()) as retry,
+              patch.object(accounts, "stop_group_move", return_value="") as stop,
               redirect_stderr(StringIO())):
             browser = MarionetteFirefox(self.root.parent)
             self.addCleanup(browser.close)
             with browser.single_origin_page(url, 1366, 768):
                 browser.wait_for_load(url)
-                shown = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
-const done=arguments[0], realFetch=window.fetch, lost=new Set(), sent=[];
+                shown = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [batch, member], "script": """
+const [batch,member,done]=arguments, realFetch=window.fetch, lost=new Set(), sent=[];
 window.fetch=async(path,options)=>{
  const response=await realFetch(path,options);
  if(options?.method==='POST' && new URL(path,location.href).pathname===location.pathname){
@@ -2264,36 +2272,51 @@ window.fetch=async(path,options)=>{
 };
 const view=document.querySelector('[data-accounts]');
 view.insertAdjacentHTML('beforeend','<ul><li><button data-cancel-profile-next="timed-fixture">Cancel move</button></li></ul>');
-const press=(name,value)=>{
+const press=data=>{
  const button=document.createElement('button');
- button.dataset[name]=value;document.body.append(button);button.click();button.remove();
+ Object.assign(button.dataset,data);document.body.append(button);button.click();button.remove();
 };
 view.querySelector('[data-cancel-profile-next]').click();
-press('clearMove','all');
+press({clearMove:'all'});
+press({stopMove:'units'});
+press({moveBack:batch});
+press({retryMove:batch,moveMember:member});
 const dialog=document.querySelector('[data-move-dialog]');
 const end=performance.now()+20000;
-(async()=>{
- document.querySelector('[data-next-button][data-move-group=units]').click();
- while(performance.now()<end && !dialog.open) await new Promise(resolve=>setTimeout(resolve,20));
- dialog.querySelector('[name=target][value=""]').click();
+const until=async ready=>{while(performance.now()<end && !ready()) await new Promise(resolve=>setTimeout(resolve,20));};
+const choose=async(group,target,when)=>{
+ document.querySelector('[data-next-button][data-move-group='+group+']').click();
+ await until(()=>dialog.open);
+ dialog.querySelector('[name=target][value="'+target+'"]').click();
+ if(when) dialog.querySelector('[name=when][value='+when+']').click();
  dialog.querySelector('[data-move-submit]').click();
- while(performance.now()<end && (sent.length<6 || Object.keys(localStorage).some(key=>key.startsWith('console-save:'))))
+ await until(()=>!dialog.querySelector('form').hasAttribute('aria-busy'));
+};
+(async()=>{
+ await choose('units','');
+ await choose('showrunners','claude1','now');
+ while(performance.now()<end && (sent.length<14 || Object.keys(localStorage).some(key=>key.startsWith('console-save:'))))
   await new Promise(resolve=>setTimeout(resolve,20));
  const failures=[...document.querySelectorAll('[data-color-save-error],#moves-clear-failure,[data-queued-profile-error]')]
   .filter(line=>!line.hidden && line.textContent).map(line=>line.textContent);
  done({open:dialog.open,lost:lost.size,failures,kept:Object.keys(localStorage).filter(key=>/^console-(save|refused):/.test(key))});
 })().catch(error=>done(String(error)));
 """}))["value"]
-        self.assertEqual(shown, {"open": False, "lost": 3, "failures": [], "kept": []})
+        self.assertEqual(shown, {"open": False, "lost": 7, "failures": [], "kept": []})
         remove.assert_called_once_with("units", next_moves.FIRST_GROUP_POSITION)
         self.assertEqual(entries, [second], first)
         clear.assert_called_once_with(None)
         self.assertEqual({call.args[1] for call in cancel.call_args_list}, {"timed-fixture"})
+        stop.assert_called_once_with("units")
+        retry.assert_called_once_with(batch, member)
+        self.assertEqual(sorted(call.args[0] for call in start.call_args_list),
+                         [["console-group-move", "showrunners", "claude1"], ["console-move-back", batch]])
 
     def test_a_restart_does_not_run_an_accounts_action_a_second_time(self) -> None:
         self.server.verified_tailscale_address = self.server.bound_address
         path, origin = accounts_page.PAGE_PATH, f"http://{self.server.bound_address}:{self.port}"
-        bodies = (b"group=units&clear=first",)
+        bodies = (b"group=units&clear=first", b"group=units&move_now=claude2", b"clear_moves=stop%2Funits",
+                  b"clear_moves=back%2F" + b"b" * 32, b"retry_move=" + b"b" * 32 + b"&member=fixture")
         for body in bodies:
             with self.subTest(body=body), patch.object(serve.ReviewLinksHandler, "accounts_post") as post:
                 self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
@@ -2309,6 +2332,69 @@ const end=performance.now()+20000;
                 self.assertEqual((result.status, json.loads(result.body)), (409, {"reason": accounts_page.UNFINISHED_ACTION}))
                 self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
                 post.assert_not_called()
+
+    def test_a_repeat_of_a_running_accounts_action_waits_for_it_and_other_saves_continue(self) -> None:
+        path, origin = accounts_page.PAGE_PATH, f"http://127.0.0.1:{self.port}"
+        bodies = {"move_group_now": "group=units&move_now=claude2", "stop_move": "clear_moves=stop%2Funits",
+                  "move_back": "clear_moves=back%2F" + "b" * 32}
+        next_move = "group=units&to=claude2&percent=5&measure=fable"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(send_hold, "result_wait", return_value=.05),
+              patch.object(accounts_page, "save_next_move_settings", return_value=accounts_page.Saved()) as save,
+              ThreadPoolExecutor(max_workers=1) as workers):
+            for name, body in (*bodies.items(), ("retry_account_move", "retry_move=" + "b" * 32 + "&member=fixture")):
+                entered, release = threading.Event(), threading.Event()
+
+                def run(*_arguments: str, entered: threading.Event = entered,
+                        release: threading.Event = release) -> accounts_page.Saved:
+                    entered.set()
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    return accounts_page.Saved()
+
+                headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+                save.reset_mock()
+                with (self.subTest(action=name),
+                      patch.object(accounts_page if name in bodies else serve, name, side_effect=run) as action):
+                    first = workers.submit(self.post, path, body, origin=origin, headers=headers)
+                    try:
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        status, content = self.post(path, body, origin=origin, headers=headers)
+                        self.assertEqual((status, cast(dict[str, object], json.loads(content))["hold"]),
+                                         (202, headers[send_hold.REQUEST_HEADER]))
+                        self.assertEqual(self.post(path, next_move, origin=origin)[0], 200)
+                        save.assert_called_once()
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(TEST_HANG_GUARD_SECS)[0], 200)
+                    status, content = self.post(path, body, origin=origin, headers=headers)
+                    self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+                    action.assert_called_once()
+
+    def test_a_failed_accounts_action_is_final_also_when_the_server_sends_it_again(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        path, origin = accounts_page.PAGE_PATH, f"http://{self.server.bound_address}:{self.port}"
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value=self.server.bound_address))
+        reason, retry = "The fixture failed.", moves.MoveRetryRefusal.ALREADY_ON_TARGET.value
+        failed = accounts_page.SaveFailed(reason)
+        cases = ((accounts_page, "move_group_now", "group=units&move_now=claude2", failed, accounts_page.MOVE_NOT_STARTED),
+                 (accounts_page, "stop_move", "clear_moves=stop%2Funits", failed, reason),
+                 (accounts_page, "move_back", "clear_moves=back%2F" + "b" * 32, failed, reason),
+                 (serve, "retry_account_move", "retry_move=" + "b" * 32 + "&member=fixture",
+                  accounts_page.SaveFailed(retry), retry))
+        for module, name, body, result, shown in cases:
+            with (self.subTest(action=name), patch.object(module, name, return_value=result) as action,
+                  redirect_stderr(StringIO())):
+                headers = {"Host": f"{self.server.bound_address}:{self.port}", "Origin": origin,
+                           "Content-Type": "application/x-www-form-urlencoded"}
+                hold = self.server.send_holds.hold(path, headers, body.encode(), 0, immediate=True)["hold"]
+                reply = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(reply, send_hold.HeldResponse), reply
+                self.assertEqual((reply.status, json.loads(reply.body)), (409, {"reason": shown}))
+                action.assert_called_once()
+                action.reset_mock()
+                status, content = self.post(path, body, origin=origin)
+                self.assertEqual((status, json.loads(content)), (409, {"reason": shown}))
+                action.assert_called_once()
 
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"

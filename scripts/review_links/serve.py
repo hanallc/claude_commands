@@ -5984,7 +5984,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = accounts_page.save_next_move_settings(fields["group"][0], fields["to"][0],
                                                            fields["percent"][0], fields["measure"][0])
         if isinstance(result, accounts_page.MoveInProgress):
-            self.accounts_post_failure(409, "An account move is in progress.", {"state": "move-in-progress"})
+            self.accounts_post_failure(409, "An account move is in progress.",
+                                       {"state": "move-in-progress", "reason": moves.GROUP_MOVE_BUSY_REASON})
         elif isinstance(result, accounts_page.CreditUseSaveFailed):
             reply: dict[str, object] = {"reason": result.reason}
             if not isinstance(result.live, conf.UnavailableValue):
@@ -5998,11 +5999,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.accounts_post_failure(400, result.reason, {"state": "capacity-refused", "reason": result.reason})
         elif isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
             # The server repeats a kept action after a 503. An action that runs one time keeps its failure as the reply.
-            final = self.direct_save is not None and accounts_page.runs_once(action)
-            status = 400 if isinstance(result, accounts_page.Refused) else 409 if final else 503
+            status = 400 if isinstance(result, accounts_page.Refused) else 409 if accounts_page.runs_once(fields) else 503
             if action == move_fields:
-                self.accounts_post_failure(status, result.reason, {})
-            elif action in (move_fields, save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
+                self.accounts_post_failure(status, result.reason, {"reason": accounts_page.MOVE_NOT_STARTED})
+            elif action in (save_fields, reset_fields, clear_fields, clear_moves_fields, context_fields):
                 self.accounts_post_failure(status, result.reason, {"reason": result.reason})
             else:
                 self.json_response(status, {"reason": result.reason})
@@ -7502,7 +7502,11 @@ class StudioSendHolds(send_hold.Holds):
             if path == pause_actions.PATH:
                 # A command changes the whole tree of its target, so the last press must apply last.
                 return frozenset((path,))
-            fields = dict(parse_qsl(body.decode(errors="replace"), keep_blank_values=True))
+            text = body.decode(errors="replace")
+            if path == accounts_page.PAGE_PATH and accounts_page.changes_sessions(parse_qs(text, keep_blank_values=True)):
+                # These actions can be long, so a different save does not wait for them.
+                return frozenset()
+            fields = dict(parse_qsl(text, keep_blank_values=True))
             for field in ("theme", "studio-closed", "seconds", "zone", "duty", "alert", "key",
                           "credit_account", "quota_account", "context_role", "group"):
                 if field in fields:

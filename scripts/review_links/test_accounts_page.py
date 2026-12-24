@@ -1214,30 +1214,36 @@ MOVE_DIALOG_PROBE = '''<script>
   await settled();
   check(dialog.open && error.textContent==='Another move is in progress. Try again when it ends.',
    'now shows the in-progress message');
-  save.click();reply(4,false,{reason:'private launcher error'},503);await settled();
+  save.click();reply(4,false,{reason:moveFailure},409);await settled();
   check(dialog.open && error.textContent===moveFailure,'a launch refusal shows the move message');
-  save.click();saves[5].reject(new DOMException('fixture deadline','TimeoutError'));await settled();
-  check(dialog.open && error.textContent===moveFailure,'a move timeout shows the move message');
-  save.click();reply(6,true,{state:'saved'});await settled();await flush();
+  const unfinished=''' + json.dumps(accounts_page.UNFINISHED_ACTION) + ''';
+  save.click();reply(5,false,{reason:unfinished},409);await settled();
+  check(dialog.open && error.textContent===unfinished,'a move that the server did not finish shows the reason');
+  save.click();
+  saves[6].resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated(8);
+  saves[7].reject(new TypeError('fixture network error'));await repeated(9);
+  check(!dialog.open && error.hidden && saves.length===9 && [7,8].every(index=>fields(index)===fields(6) &&
+   requestId(6) && requestId(index)===requestId(6)),'a lost now reply shows no failure and the page repeats the same request');
+  save.click();reply(8,true,{state:'saved'});await settled();await flush();
   starts('units');
   check(percent.value==='4.5' && measure('fable').checked && when('percent').checked,'now did not save the edits');
-  target('').click();check(whenSet.disabled && saves.length===7,'No next move turns off the When choices and sends no request');
+  target('').click();check(whenSet.disabled && saves.length===9,'No next move turns off the When choices and sends no request');
   percent.value='';save.click();
-  check(fields(7)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
+  check(fields(9)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
   const clearReason='The group has no next move.';
-  reply(7,false,{reason:clearReason});await settled();
+  reply(9,false,{reason:clearReason});await settled();
   check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked && whenSet.disabled,
    'Clear failure keeps the dialog and selection and shows the server reason');
   save.click();
-  saves[8].resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated(10);
-  check(!dialog.open && error.hidden && saves.length===10 && fields(9)===fields(8) &&
-   requestId(8) && requestId(9)===requestId(8),'a bad Clear reply shows no failure and the page repeats the same request');
-  saves[9].reject(new TypeError('fixture network error'));await repeated(11);
-  check(!dialog.open && error.hidden && saves.length===11 && fields(10)===fields(8) && requestId(10)===requestId(8),
+  saves[10].resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated(12);
+  check(!dialog.open && error.hidden && saves.length===12 && fields(11)===fields(10) &&
+   requestId(10) && requestId(11)===requestId(10),'a bad Clear reply shows no failure and the page repeats the same request');
+  saves[11].reject(new TypeError('fixture network error'));await repeated(13);
+  check(!dialog.open && error.hidden && saves.length===13 && fields(12)===fields(10) && requestId(12)===requestId(10),
    'a Clear network error shows no failure and the page repeats the same request');
   freshPage=CLAUDE_ROUTE_PAGE;
-  reply(10,true,{state:'saved'});await settled();await flush();
-  check(!dialog.open && error.hidden && saves.length===11,'the reply to the repeated Clear ends the save');
+  reply(12,true,{state:'saved'});await settled();await flush();
+  check(!dialog.open && error.hidden && saves.length===13,'the reply to the repeated Clear ends the save');
   starts('units');
   check(percent.value==='0' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
@@ -1275,7 +1281,7 @@ MOVE_DIALOG_PROBE = '''<script>
   check(save.disabled && whenSet.disabled && percent.matches(':disabled') && document.activeElement===cancel,
    'an unavailable queue disables Save and the choices and focuses Cancel');
   key('Tab');check(document.activeElement===cancel,'focus stays in the unavailable dialog');
-  save.click();check(saves.length===11,'an unavailable queue sends no POST');
+  save.click();check(saves.length===13,'an unavailable queue sends no POST');
   cancel.click();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1810,8 +1816,14 @@ window.fetch=(path,options)=>{
               patch.object(staff, "row_activity", return_value=staff.RowAvailable())):
             page = accounts_page.page().decode()
         setup = """<script>
-const realFetch=fetch, realTimeout=AbortSignal.timeout, deadlines=new WeakMap();
+const realFetch=fetch, realTimeout=AbortSignal.timeout, realAny=AbortSignal.any, deadlines=new WeakMap();
 const posts=[];
+// The page joins the time limit and its close signal. The shortest limit ends the request.
+AbortSignal.any=signals=>{
+ const joined=realAny.call(AbortSignal,signals);
+ deadlines.set(joined,Math.min(...signals.map(signal=>deadlines.get(signal) ?? Infinity)));
+ return joined;
+};
 AbortSignal.timeout=milliseconds=>{
  const signal=realTimeout.call(AbortSignal,milliseconds);
  deadlines.set(signal,milliseconds);
@@ -1876,19 +1888,59 @@ window.fetch=(path,options)=>{
             self.assertIsInstance(moves.read_tracked_move(batch).progress.stopped, moves.StoppedGroupMove)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_the_next_page_shows_the_refusal_of_a_session_action_one_time(self) -> None:
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
+            page = accounts_page.page().decode()
+        cases = (("group=units&move_now=claude2", accounts_page.MOVE_NOT_STARTED),
+                 ("clear_moves=stop%2Funits", accounts_page.UNFINISHED_ACTION),
+                 ("clear_moves=back%2F" + "b" * 32, accounts_page.UNFINISHED_ACTION),
+                 ("retry_move=" + "b" * 32 + "&member=fixture", accounts_page.UNFINISHED_ACTION))
+        for body, reason in cases:
+            with self.subTest(body=body):
+                setup = """<script>
+const realFetch=fetch;
+window.fetch=()=>new Promise(()=>{});
+localStorage.setItem('console-refused:'+'a'.repeat(24),JSON.stringify({path:location.pathname,body:BODY,
+ reply:{status:409,headers:{'Content-Type':'application/json'},body:JSON.stringify({reason:REASON})}}));
+</script>""".replace("BODY", json.dumps(body)).replace("REASON", json.dumps(reason))
+                probe = """<script>
+(async()=>{
+ const line=document.querySelector('[data-color-save-error]');
+ for(const end=performance.now()+5000;line.hidden && performance.now()<end;) await new Promise(resolve=>setTimeout(resolve,20));
+ const kept=Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'));
+ await realFetch('/results',{method:'POST',body:JSON.stringify([line.textContent,kept])});
+})();</script>"""
+                shown = page.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+                self.assertEqual(firefox_probe_results(shown.encode()), [[reason, []]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_a_refused_stop_or_clear_brings_the_action_back(self) -> None:
         running = replace(move_progress_fixture(), batch_id="a" * 32, selection_id="a" * 32, stop_allowed=True)
         ended = replace(running, batch_id="c" * 32, selection_id="c" * 32, members=(running.members[1],))
         setup = """<script>
-const realFetch=fetch, answers=[];
-window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>answers.push(resolve))
- : new Promise(()=>{});
-</script>"""
+const realFetch=fetch, answers=[], posts=[];
+window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve(Response.json({}))
+ : options?.method==='POST' ? new Promise((resolve,reject)=>{
+  posts.push([String(options.body),new Headers(options.headers).get(REQUEST_HEADER)]);
+  answers.push({resolve,reject});
+ }) : new Promise(()=>{});
+</script>""".replace("REQUEST_HEADER", json.dumps(send_hold.REQUEST_HEADER))
         start = """<script>
 (async()=>{
  const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const refuse=()=>answers.shift()(Response.json({reason:'Fixture refusal.'},{status:400}));
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,0))));
+ const until=async done=>{for(const end=performance.now()+5000;!done() && performance.now()<end;) await paint();await paint();};
+ const answer=(reply,status=200)=>answers.shift().resolve(Response.json(reply,{status}));
+ // The page waits before it repeats a request. The test ends that wait.
+ const repeated=()=>until(()=>{saveOutbox.resume();return answers.length;});
+ const lostTwice=async(button,line,name)=>{
+  posts.length=0;button.click();await until(()=>answers.length);
+  answers.shift().resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated();
+  answers.shift().reject(new TypeError('fixture network error'));await repeated();
+  check(button.hidden && line.hidden && posts.length===3 && posts[0][1] &&
+   posts.every(post=>JSON.stringify(post)===JSON.stringify(posts[0])),name+' repeats the same request and shows no failure');
+ };
  try{"""
         end = """
  }catch(error){failures.push(String(error));}
@@ -1898,33 +1950,37 @@ window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>ans
   const stop=document.querySelector('[data-stop-move]');
   stop.click();
   check(stop.hidden,'Stop leaves at the press');
-  refuse();await paint();
+  const line=document.querySelector('[data-color-save-error]');
+  answer({reason:'Fixture refusal.'},400);await until(()=>!stop.hidden);
   check(!stop.hidden,'a refused Stop brings the button back');
-  check(document.querySelector('[data-color-save-error]').textContent==='Fixture refusal.',
-   'a refused Stop shows the reason');
+  check(line.textContent==='Fixture refusal.','a refused Stop shows the reason');
   stop.click();
-  answers.shift()(Response.json({reason:'Stop failed.'},{status:503}));
-  await paint();
-  const fault=()=>JSON.parse(localStorage.getItem('console-account-command-fault'));
-  check(fault()?.reason==='Stop failed.' && fault()?.outcome==='failed','Stop keeps the unsent fault');
-  answers.shift()(Response.json({}));
-  await paint();
-  stop.click();
-  answers.shift()(Response.json({}));
-  await paint();
-  check(fault()?.outcome==='saved','Stop keeps the recovery report until it arrives');
-  answers.shift()(Response.json({}));
-  await paint();
-  check(!fault(),'Stop clears the confirmed report');"""
+  answer({reason:'Stop failed.'},409);await until(()=>!stop.hidden);
+  check(line.textContent==='Stop failed.','a failed Stop shows its reason');
+  await lostTwice(stop,line,'Stop');
+  answer({reason:'UNFINISHED'},409);await until(()=>!stop.hidden);
+  check(line.textContent==='UNFINISHED' && !line.hidden,'a Stop that the server did not finish shows the reason');""".replace(
+            "UNFINISHED", accounts_page.UNFINISHED_ACTION)
         clear = """
   const row=()=>document.querySelector('[data-moves-history] [data-move-row="BATCH"]');
   row().querySelector('[data-clear-move]').click();
   check(!row(),'Clear removes the move at the press');
-  refuse();await paint();
+  answer({reason:'Fixture refusal.'},400);await until(row);
   check(row(),'a refused Clear puts the move back');
   check(document.getElementById('moves-clear-failure').textContent==='Fixture refusal.',
    'a refused Clear shows the reason');""".replace("BATCH", ended.batch_id)
+        stopped = replace(running, batch_id="b" * 32, selection_id="b" * 32, stop_allowed=False,
+                          members=tuple(replace(row, state=moves.MemberMoved(AT, timedelta(), "start", "claude5"))
+                                        for row in running.members),
+                          stopped=moves.StoppedGroupMove("claude6", AT, restored=True, restored_account="claude6"))
+        move_back = """
+  const button=document.querySelector('#accounts-moves-dialog [data-move-back]');
+  const line=document.getElementById('moves-clear-failure');
+  await lostTwice(button,line,'Move back');
+  answer({reason:'Move back failed.'},409);await until(()=>!button.hidden);
+  check(line.textContent==='Move back failed.','a failed Move back shows its reason');"""
         for tracked, steps in ((moves.TrackedMove(running, moves.own_claim_owner(), AT), stop),
+                               (moves.TrackedMove(stopped, moves.own_claim_owner(), AT, ended=AT), move_back),
                                (moves.TrackedMove(ended, moves.own_claim_owner(), AT, ended=AT), clear)):
             moves.write_move_progress(tracked)
             with (patch.object(accounts, "read_status", return_value=sort_reading()),
@@ -1990,8 +2046,9 @@ window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>ans
 const realMoveFetch=fetch, retryPosts=[];
 let completeRetry, retryError;
 window.fetch=(path,options)=>{
+ if(String(path).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  if(options?.method==='POST' && path===location.pathname){
-  if(retryError) return retryError();
+  if(retryError) return retryError(options);
   retryPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
   const response=realMoveFetch(path,options);
   return new Promise(resolve=>{completeRetry=()=>resolve(response);});
@@ -2046,20 +2103,34 @@ window.fetch=(path,options)=>{
   check(await macMessage==='The member is already on the destination account.','show the Mac refusal');
   dialog.close();
   const refusal='The retry did not start. Try again.';
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({reason:refusal}),{status:503}));
+  retryError=()=>Promise.resolve(Response.json({reason:refusal},{status:409}));
   check(await retryMessage()===refusal,'show the retry failure text');
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({reason:'Fixture private diagnostic.'}),{status:400}));
+  retryError=()=>Promise.resolve(Response.json({reason:'Fixture private diagnostic.'},{status:400}));
   check(await retryMessage()===refusal,'use the same text for an unexpected JSON reason');
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({reason:'Fixture private diagnostic.'}),{status:200}));
+  retryError=()=>Promise.resolve(Response.json({reason:'Fixture private diagnostic.'}));
   check(await retryMessage()===refusal,'show the failure when a successful HTTP response lacks a state');
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({state:'queued'}),{status:200}));
+  retryError=()=>Promise.resolve(Response.json({state:'queued'}));
   check(await retryMessage()===refusal,'show the failure when the state is not saved');
-  retryError=()=>Promise.reject(new Error('fixture network failure'));
-  check(await retryMessage()===refusal,'use the same text after a request failure');
+  const sent=[], shown=[];
+  retryError=options=>{
+   sent.push(String(options.body)+new Headers(options.headers).get(REQUEST_HEADER));
+   shown.push(!notice.hidden);
+   return sent.length===1 ? Promise.resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}))
+    : sent.length===2 ? Promise.reject(new TypeError('fixture network failure'))
+    : Promise.resolve(Response.json({reason:UNFINISHED},{status:409}));
+  };
+  // The page waits before it repeats a request. The test ends that wait.
+  const resume=setInterval(()=>saveOutbox.resume(),20);
+  check(await retryMessage()===UNFINISHED,'show that the server did not finish the retry');
+  clearInterval(resume);
+  check(sent.length===3 && new Set(sent).size===1 && !sent[0].endsWith('null') && !shown.includes(true),
+   'a lost retry reply shows no failure and the page repeats the same request');
  }catch(error){failures.push(String(error));}
  await realMoveFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>""".replace("MAC_BATCH", mac_move.batch_id)
+</script>""".replace("MAC_BATCH", mac_move.batch_id).replace(
+            "REQUEST_HEADER", json.dumps(send_hold.REQUEST_HEADER)).replace(
+            "UNFINISHED", json.dumps(accounts_page.UNFINISHED_ACTION))
         page = page.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
         self.review_root.mkdir()
         fixture = self.review_root.parent
@@ -6636,7 +6707,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     with patch.object(moves, "read_move_progress", return_value=(move_progress_fixture(),)):
                         status, body = post(action)
                     self.assertEqual(status, 409)
-                    self.assertEqual(json.loads(body)["state"], "move-in-progress")
+                    self.assertEqual(json.loads(body), {"state": "move-in-progress", "reason": moves.GROUP_MOVE_BUSY_REASON})
                     detach.assert_not_called()
                     self.assertEqual(post(action)[0], 200)
                     detach.assert_called_once_with(["console-group-move", "units", "claude4"], "move",
@@ -6644,7 +6715,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 with (patch.object(stop_resume, "detach", side_effect=OSError("fixture launch failure")),
                       redirect_stderr(io.StringIO()) as errors):
                     status, body = post(action)
-                    self.assertEqual((status, json.loads(body)), (503, {}))
+                    self.assertEqual((status, json.loads(body)), (409, {"reason": accounts_page.MOVE_NOT_STARTED}))
                     self.assertEqual(errors.getvalue().count("fixture launch failure"), 1)
                 self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
                 self.assertEqual(post({"clear": "first"})[0], 200)

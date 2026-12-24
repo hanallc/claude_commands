@@ -1922,7 +1922,8 @@ The row then shows **Pending** if the controller has the request, or the old val
 A scheduled save closes the window at once, and the row shows **Saving**.
 The browser keeps the save and repeats it until the server answers. The row shows **Saving** during this time.
 The browser also keeps and repeats **Cancel move**, **Clear** in **Earlier moves**, and **Save** of a group's next move.
-For **Clear** and a group save, the server knows a repeat by its request ID. It keeps that mark for `save.result_keep_days` (30 days).
+It also keeps and repeats a **Now** move of a group, **Stop move**, **Move back** and **Move <unit> again**.
+For these actions, **Clear** and a group save, the server knows a repeat by its request ID. It keeps that mark for `save.result_keep_days` (30 days).
 A new Accounts page shows a save that still waits.
 If a different page gets the refusal, the next Accounts page shows it one time.
 If the server refuses the save, the row shows **Not moved:** and the reason. Click it to open the window with the saved choices.
@@ -2018,8 +2019,10 @@ For other failures it saves a plain `moved` result with the recorded duration.
 The progress record keeps the diagnostic for the move.
 The server logs one diagnostic line to stderr when it refuses a retry or fails to start it.
 The browser accepts a retry only when the HTTP response succeeds and its state is `saved`.
-A malformed retry or any other response shows `The retry did not start. Try again.`
-A second retry starts another hand move.
+A malformed retry or any other refusal shows `The retry did not start. Try again.`
+If the server stopped during the retry, the page shows the reason of the 409 reply.
+The browser repeats a retry with the same request ID after a lost reply. The server starts one hand move for it.
+A second press starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
 The first request waits for a child process to render the page.
@@ -2259,6 +2262,7 @@ The Moves card shows the console origin and reports a refusal if another move is
 When a short task such as the quota check holds the claim, the card shows **Waits for the quota check to end.** until the move starts.
 The **now** choice leaves the next-move log unchanged.
 A failure shows a short message in the dialog and keeps the edits.
+A lost reply is not a failure. The browser repeats the request until the server answers.
 Success closes the dialog and refreshes the board.
 The percent choice sends `group`, `to`, `percent`, and `measure`.
 The reset choice sends `group`, `to`, and `reset`, an ISO 8601 time. Clear sends `group` and `clear`.
@@ -5918,7 +5922,12 @@ The outer window receives the first failure time and any `console_down` code in 
 
 Settings, Alerts and Accounts settings use zero delay. The time zone and Undo time keep their own Undo controls.
 On the Accounts page, **Save** of a group's next move and **Clear** of ended moves also use zero delay.
-**Now** moves, **Stop**, **Move back**, move retries and login reads keep their own commands.
+A **Now** move of a group, **Stop move**, **Move back** and a move retry also use zero delay. The server does each of them one time.
+A repeat of an action that still runs gets a 202 reply with `X-Send-Hold: held`. The page then reads the result of the first run.
+A failure of these four actions is final. The server answers 409 with the reason and does not try again.
+These four actions have no place in the order of the group's saves, so a long **Stop move** delays no other save.
+Each attempt of **Stop move** has the time limit in `data-stop-timeout-seconds`.
+**Now** moves in the profile window and login reads keep their own commands.
 Pause and Resume use zero delay after the operator check. The page reads progress from the pending hold.
 Recovery checks the affected staff tree before it starts the command again.
 A List stop does not delay these settings or commands.
@@ -6449,6 +6458,10 @@ The check sends no message.
 | Accounts, clear quota | The quota file stores the account, level and reset time. | None |
 | Accounts, set a group's next move | None. A second run writes the same first entry. | Run the action again. |
 | Accounts, clear a group's next move | None. A second run removes a later entry. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, move a group now | None. A second run starts another move. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, stop a group's move | None. A second run can stop a later move. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, move back | None. A second run starts another move. | Answer 409 with the reason. Do not run the action again. |
+| Accounts, retry a failed move | None. A second run starts another move. | Answer 409 with the reason. Do not run the action again. |
 | Accounts, clear ended moves | None. A second run clears the moves that are still in the history. | Run the action again. |
 | Org chart, Pause | The staff records show the pause state of each member. | Check the workers and finish any missing stops. |
 | Org chart, Resume | The staff records show which members can run. | Finish an incomplete resume. |

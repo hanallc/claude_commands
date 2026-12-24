@@ -214,19 +214,26 @@ def nav_quota(root: Path) -> NavQuota:
 def is_setting(fields: Mapping[str, list[str]]) -> bool:
     """Find the forms that the server keeps, so that it knows a repeat by its request ID."""
     names = set(fields)
-    if names == {"clear_moves"}:
-        return not any("/" in value for value in fields["clear_moves"])
     return names in ({"context_role", "context_tokens"}, {"key", "value"},
                      {"credit_account", "credit_use"}, {"quota_account", "quota_level", "quota_reset"},
-                     {"group", "to", "percent", "measure"}, {"group", "to", "reset"}, {"group", "clear"})
+                     {"group", "to", "percent", "measure"}, {"group", "to", "reset"}, {"group", "clear"},
+                     {"clear_moves"}) or changes_sessions(fields)
 
 
 UNFINISHED_ACTION = "The console did not finish this action. Read the page, then try again if it is necessary."
+MOVE_NOT_STARTED = "The move did not start. Try again."
 
 
-def runs_once(fields: Collection[str]) -> bool:
+def changes_sessions(fields: Mapping[str, list[str]]) -> bool:
+    """Find the forms that start or stop sessions: Now, Retry, Stop and Move back."""
+    names = set(fields)
+    return (names in ({"group", "move_now"}, {"retry_move", "member"})
+            or names == {"clear_moves"} and any("/" in value for value in fields["clear_moves"]))
+
+
+def runs_once(fields: Mapping[str, list[str]]) -> bool:
     """Find the forms that change more when they run a second time."""
-    return set(fields) == {"group", "clear"}
+    return set(fields) == {"group", "clear"} or changes_sessions(fields)
 
 
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
@@ -2713,7 +2720,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     request_timeout = settings.whole("page_request_timeout_seconds")
     stop_timeout = request_timeout + account_settings.whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
-    retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
+    retry_refusals = html.escape(json.dumps([*(reason.value for reason in moves.MoveRetryRefusal), UNFINISHED_ACTION]), quote=True)
     endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
     resets = {row.label: (reset.isoformat(), _reset_text(reset, reading.zone))
               for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
@@ -3503,9 +3510,10 @@ const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveFo
 const movePercent=moveForm.elements.namedItem('percent');
 const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
 // The browser keeps this action and repeats it until the server answers. The server knows a repeat by its request ID.
-async function sendAccountAction(buttonName,body){
+async function sendAccountAction(buttonName,body,requestTimeoutSeconds){
  const id=heldFetch.newId();
- const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
+ const response=await heldFetch.setting(location.pathname,{method:'POST',
+  ...(requestTimeoutSeconds ? {requestTimeoutSeconds} : {signal:pageRequestSignal()}),
   holdRequestId:id,itemName:'Accounts',buttonName,keepRefusal:true,
   headers:{'Content-Type':typeof body==='string' ? 'application/json' : 'application/x-www-form-urlencoded'},body});
  if(!response.ok) showRefusedActions(id);
@@ -3763,18 +3771,16 @@ document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-stop-move],[data-move-back]') : null;
  if(!button || button.disabled || button.hidden) return;
  const {stopMove,moveBack}=button.dataset;
- const form={clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack};
+ const form=new URLSearchParams({clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack});
  const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
- const fallback=stopMove ? 'The move could not be stopped.' : 'The move back could not start.';
  const save={form}, back=leaveAtPress(button);
  pendingMoves.add(save);updates.abandon();
  showActionFailure(failure);
  try{
-  const signal=stopMove
-   ? AbortSignal.timeout(Number(document.querySelector('[data-stop-timeout-seconds]').dataset.stopTimeoutSeconds)*1000)
-   : pageRequestSignal();
-  const response=await fetch(location.pathname,{method:'POST',signal,
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString()});
+  // Stop waits for the admitted members, so its request has a longer time limit.
+  const response=await (stopMove
+   ? sendAccountAction('Stop move',form,Number(document.querySelector('[data-stop-timeout-seconds]').dataset.stopTimeoutSeconds))
+   : sendAccountAction('Move back',form));
   await pageSaveReply(response);
   noteAccountSuccess('Accounts');
  }catch(error){
@@ -5062,34 +5068,26 @@ function keepMoveFocus(){
  }
  return null;
 }
-async function saveMove(form,button=null){
+async function retryMove(button){
+ const form=new URLSearchParams({retry_move:button.dataset.retryMove,member:button.dataset.moveMember});
  const save={form};
- const failure=button?.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
+ const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
  const {retryFailure,retryRefusals}=document.querySelector('main').dataset;
- const fallback=button ? retryFailure : 'The move could not be saved.';
- const back=button ? leaveAtPress(button) : null;
- if(button) updates.abandon();
+ const back=leaveAtPress(button);
+ updates.abandon();
  pendingMoves.add(save);showActionFailure(failure);
  let saved=false;
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-   body:new URLSearchParams(form).toString()});
-  let result;
-  try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
-  if(!response.ok || (button && result?.state!=='saved')){
-   const reason=result?.reason || fallback;
-   const fault=response.ok || response.status>=500;
-   if(!button) throw fault ? new Error(reason) : new PageSaveRefusal(reason);
-   const refused=response.status===400 && JSON.parse(retryRefusals).includes(result?.reason);
-   if(fault) showAccountFailure(failure,'Accounts',new Error(reason),fallback);
-   else showActionFailure(failure,refused ? result.reason : fallback);
-  }
-  else{saved=true;noteAccountSuccess('Accounts');}
+  const response=await sendAccountAction('Move again',form);
+  const result=await response.json();
+  saved=response.ok && result?.state==='saved';
+  if(saved) noteAccountSuccess('Accounts');
+  else if(response.ok) throw new Error('The server did not confirm the retry.');
+  else showActionFailure(failure,JSON.parse(retryRefusals).includes(result?.reason) ? result.reason : retryFailure);
  }catch(error){
-  showAccountFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
+  showAccountFailure(failure,'Accounts',error,retryFailure);
  }finally{
-  if(!saved) back?.();
+  if(!saved) back();
   pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
@@ -5162,7 +5160,7 @@ document.addEventListener('click',async event=>{
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-retry-move]') : null;
  if(!button || button.disabled || button.hidden) return;
- void saveMove({retry_move:button.dataset.retryMove,member:button.dataset.moveMember},button);
+ void retryMove(button);
 });
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
@@ -5365,14 +5363,12 @@ async function submitMoveDialog(){
  let reason='';
  let fault=null;
  try{
-  const form=new URLSearchParams(fields);
-  const response=await (now ? fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:form}) : sendAccountAction('Save',form));
+  const response=await sendAccountAction('Save',new URLSearchParams(fields));
   let result;
   try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
   busy=now && response.status===409 && result?.state==='move-in-progress';
   accepted=response.ok && result?.state==='saved';
-  if(!response.ok && (!now || response.status===400) && typeof result?.reason==='string'){
+  if(!response.ok && typeof result?.reason==='string'){
    reason=result.reason;
    capacityRefused=now && result.state==='capacity-refused';
    if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
