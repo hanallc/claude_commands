@@ -305,8 +305,9 @@ class FindingComparisons(LedgerTestCase):
                 _ = db.execute("UPDATE judgments SET input_fingerprint='old' WHERE ticket='4001'")
                 _ = db.execute("UPDATE held_findings SET state='unfiled',proposal=''")
             after = copy.judged_again_without(finding, definition)
+            alone = copy.superseded_findings({rule: definition})
             with copy.selection_write():
-                return before, after, copy.superseded_findings({rule: definition}), copy.superseded_findings({})
+                return before, after, alone, copy.superseded_findings({rule: definition}), copy.superseded_findings({})
 
         self.compare_ticket_writers(seed, (), exercise, proves=(
             "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"), other_writer=True)
