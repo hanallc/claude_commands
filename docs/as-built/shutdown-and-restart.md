@@ -1025,14 +1025,16 @@ It does this for the current name and each former name, so another producer can 
 A record belongs to the producer when it holds its staff ID or its conversation ID.
 The command keeps a record of another producer.
 A damaged record names no owner. The command removes it only if no staff row and no open creation has the name.
-It prints one line for each damaged record.
+It prints one line for each damaged record. If it keeps the record, the line says that the name is in use.
+If a record is damaged and the staff record is incomplete, the command fails and keeps the damaged record and the receipt.
+The command prints the retry command with the staff ID.
 A real producer keeps its document folder.
 The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
 It keeps unsafe or shared folders and prints the path and the reason.
 The command checks only the recorded local folder directly under `producer_folder_root`.
 It holds the start lock for the folder name and checks all staff rows, clones, pending starts, and the folder mount.
 It prints the path before removal.
-If a system error interrupts removal, the command keeps the receipt. Run `agents retire NAME` again to finish.
+If a system error interrupts removal, the command keeps the receipt. It prints the retry command with the staff ID.
 Producer clones and test producers skip the handoff request.
 The command can retire a test producer in one run without `handoff.md`.
 When staff removes a test producer, it records the model keys for the producer's current and former names.

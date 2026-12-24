@@ -942,8 +942,8 @@ class ProducerLifecycleTests(unittest.TestCase):
                     owner = keeper.id if match == "other" else row.id
                     target.record(journal, row.name, "", producer_cast.StaffCast(stage, owner))
                 saved = producer_creation.read_record(journal)
-                if match == "admitted":
-                    replacement = staff.native_id(fixture_runtime_id("new conversation"))
+                if match in ("started", "admitted"):
+                    replacement = staff.native_id(fixture_runtime_id("new conversation " + match))
                     _ = staff.update_current_session(row.current_session, replacement)
                 _ = (self.root / "documents" / row.name / "handoff.md").write_text("No work.")
                 with (patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"),
@@ -1376,7 +1376,7 @@ class ProducerLifecycleTests(unittest.TestCase):
 
     def test_retirement_clears_a_damaged_record_only_from_a_free_name(self) -> None:
         _ = self.list_producer()
-        for holder in ("nobody", "new staff row", "open creation"):
+        for holder in ("nobody", "unreadable staff row", "new staff row", "open creation"):
             with self.subTest(holder=holder):
                 row = self.producer("dwight-" + holder.replace(" ", "-"))
                 paths = (producer_creation.record_path(row.name), producer_creation.cast_path(row.name),
@@ -1390,12 +1390,23 @@ class ProducerLifecycleTests(unittest.TestCase):
                     _ = fixture_member("showrunner", name=row.name)
                 elif holder == "open creation":
                     producer_creation.claim(row.name, producer_creation.Marker("other", "1" * 32))
+                elif holder == "unreadable staff row":
+                    incomplete = replace(staff.authority_snapshot(), completeness=staff.StaffCompleteness.INCOMPLETE)
+                    with patch.object(staff, "authority_snapshot", return_value=incomplete):
+                        code, output, errors = command("retire", row.id)
+                    self.assertEqual((code, output), (2, ""), errors)
+                    self.assertIn(f"incomplete staff record. Run agents retire {row.id} again.", errors)
+                    self.assertEqual([path.exists() for path in paths], [True] * 3)
+                    self.assertTrue(any(pane_record.record_directory().glob(".producer-retired-*")))
                 code, output, errors = command("retire", row.id)
+                kept = holder in ("new staff row", "open creation")
                 self.assertEqual((code, output), (0, f"{row.name}: retired\n"), errors)
-                self.assertEqual([path.exists() for path in paths], [holder != "nobody"] * 3)
+                self.assertEqual([path.exists() for path in paths], [kept] * 3)
+                self.assertFalse(any(pane_record.record_directory().glob(".producer-retired-*")))
                 self.assertEqual(len(errors.splitlines()), 3, errors)
                 for path in paths:
-                    self.assertIn(f"anomaly: {path}: ", errors)
+                    self.assertIn(f"anomaly: {path}: " + ("kept a damaged record: the name is in use\n" if kept
+                                                          else "removed a damaged record: "), errors)
 
     def test_retirement_clears_the_saved_fork_of_an_unconfirmed_clone(self) -> None:
         source = self.list_producer()
@@ -1487,7 +1498,7 @@ class ProducerLifecycleTests(unittest.TestCase):
                         with patch.object(os, "unlink", interrupt):
                             code, output, errors = command("retire", name)
                         self.assertNotEqual(code, 0, output)
-                        self.assertIn(f"agents retire {name}", errors)
+                        self.assertIn(f"Run agents retire {row.id} again.", errors)
                         self.assertIn(str(folder), errors)
                         self.assertIn("interrupted removal", errors)
                         self.assertIsNone(staff.snapshot().by_id(row.id))

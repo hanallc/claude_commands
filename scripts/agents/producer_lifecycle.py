@@ -235,18 +235,17 @@ def _creation_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
 
 def _cast_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
     return (saved.get("staff") == row.id
-            or (saved.get("stage") == "started" and saved.get("identity") == row.current_session))
+            or (saved.get("stage") == "started" and saved.get("identity") in (row.id, row.current_session)))
 
 
 def _clone_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
     return saved.get("native") in (row.id, row.current_session)
 
 
-def _name_is_free(name: str) -> bool:
+def _name_is_free(name: str, record: staff.StaffSnapshot) -> bool:
     """Tell if no staff row and no open creation has the name."""
-    record = staff.authority_snapshot()
     held = {held.casefold() for row in record.all_rows for held in row.current_and_former_names}
-    return (record.completeness is staff.StaffCompleteness.COMPLETE and name.casefold() not in held
+    return (name.casefold() not in held
             and staff.producer_creation_registry("read", name) is staff.ProducerCreationRegistryStatus.ABSENT)
 
 
@@ -263,9 +262,13 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
                     remove = is_own(row, producer_creation.read_record(path))
                 except ValueError as error:
                     # A damaged record names no owner. No start can use it.
-                    remove = _name_is_free(name)
-                    reason = " ".join(str(error).splitlines())
-                    print(f"anomaly: {path}: {'removed' if remove else 'kept'} a damaged record: {reason}", file=sys.stderr)
+                    record = staff.authority_snapshot()
+                    if record.completeness is not staff.StaffCompleteness.COMPLETE:
+                        raise ValueError(f"{path}: incomplete staff record. Run agents retire {row.id} again.") from error
+                    remove = _name_is_free(name, record)
+                    result = ("removed a damaged record: " + " ".join(str(error).splitlines()) if remove
+                              else "kept a damaged record: the name is in use")
+                    print(f"anomaly: {path}: {result}", file=sys.stderr)
                 if remove:
                     path.unlink(missing_ok=True)
 
@@ -628,7 +631,7 @@ def _remove_test_documents(row: staff.StaffRow) -> None:
     except session_move.MoveRefused as error:
         print(f"Keeping {folder}. {error}")
     except (OSError, ValueError, staff.StaffRefused) as error:
-        raise ValueError(f"{folder}: {error}. Run agents retire {row.name} again.") from error
+        raise ValueError(f"{folder}: {error}. Run agents retire {row.id} again.") from error
 
 
 def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path,
