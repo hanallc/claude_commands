@@ -1976,7 +1976,7 @@ unit.director=flex
         resumes: list[tuple[staff.SessionHome, tuple[str, ...]]] = []
         expected_home = staff.SessionHome(fixture.root / ".claude4") if route_changes else source_home
 
-        def check_account(family: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+        def check_account(family: staff.NativeFamily, label: str, **_options: bool) -> accounts.AccountSelection:
             if route_changes and (family, label) == ("claude", "claude4"):
                 return accounts.NamedAccount(label, expected_home.path)
             if (family, label) != ("codex", "codex1"):
@@ -2080,7 +2080,7 @@ unit.director=flex
         set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
         starts: list[str] = []
 
-        def check_account(tool: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+        def check_account(tool: staff.NativeFamily, label: str, **_options: bool) -> accounts.AccountSelection:
             self.assertEqual(label, labels[tool])
             return accounts.CodexWorkersAccount(label, homes[tool]) if tool == "codex" else accounts.NamedAccount(label, homes[tool])
 
