@@ -140,6 +140,19 @@ REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
 REAL_STAFF_AUTHORITY = staff.authority_snapshot
 
 
+# The fixture replaces only the start of a detached worker.
+REAL_START = cast(Callable[..., object], subprocess.Popen)
+
+
+def start_attached_program(command: object, *arguments: object, **options: object) -> object:
+    """Start no detached worker. It outlives its test and writes in the folder that the test removes."""
+    parts = cast(list[object], command) if isinstance(command, list) else []
+    if (options.get("start_new_session") and options.get("stdout") == subprocess.DEVNULL
+            and any(Path(str(part)).name in ("send.py", "shutdown.py") for part in parts)):
+        return None
+    return REAL_START(command, *arguments, **options)
+
+
 def write_send_config(path: Path, values: str) -> int:
     """Write the settings that the send fixture uses."""
     write_session_retries_fixture(path.parent)
@@ -382,6 +395,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         for identity in ("absent", "gone", "id-1", "id-2", "restarted", "remote-thread", "missing", "recipient"):
             self.staff_member(identity, identity)
         self.root = Path(self.enterContext(shared_socket_directory()))
+        _ = self.enterContext(mock.patch.object(subprocess, "Popen", side_effect=start_attached_program))
         # No test opens a real rca.py case: it would write the machine's cases and message its owner.
         _ = self.enterContext(mock.patch.object(rca, "open_case", self.open_case))
         # Use a fake review for the waits clause.
