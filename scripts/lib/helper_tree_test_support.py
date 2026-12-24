@@ -197,7 +197,7 @@ def copy_helpers(home: Path, *folders: str, left_out: LeftOutFiles | None = None
             elif (resolved := source.resolve()).is_dir():
                 target = Path(os.readlink(source))
                 if (target.is_absolute() or not resolved.is_relative_to(SOURCE)
-                        or not any(member.is_relative_to(resolved.relative_to(SOURCE)) for member in files)):
+                        or not any(member.is_relative_to(resolved.relative_to(SOURCE)) for member in selected_files)):
                     raise ValueError(f"The fixture helper directory has no private copy: {source}")
                 copied_directory = installed / resolved.relative_to(SOURCE)
                 destination.symlink_to(os.path.relpath(copied_directory, destination.parent), target_is_directory=True)
