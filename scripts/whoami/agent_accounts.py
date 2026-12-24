@@ -38,14 +38,13 @@ from enum import Enum, StrEnum
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
-from collections.abc import Awaitable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.lib.agent_program import resolve_program
-from scripts.maintenance.schedule import IntervalHistory
 
 if TYPE_CHECKING:
     # The live readers import these when they run; a disk read starts faster without them.
@@ -752,7 +751,7 @@ def codex_home() -> Path:
 
 def workers_home() -> Path:
     """Resolve only the authoritative workers account, never the caller's home."""
-    from scripts.accounts.role_map import read_role_map, RoleAccountUnavailable
+    from scripts.accounts.role_map import local_sign_in_step, read_role_map, RoleAccountUnavailable
 
     label = read_role_map().workers
     if not label:
@@ -767,7 +766,7 @@ def workers_home() -> Path:
     if isinstance(selected, CodexHomeHoldingLogin):
         return selected.home
     state = "not logged in" if selected.home.is_dir() else "not set up"
-    step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()
+    step = (local_sign_in_step(f"CODEX_HOME={shlex.quote(str(selected.home))} codex login") if selected.home.is_dir()
             else f"run accounts.py setup {label}")
     raise RoleAccountUnavailable(f"accounts: workers is on {label}, which is {state} on this machine; {step}")
 
@@ -1183,8 +1182,11 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
                 report.quota_problem = "Weekly quota: not read (stale token; a Claude session on this account refreshes it)"
                 return report
         if not token:
+            from scripts.accounts.role_map import is_role_map_host
+
             report.usage_read_outcome = UsageReadOutcome.NO_LOGIN_TOKEN
-            report.quota_problem = "Weekly quota: not read (no login token; start a Claude session on this account)"
+            step = "; start a Claude session on this account" if is_role_map_host() else ""
+            report.quota_problem = f"Weekly quota: not read (no login token{step})"
             return report
         if not report.email:
             raise RuntimeError("usage login unavailable")
@@ -1554,25 +1556,7 @@ def reset_credits(report: Report, summary: object) -> None:
     report.limit_reset_expirations.sort()
 
 
-@dataclass(frozen=True)
-class UnscheduledUsageReads:
-    """Read every selected account; its normal claim guard still applies."""
-
-
-UNSCHEDULED_USAGE_READS = UnscheduledUsageReads()
-
-
-@dataclass(frozen=True)
-class ScheduledUsageReads:
-    """Track account attempt times and the interval for each tool."""
-
-    history: IntervalHistory
-    interval_seconds: float
-    codex_interval_seconds: float
-
-
-async def live_reports(selection: ClaudeAccountsInUse, homes: list[Path], *,
-                       schedule: ScheduledUsageReads | UnscheduledUsageReads = UNSCHEDULED_USAGE_READS) -> list[Report]:
+async def live_reports(selection: ClaudeAccountsInUse, homes: list[Path]) -> list[Report]:
     """Read Claude accounts and the supplied Codex homes concurrently."""
     import asyncio
     directories = list(dict.fromkeys([
@@ -1582,31 +1566,9 @@ async def live_reports(selection: ClaudeAccountsInUse, homes: list[Path], *,
     home_login = claude_on_disk(Path.home() / ".claude").email
     if home_login and Path.home() / ".claude" not in directories:
         directories.append(Path.home() / ".claude")
-    if isinstance(schedule, ScheduledUsageReads):
-        checked_at = time.time()
-        directories = [directory for directory in directories
-                       if schedule.history.is_due(str(directory), schedule.interval_seconds, checked_at)]
-        homes = [home for home in homes
-                 if schedule.history.is_due(str(home), schedule.codex_interval_seconds, checked_at)]
-
-    async def read_account(directory: Path, reading: Awaitable[Report]) -> Report:
-        started_at = time.time() if isinstance(schedule, ScheduledUsageReads) else 0
-        try:
-            report = await reading
-        except Exception:
-            if isinstance(schedule, ScheduledUsageReads):
-                schedule.history.record(str(directory), started_at)
-            raise
-        if isinstance(schedule, ScheduledUsageReads) and report.usage_read_outcome != UsageReadOutcome.HELD:
-            at = (report.usage_read_claim.at.timestamp()
-                  if isinstance(report.usage_read_claim, UsageReadClaim) else started_at)
-            schedule.history.record(str(directory), at)
-        return report
-
     reports = list(await asyncio.gather(
-        *(read_account(directory, asyncio.to_thread(claude_live, directory, use_disk_identity=True))
-          for directory in directories),
-        *(read_account(home, codex_live(home)) for home in homes),
+        *(asyncio.to_thread(claude_live, directory, use_disk_identity=True) for directory in directories),
+        *(codex_live(home) for home in homes),
     ))
     known = {named.directory: named.identity.login for named in selection.named_accounts}
     if home_login:

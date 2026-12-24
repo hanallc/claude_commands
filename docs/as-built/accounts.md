@@ -125,7 +125,6 @@ It runs in parallel with the other independent parts.
 In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second interval.
 `parts.logins.timeout_seconds` sets a 45-second process limit.
 The argument-free `agent_notes.main` path does not call this reminder.
-The Mac usage refresher does not call this reminder.
 The module reads dates and sends reminders only on `login_sitting_machine`.
 It reads the current login in each numbered Claude settings file.
 It uses the Accounts date reader to get that login's end date from stored usage.
@@ -715,27 +714,9 @@ A group request keeps the member eligible for completion.
 A selection without a time is older than any individual move by hand.
 A later group selection lets the watcher complete the move for that member.
 A pending refusal stays eligible until its move completes or a detached batch accepts it.
-Each machine completes only the group members in its own session registry.
-On natedev, the refusal pass of the notes timer completes them.
-On the Mac, the `usage-only` job runs `refusal_watch.complete_local_groups` after its usage read.
-The Mac pass runs at most once in each `parts.refusals.interval_seconds`, less half a poll, also after a failed move.
-Its schedule history is `~/.local/state/agent-notes/group-completion/completed.json`.
-Natedev is the only authority on which groups a machine may complete.
-Each natedev refusal pass that is not a dry run or a proof writes `~/.local/state/accounts/completion_plan.json`.
-The plan holds the pass time `at` and, for each permitted group, `target`, `cause`, `why` and `selected_at`.
-The plan leaves out a skipped group, a legacy selection and a target with an unresolved refusal for the group's model family.
-The plan also leaves out a group whose selection changed or whose claim is busy.
-Legacy selections stay natedev's job, because natedev upgrades them in the role map.
-`accounts completion-plan-read` prints the plan on natedev, and the Mac reads it through the role map ssh transport.
-The Mac pass first reads its local group members and stops before ssh when no member is live.
-It then reads the plan fresh and does nothing when the plan is unreadable.
-It also does nothing when the plan is older than three `parts.refusals` intervals.
-Natedev runs its refusal part one interval after the last run ends, so two plans can be almost two intervals apart.
-The Mac completes only the planned groups, with the plan's target, cause and why.
-It applies the Mac journal check for moves by hand made after `selected_at`.
-It never writes the role map and never calls `set_group_account`.
+The refusal pass of the natedev notes timer completes the group members in the natedev session registry.
+No Mac job completes an account move.
 The move batch reads the group's current target again under the session row lock, so a later selection wins.
-The Mac pass uses the watch lock, the journal checks and detached moves, but no refusal placement or quota alerts.
 An in-progress result from another move keeps the refusal pending.
 The watcher saves the decision ID before it requests the move.
 A retry uses that decision ID when only some members still need to move.
@@ -974,8 +955,8 @@ On natedev, the quota pass calls `agent_notes.renew_logins` before it checks Cla
 It reads the clock again to include usage that the probe saves during the pass.
 The refusal watcher renews logins before it takes the watch lock.
 It reads the clock again before it checks due moves.
-On the Mac, `usage-only` starts `renew-logins` when an account needs renewal.
-All three callers use `login_renewals.probe.lock` in the accounts state directory.
+No Mac job renews a login.
+Both callers use `login_renewals.probe.lock` in the accounts state directory.
 The lock permits one probe at a time on each machine.
 Each caller reads usage and attempts after it takes the lock.
 The hourly limit permits one attempt per account.
@@ -1682,11 +1663,13 @@ Account and role changes preserve these boundaries:
 The **GitHub access** card appears above the Accounts table.
 The GitHub access, Moves, and Logins cards have the same width.
 The card has one line for each machine that needs attention.
-The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
+The natedev notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
 It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
+
+On the Mac, the `account-usage` job saves the Mac observation once in each `github_unlock_remote_read_minutes`.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
 The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
@@ -1700,8 +1683,8 @@ The page reads the local workstation first and the peer second.
 The page ignores files for other names.
 The page accepts a check time up to 60 seconds after its own time.
 Each saved check supplies the age for its machine.
-The timer checks this machine on each pass. Its check is late after 15 minutes.
-The other machine's check is late after three configured intervals.
+The natedev timer checks natedev on each pass. On the natedev page, the natedev check is late after 15 minutes.
+Each other check is late after three configured intervals.
 The server renders the card on each refresh.
 For a late check, the card shows its age and marks access as unknown.
 The **GitHub unlock** card in Settings uses the same limit for each machine.

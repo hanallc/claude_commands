@@ -8997,20 +8997,6 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertEqual(rows[1][2:], ("", *("unavailable",) * 2, "—", "—", "—*", "—"))
         self.assertEqual(self.live_reads.call_count, 2)
 
-    def test_usage_only_selection_reads_local_accounts_without_repairs_or_sessions(self) -> None:
-        from scripts.message import sessions
-
-        self.login_directory("claude2", "desktop@example.invalid")
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-        with (patch.object(sessions, "live_sessions", side_effect=AssertionError("live session inventory")),
-              patch.object(accounts, "_shared_repair_problems", side_effect=AssertionError("shared link repair")),
-              patch.object(subprocess, "run", side_effect=AssertionError("external process"))):
-            selection = accounts.claude_account_selection(usage_only=True)
-        self.assertEqual([named.label for named in selection.named_accounts], ["claude2"])
-        self.assertEqual(selection.live_directories, ())
-        self.assertEqual(selection.live_logins, frozenset())
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
-
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_a_refresh_without_session_credentials_keeps_a_good_reading_but_marks_its_age(self) -> None:
         self.login_directory("claude2", "desktop@example.invalid")
@@ -9186,6 +9172,48 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertEqual((code, error), (0, ""))
         self.assertIn(note, cast(list[str], cast(dict[str, object], json.loads(output))["problems"]))
         self.live_reads.assert_not_called()
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_command_on_the_mac_names_the_fault_and_gives_no_sign_in_step(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.login_directory("claude2", "ended@example.invalid")
+        self.login_directory("claude4", "idle@example.invalid")
+        (accounts.accounts_home() / ".claude3").mkdir()
+        (accounts.accounts_home() / ".codex2").mkdir()
+        usage_store.save([
+            agent_accounts.Report("Claude", email="ended@example.invalid",
+                usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN,
+                login_ends_at=agent_accounts.LoginEndKnown(now - timedelta(hours=1))),
+            agent_accounts.Report("Claude", email="idle@example.invalid",
+                usage_read_outcome=agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)], now)
+        cache = role_map.role_map_cache_file()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        _ = cache.write_text(json.dumps({"at": now.isoformat(), "map": {"groups": {"units": "claude3"}, "workers": "codex2"}}))
+        sign_in = re.compile(r"login in a terminal|/login|codex login|start a session|sign in|logged-in desktop")
+        faults = ("claude2: usage unavailable; login ended at", "claude3: not logged in",
+                  "claude4: usage unavailable; no login token")
+        destination = accounts.NamedAccount("claude3", accounts.accounts_home() / ".claude3")
+        for on_mac in (False, True):
+            with (patch.object(role_map, "is_role_map_host", return_value=not on_mac),
+                  patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline"))):
+                for flags in (("--stored",), ("--stored", "--json")):
+                    with self.subTest(on_mac=on_mac, flags=flags):
+                        code, output, error = self.run_cli("status", *flags)
+                        self.assertEqual((code, error), (0, ""))
+                        for fault in faults:
+                            self.assertIn(fault, output)
+                        self.assertEqual(sign_in.search(output) is None, on_mac, output)
+                if on_mac:
+                    code, output, error = self.run_cli("status")
+                    self.assertEqual((code, error), (0, ""))
+                    self.assertIn("claude3: not logged in", output)
+                    self.assertIsNone(sign_in.search(output), output)
+                with self.subTest(on_mac=on_mac, command="move"):
+                    refusal = accounts._move_target_sign_in_refusal(destination).reason  # pyright: ignore[reportPrivateUsage]
+                    self.assertIn("claude3 has no sign-in on this machine", refusal)
+                    self.assertEqual(sign_in.search(refusal) is None, on_mac, refusal)
+                steps = accounts.read_status(source=accounts.StoredUsageOnly()).hand_steps
+                self.assertEqual(any(sign_in.search(step) for step in steps), not on_mac)
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_failed_login_probe_keeps_unknown_and_future_ends_out_of_hand_steps(self) -> None:

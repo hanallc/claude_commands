@@ -1345,7 +1345,7 @@ def _inspect_account_directory(
         if wrong_login:
             problems.append(
                 f"accounts: ~/.claude{_label_number(label)} holds a different login from {label}; "
-                + claude_login_cli.step(label)
+                + role_map.local_sign_in_step(claude_login_cli.step(label))
             )
     if links:
         return AccountDirectoryBrokenLinks(tuple(problems), state_source)
@@ -2931,22 +2931,20 @@ def finish_group_batch(group: ClaudeGroup, record: moves.TrackedMove, *, startup
     moves.write_move_progress(ended)
 
 
-def recover_local_group_batches(group: ClaudeGroup | None = None, batch_id: str = "") -> None:
+def recover_local_group_batches(group: ClaudeGroup) -> None:
     """Finish Mac batches whose owners died and report their results to the host."""
     if role_map.is_role_map_host():
         return
-    for candidate in CLAUDE_GROUPS if group is None else (group,):
-        for batch in moves.tracked_group_batches(candidate):
-            if (isinstance(batch.ended, datetime) or moves.group_batch_live(batch)
-                    or (batch_id and batch.progress.batch_id != batch_id)):
+    for batch in moves.tracked_group_batches(group):
+        if isinstance(batch.ended, datetime) or moves.group_batch_live(batch):
+            continue
+        with moves.group_admission_lock(group):
+            try:
+                record = moves.read_tracked_move(batch.progress.batch_id)
+            except FileNotFoundError:
                 continue
-            with moves.group_admission_lock(candidate):
-                try:
-                    record = moves.read_tracked_move(batch.progress.batch_id)
-                except FileNotFoundError:
-                    continue
-                if isinstance(record.ended, moves.MoveNotEnded) and not moves.group_batch_live(record):
-                    finish_group_batch(candidate, replace(record, progress=moves.visible_move_progress(record)))
+            if isinstance(record.ended, moves.MoveNotEnded) and not moves.group_batch_live(record):
+                finish_group_batch(group, replace(record, progress=moves.visible_move_progress(record)))
 
 
 def _check_group_admission(group: ClaudeGroup, batch_id: str, selection_id: str) -> None:
@@ -3278,7 +3276,7 @@ def _claude_role_selection(group: ClaudeGroup, label: str, *,
     state = "not set up" if not set_up else "not logged in" if not signed_in else ""
     if state:
         step = (f"run accounts.py setup {label}" if state == "not set up"
-                else f"run CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude and /login")
+                else role_map.local_sign_in_step(f"run CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude and /login"))
         inspection = account_directory_readiness(label) if observed is None else observed
         source = inspection.state_source if not isinstance(inspection, MissingPageAccount) else NO_OBSERVED_STATE_CAUSE
         if isinstance(source, NoObservedStateCause):
@@ -3387,11 +3385,11 @@ def multiple_accounts_configured() -> bool:
     return bool(_existing_named_accounts())
 
 
-def checked_named_accounts(*, allow_shared_repair: bool = True) -> list[NamedAccount]:
+def checked_named_accounts() -> list[NamedAccount]:
     """Every existing named account fit for a live reading or launch."""
     return [named for named in _existing_named_accounts()
             if isinstance(_inspect_account_directory(
-                named, _account_note(named.label), allow_shared_repair=allow_shared_repair,
+                named, _account_note(named.label), allow_shared_repair=True,
             ), AccountDirectoryReady)]
 
 
@@ -3489,8 +3487,8 @@ def claude_login(directory: Path) -> str:
     return ""
 
 
-def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.ClaudeAccountsInUse:
-    """Freeze readable accounts; usage-only selection repairs no links and reads no sessions."""
+def claude_account_selection() -> agent_accounts.ClaudeAccountsInUse:
+    """Freeze the readable accounts and the accounts of live sessions."""
     from scripts.message import sessions
 
     read = cache(account.claude_account)
@@ -3500,13 +3498,13 @@ def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.Clau
                   if isinstance(default, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin))
                   else account.ConfigOnlyHome())
     named_accounts: list[agent_accounts.CheckedNamedClaudeAccount] = []
-    for named in checked_named_accounts(allow_shared_repair=not usage_only):
+    for named in checked_named_accounts():
         identity = account_identity(named.dir, read=read)
         if isinstance(identity, agent_accounts.NumberedAccount):
             named_accounts.append(agent_accounts.CheckedNamedClaudeAccount(note_file.canonical_label(named.label), named.dir, identity))
     live_logins: set[str] = set()
     live_directories: dict[Path, None] = {}
-    for session in (() if usage_only else sessions.live_sessions()):
+    for session in sessions.live_sessions():
         identity = account.account_of(session["pid"], home_state=home_state, read=read)
         setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
         directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
@@ -5402,8 +5400,9 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
 
 
 def _move_target_sign_in_refusal(destination: NamedAccount) -> MoveRefused:
-    return MoveRefused(f"accounts: {destination.label} has no sign-in on this machine; sign in first. "
-                       + f"Run {_claude_login_command(destination.dir)}, then /login")
+    return MoveRefused(f"accounts: {destination.label} has no sign-in on this machine; "
+                       + role_map.local_sign_in_step(
+                           f"sign in first. Run {_claude_login_command(destination.dir)}, then /login"))
 
 
 def _check_move_target_directory(destination: NamedAccount) -> NamedAccount | MoveRefused:
@@ -8832,6 +8831,17 @@ def is_hand_step(problem: StatusProblem) -> bool:
     return isinstance(problem.cause, ProblemCause) and problem.cause.kind in HAND_STEP_KINDS
 
 
+SIGN_IN_KINDS: frozenset[ProblemKind] = frozenset(("signed out", "wrong login", "identity", "usage"))
+
+
+def _local_status_problem(problem: StatusProblem) -> StatusProblem:
+    """Keep the fault and drop its sign-in step on a machine that is not natedev."""
+    if (role_map.is_role_map_host() or not isinstance(problem.cause, ProblemCause)
+            or problem.cause.kind not in SIGN_IN_KINDS):
+        return problem
+    return replace(problem, step=NoUserStep())
+
+
 def render_status_problem(problem: StatusProblem) -> str:
     if isinstance(problem.cause, ProblemCause) and isinstance(problem.cause.location, McpServerCause):
         line = f"{problem.subject} {problem.wrong}"
@@ -9277,7 +9287,7 @@ def _status_workers_account() -> CodexWorkersAccount:
     if not isinstance(selected, agent_accounts.CodexHomeHoldingLogin):
         kind: ProblemKind = "signed out" if selected.home.is_dir() else "access"
         state = "not logged in" if selected.home.is_dir() else "not set up"
-        step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()
+        step = (role_map.local_sign_in_step(f"CODEX_HOME={shlex.quote(str(selected.home))} codex login") if selected.home.is_dir()
                 else f"run accounts.py setup {label}")
         diagnostic = f"accounts: workers is on {label}, which is {state} on this machine; {step}"
         raise AccountsError(diagnostic, source=ObservedStateCause(diagnostic,
@@ -9433,10 +9443,11 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     problems.extend(diagnostics)
     for problem in problems:
         _observe_status_problem(problem)
-    merged = merge_status_problems(problems)
+    merged = tuple(_local_status_problem(problem) for problem in merge_status_problems(problems))
     notes: list[str] = [status_note.StatusNote(render_status_problem(problem),
         login_state_unknown=problem.login_state_unknown, usage_failure=problem.usage_failure) for problem in merged]
-    hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
+    hand_steps = tuple(render_status_problem(problem) for problem in merged
+                       if is_hand_step(problem) and isinstance(problem.step, ProblemStep))
     if local_sessions.claude_registry_unreadable:
         rows = tuple(
             replace(row, models_by_role={}, model_names_by_role={}, role_counts_by_machine={_session_counts_machine(): {}},
@@ -11585,7 +11596,6 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     _ = commands.add_parser("trust", help="trust configured folders in every Claude home")
     _ = commands.add_parser("migrate-accounts-state", help="move the local account document to the state folder")
     _ = commands.add_parser("role-map-read")
-    _ = commands.add_parser("completion-plan-read")
     stop_move = commands.add_parser("stop-move", help="stop admission to a group move")
     _ = stop_move.add_argument("group", choices=CLAUDE_GROUPS)
     for action in ("group-completion-paused", "group-move-check", "group-move-stopped",
@@ -11748,32 +11758,6 @@ def has_move_target(label: str, family: Literal["claude", "codex"]) -> bool:
     return _label_is(label, family) and isinstance(_account_note(label), ExpectedAccountLogin)
 
 
-def _completion_plan_for_current_selection() -> str:
-    try:
-        text = role_map.completion_plan_file().read_text(encoding="utf-8")
-    except OSError as error:
-        raise AccountsError(f"accounts: no completion plan: {error.strerror or error}") from error
-    value = cast(object, json.loads(text))
-    if not isinstance(value, dict):
-        raise ValueError("invalid group completion plan")
-    plan = cast(dict[str, object], value)
-    groups = plan.get("groups")
-    if not isinstance(groups, dict):
-        raise ValueError("invalid group completion plan")
-    planned = cast(dict[str, object], groups)
-    current_groups = read_role_map(fresh=True).groups
-    removed = False
-    for group in CLAUDE_GROUPS:
-        candidate = planned.get(group)
-        if isinstance(candidate, dict):
-            selection = cast(dict[str, object], candidate).get("selection_id")
-            if (moves.completion_paused(group, current_groups)
-                    or selection != moves.completion_selection_id(current_groups, group)):
-                _ = planned.pop(group)
-                removed = True
-    return json.dumps(plan) + "\n" if removed else text
-
-
 def recorded_move_route(machine: str) -> machines.MachineAlias | None:
     """Resolve the route to the machine that ran the batch."""
     if not machine or machine == _move_machine():
@@ -11828,7 +11812,7 @@ class ConsoleWorkersMove(Protocol):
     def __call__(self, target: str, *, initiator: str) -> None: ...
 
 
-_GROUP_MOVE_COMMANDS = ("completion-plan-read", "stop-move", "group-completion-paused",
+_GROUP_MOVE_COMMANDS = ("stop-move", "group-completion-paused",
                         "group-move-check", "group-move-stopped", "group-move-register",
                         "group-move-close", "group-move-report", "group-move-recover",
                         "console-move-back", "group-move-back-start", "group-move-retry-start")
@@ -11864,9 +11848,6 @@ def _group_move_command(options: CommandLine, account_config: conf.ConfigRead) -
         return 0
     if not role_map.is_role_map_host():
         raise AccountsError(f"accounts: the group move authority is {role_map.ROLE_MAP_HOST}")
-    if action == "completion-plan-read":
-        print(_completion_plan_for_current_selection(), end="")
-        return 0
     group = cast(ClaudeGroup, options.group)
     if action == "group-completion-paused":
         print("yes" if group_completion_paused(group) else "no")

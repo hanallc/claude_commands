@@ -426,11 +426,6 @@ def role_map_cache_file() -> Path:
     return groups_file().with_name("role_map_cache.json")
 
 
-def completion_plan_file() -> Path:
-    """The groups that the natedev refusal pass permits other machines to complete."""
-    return groups_file().with_name("completion_plan.json")
-
-
 @dataclass(frozen=True)
 class LoginHome:
     path: Path
@@ -460,6 +455,11 @@ def is_role_map_host() -> bool:
     except (OSError, RuntimeError):
         # An unconfirmed home must never reach the real remote map.
         return True
+
+
+def local_sign_in_step(step: str) -> str:
+    """Give the sign-in step on natedev only; no text asks nate to sign in on another machine."""
+    return step if is_role_map_host() else "use an account that has a sign-in on this machine"
 
 
 class RemoteCommandRefused(OSError):

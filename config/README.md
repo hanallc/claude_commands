@@ -158,7 +158,6 @@ Only the safety reminder can name more than one account.
 `job.interval_seconds` records the job interval. The systemd timer sets the schedule.
 `job.timeout_seconds` limits each job pass.
 The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
-The `mac_usage` keys set the Mac usage intervals.
 The `vault` and `watchdog` keys control the work inside those parts.
 The job reads the current settings on each pass.
 

@@ -322,6 +322,32 @@ class GitHubUnlockTests(unittest.TestCase):
             self.assertIs(github_unlock.publish(), github_unlock.PublishResult.BUSY)
         self.assertEqual(list(self.state.iterdir()), [lock_path])
 
+    def test_the_mac_saves_its_state_one_time_each_day(self) -> None:
+        _ = write_config_fixture(self.config, "github_unlock_remote_read_minutes=1440\ngithub_unlock_days=7\n")
+        saved = self.state / "mac.json"
+        with (patch.object(remote, "local_machine", return_value="old-mac-host"),
+              patch.object(remote, "other_machine", return_value="natedev"),
+              patch.object(github_unlock, "datetime", FixtureClock),
+              patch.object(sys, "argv", ["github_unlock.py", "publish"]),
+              redirect_stdout(io.StringIO()) as output):
+            for elapsed, reads, checked in ((timedelta(0), 1, timedelta(0)), (timedelta(seconds=30), 0, timedelta(0)),
+                                            (timedelta(hours=23, minutes=59), 0, timedelta(0)),
+                                            (timedelta(days=1), 1, timedelta(days=1)),
+                                            (timedelta(hours=1), 1, timedelta(hours=1))):
+                at = AT + elapsed
+                with (self.subTest(elapsed=elapsed),
+                      patch.object(FixtureClock, "now", return_value=FixtureClock.fromtimestamp(at.timestamp(), timezone.utc)),
+                      patch.object(subprocess, "run", side_effect=[cache(), peer_reply()] * reads) as run):
+                    self.assertEqual(github_unlock.main(), 0)
+                    self.assertEqual(run.call_count, 2 * reads)
+                    document = cast(dict[str, str], json.loads(saved.read_text()))
+                    self.assertEqual(document["checked_at"], (AT + checked).isoformat())
+            _ = saved.write_text("{not json")
+            with patch.object(subprocess, "run", side_effect=[cache(), subprocess.CompletedProcess(SSH_COMMAND, 255, "", "")]):
+                (self.state / "natedev.attempt").unlink()
+                self.assertEqual(github_unlock.main(), 0)
+        self.assertEqual(output.getvalue(), "GitHub unlock: could not read status from natedev\n")
+
     def test_failed_probe_leaves_cache_unknown(self) -> None:
         with (patch.object(github_unlock, "datetime", FixtureClock),
               patch.object(subprocess, "run", side_effect=[
