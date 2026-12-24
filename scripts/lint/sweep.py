@@ -7404,14 +7404,14 @@ def assess(args: SweepArguments) -> int:
         try:
             with conf.diagnostics(report=False):
                 mac_settings = conf.read("mac_test")
-                if not dry_run and not this_mac_deletes_build_output(mac_settings):
-                    print("lint sweep: delete_build_output is off for this Mac. The floor only lists.")
-                    dry_run = True
                 cull = MacCullSettings.read(mac_settings)
                 mirror_root = MacMirrorRoot.read(mac_settings)
                 mac_floor, mac_roots = mac_floor_settings(mac_settings, mirror_root=mirror_root)
                 lint_settings = conf.read("lint")
                 timeout = mac_settings.number("probe_timeout_s")
+                if not dry_run and not this_mac_deletes_build_output(mac_settings):
+                    print("lint sweep: delete_build_output is off for this Mac. The floor only lists.")
+                    dry_run = True
             with ExitStack() as resources:
                 floor_lock = (resources.enter_context(wait_for_mac_floor_lock(floor_record_path().with_suffix(".lock")))
                               if not dry_run and isinstance(MAC_FLOOR_SESSION.get(), MacFloorSession)
