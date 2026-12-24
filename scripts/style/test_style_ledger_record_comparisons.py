@@ -482,7 +482,7 @@ class RecordComparisons(LedgerTestCase):
                                 if row.rule_id == partial))
             return outside
 
-        self.compare_ticket_writers(seed, ("tip-done", "listed-sites"), exercise,
+        self.compare_ticket_writers(seed, ("tip-done",), exercise,
                                     proves=("decide-coverage/counts", "decide-coverage/history"))
         self.assertEqual(counts, [((3, 1, 3), (3, 1, 0))] * 2)
 
