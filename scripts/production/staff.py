@@ -7130,13 +7130,10 @@ def _duty_kinds(duty: Duty) -> tuple[Kind, ...]:
 
 
 def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
-    """Refuse a second delivery duty, or a holder that is not proved to run on the family of the duty."""
+    """Refuse a holder that is not proved to run on the family of the duty."""
     family = DELIVERY_FAMILY.get(duty)
     if family is None:
         return
-    for held in row.duties:
-        if held in DELIVERY_FAMILY and held != duty:
-            raise StaffRefused(f"{row.name} holds {held}. One unit cannot hold both delivery duties.")
     actual = _profile_registry().member_family(row)
     if actual != family:
         reason = f"The family of {row.name} is unknown" if actual == "assigned" else f"{row.name} runs on {actual.capitalize()}"

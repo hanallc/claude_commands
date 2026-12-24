@@ -48,13 +48,6 @@ class DeliveryDutyTests(StaffTestCase):
         self.assertEqual(staff.move_duty(CODEX, codex.id), staff.DutyMove("none", codex.name))
         self.assertEqual((self.holder().id, self.holder(CODEX).id), (claude.id, codex.id))
 
-    def test_one_unit_cannot_hold_both_delivery_duties(self) -> None:
-        unit = self.unit("claude-unit", ".claude3")
-        _ = staff.move_duty(CLAUDE, unit.id)
-        self.assert_refused(CODEX, unit.id, "claude-unit holds claude-delivery. One unit cannot hold both delivery duties.")
-        _ = staff.move_duty(staff.Duty.GATE_ALERTS, unit.id)
-        self.assertEqual(self.holder().duties, (CLAUDE, staff.Duty.GATE_ALERTS))
-
     def test_only_the_holder_has_a_generation_and_a_move_makes_it_grow(self) -> None:
         first, second = self.unit("first", ".claude3"), self.unit("second", ".claude4")
         self.assertNotIn("delivery_generation", first.to_json())
