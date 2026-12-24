@@ -1176,7 +1176,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         """List 6231: the Mac watch sees commands that the queue never refused, so it sends no refusal alert."""
         from scripts.buildlog import mac_idle
 
-        _ = (self.root / "mac_test.conf").write_text("host=private-mac\n# range: 5e-324..\nconnect_timeout_s=2\n")
+        _ = (self.root / "mac_test.conf").write_text("host=private-mac\n# range: 5e-324..\nconnect_timeout_s=2\ndelete_build_output=on\n")
         script = queue_view.MacScriptSource("/bin/tmux")
         for case, command, label, source, reported in (
             ("a launchd or tmux build", "cargo build", "user", script, True),
