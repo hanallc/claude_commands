@@ -343,6 +343,8 @@ def _checked_activity(unit: live_units.LiveUnit) -> str:
               | unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
                   claude=unit_lookup.LiveClaude(activity=activity)))):
             return activity
+        case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(process=session_staff.ProvedCodexPaneProcess())):
+            return unit.codex_activity
         case _:
             return ""
 
@@ -1163,7 +1165,7 @@ def wait_state_text(wait: phase_waits.PhaseWait, *, snapshot: staff.StaffSnapsho
         if wait.resource_kind == "memory" or wait.resource == "memory":
             return f"Needs build memory in use by {holder}; since {since}"
         if wait.resource_kind == "slot":
-            return f"Waits for a build slot used by {holder}; since {since}"
+            return f"Waits for the Cargo token used by {holder}; since {since}"
         return f"Waits for {single_spaced(wait.reason)}, in use by {holder}; since {since}"
     return f"Waits for {single_spaced(wait.reason)}; holder not recorded; since {since}"
 

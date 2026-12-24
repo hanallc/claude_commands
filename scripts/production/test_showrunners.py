@@ -26,6 +26,7 @@ from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 
 
 from scripts.agents import remote
+from scripts.herdr import herdr
 from scripts.production import fake_unit_host
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import showrunners, staff_sources
@@ -674,6 +675,43 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         self.assertEqual(self.successful("name", "demo"), "demo\n")
         self.assertEqual((configuration.read_bytes(), configuration.stat().st_mtime_ns), before)
         self.assertIn("TARGET=session:" + row.id, configuration.read_text())
+
+    def test_a_live_codex_showrunner_has_its_name_and_its_thread_address(self) -> None:
+        self.showrunner("show", running=False)
+        row = showrunners.owner_for("show")
+        _ = staff.set_home(row.id, staff.SessionHome(self.root / ".codex2"))
+        with mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))):
+            self.assertEqual(self.successful("name", "show"), "show\n")
+            self.assertEqual(self.successful("address", "show"), f"codex:{row.current_session}\n")
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", self.notifier)):
+            self.assertEqual((showrunners.current_name("show"), showrunners.current_address("show")), ("", ""))
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.UnknownConversation("fixture read failed")),
+              mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", self.notifier), redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(OSError, "fixture read failed")):
+            _ = showrunners.current_name("show")
+
+    def test_an_unknown_codex_showrunner_does_not_stop_a_message_to_another(self) -> None:
+        self.showrunner("show", running=False)
+        self.showrunner("other")
+        _ = staff.set_home(showrunners.owner_for("show").id, staff.SessionHome(self.root / ".codex2"))
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.UnknownConversation("fixture read failed")),
+              mock.patch.dict(os.environ, self.environment()), redirect_stderr(io.StringIO()),
+              mock.patch.multiple(showrunners, NOTIFIER_STATE_DIR=self.notifier, SESSIONS=self.sessions_script),
+              mock.patch.object(showrunners, "_deliver_to_address",
+                                return_value=showrunners.NoticeDelivery(("sent",))) as deliver):
+            self.assertEqual(showrunners.current_name("other"), "other")
+            address = showrunners.current_address("other")
+            self.assertTrue(address)
+            self.assertEqual(showrunners.named("other")["name"], "other")
+            batch = showrunners.NoticeBatch()
+            self.assertEqual(batch.tell("other", "key", "text"), "sent")
+            self.assertEqual(deliver.call_args.args[0], address)
+            with self.assertRaisesRegex(OSError, "fixture read failed"):
+                _ = batch.tell("show", "key", "text")
+            for absent in (showrunners.current_name, showrunners.current_address, showrunners.named):
+                with self.assertRaisesRegex(OSError, "fixture read failed"):
+                    _ = absent("show")
 
     def test_a_stopped_timer_still_names_its_showrunner(self) -> None:
         self.instance("showrunner-show", doc=self.doc)

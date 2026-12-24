@@ -34,7 +34,7 @@ import threading
 import time
 import uuid
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
+from typing import TYPE_CHECKING, Callable, Protocol, cast, override
 
 from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
@@ -895,7 +895,7 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
         row.get("token_left_at", TokenNotLeft()),
         queue_identity=gate.queue_life_identity(row), move_id=row.get("move_id", ""),
         ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row),
-        item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
+        github_run=records.waiter_github_run(row), item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
 
 
 
@@ -3243,6 +3243,7 @@ class ServiceEstimatedAdmission(wire.AdmitRequest):
     """Keep the runner separate from the unit of the run."""
     runner: str = field(kw_only=True)
     job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
+    github_run: records.CiGitHubRun = field(default=records.GITHUB_RUN_NOT_RECORDED, kw_only=True)
 
 
 def wait_line_name(waiting: WaitingAdmission) -> str:
@@ -4197,6 +4198,8 @@ class AdmissionServer:
                     row = {**row, "run_kind": place.run_kind}
                 if isinstance(place.ci_job_start, records.JobStart):
                     row = {**row, "ci_job_start": place.ci_job_start}
+                if isinstance(place.github_run, records.GitHubRun):
+                    row = {**row, "github_run": place.github_run}
                 ranked = gate.rank_waiter({**row, "move_id": place.move_id,
                     "order_since": self._order_since(place.since, place.run, place.ci_job_start)})
                 key = records.waiter_owner(row) if grant is not None else place.move_id
@@ -5139,6 +5142,8 @@ class AdmissionServer:
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
                 row["ci_job_start"] = request.job_start
+            if isinstance(request.github_run, records.GitHubRun):
+                row["github_run"] = request.github_run
         if isinstance(place, WaiterPlace) and not isinstance(place.token_left_at, TokenNotLeft):
             row["token_left_at"] = place.token_left_at
             if isinstance(request, wire.AdmitRequest) and request.token_back_at:
@@ -6455,7 +6460,7 @@ class AdmissionServer:
                 row.get("step", ""), row.get("folder", ""), row["since"], row["need"],
                 reason, row.get("unit", ""), route=records.waiter_route(row),
                 job=row.get("job", GATE_JOB_NOT_RECORDED), ci_runner=row.get("ci_runner", ""),
-                ci_job_start=records.waiter_job_start(row),
+                ci_job_start=records.waiter_job_start(row), github_run=records.waiter_github_run(row),
                 verify=row.get("verify", records.NotVerifyCall()), placement_targets=targets,
                 placement_candidates=candidates if "gate_targets" in row else (),
                 gate_targets=row.get("gate_targets"),
@@ -8005,8 +8010,7 @@ class AdmissionServer:
                 placement.ClaimHolderIdentity(self.host, record["pid"], record["proc_start"]),
                 session, record["remote_host"], record.get("instance_generation", "")))
             execution = (self._mac_claim_execution(shared, claim, record) if isinstance(shared, _MacHostReading)
-                         else self._observe_provider_execution(request, destination, claim.path,
-                                                               record, paths.platform, configuration))
+                         else self._observe_provider_execution(destination, record, configuration))
             executions.append((reference, execution))
         observed_at = shared.observed_at if isinstance(shared, _MacHostReading) else self.clock.now()
         evidence = (key, observed_at, generation, eligibility, tuple(adopted), tuple(cleanup),
@@ -8066,9 +8070,7 @@ class AdmissionServer:
             return placement.HostEvidenceUnavailable(key, started_at, str(error))
         return MacLinuxProbeEvidence(key, started_at, "", placement.AllowedHost(), route=route, probe_answered=True)
 
-    def _observe_provider_execution(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
-                                    claim_path: Path, record: RemoteJobClaim,
-                                    platform: Literal["linux", "macos"],
+    def _observe_provider_execution(self, destination: placement.PlacementDestination, record: RemoteJobClaim,
                                     config: conf.ConfigRead) -> execution_identity.ExecutionEvidence:
         """Read existing mirror process evidence without invoking provider cleanup."""
         from scripts.mac_test import eligibility, offload, claim_state
@@ -8077,17 +8079,11 @@ class AdmissionServer:
             raise command_capture.CaptureStopped
         if isinstance(eligibility.read_backoff(time.time(), destination.target), eligibility.ActiveBackoff):
             return execution_identity.ExecutionEvidenceUnavailable("provider retry backoff is active", self.clock.now())
-        if platform == "macos":
-            saved = claim_state.saved_mac_repository(record)
-            if not isinstance(saved, claim_state.MacMirrorIdentity):
-                return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
-            repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-        else:
-            repository = self.repository_identities.identity(request.constraints.repository)
-            if not isinstance(repository, eligibility.KnownRepository):
-                return execution_identity.ExecutionEvidenceUnavailable("repository execution scope is unavailable", self.clock.now())
-        slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1
-        script = offload.mirror_selector_script(repository, destination.target, slot) + r'''
+        saved = claim_state.saved_mac_repository(record)
+        if not isinstance(saved, claim_state.MacMirrorIdentity):
+            return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
+        repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
+        script = offload.mirror_selector_script(repository, destination.target) + r'''
 placement_pids=$(select_leftovers) || exit 1
 for placement_pid in $placement_pids; do
     placement_start=$(ps -p "$placement_pid" -o lstart=) || continue
@@ -11766,7 +11762,8 @@ done
         return ServiceEstimatedAdmission(request.episode, request.owner, request.argv, request.cwd, request.since,
             request.sidecar, identity, records.NoCallRecord(), request.test_width, estimate.profile,
             isinstance(estimate.cache, records.FreshTest), route=request.route, code_version=request.code_version,
-            runner=request.runner, job_start=self._request_job_start(request))
+            runner=request.runner, job_start=self._request_job_start(request),
+            github_run=self._request_github_run(request))
 
     def _request_job_start(self, request: wire.ServiceEstimateRequest) -> records.CiJobStart:
         """Use the sent job start, or find it for a CI request from an older front that sent none.
@@ -11779,6 +11776,14 @@ done
         if place is not None and place.episode == request.episode and isinstance(place.ci_job_start, records.JobStart):
             return place.ci_job_start
         return self.job_start_reader(request.owner)
+
+    def _request_github_run(self, request: wire.ServiceEstimateRequest) -> records.CiGitHubRun:
+        """Use the sent GitHub run, or the one saved with the place of the same episode."""
+        if isinstance(request.github_run, records.GitHubRun):
+            return request.github_run
+        place = self.places.get(_place_key(request.owner, request.since))
+        return (place.github_run if place is not None and place.episode == request.episode
+                else records.GITHUB_RUN_NOT_RECORDED)
 
     @staticmethod
     def _stored_caller(session: str, name: str, unit: str, *,

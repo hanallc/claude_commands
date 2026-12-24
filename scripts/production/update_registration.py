@@ -951,12 +951,11 @@ def register(production: Production) -> None:
     owner = production.owner
     test_role = is_test_kind(owner.kind)
     claude_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    codex_id = os.environ.get("CODEX_THREAD_ID", "") if test_role else ""
+    codex_id = os.environ.get("CODEX_THREAD_ID", "")
     codex = bool(codex_id and (codex_id == owner.current_session or not claude_id))
     session_id = codex_id if codex else claude_id
     if not session_id:
-        required = "the native session ID" if test_role else "CLAUDE_CODE_SESSION_ID"
-        raise RegistrationFailure("register", f"{required} is required")
+        raise RegistrationFailure("register", "the native session ID is required")
     if codex and (staff.runtime_id() != session_id or owner.current_session != session_id):
         raise RegistrationFailure("register", "the Codex thread does not own this production")
     require_admission(production)

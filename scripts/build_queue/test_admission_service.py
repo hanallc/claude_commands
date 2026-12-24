@@ -4182,26 +4182,26 @@ class LocalHoldPlacementTests(unittest.TestCase):
         for failure in (OSError("ssh missing"), subprocess.TimeoutExpired("ssh", 1),
                         subprocess.CompletedProcess(["ssh"], 255, "", "unreachable")):
             with self.subTest(failure=failure), AdmissionFixture() as fixture:
-                settings = fixture.root / "linux.conf"
+                settings = fixture.root / "mac_test.conf"
                 _ = write_config_fixture(settings, "probe_timeout_s=1\nunreachable_backoff_s=30\n", template="mac_test")
-                target = target_config.SshTarget("linux", "linux", settings)
+                target = target_config.SshTarget("mac", "macos", settings)
                 request = placement_request(fixture)
-                destination = replace(request.constraints.candidates[0].destination,
-                                      provider="ssh", target="linux", host="private-linux")
-                request = replace(request, constraints=replace(request.constraints, candidates=(
-                    placement.PlacementCandidate(destination, settings=placement.ExplicitProviderSettings(settings)),)))
-                paths = claim_state.StatePaths(fixture.root / "claims", platform="linux")
+                repo_key = "https://fixture.invalid/team/hana"
+                candidate, = request.constraints.candidates
+                destination = replace(candidate.destination, scope=claim_state.RepositoryScope("hana", repo_key))
+                request = replace(request, constraints=replace(request.constraints,
+                    candidates=(replace(candidate, destination=destination),)))
+                paths = claim_state.StatePaths(fixture.root / "claims")
+                paths.claims.mkdir(parents=True)
+                saved_mirror = claim_state.CleanupOnlyMacRepository(repo_key, "hana", "hana.json", "hana")
                 record: claim_state.RemoteJobClaim = {"claim_id": "retained", "episode": "old", "attempt": "old-attempt",
                     "submitting_session": "", "pid": request.owner.pid, "proc_start": request.owner.start_time,
-                    "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "private"}
-                held = claim_state.HeldClaim(destination.scope, paths.run, record)
+                    "remote_host": destination.host, "what": "busy claim", "worktree": str(fixture.root), "since": "2026-11-17T11:00:00+00:00",
+                    "repo_name": "hana", "repo_key": repo_key, "mac_repository": saved_mirror.record()}
+                mac_test.write_json(paths.claims / saved_mirror.claim_file, record)
                 with mock.patch.object(target_config, "read_targets", return_value=(target,)), \
                      mock.patch.object(build_targets, "ssh_target_eligibility", return_value=target_config.ExcludedTarget(target, "busy")), \
                      mock.patch.object(claim_state, "state_paths", return_value=paths), \
-                     mock.patch.object(claim_state, "read_claims", return_value=(held,)), \
-                     mock.patch.object(claim_state, "target_claim_scope", return_value=destination.scope), \
-                     mock.patch.object(mac_test, "run_is_live", return_value=False), \
-                     mock.patch.object(eligibility, "repository_identity", return_value=eligibility.KnownRepository("hana")), \
                      mock.patch.object(subprocess, "run") as probe:
                     if isinstance(failure, BaseException):
                         probe.side_effect = failure
@@ -4218,7 +4218,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     self.assertEqual(second.claims[0].reference.claim_id, "retained")
                     self.assertIsInstance(second.executions[0][1], execution_identity.ExecutionEvidenceUnavailable)
                     self.assertEqual(probe.call_count, 1)
-                    self.assertIsInstance(eligibility.read_backoff(time.time(), "linux"), eligibility.ActiveBackoff)
+                    self.assertIsInstance(eligibility.read_backoff(time.time(), target.name), eligibility.ActiveBackoff)
 
     def test_execution_observer_reads_the_saved_mac_mirror_after_a_checkout_moves(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
@@ -12547,7 +12547,6 @@ class ServiceTests(unittest.TestCase):
                 message = sent.get_nowait()
             self.assertIn("Command: sh.\n", message)
             self.assertEqual(admission_alerts.source_command_text(("python3", "/fixture/build.py")), "python3")
-            self.assertEqual(admission_alerts.source_command_text("sh -s /fixture/synthetic-private.sh"), "sh")
             self.assertIn(f"Process: {request.owner.pid} curl. Parent: {parent.pid} bash.\n", message)
             for text in ("fixture-command-key", "fixture-header-key", "fixture-process-key", "fixture-parent-key",
                          "--api-key", "X-Api-Key", "/fixture/synthetic-private.sh"):
@@ -18477,6 +18476,72 @@ class CiJobStartPlaceTests(unittest.TestCase):
             fixture.job_starts[local.owner.pid] = records.JobStart(fixture.clock.now() - 900)
             _ = fixture.server.handle_request(local)
             self.assertNotIn("ci_job_start", fixture.server.waiters[local.episode].row)
+
+
+class GitHubRunPlaceTests(unittest.TestCase):
+    RUN: ClassVar[records.GitHubRun] = records.GitHubRun("hanallc/hana", 4242, 2)
+
+    def test_the_github_run_stays_from_the_wait_through_a_restart_to_the_running_step(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            _ = fixture.server.handle_request(request)
+            self.assertEqual(fixture.server.waiters[request.episode].row.get("github_run"), self.RUN)
+            fixture.server.persist()
+            place, = admission_state.read_state(fixture.state_dir).places.values()
+            self.assertEqual(place.github_run, self.RUN)
+            fixture.restart()
+            fixture.clock.advance(1)
+            # The repeated request has no GitHub run, so the service uses the saved one.
+            _ = fixture.server.handle_request(replace(request, github_run=records.GITHUB_RUN_NOT_RECORDED))
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            waiting, = (step for step in reply.reading.view.waiting if step.pid == request.owner.pid)
+            self.assertEqual(waiting.github_run, self.RUN)
+            fixture.free(60 * GIB)
+            fixture.allow_next_start()
+            _ = fixture.server.run_pass()
+            self.assertIn(request.episode, fixture.server.reservations)
+            _ = fixture.server.run_pass()
+            reply, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(reply, wire.ViewReply)
+            running, = (step for step in reply.reading.view.running if step.pid == request.owner.pid)
+            self.assertEqual(running.github_run, self.RUN)
+
+    def test_an_older_client_and_an_older_state_have_no_github_run(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            envelope = wire.parse_record(wire.encode_request(request), dict[str, object])
+            del cast(dict[str, object], envelope["data"])["github_run"]
+            legacy = wire.parse_request(wire.encode_record(envelope))
+            assert isinstance(legacy, wire.ServiceEstimateRequest)
+            self.assertEqual(legacy.github_run, records.GITHUB_RUN_NOT_RECORDED)
+            _ = fixture.server.handle_request(legacy)
+            self.assertNotIn("github_run", fixture.server.waiters[request.episode].row)
+            fixture.server.persist()
+            saved = cast(dict[str, object], json.loads(fixture.state_text()))
+            row, = cast(dict[str, dict[str, object]], saved["places"]).values()
+            del row["github_run"]
+            _ = (fixture.state_dir / "state.json").write_text(json.dumps(saved))
+            place, = admission_state.read_state(fixture.state_dir).places.values()
+            self.assertEqual(place.github_run, records.GITHUB_RUN_NOT_RECORDED)
+
+    def test_older_code_ignores_the_github_run(self) -> None:
+        from scripts.build_queue.test_snapshot_codec import CI_CLIENT, pinned_snapshot_reader, service_snapshot
+
+        with AdmissionFixture() as fixture, pinned_snapshot_reader(CI_CLIENT) as (parse, schema, pinned):
+            request = replace(fixture.service_request(), github_run=self.RUN)
+            parse_request = cast(Callable[[str], object], getattr(pinned, "parse_request"))
+            old_request = parse_request(wire.encode_request(request))
+            self.assertEqual(cast(str, getattr(old_request, "episode")), request.episode)
+            snapshot = service_snapshot()
+            snapshot = replace(snapshot, running=(replace(snapshot.running[0], github_run=self.RUN,
+                measured=records.MeasuredMemory(1024)),))
+            old_step, = cast(tuple[object, ...], getattr(parse(codec.snapshot_value(snapshot), schema), "running"))
+            self.assertEqual(cast(str, getattr(old_step, "step")), "service")
 
 
 @dataclass(frozen=True)

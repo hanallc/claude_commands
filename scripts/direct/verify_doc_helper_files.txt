@@ -18,6 +18,7 @@ scripts/hooks/session-start-temp-root.py
 scripts/lib/buildlog_run.sh
 scripts/lib/conf.sh
 scripts/lib/conf_record.sh
+scripts/lib/dev_shell.py
 scripts/lib/package_root.py
 scripts/lib/py
 scripts/lib/unit_env.sh

@@ -664,8 +664,7 @@ def _paused_resume_needs_message(row: staff.StaffRow) -> bool:
     remote = (_worktree_is_remote(row) if not isinstance(row.worktree, staff.WorktreeUnfilled) else
               isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and not unit_retirement.unit_machine_is_local(row.doc.machine))
     return isinstance(row.paused, staff.Paused) and (remote or isinstance(
-        stop_resume.running_on_account(str(row.current_session), "",
-            kind="codex" if isinstance(staff.backend(row), staff.CodexBackend) else "claude"),
+        stop_resume.running_on_account(str(row.current_session), "", kind=models_registry.conversation_family(row)),
         stop_resume.ClaudeUp))
 
 
@@ -5047,7 +5046,7 @@ def rename_member(old: str, new: str, record: staff.StaffSnapshot) -> staff.Staf
         if row is not None:
             return row
     rows = [row for row in record.rows if base_kind(row.kind) in {"showrunner", "unit", "worker"}]
-    caller = record.by_current_session(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    caller = record.by_current_session(staff.lead_identity(record=record))
     local = ([row for row in rows if row.id == caller.id or row.parent == staff.ReportsTo(caller.id)]
              if caller is not None and base_kind(caller.kind) in {"showrunner", "unit"} else [])
     for scope in (local, rows):
