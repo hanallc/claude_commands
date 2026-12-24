@@ -33,7 +33,7 @@ from scripts.production.staff_test_support import (  # noqa: E402
     fixture_runtime_id, fixture_unit_location, isolated_staff_file, showrunner_relationship,
 )
 from scripts.hooks import berth_edit_check
-from scripts.lib import berth_board, berth_bound, copy_record
+from scripts.lib import berth_board, berth_bound, copy_record, hook_limit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib.test_berth_board import envelope as board_envelope
@@ -749,7 +749,9 @@ class BerthHookTests(unittest.TestCase):
                     main = cast(Callable[[], int], runpy.run_path(str(script))["main"])
                     with (mock.patch.dict(os.environ, self.environment, clear=True), mock.patch("sys.argv", [str(script)]),
                           mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(io.StringIO()),
-                          mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=explicit)):
+                          mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=explicit),
+                          # The age of the test process is not the age of a hook process.
+                          mock.patch.object(hook_limit, "process_age", return_value=0)):
                         self.assertEqual(main(), 0)
                 for call in self.berth_calls()[before:]:
                     verbs.add(cast(list[str], call["argv"])[0])
