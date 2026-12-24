@@ -1636,7 +1636,9 @@ A retry after the wait ends returns the existing item without sending another me
 
 Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
 The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
-Use the delivered `change_page.py answer-question` command for every New item type.
+Use the delivered `change_page.py answer-question` command for a Proposal, Investigation or Bug.
+A Question on the List has the `the_list.py answer` command, which needs no reply token.
+A `change_page.py answer-question` command with a token from an earlier message still saves the answer.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.
