@@ -3560,6 +3560,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
 
                 ready = preflight(request, unit_account, record=identity_record, director=ready.director)
             if (isinstance(request.session, NewSession) and isinstance(unit_account, accounts.NamedAccount) and kept is None
+                    and not isinstance(ready.plan_transition, BriefToPlanTransition)
                     and not isinstance(_pending_launch(request), LivePendingOpening)):
                 require_no_stopped_conversation(production, unit, identity_record)
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
