@@ -814,7 +814,7 @@ def test_phase_need(row: Mapping[str, object], host: str, now: datetime, root: P
                     ) -> TestPhaseNeed | NoTestPhaseNeed:
     """Freeze the history need and margin when the reservation need is written.
 
-    A release run reads only release rows. Without such a row, it uses the normal need with the release headroom.
+    A release run reads only finished release rows. Without such a row, it uses the normal need with the release headroom.
     """
     path = history_path if history_path is not None else root / "admission/anon_peaks.jsonl"
 

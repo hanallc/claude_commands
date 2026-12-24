@@ -52,16 +52,21 @@ class ReleaseTestNeedTests(unittest.TestCase):
 
     def sample(self, arguments: list[str], *peaks: float, step: str = "nextest", call_id: str = "",
                repository: RepositoryIdentity = REPOSITORY, **fields: object) -> None:
-        """Write one history row for each peak, with the selection of these arguments."""
+        """Write one history row for each peak, with the selection of these arguments.
+
+        The row leaves out a field with the value None.
+        """
         selection = step_estimator.test_selection(arguments)
         for peak in peaks:
-            store.append_line(self.root / "admission/anon_peaks.jsonl", {
+            row: dict[str, object] = {
                 "host": HOST, "repo": repository.name, "repo_identity": repository.key, "step": step,
                 "package": selection.package, "test_scope": selection.scope, "filters": list(selection.filters),
-                "anon_peak_bytes": int(peak * GIB), "ended_at": ENDED, "call_id": call_id, "status": 0, **fields})
+                "anon_peak_bytes": int(peak * GIB), "ended_at": ENDED, "call_id": call_id, "status": 0, **fields}
+            store.append_line(self.root / "admission/anon_peaks.jsonl",
+                              {name: value for name, value in row.items() if value is not None})
 
     def index_sample(self, arguments: list[str], gib: int, *, step: str = "nextest", call_id: str = "",
-                     crates: int = 2, status: int = 0) -> None:
+                     crates: int = 2, status: int | None = 0) -> None:
         with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
             _ = database.execute("CREATE TABLE IF NOT EXISTS steps(host TEXT, repo TEXT, step TEXT, started_at TEXT, "
                                  + "ended_at TEXT, peak_mem_bytes INTEGER, argv TEXT, crates_compiled INTEGER, "
@@ -69,6 +74,17 @@ class ReleaseTestNeedTests(unittest.TestCase):
             _ = database.execute("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", (
                 HOST, REPOSITORY.name, step, ENDED, ENDED, gib * GIB, json.dumps(arguments), crates,
                 REPOSITORY.key, call_id, status))
+
+    def fresh_sample(self, arguments: list[str], gib: int, call_id: str, *, status: int, profile: str = "release") -> None:
+        """Write the history row and the index row of one test run that compiled nothing."""
+        self.sample(arguments, gib, call_id=call_id, cargo_profile=profile, status=status)
+        self.index_sample(arguments, gib, call_id=call_id, crates=0, status=status)
+
+    def fresh_history(self) -> None:
+        """Start a new history that holds one fresh dev run."""
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "admission").mkdir()
+        self.fresh_sample(nextest(), 3, "dev", status=0, profile="dev")
 
     def estimate(self, arguments: list[str]) -> ExpectedPeak:
         config = admission_configuration_fixture()
@@ -147,7 +163,7 @@ class ReleaseTestNeedTests(unittest.TestCase):
                 self.index_sample(release, 1, status=101)
                 self.assertEqual(self.estimate(release), ExpectedPeak(first_need, "measured", 1))
                 self.sample(release, 30, cargo_profile="release", status=101)
-                self.assertEqual(self.estimate(release), ExpectedPeak(30 * GIB, "measured", 1))
+                self.assertEqual(self.estimate(release), ExpectedPeak(30 * GIB, "measured", 2))
                 self.sample(release, 6, cargo_profile="release", status=100)
                 self.assertEqual(self.estimate(release), ExpectedPeak(30 * GIB, "measured", 2))
 
@@ -161,7 +177,74 @@ class ReleaseTestNeedTests(unittest.TestCase):
                 self.assertEqual(self.estimate(release), ExpectedPeak(first_need, "buildlog", 1))
                 self.index_sample(release, 30, status=101)
                 self.assertEqual(self.estimate(release),
-                                 ExpectedPeak(int(30 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
+                                 ExpectedPeak(int(30 * GIB * step_estimator.ANON_SHARE), "buildlog", 2))
+
+    def test_a_stopped_release_run_raises_the_need_of_the_finished_runs(self) -> None:
+        for expression in (EXACT, PACKAGE):
+            with self.subTest(expression=expression):
+                self.sample(nextest(expression=expression), 17, cargo_profile="dev")
+                release = nextest("--release", expression=expression)
+                self.sample(release, 12, cargo_profile="release")
+                self.sample(release, 20, cargo_profile="release", status=137)
+                self.assertEqual(self.estimate(release), ExpectedPeak(20 * GIB, "measured", 1))
+
+    def test_a_cargo_test_run_with_status_101_is_a_stopped_run(self) -> None:
+        for names in ((), ("one_test",)):
+            with self.subTest(names=names):
+                dev = ["cargo", "test", "-p", "hana", *names]
+                release = ["cargo", "test", "-p", "hana", "--release", *names]
+                self.sample(dev, 17, step="test", cargo_profile="dev")
+                self.sample(release, 12, step="test", cargo_profile="release")
+                self.sample(release, 20, step="test", cargo_profile="release", status=101)
+                self.assertEqual(self.estimate(release), ExpectedPeak(20 * GIB, "measured", 1))
+
+    def test_ten_stopped_release_runs_cannot_lower_the_need_of_a_finished_run(self) -> None:
+        for expression in (EXACT, PACKAGE):
+            with self.subTest(expression=expression):
+                self.sample(nextest(expression=expression), 17, cargo_profile="dev")
+                release = nextest("--release", expression=expression)
+                self.sample(release, 40, cargo_profile="release")
+                self.sample(release, *[23] * 10, cargo_profile="release", status=101)
+                self.assertEqual(self.estimate(release), ExpectedPeak(40 * GIB, "measured", 1))
+
+    def test_a_stopped_run_of_the_package_cannot_replace_the_finished_workspace_peak(self) -> None:
+        self.sample(nextest(), 17, cargo_profile="dev")
+        self.sample(["cargo", "nextest", "run", "--workspace", "--release"], 40, cargo_profile="release")
+        self.sample(nextest("--release"), 23, cargo_profile="release", status=101)
+        self.assertEqual(self.estimate(nextest("--release")), ExpectedPeak(40 * GIB, "measured", 1))
+
+    def test_a_stopped_row_cannot_replace_a_finished_indexed_peak(self) -> None:
+        for expression in (EXACT, PACKAGE):
+            for status in (101, None):
+                with self.subTest(expression=expression, status=status), tempfile.TemporaryDirectory() as folder:
+                    self.root = Path(folder)
+                    (self.root / "admission").mkdir()
+                    self.sample(nextest(expression=expression), 17, cargo_profile="dev")
+                    release = nextest("--release", expression=expression)
+                    self.index_sample(release, 60)
+                    self.sample(release, 23, cargo_profile="release", status=status)
+                    self.assertEqual(self.estimate(release),
+                                     ExpectedPeak(int(60 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
+
+    def test_an_indexed_release_run_without_a_status_is_a_stopped_run(self) -> None:
+        self.sample(nextest(), 17, cargo_profile="dev")
+        self.sample(nextest(expression=PACKAGE), 17, cargo_profile="dev")
+        self.index_sample(nextest("--release"), 1, status=None)
+        self.index_sample(nextest("--release", expression=PACKAGE), 1, status=None)
+        for expression in (EXACT, PACKAGE):
+            with self.subTest("no status", expression=expression):
+                release = nextest("--release", expression=expression)
+                self.assertEqual(self.estimate(release), ExpectedPeak(headroom(17 * GIB), "measured", 1))
+                self.sample(release, 12, cargo_profile="release")
+                self.index_sample(release, 40, status=None)
+                self.assertEqual(self.estimate(release),
+                                 ExpectedPeak(int(40 * GIB * step_estimator.ANON_SHARE), "buildlog", 2))
+        with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
+            _ = database.execute("ALTER TABLE steps DROP COLUMN status")
+        for expression in (EXACT, PACKAGE):
+            with self.subTest("no status column", expression=expression):
+                self.assertEqual(self.estimate(nextest("--release", expression=expression)),
+                                 ExpectedPeak(int(40 * GIB * step_estimator.ANON_SHARE), "buildlog", 2))
 
     def test_a_new_package_uses_the_release_peak_of_the_workspace(self) -> None:
         workspace = ["cargo", "nextest", "run", "--workspace"]
@@ -182,6 +265,30 @@ class ReleaseTestNeedTests(unittest.TestCase):
             self.index_sample(release, 7, call_id="release", crates=0)
             self.assertEqual(self.estimate(release), ExpectedPeak(6 * GIB, "measured", 1))
             self.assertEqual(self.estimate(nextest()), ExpectedPeak(3 * GIB, "measured", 1))
+
+    def test_a_stopped_fresh_release_run_can_only_raise_the_need(self) -> None:
+        release = nextest("--release")
+        with mock.patch.object(step_estimator, "is_fresh_test", return_value=True):
+            with self.subTest("no finished run"):
+                self.fresh_history()
+                self.fresh_sample(release, 1, "killed", status=137)
+                self.assertEqual(self.estimate(release), ExpectedPeak(headroom(3 * GIB), "measured", 1))
+            with self.subTest("ten smaller peaks"):
+                self.fresh_history()
+                self.fresh_sample(release, 6, "finished", status=0)
+                for number in range(10):
+                    self.fresh_sample(release, 4, f"killed-{number}", status=137)
+                self.assertEqual(self.estimate(release), ExpectedPeak(6 * GIB, "measured", 1))
+            with self.subTest("a larger peak"):
+                self.fresh_history()
+                self.fresh_sample(release, 6, "finished", status=0)
+                self.fresh_sample(release, 9, "killed", status=137)
+                self.assertEqual(self.estimate(release), ExpectedPeak(9 * GIB, "measured", 1))
+            with self.subTest("the compile peak of a stopped run"):
+                self.fresh_history()
+                self.fresh_sample(release, 6, "finished", status=100)
+                self.sample(release, 23, cargo_profile="release", status=101)
+                self.assertEqual(self.estimate(release), ExpectedPeak(6 * GIB, "measured", 1))
 
     def test_the_cargo_profile_comes_from_the_flags_of_the_runner(self) -> None:
         cases: tuple[tuple[str, str], ...] = (
@@ -229,6 +336,11 @@ class ReleaseTestNeedTests(unittest.TestCase):
             self.assertEqual(need(cargo_profile="release"), expected(6 * GIB))
             self.assertEqual(need(cargo_profile="release", test_threads=16),
                              records.TestPhaseNeed(12 * GIB, 1, 16, 8, "scaled_up", margin=1.2))
+        for status in (137, None):
+            self.sample(nextest("--release"), 9, test_phase_peak_bytes=GIB // 2, test_threads=8,
+                        cargo_profile="release", status=status)
+            with self.subTest("a stopped release run", status=status):
+                self.assertEqual(need(cargo_profile="release"), expected(6 * GIB))
         self.sample(nextest("--release"), 27, test_phase_peak_bytes=20 * GIB, test_threads=8, call_id="old")
         self.index_sample(nextest("--release"), 30, call_id="old")
         with self.subTest("release history"):

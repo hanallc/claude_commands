@@ -1562,7 +1562,7 @@ An unavailable reading keeps the full accepted need aside and makes the cap unav
 The service freezes `TestPhaseNeed` and its margin when it writes a nextest reservation need.
 A width update selects history again at the recorded width.
 `test_phase_need` reads the history window through `step_estimator.nextest_history`, which keeps release rows apart.
-A release run uses the release rows. Without such a row, it uses the normal test-phase need times `release_headroom`.
+A release run uses the finished release rows. Without such a row, it uses the normal test-phase need times `release_headroom`.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
 When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
 It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
@@ -4093,8 +4093,14 @@ All other test runs read `NormalTestHistory`, which leaves out the release rows.
 This applies to exact-filter, package, full-scope, fresh, indexed, workspace, and test-phase history.
 Without a release row, a release test run uses the normal need times `release_headroom`.
 A release row of the workspace can raise that first need for a filtered nextest run, but it cannot lower it.
-A release run that ended before its tests ran, for example on a compile error, proves only a lower limit.
-Its peak can raise the first need, but it cannot lower it: `in_peak_history`.
+A test row with status 0 or 100 is a finished run: nextest ran its tests.
+A release run with another status, or without a status, is a stopped run. Its peak proves only a lower limit.
+For `cargo test`, status 101 also means a stopped run, because a compile error gives the same status as a failed test.
+`expected_peak` first takes the need from the finished release rows, or the first need if none exists.
+It then takes the need from the stopped release rows and uses the larger one.
+Thus a stopped run can raise the need of the finished runs, but it cannot lower it.
+If fresh finished rows supply the need of a fresh run, only fresh stopped rows can raise it.
+The test-phase need uses only finished release rows.
 Release rows of other repositories do not supply or cap the need of a release run.
 Compile rows do not change.
 
