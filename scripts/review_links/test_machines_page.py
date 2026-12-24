@@ -55,7 +55,75 @@ document.body.append(layout);
 </script>'''
 
 
+# Run the page script with two AWS lanes and one price cap. `served` is the page that the next read gets.
+READ_HARNESS = r'''
+const assert = require('node:assert/strict');
+const listeners = new Map(), inert = {addEventListener() {}};
+const outputs = [];
+const makeCell = line => {
+ const cell = {};
+ cell.querySelector = selector => selector === '[data-real-limit]' ? line
+  : outputs.find(output => output.cell === cell && '.' + output.className === selector);
+ cell.append = output => {
+  output.cell = cell;
+  output.remove = () => {outputs.splice(outputs.indexOf(output),1);};
+  outputs.push(output);
+ };
+ return cell;
+};
+const textOf = (cell,name = 'save-error') => cell.querySelector('.' + name)?.textContent;
+const line = {dataset:{realLimit:'hana-gpu.hana'},textContent:'old'};
+const repositories = {textContent:'hana'};
+const makeLane = (name,shown,setting) => {
+ const cell = makeCell(null), step = {};
+ const lane = {dataset:{lane:name,shown,setting},cell,closest: () => cell,
+  querySelector: selector => selector === 'input' ? lane.input : step};
+ lane.input = {value:shown,matches: selector => selector.includes('data-lane'),closest: () => lane};
+ return lane;
+};
+const rust = makeLane('work.aws.rust','4','4'), gpu = makeLane('work.aws.gpu','4','6');
+const served = {limit:'',repositories:'hana',rust:{shown:'4',setting:'4'},gpu:{shown:'4',setting:'6'}};
+const page = {
+ querySelectorAll: selector => selector === '[data-real-limit]' ? [line] : selector === '[data-lane]' ? [rust,gpu]
+  : outputs.filter(output => '.' + output.className === selector),
+ querySelector: selector => selector === 'dialog' ? {querySelector: () => inert}
+  : selector === '[data-rust-repositories]' ? repositories : inert,
+ addEventListener: (name, handler) => listeners.set(name,handler),
+};
+global.document = {querySelector: () => page,createElement: () => ({setAttribute() {}})};
+global.CSS = {escape: value => value};
+global.DOMParser = class {
+ parseFromString() {
+  return {querySelector: selector => ({
+   '[data-real-limit="hana-gpu.hana"]':{textContent:served.limit},
+   '[data-rust-repositories]':{textContent:served.repositories},
+   '[data-lane="work.aws.rust"]':{dataset:served.rust},
+   '[data-lane="work.aws.gpu"]':{dataset:served.gpu},
+  })[selector]};
+ }
+};
+// Each read waits until the test answers it.
+const reads = [], saves = [];
+global.fetch = () => new Promise((resolve,reject) => reads.push({
+ answer: () => resolve({ok:true,text: async () => ''}),fail: () => reject(new Error('offline'))}));
+let reply = fields => ({response:{ok:true},result:{live_value:fields.value}});
+global.requestSettingSave = async fields => {saves.push(fields); return reply(fields);};
+const settle = () => new Promise(setImmediate);
+const type = (lane,value) => {lane.input.value = value; listeners.get('change')({target:lane.input});};
+const sent = () => saves.map(({key,value,shown_value}) => [key.split('.').at(-1),value,shown_value]);
+const READ_FAILED = 'Refresh Machines to see the current values.';
+'''
+
+
 class MachinesPageTests(unittest.TestCase):
+    def run_page_script(self, steps: str) -> None:
+        """Run the steps against the page script."""
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        script = (READ_HARNESS + machines_page.SCRIPT + '(async () => {' + steps
+                  + '})().catch(failure => { console.error(failure); process.exitCode = 1; });')
+        result = subprocess.run((node, '-e', script), capture_output=True, text=True, check=False, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def fixture(self) -> Path:
         folder = Path(self.enterContext(TemporaryDirectory()))
         configs = {
@@ -145,7 +213,15 @@ class MachinesPageTests(unittest.TestCase):
         self.assertIn('Needs deploy</span><span class="deploy-item">List 123', body)
         self.assertIn('aria-checked="false" aria-label="g6.2xlarge"', body)
         works = body.split('<table class="works">', 1)[1].split('</table>', 1)[0]
-        self.assertEqual(re.findall(r'</svg>(\w+)</span></th>', works), ['Linux', 'Rust', 'GPU'])
+        headings = cast(list[tuple[str, str]], re.findall(r'<span class="work">(<svg.*?</svg>)(\w+)</span></th>', works))
+        for (drawing, label), (expected, mark) in zip(headings, (
+            ('Linux', '<use href="#machine-linux"/>'),
+            ('Rust', 'stroke-dasharray="2.1 3.136"'),  # the teeth of the gear
+            ('GPU', '<circle cx="8.6" cy="11.5" r="2.5"/><circle cx="16" cy="11.5" r="2.5"/>'),  # the fans of the card
+        ), strict=True):
+            with self.subTest(heading=expected):
+                self.assertEqual(label, expected)
+                self.assertIn(mark, drawing)
         for symbol in ('machine-nixos', 'machine-apple', 'machine-cloud', 'machine-linux'):
             self.assertIn(f'id="{symbol}"', body)
         self.assertEqual(re.findall(
@@ -154,7 +230,7 @@ class MachinesPageTests(unittest.TestCase):
                      ('aws', 'machine-cloud', '', 'AWS')])
         self.assertEqual(re.findall(r'aria-checked="(\w+)" aria-label="(\w+)" data-switch="(\w+)"', works),
                          [('true', 'natedev', 'natedev'), ('true', 'Mac', 'mac'), ('false', 'AWS', 'aws')])
-        self.assertEqual(re.findall(r'data-lane="([^"]+)" data-shown="(\d+)"( inert)?', works), [
+        self.assertEqual(re.findall(r'data-lane="([^"]+)" data-shown="(\d+)" data-setting="\d+"( inert)?', works), [
             ('work.natedev.rust', '6', ''), ('work.natedev.gpu', '0', ''),
             ('work.mac.linux', '1', ''), ('work.mac.rust', '1', ''), ('work.mac.gpu', '1', ''),
             ('work.aws.linux', '8', ' inert'), ('work.aws.rust', '4', ' inert'), ('work.aws.gpu', '2', ' inert'),
@@ -184,7 +260,9 @@ class MachinesPageTests(unittest.TestCase):
         return cast(object, json.loads(unescape(re.sub(r'<[^>]*>', '', shown))))
 
     def test_a_narrow_page_shows_the_machines_in_one_column(self) -> None:
-        self.assertEqual(self.layout(1196), {'columns': 1, 'faults': []})
+        for width in (500, 1196):
+            with self.subTest(width=width):
+                self.assertEqual(self.layout(width), {'columns': 1, 'faults': []})
 
     def test_two_columns_start_when_each_table_fits(self) -> None:
         self.assertEqual(self.layout(1435), {'columns': 1, 'faults': []})
@@ -226,88 +304,253 @@ class MachinesPageTests(unittest.TestCase):
         self.assertIn('[role=switch][aria-checked=false] + span > [data-hana-unused] { display:none; }', machines_page.STYLE)
 
     def test_the_real_limit_and_the_gpu_count_follow_a_save_without_a_reload(self) -> None:
-        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
-        script = r'''
-const assert = require('node:assert/strict');
-const listeners = new Map(), inert = {addEventListener() {}};
-const line = {dataset:{realLimit:'hana-gpu.hana'},textContent:'old'};
-const repositories = {textContent:'The Rust count on AWS is for hana.'};
-let newRepositories = repositories.textContent;
-const gpuFields = {input:{value:'4'},'[data-step="-1"]':{}};
-const gpuLane = {dataset:{lane:'work.aws.gpu',shown:'4'},querySelector: selector => gpuFields[selector]};
-let gpuCount = '4';
-let error = null;
-const cell = {
- querySelector: selector => selector === '[data-real-limit]' ? line : error,
- append(output) {error = output; output.remove = () => {error = null;};},
-};
-const page = {
- querySelectorAll: selector => selector === '[data-real-limit]' ? [line] : selector === '[data-lane]' ? [gpuLane] : [],
- querySelector: selector => selector === 'dialog' ? {querySelector: () => inert}
-  : selector === '[data-rust-repositories]' ? repositories : inert,
- addEventListener: (name, handler) => listeners.set(name,handler),
-};
-global.document = {querySelector: () => page,createElement: () => ({setAttribute() {}})};
-global.CSS = {escape: value => value};
-global.DOMParser = class {
- parseFromString(text) {
-  return {querySelector: selector => selector === '[data-real-limit="hana-gpu.hana"]' ? {textContent:text}
-   : selector === '[data-lane="work.aws.gpu"]' ? {dataset:{shown:gpuCount}}
-   : selector === '[data-rust-repositories]' ? {textContent:newRepositories} : null};
- }
-};
-const replies = [];
-global.fetch = () => new Promise((resolve,reject) => replies.push({resolve,reject}));
-global.requestSettingSave = async () => ({response:{ok:true},result:{}});
-const reply = text => ({ok:true,text: async () => text});
-const settle = () => new Promise(setImmediate);
-''' + machines_page.SCRIPT + r'''
-(async () => {
- const amount = {id:'rust',value:'0.50',defaultValue:'0.25',closest: () => cell,matches: () => true};
+        self.run_page_script(r'''
+ reply = () => ({response:{ok:true},result:{}});
+ const capCell = makeCell(line);
+ const amount = {id:'rust',value:'0.50',defaultValue:'0.25',dataset:{},closest: () => capCell,matches: () => true};
  const button = {dataset:{},ariaChecked:'false',hasAttribute: key => key === 'data-machine-switch',
-  closest: selector => selector === '[data-disable-when-off]' ? null : cell};
+  closest: selector => selector === '[data-disable-when-off]' ? null : capCell};
  const list = {dataset:{list:'machines'}}, row = {dataset:{type:'c7a.4xlarge'}};
  listeners.get('change')({target:amount});
  await settle();
- assert.equal(replies.length,1);
+ assert.equal(reads.length,1);
  listeners.get('click')({target:{closest: selector => ({button,'tr[data-type]':row,'[data-list]':list})[selector]}});
  await settle();
- assert.equal(replies.length,2);
- replies[1].resolve(reply('Real limit: $0.25'));
+ assert.equal(reads.length,2);
+ served.limit = 'Real limit: $0.25';
+ reads[1].answer();
  await settle();
  assert.equal(line.textContent,'Real limit: $0.25');
- replies[0].resolve(reply('older'));
+ // An older read does not replace the text of a newer one.
+ served.limit = 'older';
+ reads[0].answer();
  await settle();
  assert.equal(line.textContent,'Real limit: $0.25');
- amount.value = '0.20';
  listeners.get('change')({target:amount});
  await settle();
- replies[2].resolve(reply(''));
+ served.limit = '';
+ reads[2].answer();
  await settle();
  assert.equal(line.textContent,'');
- listeners.get('change')({target:amount});
- await settle();
- replies[3].reject(new Error('offline'));
- await settle();
- assert.equal(error.textContent,'Refresh Machines to see the current values.');
 
- const rustFields = {'[data-step="-1"]':{}};
- const rustLane = {dataset:{lane:'work.aws.rust',shown:'4'},closest: () => cell,querySelector: selector => rustFields[selector]};
- rustFields.input = {value:'2',matches: selector => selector.includes('data-lane'),closest: () => rustLane};
- listeners.get('change')({target:rustFields.input});
+ type(rust,'2');
  await settle();
- gpuCount = '2';
- newRepositories = 'The Rust count on AWS is for cargo-liner and hana.';
- replies[4].resolve(reply(''));
+ Object.assign(served,{repositories:'cargo-liner and hana',rust:{shown:'2',setting:'2'},gpu:{shown:'2',setting:'6'}});
+ reads[3].answer();
  await settle();
- assert.equal(rustLane.dataset.shown,'2');
- assert.equal(gpuLane.dataset.shown,'2');
- assert.equal(gpuFields.input.value,'2');
- assert.equal(repositories.textContent,newRepositories);
-})().catch(failure => { console.error(failure); process.exitCode = 1; });
-'''
-        result = subprocess.run((node, '-e', script), capture_output=True, text=True, check=False, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
+ assert.equal(rust.dataset.shown,'2');
+ assert.equal(gpu.dataset.shown,'2');
+ assert.equal(gpu.dataset.setting,'6');
+ assert.equal(gpu.input.value,'2');
+ assert.equal(repositories.textContent,'cargo-liner and hana');
+''')
+
+    def test_a_refused_rust_save_with_a_new_shown_count_reads_the_shared_values(self) -> None:
+        self.run_page_script(r'''
+ // Another window set Rust to 0.
+ const refuse = count => () => ({response:{ok:false},result:{live_value:count,setting_value:count,reason:'The limit changed.'}});
+ reply = refuse('0');
+ Object.assign(served,{repositories:'cargo-liner and hana',rust:{shown:'0',setting:'0'},gpu:{shown:'0',setting:'6'}});
+ type(rust,'5');
+ await settle();
+ assert.equal(rust.input.value,'0');
+ assert.equal(reads.length,1);
+ reads[0].answer();
+ await settle();
+ assert.equal(repositories.textContent,'cargo-liner and hana');
+ assert.equal(gpu.input.value,'0');
+ assert.equal(textOf(rust.cell),'The limit changed.');
+ // A refusal with the same shown count needs no read.
+ type(rust,'-1');
+ await settle();
+ assert.equal(reads.length,1);
+ // A failed read keeps the reason of the refusal.
+ reply = refuse('3');
+ type(rust,'5');
+ await settle();
+ reads[1].fail();
+ await settle();
+ assert.equal(textOf(rust.cell),'The limit changed.');
+ assert.equal(textOf(rust.cell,'read-error'),READ_FAILED);
+ // A good read removes only the text of the failed read.
+ reply = refuse('1');
+ type(gpu,'2');
+ await settle();
+ reads[2].answer();
+ await settle();
+ assert.equal(textOf(rust.cell,'read-error'),undefined);
+ assert.equal(textOf(rust.cell),'The limit changed.');
+ assert.equal(textOf(gpu.cell),'The limit changed.');
+''')
+
+    def test_the_repositories_note_follows_a_gpu_save_from_0(self) -> None:
+        self.run_page_script(r'''
+ Object.assign(gpu.dataset,{shown:'0',setting:'0'});
+ repositories.textContent = 'cargo-liner';
+ type(gpu,'1');
+ await settle();
+ assert.deepEqual(sent(),[['gpu','1','0']]);
+ assert.equal(reads.length,1);
+ Object.assign(served,{repositories:'cargo-liner and hana',gpu:{shown:'1',setting:'1'}});
+ reads[0].answer();
+ await settle();
+ assert.equal(repositories.textContent,'cargo-liner and hana');
+ assert.deepEqual([gpu.input.value,gpu.dataset.setting],['1','1']);
+ // Hana now has a place, so the next save cannot change the note.
+ type(gpu,'2');
+ await settle();
+ assert.deepEqual(sent().at(-1),['gpu','2','1']);
+ assert.equal(reads.length,1);
+''')
+
+    def test_a_gpu_press_after_a_rust_press_sends_its_setting_and_waits_for_no_read(self) -> None:
+        self.run_page_script(r'''
+ type(rust,'2');
+ type(gpu,'1');
+ await settle();
+ assert.deepEqual(sent(),[['rust','2','4'],['gpu','1','6']]);
+ // The read started before the end of the GPU save, so it does not replace the new count.
+ Object.assign(served,{rust:{shown:'2',setting:'2'},gpu:{shown:'2',setting:'6'}});
+ reads[0].answer();
+ await settle();
+ assert.deepEqual([gpu.input.value,gpu.dataset.shown,gpu.dataset.setting],['1','1','1']);
+ assert.equal(textOf(gpu.cell),undefined);
+ // The same is true for a press during the read.
+ type(rust,'3');
+ await settle();
+ type(gpu,'2');
+ await settle();
+ assert.deepEqual(sent().at(-1),['gpu','2','1']);
+ Object.assign(served,{rust:{shown:'3',setting:'3'},gpu:{shown:'1',setting:'1'}});
+ reads[1].answer();
+ await settle();
+ assert.deepEqual([gpu.input.value,gpu.dataset.shown,gpu.dataset.setting],['2','2','2']);
+ assert.equal(reads.length,2);
+''')
+
+    def test_two_rust_presses_send_the_saved_setting_and_keep_the_last_count(self) -> None:
+        self.run_page_script(r'''
+ let release;
+ reply = () => new Promise(resolve => {release = value => resolve({response:{ok:true},result:{live_value:value}});});
+ type(rust,'3');
+ await settle();
+ type(rust,'1');
+ type(gpu,'0');
+ release('3');
+ await settle();
+ assert.deepEqual(sent(),[['rust','3','4'],['rust','1','3']]);
+ release('1');
+ await settle();
+ assert.deepEqual(sent().at(-1),['gpu','0','6']);
+ release('0');
+ await settle();
+ assert.equal(reads.length,2);
+ Object.assign(served,{rust:{shown:'1',setting:'1'},gpu:{shown:'1',setting:'6'}});
+ reads[1].answer();
+ await settle();
+ Object.assign(served,{rust:{shown:'3',setting:'3'},gpu:{shown:'3',setting:'6'}});
+ reads[0].answer();
+ await settle();
+ assert.deepEqual([rust.input.value,rust.dataset.setting],['1','1']);
+ assert.deepEqual([gpu.input.value,gpu.dataset.setting],['0','0']);
+''')
+
+    def test_a_read_keeps_the_conflict_of_a_waiting_save_and_the_next_press_works(self) -> None:
+        self.run_page_script(r'''
+ let release;
+ // Another person set GPU to 1 during the saves of Rust.
+ reply = fields => fields.key === 'work.aws.rust' ? new Promise(resolve => {
+   release = () => resolve({response:{ok:true},result:{live_value:fields.value,setting_value:fields.value}});
+  }) : fields.shown_value === '1' ? {response:{ok:true},result:{live_value:fields.value,setting_value:fields.value}}
+  : {response:{ok:false},result:{live_value:'1',setting_value:'1',reason:'The limit changed.'}};
+ type(rust,'3');
+ await settle();
+ release();
+ await settle();
+ type(rust,'4');
+ type(gpu,'2');
+ await settle();
+ Object.assign(served,{rust:{shown:'3',setting:'3'},gpu:{shown:'1',setting:'1'}});
+ reads[0].answer();
+ await settle();
+ release();
+ await settle();
+ assert.deepEqual(sent().at(-1),['gpu','2','6']);
+ assert.equal(gpu.input.value,'1');
+ assert.equal(textOf(gpu.cell),'The limit changed.');
+ // The next press needs no read.
+ type(gpu,'2');
+ await settle();
+ assert.deepEqual(sent().at(-1),['gpu','2','1']);
+ assert.equal(gpu.input.value,'2');
+ assert.equal(textOf(gpu.cell),undefined);
+''')
+
+    def test_a_conflict_with_the_same_shown_count_gives_the_new_setting(self) -> None:
+        self.run_page_script(r'''
+ // Another person set GPU to 5. The Rust count keeps the shown count at 4.
+ reply = fields => fields.shown_value === '5' ? {response:{ok:true},result:{live_value:fields.value}}
+  : {response:{ok:false},result:{live_value:'4',setting_value:'5',reason:'The limit changed.'}};
+ type(gpu,'3');
+ await settle();
+ assert.equal(gpu.input.value,'4');
+ assert.equal(textOf(gpu.cell),'The limit changed.');
+ assert.equal(reads.length,0);
+ type(gpu,'3');
+ await settle();
+ assert.deepEqual(sent(),[['gpu','3','6'],['gpu','3','5']]);
+ assert.equal(textOf(gpu.cell),undefined);
+''')
+
+    def test_a_read_keeps_the_typed_count_and_its_conflict(self) -> None:
+        self.run_page_script(r'''
+ type(rust,'3');
+ await settle();
+ gpu.input.value = '2';
+ listeners.get('input')({target:gpu.input});
+ Object.assign(served,{rust:{shown:'3',setting:'3'},gpu:{shown:'3',setting:'6'}});
+ reads[0].answer();
+ await settle();
+ assert.deepEqual([gpu.input.value,gpu.dataset.shown,gpu.dataset.setting],['2','3','6']);
+ // Another person set GPU to 1 while the user types.
+ type(rust,'4');
+ await settle();
+ Object.assign(served,{rust:{shown:'4',setting:'4'},gpu:{shown:'1',setting:'1'}});
+ reads[1].answer();
+ await settle();
+ assert.equal(gpu.input.value,'2');
+ type(gpu,'2');
+ await settle();
+ assert.deepEqual(sent().at(-1),['gpu','2','6']);
+''')
+
+    def test_a_failed_read_does_not_stop_a_save_and_its_text_goes_away_after_a_good_read(self) -> None:
+        self.run_page_script(r'''
+ type(rust,'2');
+ await settle();
+ reads[0].fail();
+ await settle();
+ assert.equal(textOf(rust.cell,'read-error'),READ_FAILED);
+ type(gpu,'1');
+ await settle();
+ assert.deepEqual(sent().at(-1),['gpu','1','6']);
+ assert.equal(textOf(gpu.cell),undefined);
+ assert.equal(textOf(rust.cell,'read-error'),READ_FAILED);
+ type(rust,'3');
+ await settle();
+ reads[1].answer();
+ await settle();
+ assert.equal(textOf(rust.cell,'read-error'),undefined);
+''')
+
+    def test_the_page_gives_the_gpu_setting_without_the_rust_count(self) -> None:
+        folder = self.fixture()
+        registry = folder / 'build_targets.conf'
+        _ = registry.write_text(registry.read_text().replace('lanes.hana-gpu.hana=4', 'lanes.hana-gpu.hana=1')
+                                .replace('lanes.mac.hana=1', 'lanes.mac.hana=0'))
+        body = machines_page.render(folder).decode()
+        self.assertEqual(re.findall(r'data-lane="work\.(\w+)\.gpu" data-shown="(\d+)" data-setting="(\d+)"', body),
+                         [('natedev', '0', '0'), ('mac', '0', '1'), ('aws', '1', '2')])
 
     def test_served_machine_lists_include_off_rows(self) -> None:
         folder = self.fixture()
@@ -372,7 +615,7 @@ global.requestSettingSave = fields => {
 };
 ''' + machines_page.SCRIPT + r'''
 (async () => {
- const amount = {id:'price',value:'0.90',defaultValue:'0.80',closest:()=>priceCell,matches:() => true};
+ const amount = {id:'price',value:'0.90',defaultValue:'0.80',dataset:{},closest:()=>priceCell,matches:() => true};
  const button = {dataset:{switch:'aws'},ariaChecked:'false',closest: selector => selector === 'tr' ? machineRow : switchCell};
  listeners.get('change')({target:amount});
  listeners.get('click')({target:{closest: selector => selector === 'button' ? button : null}});
@@ -418,11 +661,11 @@ global.requestSettingSave = fields => {
 
  const laneKey = 'work.aws.linux';
  const fields = {input:{value:'4'},'[data-step="-1"]':{},'[data-step="1"]':{}};
- const lane = {dataset:{lane:laneKey,shown:'4'},closest:()=>typeCell,querySelector: selector => fields[selector]};
+ const lane = {dataset:{lane:laneKey,shown:'4',setting:'4'},closest:()=>typeCell,querySelector: selector => fields[selector]};
  Object.assign(fields.input,{matches:selector=>selector.includes('data-lane'),closest:()=>lane});
  global.requestSettingSave = async fields => {
   calls.push(fields);
-  return {response:{ok:false,status:409},result:{live_value:'0',reason:'The limit changed.'}};
+  return {response:{ok:false,status:409},result:{live_value:'0',setting_value:'0',reason:'The limit changed.'}};
  };
  const plus = {dataset:{step:'1'},hasAttribute: () => false,closest: () => lane};
  listeners.get('click')({target:{closest: selector => selector === 'button' ? plus : null}});
@@ -504,6 +747,9 @@ global.requestSettingSave = fields => {
         config.mkdir()
         for path in folder.glob('*.conf'):
             _ = path.rename(config / path.name)
+        # The hana lane starts below the GPU count that this test saves.
+        targets_file = config / 'build_targets.conf'
+        _ = targets_file.write_text(targets_file.read_text().replace('lanes.hana-gpu.hana=4\n', 'lanes.hana-gpu.hana=1\n'))
         state = folder / 'aws'
         state.mkdir()
         for name in ('gate-deployment.json', instance_catalog.NAME):
@@ -738,9 +984,9 @@ global.requestSettingSave = fields => {
             ('switch.natedev', 'on', 'off', [('enabled.natedev', 'on')]),
             ('cap.rust', '0.43', '', [('cap.cargo-aws.cargo-liner', '0.43'), ('cap.hana-gpu.hana', '0.43')]),
             ('cap.gpu', '0.75', '', [('cap.hana-gpu.hana.gpu_tests', '0.75')]),
+            ('work.aws.gpu', '3', '2', [('lanes.hana-gpu.hana', '3'), ('lanes.hana-gpu.hana.gpu_tests', '3')]),
             ('work.aws.rust', '0', '4', [('lanes.cargo-aws.cargo-liner', '0'), ('lanes.hana-gpu.hana', '0')]),
             ('work.aws.rust', '7', '00', [('lanes.cargo-aws.cargo-liner', '7'), ('lanes.hana-gpu.hana', '7')]),
-            ('work.aws.gpu', '3', '2', [('lanes.hana-gpu.hana.gpu_tests', '3')]),
             ('work.natedev.rust', '0', '6', [('lanes.natedev.hana', '0')]),
             ('work.natedev.gpu', '3', '0', [('lanes.natedev.hana.gpu_tests', '3')]),
             ('switch.aws', 'on', 'off', [('enabled.hana-gpu', 'on'), ('enabled.cargo-aws', 'on'), ('enabled.claude-aws', 'on')]),
@@ -766,7 +1012,8 @@ global.requestSettingSave = fields => {
                     for request_value in ('5', value):
                         result, body = post(key, request_value, shown_value='4')
                         self.assertEqual(result, 409, body)
-                        self.assertEqual(cast(dict[str, str], json.loads(body))['live_value'], value)
+                        conflict = cast(dict[str, str], json.loads(body))
+                        self.assertEqual((conflict['live_value'], conflict['setting_value']), (value, value))
         result, body = post('cap.trial', '1.27')
         self.assertEqual(result, 200, body)
         self.assertEqual(conf.read('cloud_gate').text('cap.trial'), '1.27')
@@ -915,7 +1162,7 @@ global.requestSettingSave = fields => {
             self.assertIn(f'data-lane="work.{lane}" data-shown="{count}"', body)
         self.assertIn('aria-label="Rust runs on Native-worker" title="Enter a count"', body)
         with mock.patch.object(console_tune, 'publish_changes', return_value=console_tune.Saved()) as publish:
-            result = machines_page.save('switch.native-worker', 'off', folder, shown='on').result
+            result = machines_page.save('switch.native-worker', 'off', folder, setting_value='on').result
         self.assertIsInstance(result, console_tune.Saved)
         publish.assert_called_once_with('build_targets', tuple(
             console_tune.SettingChange(f'enabled.{name}', 'on', 'off') for name in ('native-worker', 'guest-worker')))

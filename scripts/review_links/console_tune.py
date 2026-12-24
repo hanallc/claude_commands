@@ -106,6 +106,8 @@ class TuneOutcome:
     result: Saved | Refused | SaveConflict | SaveFailed
     live: conf.UsableLiveValue[str] | conf.UnavailableValue
     live_read_at: float | None = None
+    # The value that the next save of a Machines control must send.
+    setting_value: str | None = None
 
 
 def save(page: str, key: str, value: str) -> TuneOutcome:
@@ -209,7 +211,9 @@ def stage_changes(document: str, changes: Sequence[SettingChange]) -> None:
 
     def check_displayed(key: str, current: str) -> None:
         # The journal calls this for each key before it records a change, while it holds the lock.
-        if not same_value(key, current, by_key[key].old):
+        # A repeat after a stop finds the new value, because the journal restored it.
+        change = by_key[key]
+        if not (same_value(key, current, change.old) or same_value(key, current, change.new)):
             raise SettingChanged(CHANGED_LIMIT)
 
     def describe(row: live_settings.WaitingChange, current: str) -> str:

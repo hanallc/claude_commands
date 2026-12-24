@@ -15,7 +15,9 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, mac_wake, main_publish, main_push_lock, models_registry, ssh_command, tune, waiting_rows
+from scripts.lib import (
+    atomic_file, conf, live_settings, mac_wake, main_publish, main_push_lock, models_registry, ssh_command, tune, waiting_rows,
+)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
 from scripts.production import change_review, promotion, staff
@@ -615,6 +617,27 @@ class TuneTests(PublicationTestCase):
                 restore()
                 self.assertEqual(repo.config.read_text(), before)
                 self.assertEqual(self.waiting(), [])
+            # The journal replaces its file, but the flush of its folder fails. The earlier journal returns.
+            with (mock.patch.object(atomic_file, "sync_folder", side_effect=[OSError("flush failed"), None]) as flush,
+                    self.assertRaisesRegex(atomic_file.AtomicDurabilityUnconfirmed, "flush failed")):
+                _ = save()
+            self.assertEqual(flush.call_count, 2)
+            restore()
+            self.assertEqual(repo.config.read_text(), before)
+            self.assertEqual(self.waiting(), [])
+            # The earlier journal cannot return. The first error stays visible.
+            with (mock.patch.object(waiting_rows, "write_text_atomic", side_effect=[
+                        atomic_file.AtomicDurabilityUnconfirmed("flush failed"), OSError("disk full")]) as journal_write,
+                    self.assertRaisesRegex(atomic_file.AtomicDurabilityUnconfirmed, "flush failed")):
+                _ = save()
+            self.assertEqual(journal_write.call_count, 2)
+            # The file write fails, and then the earlier journal cannot return. The first error stays visible.
+            with (mock.patch.object(waiting_rows, "write_text_atomic",
+                                    side_effect=[None, OSError("journal write failed")]) as journal_write,
+                    mock.patch.object(live_settings, "write_text_atomic", side_effect=OSError("disk full")) as file_write,
+                    self.assertRaisesRegex(OSError, "disk full")):
+                _ = save()
+            self.assertEqual((journal_write.call_count, file_write.call_count), (2, 1))
             # A stop between the journal write and the file write: the next restore applies both values.
             with (self.assertRaises(KeyboardInterrupt),
                     mock.patch.object(live_settings, "write_text_atomic", side_effect=KeyboardInterrupt)):
@@ -647,6 +670,11 @@ class TuneTests(PublicationTestCase):
             self.assertEqual(write(1, "amount", "3", "mode", "unknown"), 1)
             with mock.patch.object(live_settings, "write_text_atomic", side_effect=OSError("disk full")):
                 self.assertEqual(write(1, "amount", "3", "mode", "slow"), 1)
+            with mock.patch.object(atomic_file, "sync_folder", side_effect=[OSError("flush failed"), None]) as flush:
+                self.assertEqual(write(1, "amount", "3", "mode", "slow"), 1)
+            self.assertEqual(flush.call_count, 2)
+            # This refused write first restores the journal, which has no row of the failed writes.
+            self.assertEqual(write(1, "amount", "3", "mode", "unknown"), 1)
             self.assertEqual(repo.config.read_text(), before)
             self.assertEqual(write(1, "amount", "3", "mode", "slow"), 0)
             self.assertEqual(repo.config.read_text(), before.replace("amount=2", "amount=3").replace("mode=fast", "mode=slow"))

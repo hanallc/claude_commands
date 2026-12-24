@@ -280,30 +280,32 @@ def ensure_deploy_task(directory: Path, name: str) -> int:
     return number
 
 
-def control_save(key: str, value: str, shown: str) -> console_tune.TuneOutcome:
-    """Save all changed keys of one control in one step."""
+def control_save(key: str, value: str, setting_value: str) -> console_tune.TuneOutcome:
+    """Save all changed keys of one control in one step. The settings must still hold the value that the page sends."""
     registry = conf.read(REGISTRY)
     read_at = time.time()
     try:
-        live = machine_work.shown(registry, key)
+        live = conf.UsableLiveValue(machine_work.shown(registry, key))
+        current = machine_work.setting_value(registry, key)
     except (OSError, ValueError) as error:
         return console_tune.TuneOutcome(console_tune.Refused(str(error)), conf.UnavailableValue(str(error)))
-    current = conf.UsableLiveValue(live)
     document = machine_work.document_of(key)
     try:
         value = machine_work.read_value(key, value)
-        # A price cap has no displayed value in its request.
-        if not key.startswith('cap.') and live != machine_work.read_value(key, shown):
-            return console_tune.TuneOutcome(console_tune.SaveConflict(console_tune.CHANGED_LIMIT), current, read_at)
+        # The request of a price cap has no earlier value.
+        if not key.startswith('cap.') and current != machine_work.read_value(key, setting_value):
+            return console_tune.TuneOutcome(console_tune.SaveConflict(console_tune.CHANGED_LIMIT), live, read_at, current)
         changes = machine_work.changes(registry, key, value)
         for change in changes:
             _ = live_settings.editable_setting(document, change.key, change.new)
     except (OSError, ValueError) as error:
-        return console_tune.TuneOutcome(console_tune.Refused(str(error)), current, read_at)
+        return console_tune.TuneOutcome(console_tune.Refused(str(error)), live, read_at, current)
     result = console_tune.publish_changes(document, changes) if changes else console_tune.Saved()
     read_at = time.time()
     try:
-        return console_tune.TuneOutcome(result, conf.UsableLiveValue(machine_work.shown(conf.read(REGISTRY), key)), read_at)
+        registry = conf.read(REGISTRY)
+        return console_tune.TuneOutcome(result, conf.UsableLiveValue(machine_work.shown(registry, key)), read_at,
+                                        machine_work.setting_value(registry, key))
     except (OSError, ValueError) as error:
         return console_tune.TuneOutcome(result, conf.UnavailableValue(str(error)), read_at)
 
@@ -386,7 +388,7 @@ def list_save(directory: Path, key: ListName, action: str, name: str, *,
     return console_tune.Saved()
 
 
-def save(key: str, value: str, directory: Path, *, shown: str = '') -> console_tune.TuneOutcome:
+def save(key: str, value: str, directory: Path, *, setting_value: str = '') -> console_tune.TuneOutcome:
     """Apply one action through the shared console tune route."""
     action, _, setting = key.partition('.')
     result: SaveResult
@@ -394,7 +396,7 @@ def save(key: str, value: str, directory: Path, *, shown: str = '') -> console_t
         directory.mkdir(parents=True, exist_ok=True)
         with exclusive(directory / LOCK_NAME):
             if action in CONTROLS:
-                return control_save(key, value, shown)
+                return control_save(key, value, setting_value)
             if action in ('add', 'remove', 'on', 'off') and setting in ListName:
                 result = list_save(directory, ListName(setting), action, value)
             else:
@@ -459,13 +461,13 @@ def icon(paths: str) -> str:
             f'stroke-width="1.7" stroke-linejoin="round">{paths}</svg>')
 
 
-def lane_box(count: int, *, key: str, label: str, enabled: bool) -> str:
+def lane_box(count: int, *, setting: int, key: str, label: str, enabled: bool) -> str:
     inactive = '' if enabled else ' inert'
     if not key:
         return f'<span class="lane"{inactive}><span>−</span><strong>{count}</strong><span>+</span></span>'
     down = ' disabled' if count == 0 else ''
     label = escape(label)
-    return (f'<span class="lane" data-lane="{escape(key)}" data-shown="{count}"{inactive}>'
+    return (f'<span class="lane" data-lane="{escape(key)}" data-shown="{count}" data-setting="{setting}"{inactive}>'
             f'<button type="button" data-step="-1" aria-label="Decrease {label}"{down}>−</button>'
             f'<input aria-label="{label}" title="Enter a count" value="{count}">'
             f'<button type="button" data-step="1" aria-label="Increase {label}">+</button></span>')
@@ -554,8 +556,8 @@ def machine_icon(row: machine_work.Row) -> str:
 
 
 def work_cell(registry: conf.ConfigRead, settings: conf.ConfigRead, row: machine_work.Row, kind: Kind, *, enabled: bool) -> str:
-    box = lane_box(machine_work.count(registry, row, kind), key=f'work.{row.name}.{kind}' if row.keys[kind] else '',
-                   label=f'{kind.label} runs on {row.label}', enabled=enabled)
+    box = lane_box(machine_work.count(registry, row, kind), setting=machine_work.setting_count(registry, row, kind),
+                   key=f'work.{row.name}.{kind}' if row.keys[kind] else '', label=f'{kind.label} runs on {row.label}', enabled=enabled)
     caps = machine_work.cap_keys(registry, kind) if row.place is Place.AWS else ()
     amount = cap_box(registry, kind, before='Cap / hr', label=f'{row.label} {kind.label}') if caps else ''
     limits = ''.join(real_limit_line(settings, key.removeprefix('cap.')) for key in caps)
@@ -766,7 +768,7 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 #machine-search input:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 #catalog-status:empty { display:none; }
 .machines .results :is(th,td) { padding-block:4px; }
-.machines .save-error { display:block; color:var(--ink); font-size:.8rem; overflow-wrap:anywhere; }
+.machines :is(.save-error,.read-error) { display:block; color:var(--ink); font-size:.8rem; overflow-wrap:anywhere; }
 .machines [aria-busy=true] { opacity:.55; }
 .machines .results { margin-top:12px; min-width:475px; }
 .results th:nth-child(1) { width:29%; } .results th:nth-child(2) { width:14%; }
@@ -782,7 +784,7 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 @media(max-width:640px) {
  main.machines { padding:12px; }
  .machine-grid .card { overflow-x:auto; }
- .machine-grid table { min-width:565px; }
+ .machine-grid table { min-width:640px; }
 }
 '''
 
@@ -801,16 +803,16 @@ SCRIPT = latest_save.SCRIPT + r'''
  const edits = new Map();
  let limitRequest = 0;
 
- function notice(item,text) {
+ function notice(item,text,name = 'save-error') {
   const cell = item.closest('td,th,.list-actions,.trial');
-  let output = cell.querySelector('.save-error');
+  let output = cell.querySelector('.' + name);
   if (!text) {
    output?.remove();
    return;
   }
   if (!output) {
    output = document.createElement('span');
-   output.className = 'save-error';
+   output.className = name;
    output.setAttribute('role','alert');
    cell.append(output);
   }
@@ -843,48 +845,57 @@ SCRIPT = latest_save.SCRIPT + r'''
    const repositories = page.querySelector('[data-rust-repositories]');
    if (repositories) repositories.textContent = doc.querySelector('[data-rust-repositories]')?.textContent ?? '';
    for (const [lane,number] of lanes) {
-    const shown = doc.querySelector('[data-lane="' + CSS.escape(lane.dataset.lane) + '"]')?.dataset.shown;
+    const updated = doc.querySelector('[data-lane="' + CSS.escape(lane.dataset.lane) + '"]')?.dataset;
     // A save that started after this read has the newer value.
-    if (shown === undefined || settled(lane) !== number) continue;
+    if (!updated || settled(lane) !== number) continue;
+    // Another person changed this setting. Keep the old setting for the typed count, so the server refuses the save as a conflict.
+    if (lane.querySelector('input').dirty && updated.setting !== lane.dataset.setting) continue;
+    lane.dataset.setting = updated.setting;
     const edit = edits.get(lane.dataset.lane);
-    if (edit) edit.saved(shown);
-    else showCount(lane,shown);
+    if (edit) edit.saved(updated.shown);
+    else showCount(lane,updated.shown);
    }
+   for (const output of page.querySelectorAll('.read-error')) output.remove();
   } catch {
-   if (request === limitRequest) notice(control,'Refresh Machines to see the current values.');
+   if (request === limitRequest) notice(control,'Refresh Machines to see the current values.','read-error');
   }
  }
 
  // The saves of this page go one at a time. A newer choice replaces a waiting one of the same setting.
- function save(key,value,control,stored,show,fields,afterSave) {
+ function save(key,value,control,shown,show,fields,afterSave) {
   if (!edits.has(key)) {
    const edit = {control,press:0,open:0};
    const choose = pageLatestSave({
-    saved:stored, show, failed:error => notice(edit.control,error.message),
+    saved:shown, show, failed:error => notice(edit.control,error.message),
     async send(next) {
      const press = ++edit.press;
      edit.open++;
      const request = pending.then(() => press === edit.press
-      ? requestSettingSave({page:'machines',...fields(next,stored)}) : {result:{replaced:true}});
+      ? requestSettingSave({page:'machines',...fields(next,shown)}) : {result:{replaced:true}});
      pending = request.catch(() => {});
      let reply;
-     // The next save reads the stored value one step after this one ends, so add no step here.
+     // The next save reads the values of this reply one step after this one ends, so add no step here.
      try { reply = await request; } finally { edit.open--; }
      const {response,result} = reply;
      if (result.replaced) return result;
+     const before = shown;
      if (typeof result.live_value === 'string') {
-      stored = result.live_value;
-      choose.saved(stored);
-     } else if (response.ok) stored = next;
+      shown = result.live_value;
+      choose.saved(shown);
+     } else if (response.ok) shown = next;
+     const {dataset} = edit.control;
+     if (dataset.lane) dataset.setting = result.setting_value ?? (response.ok ? next : dataset.setting);
+     // A refusal with a new shown value tells that another person changed a setting.
+     if (!response.ok && shown !== before) void refreshShared(edit.control);
      if (!response.ok) throw new Error(result.reason || 'The setting could not be saved.');
      notice(edit.control,'');
-     afterSave?.(edit.control);
-     return stored;
+     afterSave?.(edit.control,before);
+     return shown;
     }
    });
    edit.choose = choose;
    edit.saved = value => {
-    stored = value;
+    shown = value;
     choose.saved(value);
    };
    edits.set(key,edit);
@@ -906,7 +917,10 @@ SCRIPT = latest_save.SCRIPT + r'''
   const key = lane.dataset.lane;
   delete lane.querySelector('input').dirty;
   save(key,value,lane,lane.dataset.shown,current => showCount(lane,current),
-   (value,shown_value) => ({key,value,shown_value}),key.endsWith('.rust') ? refreshShared : undefined);
+   value => ({key,value,shown_value:lane.dataset.setting}),(control,before) => {
+    // A GPU count from 0 can add a repository to the Rust count on AWS.
+    if (key.endsWith('.rust') || (key === 'work.aws.gpu' && before === '0')) void refreshShared(control);
+   });
  }
 
  function switchEdit(button,row,list) {

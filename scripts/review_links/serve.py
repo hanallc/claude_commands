@@ -6076,7 +6076,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def tune_save(self, fields: dict[str, str]) -> None:
         if fields["page"] == machines_page.PAGE:
             outcome = machines_page.save(fields["key"], fields["value"], machines_page.state_directory(),
-                                         shown=fields.get("shown_value", ""))
+                                         setting_value=fields.get("shown_value", ""))
         else:
             outcome = console_tune.save(fields["page"], fields["key"], fields["value"])
         result = outcome.result
@@ -6085,6 +6085,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         }
         if outcome.live_read_at is not None:
             response["live_read_at"] = outcome.live_read_at
+        if outcome.setting_value is not None:
+            response["setting_value"] = outcome.setting_value
         if isinstance(result, console_tune.Refused):
             self.json_response(400, {**response, "reason": result.reason})
         elif isinstance(result, console_tune.SaveConflict):

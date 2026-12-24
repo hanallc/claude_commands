@@ -38,7 +38,8 @@ class BuildLimitSaveTests(unittest.TestCase):
                                        ("off", "on", target_config.CappedLane(1))):
                 with self.subTest(value=new):
                     self.assertIsInstance(publish_fixture_limit(key, new, old), console_tune.Saved)
-                    self.assertIsInstance(publish_fixture_limit(key, new, old), console_tune.SaveConflict)
+                    # A repeat finds the new value and records no second change.
+                    self.assertIsInstance(publish_fixture_limit(key, new, old), console_tune.Saved)
                     registry = conf.read("build_targets")
                     for repository in ("claude_commands", "hana"):
                         self.assertEqual(target_config.enabled_lane_limit(registry, "mac-linux", repository), expected)
@@ -165,9 +166,10 @@ class BuildLimitSaveTests(unittest.TestCase):
         env = fixture_git_environment(directory)
         _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-        for case, initial, requested, second_writer in (
-            ("already changed to the requested value", "5", "5", False),
-            ("another tune writer changed the setting after the console read", "4", "6", True),
+        for case, initial, requested, second_writer, expected in (
+            ("already changed to the requested value", "5", "5", False, console_tune.Saved()),
+            ("another tune writer changed the setting after the console read", "4", "6", True,
+             console_tune.SaveConflict(console_tune.CHANGED_LIMIT)),
         ):
             with self.subTest(case=case):
                 config_dir = directory / requested
@@ -184,8 +186,33 @@ class BuildLimitSaveTests(unittest.TestCase):
                     with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
                         self.assertEqual([change.value for change in journal.changes], ["5"] if second_writer else [])
 
-                self.assertEqual(outcome, console_tune.SaveConflict(console_tune.CHANGED_LIMIT))
+                self.assertEqual(outcome, expected)
                 self.assertIn(f"{key}=5", config.read_text(encoding="utf-8"))
+
+    def test_a_repeat_saves_only_the_keys_that_do_not_have_their_new_value(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(directory)
+        _ = subprocess.run(["git", "init", "-q", str(directory)], env=env,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        config = directory / "build_targets.conf"
+        changes = [console_tune.SettingChange("cap.first", "0.157", "0.3"), console_tune.SettingChange("cap.second", "0.25", "0.3")]
+        with (mock.patch.dict("os.environ", {**env, "CONF_DIR": str(directory),
+                                             "XDG_STATE_HOME": str(directory / "state"), "USER_ZONE": "UTC"}),
+              mock.patch.object(live_settings, "start_readers"),
+              mock.patch.object(live_settings, "write_mac_values") as write_mac):
+            # The first key has a third value, so the save changes no key.
+            _ = config.write_text("cap.first=0.4\ncap.second=0.25\n", encoding="utf-8")
+            self.assertIsInstance(publish_fixture_changes("build_targets", changes), console_tune.SaveConflict)
+            self.assertEqual(config.read_text(encoding="utf-8"), "cap.first=0.4\ncap.second=0.25\n")
+            write_mac.assert_not_called()
+
+            _ = config.write_text("cap.first=0.3\ncap.second=0.25\n", encoding="utf-8")
+            for _ in range(2):
+                self.assertIsInstance(publish_fixture_changes("build_targets", changes), console_tune.Saved)
+                self.assertEqual(config.read_text(encoding="utf-8"), "cap.first=0.3\ncap.second=0.3\n")
+            write_mac.assert_called_once_with("build_targets", {"cap.second": "0.3"}, order=1)
+            with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+                self.assertEqual([(change.key, change.value) for change in journal.changes], [("cap.second", "0.3")])
 
     def test_a_save_of_several_keys_changes_all_or_none(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))

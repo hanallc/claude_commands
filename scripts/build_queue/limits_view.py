@@ -18,6 +18,7 @@ class LocalRole(StrEnum):
     HOME = "home"
     NATIVE = "native"
     GUEST = "guest"
+    OTHER = "other"
 
 
 @dataclass(frozen=True)
@@ -57,13 +58,13 @@ def editable_lane_count(value: str) -> str:
     raise ValueError("Enter a nonnegative whole number for the lane limit.")
 
 
-def local_role(target: target_config.Target) -> LocalRole | None:
+def local_role(target: target_config.Target) -> LocalRole:
     """Tell the home machine, a native Mac and a Linux guest apart from the other targets."""
     if isinstance(target, target_config.LocalTarget):
         return LocalRole.HOME
     if target.platform == "macos":
         return LocalRole.NATIVE
-    return LocalRole.GUEST if target_config.is_gate_guest(target) else None
+    return LocalRole.GUEST if target_config.is_gate_guest(target) else LocalRole.OTHER
 
 
 def lane_keys(config: conf.ConfigRead, target: str) -> list[str]:
@@ -80,7 +81,7 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, str]:
     if "targets" in entries:
         try:
             names += [target.name for target in target_config.read_targets(
-                configuration=config, purpose=target_config.RegistryRead.PLACEMENT) if local_role(target) is not None]
+                configuration=config, purpose=target_config.RegistryRead.PLACEMENT) if local_role(target) is not LocalRole.OTHER]
         except conf.Unusable:
             pass
     keys = [key for name in dict.fromkeys(names) for key in lane_keys(config, name)]

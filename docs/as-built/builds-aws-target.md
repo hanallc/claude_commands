@@ -2620,23 +2620,35 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   When all the keys are 0, a save sets each key. A kind with no key shows 0 and has no control.
   Zero stops new work. A positive whole number limits concurrent runs. The page dims the counts when the switch is off.
 - **Mac row**: the key `label.<target>` gives the row name. The default is the capitalized target name.
-  The Linux count is the lane of the Linux guest. It is 0 when the guest is off. A count of 1 or more turns the guest on.
+  The Linux count is the lane of the Linux guest. While the Mac is on, it is 0 when the guest is off.
+  While the Mac is off, it is the lane of the guest. A count of 1 or more turns the guest on.
   With more than one Mac, the first `ssh.hops` host of the guest names the `host` of its Mac.
   The GPU count is 1 when `gpu_test_targets` names the Mac and its `hana` lane is above 0.
+  A save of GPU count 1 adds the Mac to `gpu_test_targets`. When the `hana` lane is 0, the same save sets it to 1.
+  When the Rust count is 0, the page refuses a GPU count of 1 and tells the user to set Rust first.
   The Mac switch also sets the guest switch. Off keeps the Linux count in the guest lane.
   The `claude_commands` lane of the Mac is work that needs a Mac. It has no control on the page.
   When that lane is above 0, a note below the table names the Mac.
 - **AWS row**: the uses are the targets with matching `lanes.*` and `cap.*` keys. One switch sets `enabled.<target>` for all of them.
   The switch is on when at least one of these targets is on. It writes no count and no cap, so a count of 0 stays 0.
-  GPU runs also use the Rust count, so the GPU count is the smaller of the two Hana lanes.
+  GPU runs also use the `hana` lane, so the shown GPU count is the smaller of the two Hana lanes.
+  A save of a GPU count also raises the `hana` lane to that count when the lane is lower. It never lowers the lane.
+  The page refuses a GPU count above the shown Rust count and tells the user to set Rust first.
+  A Hana test on AWS always needs a producer permission, also after a raise of the `hana` lane.
+  `routed_gpu_refusal` lets only a check start without a permission.
   Each kind shows its highest hourly cap. A save sets each cap of the kind.
   A note names the repositories that a new Rust count changes. `machine_work.selected_keys` selects them for the note and for the save.
-  A Rust save reads the note again. A second note tells that GPU tests need a permission while their target is in `pinned_targets`.
+  A Rust save reads the note and the shown GPU count again. A GPU save on AWS does the same when the shown count was 0. No save waits for this read. A second note tells that GPU tests need a permission while their target is in `pinned_targets`.
   The trial run cap below the table uses `cap.trial` in `cloud_gate.conf`.
-- One save sends one control and changes only the keys of that control. To open the page writes nothing.
-  The save is one step: all its keys change, or none. It holds the journal lock and checks each displayed value and each new value first.
+- One save sends one control and changes only the keys of that control. A GPU save can also raise the `hana` lane. To open the page writes nothing.
+  The save is one step: all its keys change, or none. It holds the journal lock and checks each earlier value and each new value first.
   It then records all the changes with one save order and writes the file one time.
-  A refused value, a changed value or a failed write changes no key. After a stop between the journal and the file, the next restore applies all the changes.
+  A key that already has its new value stays. Each other value that differs from the earlier one stops the save.
+  For a count, the page sends the count in the settings (`machine_work.setting_count`) as the earlier value.
+  The shown GPU count can be lower than the GPU count in the settings, so a Rust save makes no conflict for a GPU save.
+  A conflict reply gives the new count in the settings, so the next press works.
+  A read of the page keeps the old count in the settings while the user types a count or a save of it is open.
+  A stopped save, a refused value or a failed write changes no key. After a stop between the journal and the file, the next restore applies all the changes.
   The save sends all its values to the Mac in one command. Main gets one commit for each key, and one push sends them.
 - **machines** and **test_machines** show the ordered lists in `cloud_gate.conf`, including types that are off.
   Each row shows the lowest current Spot price and its zone in the configured regions.

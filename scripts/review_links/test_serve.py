@@ -3539,11 +3539,15 @@ const choose=async(group,target,when)=>{
             token = cast(dict[str, str], json.loads(reply.body))["token"]
             for fields, expected in ((form, 403), ({**form, "token": token, "value": "0"}, 400),
                     ({**form, "token": token, "key": "work.other.gpu"}, 400),
-                    ({**form, "token": token, "key": "work.natedev.rust"}, 400),
-                    ({**form, "token": token, "key": key}, 400),
-                    ({**form, "token": token, "key": "gpu_test_repositories"}, 400)):
+                    ({**form, "token": token, "key": "work.natedev.rust"}, 400)):
                 status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
                 self.assertEqual(status, expected)
+            for stored_key in (key, "gpu_test_repositories"):
+                with self.subTest(stored_key=stored_key):
+                    fields = {"page": "machines", "key": stored_key, "value": "3", "token": token}
+                    status, body = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(cast(dict[str, object], json.loads(body))["reason"], "This Machines action is unavailable.")
             publish.assert_not_called()
             status, body = self.post(console_tune.PAGE_PATH, urlencode({**form, "token": token}), origin=origin)
             self.assertEqual(status, 200)
@@ -3553,14 +3557,14 @@ const choose=async(group,target,when)=>{
             publish.assert_called_once()
             self.assertEqual(publish.call_args.args[0],
                              (*console_tune.CONSOLE_TUNE, console_tune.MACHINE_SETTINGS, "--", document, key, "4", "3"))
-            # The page shows an old value, or the journal finds another writer after the check of the shown value.
+            # The page sends an old setting, or the journal finds another writer after the check of the setting.
             for shown, calls in (("4", 1), ("3", 2)):
                 with self.subTest(shown=shown):
                     stale = {**form, "token": token, "value": "5", "shown_value": shown}
                     status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
                     self.assertEqual(status, 409)
                     conflict = cast(dict[str, object], json.loads(body))
-                    self.assertEqual(conflict["live_value"], "3")
+                    self.assertEqual((conflict["live_value"], conflict["setting_value"]), ("3", "3"))
                     self.assertIsInstance(conflict["live_read_at"], float)
                     self.assertEqual(publish.call_count, calls)
             self.assertIn(f"{key}=3", config.read_text())

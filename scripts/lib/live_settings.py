@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 import shlex
 import sys
 import tempfile
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, NoReturn
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
@@ -293,8 +293,8 @@ def _write_rows(pending: LockedJournal, stem: str, rows: Sequence[tuple[str, Set
                 *, waiting: Sequence[WaitingChange] = ()) -> None:
     """Record all rows in the journal, then write the file one time.
 
-    After a stop between the two writes, the next restore applies all rows. After a failed file write, the earlier
-    journal returns, so no later restore applies a row of the failed save.
+    After a stop between the two writes, the next restore applies all rows. After a failed write of the journal
+    or the file, the earlier journal returns, so no later restore applies a row of the failed save.
     """
     path = conf.path(stem)
     source = text = path.read_text(encoding="utf-8")
@@ -304,7 +304,11 @@ def _write_rows(pending: LockedJournal, stem: str, rows: Sequence[tuple[str, Set
         text = _setting_text(text, key, save.value, setting, save.action)
         _ = pending.accept(stem, key, save)
     pending.changes.extend(waiting)
-    pending.save()
+    try:
+        pending.save()
+    except AtomicDurabilityUnconfirmed as error:
+        # The journal on disk has the new rows, but the file does not have their values.
+        _return_journal(before, error)
     if text == source:
         return
     try:
@@ -312,9 +316,17 @@ def _write_rows(pending: LockedJournal, stem: str, rows: Sequence[tuple[str, Set
     except AtomicDurabilityUnconfirmed:
         # The file has all the new values, so the journal keeps them.
         raise
-    except OSError:
+    except OSError as error:
+        _return_journal(before, error)
+
+
+def _return_journal(before: LockedJournal, error: OSError) -> NoReturn:
+    """Save the earlier journal, then raise the error of the failed save, also when this write fails."""
+    try:
         before.save()
-        raise
+    except OSError as second:
+        raise error from second
+    raise error
 
 
 def _commit_row(checkout: Path, relative: str, change: WaitingChange, orders: SaveOrders, pending: LockedJournal) -> None:

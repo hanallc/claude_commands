@@ -120,7 +120,7 @@ def count(registry: conf.ConfigRead, row: Row, kind: Kind) -> int:
     keys = row.keys[kind]
     match row.place, kind:
         case Place.MAC, Kind.GPU:
-            return int(row.name in gpu_targets(registry) and _hana_lane(registry, row) > 0)
+            return int(row.name in gpu_targets(registry) and lane(registry, _hana_lane_key(row)) > 0)
         case Place.MAC, Kind.LINUX if switched_on(registry, row) and not target_config.target_enabled(registry, row.guest):
             return 0
         case Place.AWS, Kind.GPU:
@@ -130,8 +130,18 @@ def count(registry: conf.ConfigRead, row: Row, kind: Kind) -> int:
             return max((lane(registry, key) for key in keys), default=0)
 
 
-def _hana_lane(registry: conf.ConfigRead, row: Row) -> int:
-    return lane(registry, target_config.lane_key(row.name, 'hana'))
+def setting_count(registry: conf.ConfigRead, row: Row, kind: Kind) -> int:
+    """Give the count in the settings. The Rust count can make the shown GPU count lower."""
+    if kind is not Kind.GPU:
+        return count(registry, row, kind)
+    if row.place is Place.MAC:
+        return int(row.name in gpu_targets(registry))
+    return max((lane(registry, key) for key in row.keys[kind]), default=0)
+
+
+def _hana_lane_key(row: Row) -> str:
+    """Name the lane that each GPU run on a Mac also uses."""
+    return target_config.lane_key(row.name, 'hana')
 
 
 def cap_keys(registry: conf.ConfigRead, name: str) -> tuple[str, ...]:
@@ -193,6 +203,12 @@ def shown(registry: conf.ConfigRead, control: str) -> str:
             raise ValueError(NO_SETTING)
 
 
+def setting_value(registry: conf.ConfigRead, control: str) -> str:
+    """Give the value in the settings that a save of a control compares."""
+    action, _, setting = control.partition('.')
+    return str(setting_count(registry, *_work(registry, setting))) if action == 'work' else shown(registry, control)
+
+
 def read_value(control: str, value: str) -> str:
     """Check the form of a new value and give its stored spelling."""
     if control.startswith('switch.'):
@@ -239,22 +255,26 @@ def changes(registry: conf.ConfigRead, control: str, value: str) -> tuple[Settin
 
 def _work_values(registry: conf.ConfigRead, row: Row, kind: Kind, new: int) -> dict[str, str]:
     if row.place is Place.MAC and kind is Kind.GPU:
-        return {GPU_TARGETS: _gpu_target_value(registry, row, new)}
-    keys = selected_keys(registry, row, kind)
-    if row.place is Place.AWS and kind is Kind.GPU and any(new > lane(registry, key.removesuffix(GPU_TESTS)) for key in keys):
-        raise ValueError(f'Set Rust on {row.label} to {new} first.')
-    values = dict.fromkeys(keys, str(new))
+        return {GPU_TARGETS: _gpu_target_value(registry, row, new)} | _raised_lanes(registry, row, (_hana_lane_key(row),), new)
+    values = dict.fromkeys(selected_keys(registry, row, kind), str(new))
+    if row.place is Place.AWS and kind is Kind.GPU:
+        return values | _raised_lanes(registry, row, [key.removesuffix(GPU_TESTS) for key in values], new)
     if row.guest and kind is Kind.LINUX and new and switched_on(registry, row):
         values[f'enabled.{row.guest}'] = 'on'
     return values
+
+
+def _raised_lanes(registry: conf.ConfigRead, row: Row, lanes: Iterable[str], new: int) -> dict[str, str]:
+    """Raise each repository lane that is too low for a new GPU count. The Rust count of the row is the limit."""
+    if new > count(registry, row, Kind.RUST):
+        raise ValueError(f'Set Rust on {row.label} to {new} first.')
+    return {key: str(new) for key in lanes if lane(registry, key) < new}
 
 
 def _gpu_target_value(registry: conf.ConfigRead, row: Row, new: int) -> str:
     """Add the Mac to the targets of GPU tests, or remove it."""
     if new > 1:
         raise ValueError('Enter 0 or 1.')
-    if new and not _hana_lane(registry, row):
-        raise ValueError(f'Set Rust on {row.label} to 1 first.')
     names = gpu_targets(registry)
     if new and row.name not in names:
         ordered = target_config.machine_names(registry)
@@ -269,6 +289,14 @@ def _gpu_target_value(registry: conf.ConfigRead, row: Row, new: int) -> str:
 
 
 def _changed(config: conf.ConfigRead, wanted: Mapping[str, str]) -> tuple[SettingChange, ...]:
+    """List the keys whose stored value or value on this host differs from the new value.
+
+    The save refuses a key with a host override and gives the reason.
+    """
     stored = _stored(config)
+
+    def agrees(key: str, new: str) -> bool:
+        return all(console_tune.same_value(key, stored[name].value, new) for name in {key, config.effective_key(key)})
+
     return tuple(SettingChange(key, stored[key].value if key in stored else '', new) for key, new in wanted.items()
-                 if key not in stored or not console_tune.same_value(key, stored[key].value, new))
+                 if key not in stored or not agrees(key, new))

@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from typing import override
 import unittest
@@ -79,8 +80,8 @@ class MachineWorkTests(unittest.TestCase):
         _ = path.write_text(text)
         return console_tune.Saved()
 
-    def save(self, key: str, value: str, shown: str = '') -> console_tune.TuneOutcome:
-        return machines_page.save(key, value, self.folder, shown=shown)
+    def save(self, key: str, value: str, setting_value: str = '') -> console_tune.TuneOutcome:
+        return machines_page.save(key, value, self.folder, setting_value=setting_value)
 
     def applied(self, key: str, value: str) -> bool:
         return machines_page.save_applied(key, value, self.folder)
@@ -106,7 +107,7 @@ class MachineWorkTests(unittest.TestCase):
         self.assertEqual(self.counts()['mac'], (0, 1, 0))
 
     def test_each_control_saves_its_keys_in_file_order(self) -> None:
-        for key, value, shown, live, expected in (
+        for key, value, setting, live, expected in (
             ('work.natedev.linux', '2', '0', '2', [('lanes.natedev.claude_commands', '2')]),
             ('work.natedev.rust', '3', '2', '3', [('lanes.natedev.hana', '3'), ('lanes.natedev.cargo-liner', '3')]),
             ('work.natedev.gpu', '0', '1', '0', [('lanes.natedev.hana.gpu_tests', '0')]),
@@ -115,7 +116,7 @@ class MachineWorkTests(unittest.TestCase):
             ('work.mac.gpu', '0', '1', '0', [('gpu_test_targets', 'natedev hana-gpu')]),
             ('work.aws.linux', '9', '10', '9', [('lanes.claude-aws.claude_commands', '9')]),
             ('work.aws.rust', '5', '4', '5', [('lanes.cargo-aws.cargo-liner', '5'), ('lanes.hana-gpu.hana', '5')]),
-            ('work.aws.gpu', '3', '4', '3', [('lanes.hana-gpu.hana.gpu_tests', '3')]),
+            ('work.aws.gpu', '3', '6', '3', [('lanes.hana-gpu.hana.gpu_tests', '3')]),
             ('switch.natedev', 'off', 'on', 'off', [('enabled.natedev', 'off')]),
             ('switch.mac', 'off', 'on', 'off', [('enabled.mac', 'off'), ('lanes.mac-linux.claude_commands', '0')]),
             ('switch.aws', 'off', 'on', 'off', [('enabled.hana-gpu', 'off'), ('enabled.claude-aws', 'off')]),
@@ -128,14 +129,14 @@ class MachineWorkTests(unittest.TestCase):
             with self.subTest(key=key, value=value):
                 self.reset()
                 self.assertFalse(self.applied(key, value))
-                outcome = self.save(key, value, shown)
+                outcome = self.save(key, value, setting)
                 self.assertIsInstance(outcome.result, console_tune.Saved)
                 self.assertEqual(outcome.live, conf.UsableLiveValue(live))
                 self.assertEqual(self.writes, expected)
                 self.assertTrue(self.applied(key, value))
                 self.assertEqual(machines_page.live_value(key), live)
-                if shown:
-                    self.assertIsInstance(self.save(key, value, shown).result, console_tune.SaveConflict)
+                if setting:
+                    self.assertIsInstance(self.save(key, value, setting).result, console_tune.SaveConflict)
                 self.assertEqual(self.writes, expected)
 
     def test_a_count_from_zero_opens_each_repository(self) -> None:
@@ -172,14 +173,18 @@ class MachineWorkTests(unittest.TestCase):
         self.assertEqual(self.writes, [('gpu_test_targets', 'mac natedev hana-gpu')])
 
     def test_a_refused_value_writes_nothing(self) -> None:
-        for replacement, key, value, shown, reason in (
+        for replacement, key, value, setting, reason in (
             # The cargo-liner lane accepts 2 and comes first. The hana lane refuses it.
             ((), 'work.mac.rust', '2', '1', 'outside range 0..1'),
             ((), 'work.mac.gpu', '2', '1', 'Enter 0 or 1.'),
-            ((('lanes.mac.hana=1', 'lanes.mac.hana=0'),), 'work.mac.gpu', '1', '0', 'Set Rust on Mac to 1 first.'),
+            ((('lanes.mac.hana=1', 'lanes.mac.hana=0'), ('lanes.mac.cargo-liner=1', 'lanes.mac.cargo-liner=0')),
+             'work.mac.gpu', '1', '1', 'Set Rust on Mac to 1 first.'),
             ((('gpu_test_targets=mac natedev hana-gpu', 'gpu_test_targets=mac'),), 'work.mac.gpu', '0', '1',
              'Keep one machine for GPU runs.'),
-            ((), 'work.aws.gpu', '5', '4', 'Set Rust on AWS to 5 first.'),
+            ((), 'work.aws.gpu', '5', '6', 'Set Rust on AWS to 5 first.'),
+            ((('lanes.hana-gpu.hana=4', 'lanes.hana-gpu.hana=0'),), 'work.aws.gpu', '5', '6', 'Set Rust on AWS to 5 first.'),
+            ((('lanes.hana-gpu.hana=4', 'lanes.hana-gpu.hana=0'), ('lanes.cargo-aws.cargo-liner=3', 'lanes.cargo-aws.cargo-liner=0')),
+             'work.aws.gpu', '5', '6', 'Set Rust on AWS to 5 first.'),
             ((), 'work.natedev.rust', '-1', '2', 'nonnegative whole number'),
             ((), 'work.natedev.rust', '3', '', 'nonnegative whole number'),
             ((('enabled.natedev=on', 'enabled.natedev=on\nenabled.natedev.mac=off'),), 'switch.natedev', 'off', 'on', 'host override'),
@@ -195,42 +200,143 @@ class MachineWorkTests(unittest.TestCase):
             with self.subTest(key=key, value=value):
                 self.reset(*replacement)
                 self.assertFalse(self.applied(key, value))
-                self.assert_refused(self.save(key, value, shown), reason)
+                self.assert_refused(self.save(key, value, setting), reason)
 
-    def test_an_older_shown_value_is_a_conflict(self) -> None:
-        for key, value, shown, live in (('work.aws.rust', '6', '5', '4'), ('switch.aws', 'off', 'off', 'on')):
+    def test_a_gpu_save_raises_only_a_hana_lane_that_is_too_low(self) -> None:
+        aws_hana, aws_gpu, mac_hana = 'lanes.hana-gpu.hana', 'lanes.hana-gpu.hana.gpu_tests', 'lanes.mac.hana'
+        aws_closed, mac_closed = (f'{aws_hana}=4', f'{aws_hana}=0'), (f'{mac_hana}=1', f'{mac_hana}=0')
+        mac_out = ('gpu_test_targets=mac natedev hana-gpu', 'gpu_test_targets=natedev hana-gpu')
+        # The Rust count is the higher of the cargo-liner lane (AWS 3, Mac 1) and the Hana lane.
+        for name, value, setting, replacements, rust, expected in (
+            # Hana is at 0.
+            ('aws', '2', '0', (aws_closed, (f'{aws_gpu}=6', f'{aws_gpu}=0')), 3, [(aws_hana, '2'), (aws_gpu, '2')]),
+            ('aws', '3', '6', (aws_closed,), 3, [(aws_hana, '3'), (aws_gpu, '3')]),
+            ('mac', '1', '0', (mac_closed, mac_out), 1, [('gpu_test_targets', 'mac natedev hana-gpu'), (mac_hana, '1')]),
+            # The GPU setting already has the new count.
+            ('aws', '3', '3', (aws_closed, (f'{aws_gpu}=6', f'{aws_gpu}=3')), 3, [(aws_hana, '3')]),
+            ('mac', '1', '1', (mac_closed,), 1, [(mac_hana, '1')]),
+            # Hana is above 0 and below the new count.
+            ('aws', '3', '6', ((f'{aws_hana}=4', f'{aws_hana}=1'),), 3, [(aws_hana, '3'), (aws_gpu, '3')]),
+            # Hana is at the new count or above it.
+            ('aws', '4', '6', (), 4, [(aws_gpu, '4')]),
+            ('aws', '3', '2', ((f'{aws_gpu}=6', f'{aws_gpu}=2'),), 4, [(aws_gpu, '3')]),
+            ('mac', '1', '0', (mac_out,), 1, [('gpu_test_targets', 'mac natedev hana-gpu')]),
+            # The GPU count goes down.
+            ('aws', '1', '2', ((f'{aws_gpu}=6', f'{aws_gpu}=2'),), 4, [(aws_gpu, '1')]),
+            ('aws', '0', '6', (aws_closed,), 3, [(aws_gpu, '0')]),
+            ('mac', '0', '1', (), 1, [('gpu_test_targets', 'natedev hana-gpu')]),
+        ):
+            with (self.subTest(name=name, value=value, replacements=replacements),
+                  mock.patch.object(console_tune, 'publish_changes', side_effect=self.publish) as publish):
+                self.reset(*replacements)
+                key = f'work.{name}.gpu'
+                self.assertFalse(self.applied(key, value))
+                outcome = self.save(key, value, setting)
+                self.assertIsInstance(outcome.result, console_tune.Saved)
+                self.assertEqual((outcome.live, outcome.setting_value), (conf.UsableLiveValue(value), value))
+                self.assertEqual(self.writes, expected)
+                publish.assert_called_once()
+                self.assertTrue(self.applied(key, value))
+                self.assertEqual(self.counts()[name][1:], (rust, int(value)))
+
+    def test_the_repositories_note_names_hana_after_a_gpu_save(self) -> None:
+        self.reset(('lanes.hana-gpu.hana=4', 'lanes.hana-gpu.hana=0'))
+        self.assertIn('The Rust count on AWS is for cargo-liner.<', self.work_card())
+        self.assertIsInstance(self.save('work.aws.gpu', '1', '6').result, console_tune.Saved)
+        self.assertIn('The Rust count on AWS is for cargo-liner and hana.<', self.work_card())
+
+    def test_a_host_override_gives_its_reason_also_when_the_stored_value_is_the_new_value(self) -> None:
+        host = conf.local_host_key_name()
+        other = next(name for name in ('mac', 'natedev') if name != host)
+        path = self.folder / 'build_targets.conf'
+        for key, value, setting, live, old, new in (
+            ('switch.natedev', 'off', 'on', 'on', 'enabled.natedev=on', f'enabled.natedev=off\nenabled.natedev.{host}=on'),
+            ('work.natedev.linux', '2', '1', '1', 'lanes.natedev.claude_commands=0',
+             f'lanes.natedev.claude_commands=2\nlanes.natedev.claude_commands.{host}=1'),
+            # The GPU save also raises the hana lane. The override of that lane stops the save of both keys.
+            ('work.aws.gpu', '2', '6', '0', 'lanes.hana-gpu.hana=4',
+             f'lanes.hana-gpu.hana=2\nlanes.hana-gpu.hana.{host}=0'),
+            # The override of the other host comes first and agrees. The override of this host differs.
+            ('switch.natedev', 'off', 'on', 'on', 'enabled.natedev=on',
+             f'enabled.natedev=off\nenabled.natedev.{other}=off\nenabled.natedev.{host}=on'),
+            # The stored guest value is the new value, but its override differs and stops the save of the other keys too.
+            ('switch.mac', 'off', 'on', 'on', 'enabled.mac-linux=off', f'enabled.mac-linux=off\nenabled.mac-linux.{host}=on'),
+        ):
             with self.subTest(key=key):
-                outcome = self.save(key, value, shown)
-                self.assertEqual(outcome.result, console_tune.SaveConflict(console_tune.CHANGED_LIMIT))
+                self.reset((old, new))
+                before = path.read_bytes()
+                outcome = self.save(key, value, setting)
+                self.assert_refused(outcome, 'host override')
                 self.assertEqual(outcome.live, conf.UsableLiveValue(live))
-                self.assertEqual(self.writes, [])
+                self.assertFalse(self.applied(key, value))
+                self.assertEqual(path.read_bytes(), before)
 
-    def test_a_failed_save_changes_no_key_and_a_repeat_saves_all(self) -> None:
-        for key, value, shown, live, expected in (
-            ('work.aws.rust', '6', '4', '4', [('lanes.cargo-aws.cargo-liner', '6'), ('lanes.hana-gpu.hana', '6')]),
-            ('switch.aws', 'off', 'on', 'on', [('enabled.hana-gpu', 'off'), ('enabled.claude-aws', 'off')]),
-            ('cap.rust', '0.4', '', '0.25', [('cap.cargo-aws.cargo-liner', '0.4'), ('cap.hana-gpu.hana', '0.4')]),
+    def test_a_host_override_that_agrees_or_is_for_another_host_does_not_stop_the_save(self) -> None:
+        host = conf.local_host_key_name()
+        other = next(name for name in ('mac', 'natedev') if name != host)
+        for overrides in ((f'{host}=off',), (f'{other}=on',), (f'{host}=off', f'{other}=on'), (f'{other}=on', f'{host}=off')):
+            with self.subTest(overrides=overrides):
+                lines = ''.join(f'\nenabled.mac-linux.{override}' for override in overrides)
+                self.reset(('enabled.mac-linux=off', f'enabled.mac-linux=off{lines}'),
+                           ('lanes.mac-linux.claude_commands=1', 'lanes.mac-linux.claude_commands=0'))
+                self.assertIsInstance(self.save('switch.mac', 'off', 'on').result, console_tune.Saved)
+                self.assertEqual(self.writes, [('enabled.mac', 'off')])
+                self.assertTrue(self.applied('switch.mac', 'off'))
+
+    def test_an_older_setting_is_a_conflict_and_the_reply_gives_the_new_one(self) -> None:
+        for key, value, older, live, setting in (
+            ('work.aws.rust', '6', '5', '4', '4'),
+            ('switch.aws', 'off', 'off', 'on', 'on'),
+            # The page shows 4, because each GPU run also uses the Rust count.
+            ('work.aws.gpu', '3', '4', '4', '6'),
         ):
             with self.subTest(key=key):
                 self.reset()
+                outcome = self.save(key, value, older)
+                self.assertEqual(outcome.result, console_tune.SaveConflict(console_tune.CHANGED_LIMIT))
+                self.assertEqual((outcome.live, outcome.setting_value), (conf.UsableLiveValue(live), setting))
+                self.assertEqual(self.writes, [])
+                outcome = self.save(key, value, setting)
+                self.assertIsInstance(outcome.result, console_tune.Saved)
+                self.assertEqual(outcome.setting_value, value)
+
+    def test_a_rust_save_makes_no_conflict_for_the_gpu_count(self) -> None:
+        for name, rust, new_rust, gpu, new_gpu in (('aws', '4', '2', '6', '1'), ('mac', '1', '0', '1', '0')):
+            with self.subTest(name=name):
+                self.reset()
+                self.assertIsInstance(self.save(f'work.{name}.rust', new_rust, rust).result, console_tune.Saved)
+                # The shown GPU count follows Rust. The setting does not change.
+                self.assertEqual(self.counts()[name][2], int(new_rust))
+                self.assertIsInstance(self.save(f'work.{name}.gpu', new_gpu, gpu).result, console_tune.Saved)
+
+    def test_a_failed_save_changes_no_key_and_a_repeat_saves_all(self) -> None:
+        for replacement, key, value, setting, live, expected in (
+            ((), 'work.aws.rust', '6', '4', '4', [('lanes.cargo-aws.cargo-liner', '6'), ('lanes.hana-gpu.hana', '6')]),
+            ((('lanes.hana-gpu.hana=4', 'lanes.hana-gpu.hana=0'),), 'work.aws.gpu', '2', '6', '0',
+             [('lanes.hana-gpu.hana', '2'), ('lanes.hana-gpu.hana.gpu_tests', '2')]),
+            ((), 'switch.aws', 'off', 'on', 'on', [('enabled.hana-gpu', 'off'), ('enabled.claude-aws', 'off')]),
+            ((), 'cap.rust', '0.4', '', '0.25', [('cap.cargo-aws.cargo-liner', '0.4'), ('cap.hana-gpu.hana', '0.4')]),
+        ):
+            with self.subTest(key=key):
+                self.reset(*replacement)
                 self.failing = True
-                outcome = self.save(key, value, shown)
+                outcome = self.save(key, value, setting)
                 self.assertEqual(outcome.result, console_tune.SaveFailed('The journal is busy.'))
                 self.assertEqual(outcome.live, conf.UsableLiveValue(live))
                 self.assertFalse(self.applied(key, value))
                 self.failing = False
-                self.assertIsInstance(self.save(key, value, shown).result, console_tune.Saved)
+                self.assertIsInstance(self.save(key, value, setting).result, console_tune.Saved)
                 self.assertEqual(self.writes, expected)
                 self.assertTrue(self.applied(key, value))
 
     def test_a_save_keeps_the_settings_of_each_other_control(self) -> None:
         path = self.folder / 'build_targets.conf'
-        for key, value, shown in (('work.aws.rust', '5', '4'), ('work.aws.gpu', '3', '4'), ('switch.aws', 'off', 'on'),
+        for key, value, setting in (('work.aws.rust', '5', '4'), ('work.aws.gpu', '3', '6'), ('switch.aws', 'off', 'on'),
                                   ('cap.linux', '0.9', ''), ('cap.gpu', '0.5', ''), ('cap.trial', '1.2', '')):
             with self.subTest(key=key):
                 self.reset()
                 before = path.read_text()
-                self.assertIsInstance(self.save(key, value, shown).result, console_tune.Saved)
+                self.assertIsInstance(self.save(key, value, setting).result, console_tune.Saved)
                 written = {name for name, _ in self.writes}
                 kept = [[line for line in text.splitlines() if line.partition('=')[0] not in written]
                         for text in (before, path.read_text())]
@@ -256,6 +362,9 @@ class MachineWorkTests(unittest.TestCase):
         rows = machine_work.rows(conf.read('build_targets'))
         self.assertEqual([(row.name, row.label, row.guest) for row in rows],
                          [('natedev', 'natedev', ''), ('mac', 'M2', ''), ('max', 'M5', 'mac-linux'), ('aws', 'AWS', '')])
+        # The icon of each Mac has its label in a box, and the name is next to it.
+        self.assertEqual(re.findall(r'<use href="#machine-apple"/></svg><b aria-hidden="true">(\w+)</b></span>(\w+)</span></th>', self.work_card()),
+                         [('M2', 'M2'), ('M5', 'M5')])
         self.assertEqual([machines_page.live_value(f'switch.{name}') for name in ('mac', 'max')], ['on', 'off'])
         self.assertEqual(self.counts()['max'], (1, 1, 0))
         # A Mac without a guest shows 0 and has no control.
@@ -284,8 +393,8 @@ class MachineWorkTests(unittest.TestCase):
         before = places()
         self.assertEqual(self.counts()['aws'], (10, 4, 0))
         self.assertIn('data-lane="work.aws.gpu" data-shown="0"', self.work_card())
-        for value, shown in (('off', 'on'), ('on', 'off')):
-            self.assertIsInstance(self.save('switch.aws', value, shown).result, console_tune.Saved)
+        for value, setting in (('off', 'on'), ('on', 'off')):
+            self.assertIsInstance(self.save('switch.aws', value, setting).result, console_tune.Saved)
             self.assertEqual(places(), before)
             self.assertEqual(self.counts()['aws'], (10, 4, 0))
         self.assertEqual(self.writes, [
