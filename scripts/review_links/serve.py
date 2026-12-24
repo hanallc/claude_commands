@@ -28,7 +28,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import threading
 from collections.abc import Callable, Generator, Mapping
@@ -66,7 +65,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.production.development_roles import is_test_kind
 from scripts.list_stop import admission as list_admission
-from scripts.review_links import stop_view
+from scripts.review_links import capture_profile, stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
@@ -429,23 +428,34 @@ def page_screenshot(firefox: str, render_url: str, capture: new_item_dialog.Live
     """Render the live snapshot at its original viewport size."""
     request = capture.request
     limit = new_item_dialog.read_stored_image_byte_limit()
-    with tempfile.TemporaryDirectory(prefix="console-capture-") as folder:
-        profile = Path(folder)
-        output = profile / "page.png"
-        theme = int(request.dark)
-        _ = (profile / "user.js").write_text(
-            f'user_pref("ui.systemUsesDarkTheme", {theme});\n'
-            + 'user_pref("layout.css.devPixelsPerPx", "1.0");\n'
-            + 'user_pref("ui.prefersReducedMotion", 1);\n'
-            + 'user_pref("network.proxy.type", 0);\n', encoding="utf-8")
-        run_process_group([firefox, "--headless", "--no-remote", "--profile", folder,
+    settings = (f'user_pref("ui.systemUsesDarkTheme", {int(request.dark)});\n'
+                + 'user_pref("layout.css.devPixelsPerPx", "1.0");\n'
+                + 'user_pref("ui.prefersReducedMotion", 1);\n'
+                + 'user_pref("network.proxy.type", 0);\n')
+    capture_profile.remove_left_profiles()
+    with capture_profile.capture_profile(settings) as profile:
+        output = profile.folder / "page.png"
+        run_process_group([firefox, "--headless", "--no-remote", "--profile", str(profile.folder),
                            "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), render_url],
-                          timeout=15).check_returncode()
+                          timeout=15, pass_fds=(profile.lock,)).check_returncode()
         with output.open("rb") as stream:
             image = stream.read(limit + 1)
     if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > limit:
         raise OSError("Firefox did not return a PNG within the attachment limit.")
     return image
+
+
+def page_capture_failure(error: OSError | subprocess.SubprocessError) -> str:
+    """Name why a picture failed. The error text of a command holds the page address, so do not use it."""
+    match error:
+        case subprocess.TimeoutExpired():
+            return f"Firefox did not finish in {error.timeout:g} s"
+        case subprocess.CalledProcessError():
+            return f"Firefox ended with status {error.returncode}"
+        case OSError():
+            return error.strerror or " ".join(str(error).splitlines())
+        case _:
+            return type(error).__name__
 
 
 PAGE_CAPTURE_TTL_SECONDS = 600
@@ -8286,6 +8296,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def capture_page(self, key: str, firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> None:
         image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
         render_query = f"token={secrets.token_urlsafe(24)}"
+        started = time.monotonic()
         try:
             if self._stopping.is_set():
                 return
@@ -8295,8 +8306,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             render_url = urljoin(base, f"{PAGE_CAPTURE_RENDER_PATH}?{render_query}")
             png = page_screenshot(firefox, render_url, capture)
             image = new_item_dialog.PageScreenshot(png, new_item_dialog.PageViewport(request.width, request.height, request.dark))
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"review-links page capture: no picture after {time.monotonic() - started:.1f} s: "
+                  + page_capture_failure(error), file=sys.stderr)
         except conf.Unusable as error:
             print(f"review-links page capture: {error}", file=sys.stderr)
         finally:

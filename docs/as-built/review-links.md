@@ -1298,6 +1298,11 @@ Send saves the capture intent with the native item and links the List draft to i
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.
+Firefox makes the picture with a new profile folder in `/dev/shm` (`capture_profile.py`), because Firefox waits for its profile writes and a busy disk can delay them past the 15 s limit.
+The normal temporary folder holds the profile when `/dev/shm` is missing, refuses the write or has less than 256 MB free.
+The server removes the folder after each picture. The server and Firefox hold a lock on it.
+The next picture removes a folder that a stopped server left in `/dev/shm`, but only when no program holds its lock.
+When a picture fails, the server log names the reason and the time used. The line holds no page address and no page text.
 If the screenshot is already attached, the server can restore a missing lookup from the native item.
 The item retains its page data if the screenshot is unavailable.
 An invalid snapshot, source address, or viewport makes the screenshot unavailable.
