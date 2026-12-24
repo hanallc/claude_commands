@@ -78,10 +78,6 @@ class StoreError(OSError):
     code: str = "console_down"
 
 
-class IncompleteHold(StoreError):
-    """Keep a request whose saved fields do not permit replay."""
-
-
 class MessagePending(OSError):
     """The server handled the save. Only its message to the producer waits."""
 
@@ -155,10 +151,19 @@ class UnknownDestination(TypedDict):
 type PictureDestination = FiledSubmission | ListPicture | ReviewPicture | AnswerPicture | QuestionPicture | KillPicture | UnknownDestination
 
 
+class StoredAlert(TypedDict):
+    """Keep the one alert of a missing picture or a damaged file. `sent` holds the key of the confirmed alert."""
+
+    since: float
+    route: NotRequired[AlertRoute]
+    sent: NotRequired[str]
+
+
 class PictureBatch(TypedDict):
     count: int
     target: PictureDestination
     results: dict[str, dict[str, str]]
+    alert: NotRequired[StoredAlert]
 
 
 class ReleasedFile(TypedDict):
@@ -202,9 +207,13 @@ class JoinedFile(TypedDict):
 HoldFile = PendingFile | ReleasedFile | ConfirmedFile | UndoneFile | ClosingFile | JoinedFile
 
 
-class BadFile(Enum):
-    """A file in the hold folder that is not a readable hold."""
-    UNREADABLE = "unreadable"
+class NoHold(Enum):
+    """The reason that a read gives no hold."""
+    ABSENT = "absent"
+    # The file can be the only copy of a press.
+    DAMAGED = "damaged"
+    # A temporary fault stopped the read.
+    UNKNOWN = "unknown"
 
 
 class HoldHeader(Enum):
@@ -393,6 +402,9 @@ class Holds:
                  tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
+        # The sweep of the hold folder does not remove this file.
+        self._damage_alerts: Path = folder.with_name(f"{folder.name}-damaged.json")
+        self._damaged: dict[Path, StoredAlert] = self._read_damage_alerts()
         self._replay: Replay = replay
         self._check: Check | None = check
         self._picture_receipt: PictureReceipt | None = picture_receipt
@@ -409,6 +421,8 @@ class Holds:
         # The alert check copies these times to the hold files, so a restart keeps them.
         self._failed_since: dict[str, float] = {}
         self.list_stopped: bool = False
+        # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
+        self._picture_waits: dict[str, float] = {}
         self._unwritten: dict[str, ReleasedFile] = {}
         self._confirmed_during_release: set[str] = set()
         self._record_outcome: RecordHoldReplay = record_replay
@@ -430,6 +444,11 @@ class Holds:
         self._failed: dict[str, HeldResponse] = {}
         self._answering: int = 0
         self._stopping: bool = False
+
+    @property
+    def root(self) -> Path:
+        """The store that the saves of these holds change."""
+        return self._folder.parent
 
     def _file(self, hold_id: str) -> Path:
         return self._folder / f"{hold_id}.json"
@@ -455,7 +474,7 @@ class Holds:
                     if active is None or not self._unfinished(hold_id):
                         return
                     current = self._read_hold(self._file(hold_id))
-                    if current is BadFile.UNREADABLE or current["state"] not in ("pending", "applying"):
+                    if isinstance(current, NoHold) or current["state"] not in ("pending", "applying"):
                         return
                     kept = {**kept, "due": active["due"], "state": active["state"]}
                 write_text_atomic(self._file(hold_id), json.dumps(kept), new_file_mode=0o600)
@@ -464,42 +483,97 @@ class Holds:
                 return
             write_text_atomic(self._file(hold_id), json.dumps(saved), new_file_mode=0o600)
 
-    def _saved(self, path: Path) -> HoldFile | BadFile:
-        """Skip a failed read during the preliminary scan for legacy results."""
+    def _saved(self, path: Path) -> HoldFile | NoHold:
+        """Report a failed read as a result, so that a scan continues with the other files."""
         try:
             return self._read_hold(path)
         except StoreError as error:
             print(f"review-links send hold {path.name}: {error}", file=sys.stderr)
-            return BadFile.UNREADABLE
+            return NoHold.UNKNOWN
 
-    def _read_hold(self, path: Path) -> HoldFile | BadFile:
+    def _read_hold(self, path: Path) -> HoldFile | NoHold:
+        """Read one file and remember it if it is damaged. A temporary read fault changes nothing."""
+        saved = self._parse_hold(path)
+        self._track_damage(path, saved)
+        return saved
+
+    def _track_damage(self, path: Path, saved: HoldFile | NoHold) -> None:
+        """Start the alert time at the last write of a damaged file. Forget a file that is gone or readable."""
+        with self._lock:
+            if saved is NoHold.DAMAGED:
+                if path not in self._damaged:
+                    with suppress(OSError):
+                        self._damaged[path] = {"since": path.stat().st_mtime}
+            elif path in self._damaged:
+                del self._damaged[path]
+                try:
+                    self._write_damage_alerts(self._damaged)
+                except OSError as error:
+                    print(f"review-links damaged send holds: {error}", file=sys.stderr)
+
+    def _read_damage_alerts(self) -> dict[Path, StoredAlert]:
+        try:
+            alerts = cast(object, json.loads(self._damage_alerts.read_text(encoding="utf-8")))
+            if not isinstance(alerts, dict):
+                raise ValueError("The alert state is not an object.")
+            # A start finds a damaged file again if its entry has a wrong shape.
+            return {self.root / name: cast(StoredAlert, cast(object, alert))
+                    for name, alert in cast(dict[str, object], alerts).items()
+                    if isinstance(alert, dict) and isinstance(cast(dict[str, object], alert).get("since"), (int, float))}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            # The key of an alert does not change, so the sender skips an alert that it already sent.
+            print(f"review-links damaged send holds: {error}", file=sys.stderr)
+            return {}
+
+    def _write_damage_alerts(self, alerts: Mapping[Path, StoredAlert]) -> None:
+        names = {str(path.relative_to(self.root)): alert for path, alert in alerts.items()}
+        write_text_atomic(self._damage_alerts, json.dumps(names), new_file_mode=0o600)
+
+    def damaged_files(self) -> dict[Path, StoredAlert]:
+        """Return each damaged file whose alert is not sent."""
+        with self._lock:
+            return {path: alert.copy() for path, alert in self._damaged.items() if "sent" not in alert}
+
+    def still_damaged(self, path: Path) -> bool:
+        """Read the file again. A new POST or a person can replace it."""
+        with self._lock:
+            return self._saved(path) is NoHold.DAMAGED
+
+    def update_damage_alert(self, path: Path, alert: StoredAlert) -> bool:
+        """Save the alert outside the damaged file. Return whether the file is still damaged."""
+        with self._lock:
+            if path not in self._damaged:
+                return False
+            alerts = {**self._damaged, path: alert.copy()}
+            self._write_damage_alerts(alerts)
+            self._damaged = alerts
+            return True
+
+    def _parse_hold(self, path: Path) -> HoldFile | NoHold:
         try:
             saved = cast(HoldFile, json.loads(path.read_text(encoding="utf-8")))
             if saved["state"] == "joined":
                 if valid_hold_id(saved["hold"]) and saved["hold"] != path.stem:
                     return saved
             elif saved["state"] == "pending" or saved["state"] == "applying":
-                try:
-                    _ = urlsplit(saved["path"])
-                    _ = base64.b64decode(saved["body"], validate=True)
-                    if not math.isfinite(saved["due"]) or not isinstance(cast(object, saved["headers"]), dict):
-                        raise ValueError("Invalid deadline or headers.")
-                except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
-                    raise IncompleteHold(str(error)) from error
+                _ = urlsplit(saved["path"])
+                _ = base64.b64decode(saved["body"], validate=True)
+                if not math.isfinite(saved["due"]) or not isinstance(cast(object, saved["headers"]), dict):
+                    raise ValueError("Invalid deadline or headers.")
                 return saved
             elif saved["state"] in ("released", "confirmed", "undone", "closing"):
                 return saved
         except FileNotFoundError:
-            return BadFile.UNREADABLE
-        except IncompleteHold:
-            raise
+            return NoHold.ABSENT
         except OSError as error:
             raise StoreError(str(error)) from error
-        except (ValueError, KeyError, TypeError) as error:
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
             print(f"review-links send hold {path.name}: {error}", file=sys.stderr)
-            return BadFile.UNREADABLE
+            return NoHold.DAMAGED
         print(f"review-links send hold {path.name}: unknown state", file=sys.stderr)
-        return BadFile.UNREADABLE
+        return NoHold.DAMAGED
 
     @contextmanager
     def answering(self) -> Generator[None]:
@@ -519,9 +593,9 @@ class Holds:
             if hold_id in self._active or hold_id in self._failed:
                 return True
             saved = self._existing(hold_id)
-            return saved is not BadFile.UNREADABLE and saved["state"] != "closing"
+            return not isinstance(saved, NoHold) and saved["state"] != "closing"
 
-    def _existing(self, hold_id: str) -> HoldFile | BadFile:
+    def _existing(self, hold_id: str) -> HoldFile | NoHold:
         refusal = self._refusals / f"{hold_id}.json"
         try:
             _ = refusal.stat()
@@ -537,7 +611,7 @@ class Holds:
             if hold_id in self._active or hold_id in self._failed:
                 return hold_id
             saved = self._existing(hold_id)
-            return saved["hold"] if saved is not BadFile.UNREADABLE and saved["state"] == "joined" else hold_id
+            return saved["hold"] if not isinstance(saved, NoHold) and saved["state"] == "joined" else hold_id
 
     def _held_fields(self, hold_id: str) -> HeldFields:
         timer = self._timers.get(hold_id)
@@ -580,7 +654,7 @@ class Holds:
                         # This refusal has no line in the log yet.
                         continue
                     saved = self._existing(request)
-                    if saved is BadFile.UNREADABLE or saved.get("digest") != digest:
+                    if isinstance(saved, NoHold) or saved.get("digest") != digest:
                         return request
         except OSError as error:
             print(f"review-links save log: {error}", file=sys.stderr)
@@ -593,7 +667,7 @@ class Holds:
             return new_hold_id()
         with self._lock:
             existing = self._active.get(request) or self._existing(request)
-            if existing is BadFile.UNREADABLE or existing["state"] in ("closing", "joined"):
+            if isinstance(existing, NoHold) or existing["state"] in ("closing", "joined"):
                 return request
             digest = _digest(path, identity or body)
             if not self._matches_request(existing, path, body, digest):
@@ -609,7 +683,9 @@ class Holds:
             held = self.hold(path, headers, body, 0, request_id=request_id, token_checked=token_checked,
                              immediate=True, identity=identity)
             key = held["hold"]
-            claimed = not (existing or self._stopping) and key in self._timers and self._ready(key)
+            # A press that replaces a damaged file is `applying`. Its release checks the receipt first.
+            claimed = (not (existing or self._stopping) and key in self._timers
+                       and self._active[key]["state"] == "pending" and self._ready(key))
             if claimed:
                 applying: PendingFile = {**self._active[key], "state": "applying"}
                 try:
@@ -666,7 +742,12 @@ class Holds:
         with self._lock:
             while True:
                 existing = self._active.get(hold_id) or self._existing(hold_id)
-                if existing is BadFile.UNREADABLE:
+                if isinstance(existing, NoHold):
+                    if existing is NoHold.DAMAGED:
+                        # The action possibly ran. Check its receipt at once, and give no Undo time.
+                        saved["state"] = "applying"
+                        saved["due"] = time.time()
+                        seconds = 0
                     break
                 if existing["state"] == "joined":
                     return self._held_fields(existing["hold"])
@@ -756,7 +837,7 @@ class Holds:
                 return False
             if snapshot == saved:
                 current = self._read_hold(self._file(key))
-                return current is not BadFile.UNREADABLE and current["state"] in ("pending", "applying")
+                return not isinstance(current, NoHold) and current["state"] in ("pending", "applying")
         self._write(key, snapshot)
         with self._lock:
             active = self._active.get(key)
@@ -847,8 +928,6 @@ class Holds:
         self._order[hold_id] = self.order_values(hold_id, saved)
         if "failed_since" in saved:
             _ = self._failed_since.setdefault(hold_id, saved["failed_since"])
-        if saved["state"] == "applying":
-            self._recovering.add(hold_id)
         self._start_timer(hold_id, 0 if saved["state"] == "applying" else max(0.0, saved["due"] - time.time()))
 
     def _start_timer(self, hold_id: str, seconds: float) -> None:
@@ -885,7 +964,7 @@ class Holds:
             if hold_id in self._releasing or hold_id in self._replay_handlers or hold_id in self._failed:
                 return UndoResult.ALREADY_SENT
             saved = self._existing(hold_id)
-        if saved is BadFile.UNREADABLE or saved["state"] in ("closing", "joined"):
+        if isinstance(saved, NoHold) or saved["state"] in ("closing", "joined"):
             return UndoResult.MISSING
         return UndoResult.UNDONE if saved["state"] == "undone" else UndoResult.ALREADY_SENT
 
@@ -897,10 +976,11 @@ class Holds:
                 if not expect_post or hold_id in self._active or hold_id in self._failed:
                     return False
                 saved = self._existing(hold_id)
-                if saved is BadFile.UNREADABLE:
+                if saved is NoHold.ABSENT:
                     self._write(hold_id, {"state": "closing", "closed_at": time.time()})
                     return True
-                return saved["state"] == "closing"
+                # Keep a damaged file. Its POST has the complete press and can replace it.
+                return not isinstance(saved, NoHold) and saved["state"] == "closing"
             saved = self._active[hold_id]
             if saved["state"] == "pending":
                 saved["due"] = min(saved["due"], time.time())
@@ -1192,6 +1272,8 @@ class Holds:
             if not digest or digest == _digest(saved["path"], original):
                 digest = _digest(saved["path"], draft_identity(original))
         released["digest"] = digest or _digest(saved["path"], base64.b64decode(saved["body"]))
+        with self._lock:
+            self._track_pictures(hold_id, released)
         try:
             self._write(hold_id, released)
         except OSError as error:
@@ -1207,7 +1289,7 @@ class Holds:
     def pictures(self, hold_id: str) -> PictureBatch:
         with self._lock:
             saved = self._existing(hold_id)
-            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+            if not isinstance(saved, NoHold) and saved["state"] in ("released", "confirmed"):
                 if "pictures" in saved:
                     return saved["pictures"]
             raise StoreError("The words have no picture receipt yet.")
@@ -1215,12 +1297,55 @@ class Holds:
     def record_picture(self, hold_id: str, identity: str, result: dict[str, str]) -> None:
         with self._lock:
             saved = self._existing(hold_id)
-            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+            if not isinstance(saved, NoHold) and saved["state"] in ("released", "confirmed"):
                 if "pictures" in saved:
                     saved["pictures"]["results"][identity] = result
                     self._write(hold_id, saved)
+                    self._track_pictures(hold_id, saved)
                     return
             raise StoreError("The picture receipt is unavailable.")
+
+    def _track_pictures(self, hold_id: str, saved: HoldFile | NoHold) -> None:
+        """Remember the start of the alert time while a picture is due. The caller holds the lock."""
+        if not isinstance(saved, NoHold) and saved["state"] in ("pending", "applying"):
+            # The result of this save is not in its file yet.
+            return
+        _ = self._picture_waits.pop(hold_id, None)
+        if isinstance(saved, NoHold) or saved["state"] not in ("released", "confirmed") or "pictures" not in saved:
+            return
+        batch = saved["pictures"]
+        try:
+            if len(batch["results"]) < batch["count"] and ("alert" not in batch or "sent" not in batch["alert"]):
+                applied = saved["released_at"] if saved["state"] == "released" else saved["confirmed_at"]
+                self._picture_waits[hold_id] = batch["alert"]["since"] if "alert" in batch else applied
+        except (KeyError, TypeError, AttributeError) as error:
+            print(f"review-links pictures of send hold {hold_id}: {error}", file=sys.stderr)
+
+    def picture_waits(self) -> dict[str, float]:
+        """Return the start of the alert time of each applied save that waits for a picture."""
+        with self._lock:
+            return self._picture_waits.copy()
+
+    def waiting_pictures(self, hold_id: str) -> PictureBatch | None:
+        """Read the hold again. Return None when no picture is due or the hold file is gone."""
+        with self._lock:
+            saved = self._unwritten.get(hold_id) or self._existing(hold_id)
+            self._track_pictures(hold_id, saved)
+            if (hold_id in self._picture_waits and not isinstance(saved, NoHold)
+                    and saved["state"] in ("released", "confirmed") and "pictures" in saved):
+                return saved["pictures"]
+            return None
+
+    def update_picture_alert(self, hold_id: str, alert: StoredAlert) -> bool:
+        """Change only the alert, so that no picture result is lost. Return whether a picture is still due."""
+        with self._lock:
+            saved = self._unwritten.get(hold_id) or self._existing(hold_id)
+            if (not isinstance(saved, NoHold) and saved["state"] in ("released", "confirmed") and "pictures" in saved):
+                saved["pictures"]["alert"] = alert
+                if hold_id not in self._unwritten:
+                    self._write(hold_id, saved)
+            self._track_pictures(hold_id, saved)
+            return hold_id in self._picture_waits
 
     def confirm(self, hold_id: str, browser: save_log.BrowserDelay | save_log.NoBrowserDelay = save_log.NoBrowserDelay.ABSENT) -> None:
         """Keep the digest and picture receipts after the page receives the result.
@@ -1229,12 +1354,14 @@ class Holds:
         """
         with self._lock:
             saved = self._unwritten.get(hold_id) or self._existing(hold_id)
-            if saved is BadFile.UNREADABLE or saved["state"] != "released":
+            if isinstance(saved, NoHold) or saved["state"] != "released":
                 return
             confirmed: ReleasedFile | ConfirmedFile = saved
             if not _refused(saved):
                 confirmed = {"state": "confirmed", "digest": saved.get("digest", ""), "confirmed_at": time.time()}
                 if "pictures" in saved:
+                    # The alert time starts when the server applies the save, not at the confirmation.
+                    _ = saved["pictures"].setdefault("alert", {"since": saved["released_at"]})
                     confirmed["pictures"] = saved["pictures"]
             if isinstance(browser, save_log.BrowserDelay):
                 target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
@@ -1270,7 +1397,7 @@ class Holds:
             if hold_id in self._failed:
                 return self._failed[hold_id]
             saved = self._existing(hold_id)
-        if saved is BadFile.UNREADABLE:
+        if isinstance(saved, NoHold):
             return HoldState.MISSING
         match saved["state"]:
             case "pending" | "applying":
@@ -1306,14 +1433,18 @@ class Holds:
                 saved = self._existing(hold_id)
             except StoreError as error:
                 print(f"review-links send hold {hold_id}.json: {error}", file=sys.stderr)
-                if not isinstance(error, IncompleteHold):
-                    self._read_retries.add(hold_id)
-                    timer = threading.Timer(1, self._retry_read, (hold_id,))
-                    timer.daemon = True
-                    timer.start()
+                self._read_retries.add(hold_id)
+                timer = threading.Timer(1, self._retry_read, (hold_id,))
+                timer.daemon = True
+                timer.start()
                 return
-            if saved is not BadFile.UNREADABLE and (saved["state"] == "pending" or saved["state"] == "applying"):
+            if not isinstance(saved, NoHold) and (saved["state"] == "pending" or saved["state"] == "applying"):
+                if saved["state"] == "applying":
+                    # Only a start has no other action in progress, so only its interrupted actions go first.
+                    self._recovering.add(hold_id)
                 self._schedule(hold_id, saved)
+            else:
+                self._track_pictures(hold_id, saved)
 
     def _retry_read(self, hold_id: str) -> None:
         with self._lock:
@@ -1327,6 +1458,11 @@ class Holds:
         # A refusal stays as long as an applied result and its confirmation mark together.
         oldest_refusal = oldest - result_keep_seconds()
         self._expire_refusals(oldest_refusal)
+        with self._lock:
+            for path in list(self._damaged):
+                if not path.exists():
+                    # This read forgets the file. The next loops read the other files.
+                    _ = self._saved(path)
         if not self._folder.is_dir():
             return
         for path in self._folder.iterdir():
@@ -1342,13 +1478,13 @@ class Holds:
                     continue
                 try:
                     saved = self._read_hold(path)
-                    if saved is not BadFile.UNREADABLE and saved["state"] == "released":
+                    if not isinstance(saved, NoHold) and saved["state"] == "released":
                         if _refused(saved):
                             if saved["released_at"] < oldest_refusal:
                                 path.unlink(missing_ok=True)
                         elif saved["released_at"] < oldest:
                             self.confirm(path.stem)
-                    elif saved is not BadFile.UNREADABLE and (
+                    elif not isinstance(saved, NoHold) and (
                             saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
                             or saved["state"] == "undone" and saved["undone_at"] < oldest
                             or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])
@@ -1366,7 +1502,10 @@ class Holds:
                 if hold_id in self._releasing or hold_id in self._timers or not path.exists():
                     continue
                 saved = self._saved(path)
-                if saved is BadFile.UNREADABLE or saved["state"] != "released" or saved["released_at"] >= oldest:
+                if isinstance(saved, NoHold) or saved["state"] != "released" or saved["released_at"] >= oldest:
+                    continue
+                if self._saved(self._file(hold_id)) in (NoHold.DAMAGED, NoHold.UNKNOWN):
+                    # The refusal stays with the damaged words, so that a start does not lose the result.
                     continue
                 try:
                     self._file(hold_id).unlink(missing_ok=True)

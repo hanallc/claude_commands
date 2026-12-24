@@ -7333,7 +7333,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 self.browser_failure(503, "The server could not confirm the result.", error)
                 return
-            self.json_response(200, {})
+            # The page sends its pictures after this reply. It stops the tries after this time.
+            self.json_response(200, {"keep_seconds": send_hold.result_keep_seconds()})
             return
         if action == "send":
             try:
@@ -8160,7 +8161,7 @@ class StudioSendHolds(send_hold.Holds):
             if not send_hold.valid_hold_id(path.stem):
                 continue
             saved = self._saved(path)
-            if (saved is not send_hold.BadFile.UNREADABLE and saved["state"] == "released"
+            if (not isinstance(saved, send_hold.NoHold) and saved["state"] == "released"
                     and saved["status"] == LEGACY_INTERRUPTED_RESULT.status
                     and self.result(path.stem, wait=0) == LEGACY_INTERRUPTED_RESULT):
                 _ = self._record_outcome(path.stem, LEGACY_INTERRUPTED_RESULT)
@@ -8368,10 +8369,12 @@ class FixtureSendHolds(StudioSendHolds):
         with self._lock:
             other = self._undo_writes.get(hold_id)
             write: Future[send_hold.UndoResult] | None = None
-            if other is None and (timer := self._timers.pop(hold_id, None)) is not None:
+            saved = self._active.get(hold_id)
+            if (other is None and saved is not None and saved["state"] == "pending"
+                    and (timer := self._timers.pop(hold_id, None)) is not None):
                 if timer.finished.is_set():
                     # An early release already canceled the timer. Preserve its time if Undo fails.
-                    self._active[hold_id]["due"] = time.time()
+                    saved["due"] = time.time()
                 timer.cancel()
                 write = Future()
                 self._undo_writes[hold_id] = write
@@ -8972,7 +8975,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     self._pending_action_words.add(path)
 
     def check_review_words(self) -> None:
-        """A List stop starts the time limit of each open save again."""
+        """A List stop starts the time limit of each open save, missing picture and damaged file again."""
         with self.list_operation(wait=False) as entered:
             if entered is list_admission.Admission.STOPPED:
                 receipt_alert.check_saves(self.send_holds, stopped=True)
@@ -9623,7 +9626,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             with self._item_delivery_lock:
                 review_words_pending = bool(self._unapplied_retries or self._pending_action_words)
             if ((review_words_pending or self.delivery_status.has_first_messages()
-                 or receipt_alert.has_pending(self.delivery_status) or self.send_holds.open_saves())
+                 or receipt_alert.has_pending(self.delivery_status) or self.send_holds.open_saves()
+                 or self.send_holds.picture_waits() or self.send_holds.damaged_files())
                     and (self.review_words_recovery is None or not self.review_words_recovery.is_alive())):
                 self.review_words_recovery = self.start_recovery_thread("Review words recovery", self.check_review_words)
 

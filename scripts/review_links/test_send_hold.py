@@ -79,6 +79,40 @@ class HoldsTests(unittest.TestCase):
         self.assertIs(holds.undo(hold_id), UndoResult.MISSING)
         self.assertEqual(replays.sent, [])
 
+    def test_a_picture_result_and_its_alert_keep_each_other(self) -> None:
+        def receipt(count: str, saved: send_hold.PendingFile, _response: HeldResponse) -> send_hold.PictureBatch:
+            target = send_hold.UnknownDestination(kind="unknown", path=saved["path"])
+            return send_hold.PictureBatch(count=int(count), target=target, results={})
+
+        holds = Holds(self.folder, Replays(), picture_receipt=receipt)
+
+        def apply(count: str) -> str:
+            key = send_hold.new_hold_id()
+            with holds.direct("/review", {send_hold.PICTURES_HEADER: count}, b"words", key) as save:
+                assert isinstance(save, send_hold.DirectSave)
+                save.result = OK
+            return key
+
+        # A count that the server cannot read is stored as zero.
+        _ = apply("0")
+        self.assertEqual(holds.picture_waits(), {})
+        key = apply("2")
+        applied = holds.picture_waits()
+        self.assertEqual(list(applied), [key])
+        holds.confirm(key)
+        self.assertEqual(holds.picture_waits(), applied)
+        holds.record_picture(key, "1", {"result": "stored"})
+        alert: send_hold.StoredAlert = {"since": 5.0, "route": {"key": "alert", "recipient": "owner"}}
+        self.assertTrue(holds.update_picture_alert(key, alert))
+        self.assertEqual(holds.picture_waits(), {key: 5.0})
+        holds.record_picture(key, "2", {"result": "stored"})
+        self.assertEqual(holds.picture_waits(), {})
+        self.assertFalse(holds.update_picture_alert(key, {**alert, "sent": "alert"}))
+        self.assertIsNone(holds.waiting_pictures(key))
+        saved = holds.pictures(key)
+        self.assertEqual(saved["results"], {"1": {"result": "stored"}, "2": {"result": "stored"}})
+        self.assertEqual(saved.get("alert"), {**alert, "sent": "alert"})
+
     def test_expiry_ignores_a_temporary_file_that_goes_away_during_the_check(self) -> None:
         holds = Holds(self.folder, Replays())
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -325,6 +359,113 @@ class HoldsTests(unittest.TestCase):
             self.assertTrue(failed.send_now(key))
         self.assertEqual(failed.result(key, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual([body for _, _, body in replays.sent], [b"words", b"early", b"send anyway"])
+
+    def test_a_post_over_a_damaged_file_checks_the_receipt_first(self) -> None:
+        key = "1" * 24
+        held: send_hold.HeldFields = {"hold": key, "seconds": 0}
+        receipts: tuple[tuple[send_hold.Receipt, int, int], ...] = (
+            (send_hold.Done({"saved": True}, 201), 201, 0), (send_hold.NotDone(), 200, 1))
+        for direct in (False, True):
+            for receipt, status, sent in receipts:
+                with self.subTest(direct=direct, receipt=receipt), contextlib.redirect_stderr(io.StringIO()):
+                    folder = self.folder / f"{direct}-{status}"
+                    folder.mkdir(parents=True)
+                    _ = (folder / f"{key}.json").write_text("not json")
+                    replays = Replays()
+
+                    def check(_path: str, _headers: Mapping[str, str], _body: bytes, _request: str,
+                              answer: send_hold.Receipt = receipt) -> send_hold.Receipt:
+                        return answer
+
+                    holds = Holds(folder, replays, check=check)
+                    if direct:
+                        with holds.direct("/review", {}, b"words", key) as action:
+                            self.assertEqual(action, held)
+                    else:
+                        self.assertEqual(holds.hold("/review", {}, b"words", 60, request_id=key), held)
+                    self.assertIs(holds.undo(key), UndoResult.ALREADY_SENT)
+                    result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(result, HeldResponse)
+                    self.assertEqual((result.status, len(replays.sent)), (status, sent))
+
+    def test_a_post_over_a_damaged_file_waits_for_the_running_save_of_its_item(self) -> None:
+        started, finish, bodies = threading.Event(), threading.Event(), list[bytes]()
+
+        def replay(_path: str, _headers: Mapping[str, str], body: bytes) -> HeldResponse:
+            bodies.append(body)
+            started.set()
+            _ = finish.wait(TEST_HANG_GUARD_SECS)
+            return OK
+
+        self.addCleanup(finish.set)
+        holds = Holds(self.folder, replay, check=lambda path, headers, body, key: send_hold.NotDone())
+        _ = holds.hold("/review", {}, b"id=one&words=first", 0)
+        self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+        key = "1" * 24
+        _ = (self.folder / f"{key}.json").write_text("not json")
+        with contextlib.redirect_stderr(io.StringIO()):
+            _ = holds.hold("/review", {}, b"id=one&words=second", 0, request_id=key)
+        self.assertIs(holds.result(key, wait=0.2), HoldState.PENDING)
+        self.assertEqual(bodies, [b"id=one&words=first"])
+        finish.set()
+        self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+        self.assertEqual(bodies, [b"id=one&words=first", b"id=one&words=second"])
+
+    def test_an_early_release_marks_an_absent_file_and_keeps_a_damaged_file(self) -> None:
+        holds = Holds(self.folder, Replays(), check=lambda path, headers, body, key: send_hold.NotDone())
+        absent = "0" * 24
+        self.assertTrue(holds.send_now(absent, expect_post=True))
+        self.assertEqual(cast(dict[str, object], json.loads((self.folder / f"{absent}.json").read_text()))["state"], "closing")
+        self.assertEqual(holds.damaged_files(), {})
+        for key, content in (("1" * 24, b'{"state": "pending", "body": "d29y'), ("2" * 24, b'{"state": "other"}'),
+                             ("3" * 24, b'{"state": "pending", "body": "d29yZHM="}'),
+                             ("4" * 24, b'{"state": "applying", "body": "d29yZHM="}')):
+            with self.subTest(content=content), contextlib.redirect_stderr(io.StringIO()):
+                path = self.folder / f"{key}.json"
+                _ = path.write_bytes(content)
+                self.assertFalse(holds.send_now(key, expect_post=True))
+                self.assertEqual(path.read_bytes(), content)
+                self.assertEqual(list(holds.damaged_files()), [path])
+                # The POST has the complete press, so it replaces the damaged copy.
+                _ = holds.hold("/review", {}, b"words", 0, request_id=key)
+                self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+                self.assertEqual(holds.damaged_files(), {})
+
+    def test_a_wrong_shape_in_the_alert_state_does_not_stop_the_server(self) -> None:
+        self.folder.mkdir(parents=True)
+        path = self.folder / f"{'1' * 24}.json"
+        _ = path.write_text("not json")
+        os.utime(path, (50, 50))
+        state = self.folder.with_name(f"{self.folder.name}-damaged.json")
+        name = f"{self.folder.name}/{path.name}"
+        shapes: tuple[tuple[object, float], ...] = (
+            (5, 50), ({}, 50), ([], 50), ({name: 5}, 50), ({name: {}}, 50), ({name: []}, 50), ({name: {"since": "1"}}, 50),
+            ({"other.json": 5, name: {"since": 1}}, 1))
+        for content, since in shapes:
+            with self.subTest(content=content), contextlib.redirect_stderr(io.StringIO()):
+                _ = state.write_text(json.dumps(content))
+                holds = Holds(self.folder, Replays())
+                holds.recover()
+                self.assertEqual(holds.damaged_files(), {path: {"since": since}})
+
+    def test_the_sweep_of_an_old_refusal_keeps_the_damaged_words(self) -> None:
+        holds = Holds(self.folder, Replays())
+        refusals = self.folder.with_name(f"{self.folder.name}-refusals")
+        self.folder.mkdir(parents=True)
+        refusals.mkdir()
+        readable, damaged = "1" * 24, "2" * 24
+        undone: send_hold.UndoneFile = {"state": "undone", "undone_at": time.time()}
+        _ = (self.folder / f"{readable}.json").write_text(json.dumps(undone))
+        _ = (self.folder / f"{damaged}.json").write_text("not json")
+        for key in (readable, damaged):
+            refused = send_hold.released_file(HeldResponse(400, "application/json", b"{}"))
+            refused["released_at"] -= 3 * send_hold.result_keep_seconds()
+            _ = (refusals / f"{key}.json").write_text(json.dumps(refused))
+        with contextlib.redirect_stderr(io.StringIO()):
+            holds.expire()
+        self.assertEqual(self.held_files(), [f"{damaged}.json"])
+        self.assertEqual((self.folder / f"{damaged}.json").read_text(), "not json")
+        self.assertEqual([path.name for path in refusals.iterdir()], [f"{damaged}.json"])
 
     def test_a_stop_waits_for_a_running_replay_and_no_replay_starts_after_it(self) -> None:
         started, finish, calls = threading.Event(), threading.Event(), list[str]()
@@ -703,6 +844,8 @@ holds.result("f"*24, wait=10)
 
         with patch.object(Path, "read_text", interrupted), contextlib.redirect_stderr(io.StringIO()):
             after.recover()
+            # A temporary read fault is not a damaged file.
+            self.assertEqual(after.damaged_files(), {})
             with self.assertRaises(send_hold.StoreError):
                 _ = after.request_key(key, "/review", b"changed")
             with self.assertRaises(send_hold.StoreError):
