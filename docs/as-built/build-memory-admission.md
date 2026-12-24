@@ -2154,6 +2154,18 @@ It uses the configured connection, reach, and rsync timeouts.
 A failed exchange prints one line and preserves the step result for the caller.
 The hourly task can retry the exchange.
 
+The push to a peer sends only the new rows of a month file (`<host>/<YYYY-MM>.jsonl`, `<host>/samples-<YYYY-MM>.jsonl` and the `ci/` month files).
+`copied_ends.py` runs on the peer in the reach command. It prints the size of each copy and the bytes at its two ends.
+Natedev sends new rows with `rsync --append` only when all of these conditions are true:
+
+- the peer copy ends with a whole row and is shorter than the source;
+- the source holds the same bytes at the two ends of that part;
+- the source has the inode that the last complete exchange saved in `sent_files` of the peer status.
+
+Each other changed file gets a full rsync copy, so a rewritten source or a damaged, missing or cut copy is replaced.
+A stopped append leaves source rows and at most one unfinished row, which readers skip. The next exchange then sends the full file.
+A change inside an old part that keeps the inode and the two ends is not found; no writer makes such a change.
+
 `buildlog sync pause <why>` writes `<root>/sync_paused.json` `{since, why}`; `resume` removes it. `sync()` holds an flock on `<root>/sync.lock` for its whole run; paused, it contacts nothing, prints `buildlog sync: paused since <time> (<why>); buildlog sync resume ends it`, returns 0 and leaves `sync.json` alone. `pause` takes the same lock (printing `buildlog sync: waiting for the running sync to finish`), so once it returns nothing contacts the Mac. `hourly` still polls CI while paused. `read_pause -> SyncPaused(since, why) | SyncRunning()`; `read_status -> SyncStatus(at, peer, ok, last_good: LastSynced | NeverSynced) | NeverSynced`. The reach check runs `mkdir -p <REMOTE_ROOT>; echo "rc=$?"` and judges the printed `rc=`; nonzero or missing (`reported rc=<n>` / `no rc= line in command output`) writes `sync.json` `ok: false` and exits 1. ssh exit 255 is a peer that did not answer (one line, exit 0). `rsync` keeps its exit-status checks.
 
 ### Build hold (`scripts/build_hold/build_hold.py`, `commands/build/hold.md`)
