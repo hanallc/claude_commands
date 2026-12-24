@@ -1682,7 +1682,7 @@ window.reloadRetries=async row=>{
   return new Response(text,{status:response.status,headers:response.headers});
  };
 """.replace("USED", used))
-                for words in questions:
+                for words, sent in zip(questions, (1, posts), strict=True):
                     with self.subTest(words=words, used=used):
                         self.studio_review_check(f"""
  await openRow(row({number}));
@@ -1690,7 +1690,8 @@ window.reloadRetries=async row=>{
  form.elements.words.value='{words}';form.elements.words.dispatchEvent(new Event('input',{{bubbles:true}}));
  form.querySelector('button[value="question"]').click();
 """)
-                        self.studio_wait("!document.sendActive() && !document.querySelector('[data-send-undo]')")
+                        # No send is active for a moment between the refusal and the next send.
+                        self.studio_wait(f"posts>={sent} && !document.sendActive() && !document.querySelector('[data-send-undo]')")
                 self.assertEqual([asked.words for asked in list_records.load(MORTY.id, item.id).questions], questions)
                 self.assertEqual(self.studio_evaluate("posts"), posts)
 
