@@ -3291,11 +3291,13 @@ def _courier_program() -> str:
 def _build_courier_index(path: Path) -> None:
     """Give cargo-courier the index of the new record. A failure leaves the staff write complete.
 
-    The old index names the old record, so cargo-courier refuses it as stale.
+    The old index names the old record, so cargo-courier refuses it as stale. A private record gets no index.
     """
     import shutil
     import subprocess
 
+    if "STAFF_FILE" in os.environ:
+        return
     try:
         program = _courier_program()
         found = shutil.which(program)
@@ -5009,11 +5011,14 @@ def end_live_switch(expected: StaffRow) -> StaffRow:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
-def fence_switch_owner(expected: StaffRow) -> StaffRow:
-    """Fence the expected native owner until a verified switch publishes a successor."""
+def fence_switch_owner(expected: StaffRow, *, new_family: str = "") -> StaffRow:
+    """Fence the expected native owner until a verified switch publishes a successor.
+
+    With a new family, a holder of a delivery duty of the other family gets no fence.
+    """
     owner = _switch_ownership(expected)
     if not is_owner():
-        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {}))
+        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {"new_family": new_family}))
     fenced = replace(expected, ownership=replace(owner, fenced=True))
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -5022,6 +5027,8 @@ def fence_switch_owner(expected: StaffRow) -> StaffRow:
             _check_switch_version(row, fenced)
             return row
         _check_switch_version(row, expected)
+        for lock in delivery_locks(row, leaving_for=new_family) if new_family else ():
+            raise StaffRefused(lock.refusal)
         changed = replace(row, ownership=fenced.ownership)
         rows[rows.index(row)] = changed
         return changed
@@ -8741,7 +8748,7 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
         return bind_document_job(owner, job_id, role).owner.row
     expected = StaffRow.from_json(fields.get("expected"))
     if action == "fence-switch":
-        return fence_switch_owner(expected)
+        return fence_switch_owner(expected, new_family=str(fields.get("new_family", "")))
     if action == "end-switch":
         return end_live_switch(expected)
     if action == "publish-switch":

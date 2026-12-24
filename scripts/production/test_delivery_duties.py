@@ -6,6 +6,8 @@ from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 import io
 import os
+from pathlib import Path
+import shutil
 from unittest.mock import patch
 
 from scripts.production import staff
@@ -161,7 +163,13 @@ class DeliveryDutyTests(StaffTestCase):
                 _ = staff.StaffRow.from_json({**raw, "delivery_generation": wrong})
 
     def test_each_staff_call_builds_the_courier_index_and_a_failure_keeps_the_write(self) -> None:
-        unit, tools = self.unit("courier"), self.root / "courier-tools"
+        with patch.object(shutil, "which", side_effect=AssertionError("A private record started cargo-courier.")):
+            _ = self.unit("private")
+        _ = os.environ.pop("STAFF_FILE")
+        self.assertTrue(staff.record_path().is_relative_to(self.root), Path.home())
+        _ = self.enterContext(patch.object(staff, "_copy_to_mac"))
+        unit = staff.ensure("showrunner", name="courier", runtime_id="019b3a40-4250-7000-8000-000000000001")
+        tools = self.root / "courier-tools"
         index = staff.record_path().with_name("staff.index.json")
         tools.mkdir()
         program = tools / "cargo-courier"
@@ -176,7 +184,8 @@ class DeliveryDutyTests(StaffTestCase):
             _ = program.write_text(f'#!/bin/sh\n[ "$1 $2 $3" = "staff-index build --staff" ] || exit 9\n{end}\n')
             program.chmod(0o700)
 
-        self.assertEqual(rename("not-installed"), "")
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(rename("not-installed"), "")
         self.assertFalse(index.exists())
         with patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"}):
             install('/usr/bin/env cat "$4" > "$(dirname "$4")/staff.index.json"')
@@ -190,4 +199,5 @@ class DeliveryDutyTests(StaffTestCase):
             install("exec sleep 30")
             with patch.object(staff, "COURIER_INDEX_SECONDS", 0.05):
                 self.assertIn("timed out", rename("slow"))
-        self.assertEqual(rename("lost"), f"{fault}cargo-courier is not in the PATH of this process\n")
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(rename("lost"), f"{fault}cargo-courier is not in the PATH of this process\n")

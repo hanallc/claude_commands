@@ -35,7 +35,7 @@ An exit keeps the duties on their current row. An exited row cannot receive duti
 `models_registry.member_family` gives the family of the unit. An unknown family is refused.
 The holder keeps its family. Each staff write that moves it to the other family is refused, and the model commands refuse before they stop a session.
 A model change for all units leaves the holder out when it would change its family, and names it.
-Each program change checks the duty before it starts and again after the fence, before it stops the session. A fenced unit cannot take a delivery duty.
+Each program change checks the duty before it starts. The fence checks it again in the same staff transaction, before the session stops. A refused change sets no fence. A fenced unit cannot take a delivery duty.
 A start or a resume of the holder uses the family of the duty. A saved program change waits until the duty moves.
 A change to an unknown family is also refused.
 `agents exit` of a holder works and prints that urgent mail of the family waits.
@@ -44,7 +44,7 @@ The first holder gets 1. The number grows by 1 when the duty moves, or when the 
 Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
 
 After each staff transaction, the staff writer runs `cargo-courier staff-index build --staff <record>` in the staff lock. The program name is `courier.program` in `send.conf`.
-A transaction with no change runs it also, so the next staff call repairs a stopped run. If the program is not installed, nothing runs.
+A transaction with no change runs it also, so the next staff call repairs a stopped run. If the program is not installed, nothing runs. A private record (`STAFF_FILE`) gets no index.
 A failure prints one line to stderr and keeps the staff write. `cargo-courier` refuses the old index as stale.
 The Mac copy runs the same command on the Mac after it replaces the record there.
 

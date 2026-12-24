@@ -116,6 +116,7 @@ class MacCopyTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.runner = CopyRunner()
+        _ = self.enterContext(mock.patch.object(staff, "_build_courier_index"))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", self.runner.launch))
         _ = self.enterContext(mock.patch.object(subprocess, "run", self.runner.send))
 
