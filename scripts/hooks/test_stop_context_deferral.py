@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 from typing import cast, override
 
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.in_process_test_support import call_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
@@ -23,8 +24,8 @@ from scripts.production.cli_fixture import process_boundary, process_boundary_fo
 
 HOOK = Path(__file__).with_name("stop-context-deferral.py")
 hook_main = cast(Callable[[], None], import_module(f"scripts.hooks.{HOOK.stem}").main)
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="stop-context-deferral-bytecode-")
 PATTERNS = HOOK.parents[2] / "config" / "context_deferral_patterns.txt"
 REASON = "Compaction runs by itself mid-work; do the work now."
@@ -94,10 +95,10 @@ class ContextDeferralTests(unittest.TestCase):
         self.patterns = root / PATTERNS.name
         _ = write_config_fixture(self.window_config, "# whole: 1..\nwindow=200\n")
         _ = shutil.copyfile(PATTERNS, self.patterns)
-        # The gate turns bytecode writes off; the hook starts write to the module folder.
+        # The gate turns bytecode writes off; the hook starts read its compiled files or write to the module folder.
         self.environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        self.environment.update({"CONF_DIR": str(root), "PYTHONPYCACHEPREFIX": BYTECODE.name,
-                                 "PYTHONDONTWRITEBYTECODE": ""})
+        self.environment.update({"CONF_DIR": str(root), "PYTHONDONTWRITEBYTECODE": "",
+                                 **child_bytecode_environment(Path(BYTECODE.name))})
 
     def call(self, **payload: object) -> subprocess.CompletedProcess[str]:
         raw = json.dumps(payload)

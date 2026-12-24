@@ -14,6 +14,7 @@ from unittest.mock import patch
 from scripts.agents.test_support import linux_process_fixture, ShutdownSendLeaf, ShutdownTestCase, write_machine_config
 from scripts.agents import remote, status_entry
 from scripts.lib import peer_reach
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, real_exit_codes
 from scripts.accounts import role_map
 from scripts.production import staff
 
@@ -37,6 +38,7 @@ class RemoteTests(ShutdownTestCase):
         write_machine_config(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         super().setUp()
+        _ = self.enterContext(real_exit_codes())
         linux_process_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.bin = self.root / "bin"
@@ -60,6 +62,8 @@ print(os.environ.get("SHUTDOWN_TEST_OUTPUT", "remote output"))
 status = os.environ.get("SHUTDOWN_TEST_REMOTE_STATUS")
 if status is not None:
     print("rc=" + status)
+if "SHUTDOWN_TEST_PEER_EXIT" in os.environ:
+    print("\\npeer_exit=" + os.environ["SHUTDOWN_TEST_PEER_EXIT"])
 raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
 """,
             encoding="utf-8",
@@ -124,6 +128,16 @@ raise SystemExit(int(os.environ.get("SHUTDOWN_TEST_SSH_STATUS", "0")))
         called = self.invocation()
         self.assertTrue(called["arguments"][5].startswith("AGENTS_STATUS_STAFF_STDIN=1 "))
         self.assertEqual(status_entry.decode_peer_status_authority(called["stdin"]), authority)
+
+    def test_the_exit_code_of_the_mac_leaves_the_answer_of_the_command_intact(self) -> None:
+        for peer_exit, expected in (("0", (3, "remote output")), (None, (255, "remote output\nrc=3"))):
+            environment = {"SHUTDOWN_TEST_REMOTE_STATUS": "3"}
+            if peer_exit is not None:
+                environment["SHUTDOWN_TEST_PEER_EXIT"] = peer_exit
+            with self.subTest(peer_exit=peer_exit), hidden_exit_codes(), patch.dict(os.environ, environment):
+                self.assertEqual(remote.run_remote(["status", "claude2", "--json"], stdin="body"), expected)
+                self.assertEqual(remote.run_remote(["pause"], limit=remote.WhileLinkAlive(kind="while link alive"),
+                                                   progress=self.fail), expected)
 
     def test_missing_remote_status_line_is_unreachable(self) -> None:
         _ = os.environ.pop("SHUTDOWN_TEST_REMOTE_STATUS", None)

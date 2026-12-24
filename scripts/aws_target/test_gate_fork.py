@@ -190,6 +190,14 @@ class ProtocolTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
+    def test_the_server_imports_no_gate_runner_and_no_staff_code(self) -> None:
+        """List 2697: each waiting AWS run keeps the memory of the code that its server imports."""
+        program = ('import sys; import scripts.aws_target.gate_fork_server; '
+                   + "print([name for name in ('scripts.production.gate', 'scripts.production.staff') if name in sys.modules])")
+        loaded = subprocess.run([sys.executable, '-c', program], cwd=Path(__file__).resolve().parents[2],
+                                capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(loaded.stdout.strip(), '[]')
+
     def test_the_child_joins_the_cgroup_v2_path_of_the_run_unit(self) -> None:
         text = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/cloud-gate-run.service\n'
         self.assertEqual(gate_fork_server.cgroup_path(text), Path(

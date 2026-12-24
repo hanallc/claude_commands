@@ -1335,6 +1335,15 @@ echo "$*" >> {shlex.quote(str(calls))}
                 self.assertEqual(calls.read_text().splitlines(), [
                     "release fixture-claim --json", "release --abandon --why drop fixture-claim --json"])
 
+    def test_a_claim_abandoned_before_counts_as_abandoned_for_each_evidence_status(self) -> None:
+        for status in ("outstanding", "integrated", "object_unknown", "released"):
+            for kind, abandoned in (("abandoned", True), ("kept_on_branch", False)):
+                with self.subTest(status=status, kind=kind):
+                    settled: dict[str, object] = {"status": "already_settled", "disposition": {"kind": kind}}
+                    _ = self.berth_answers((0, self.release_answer(status, settled, version=7, state="already_ended")))
+                    release = phase_reservation._release_holder  # pyright: ignore[reportPrivateUsage]
+                    self.assertIs(release(self.second, "fixture-claim", "drop"), abandoned)
+
     def test_discard_keeps_each_claim_that_berth_did_not_report_open_with_pending_paths(self) -> None:
         pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
         rewritten: dict[str, object] = {"status": "evidence_revalidated"}
@@ -4453,6 +4462,43 @@ class HeldForTicketTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn(f"the phase is {phase_reservation.PENDING}, not active", errors)
         self.assertEqual(self.state(), pending)
+
+    def test_committed_accepts_another_commit_only_when_berth_holds_the_reservation_there(self) -> None:
+        repo = ("--repo", str(self.repo))
+        pending = (0, f"phase 34h: {phase_reservation.PENDING}\n", "")
+        self.assertEqual(self.run_verb("committed", "--commit", self.checkpoint, *repo), pending)
+        before = self.state()
+        other = self.commit_tree("The same work on main")
+        for status, tip, next_step in (("active", "", True), ("outstanding", self.checkpoint, True),
+                                       ("released_after_checkpoint", self.checkpoint, False),
+                                       ("released_without_checkpoint", "", False)):
+            with self.subTest(refused=status):
+                self.board({"r1": {"status": status, "protected_tip": tip}})
+                code, _, errors = self.run_verb("committed", "--commit", other, *repo)
+                self.assertEqual(code, 2)
+                self.assertIn(f"the phase is {phase_reservation.PENDING}, not active", errors)
+                self.assertEqual(self.state(), before)
+                commands = [shlex.split(part) for part in errors.split("`")[1::2]]
+                self.assertEqual([(command[2], command[-2:]) for command in commands], [
+                    ("release", ["--reservation", "r1"]), ("committed", ["--commit", other])] if next_step else [])
+        for status in ("outstanding", "released_after_checkpoint"):
+            with self.subTest(accepted=status):
+                phase_reservation._write_state(phase_reservation.phase_directory(self.session, "34h"), before)  # pyright: ignore[reportPrivateUsage]
+                self.board({"r1": {"status": status, "protected_tip": other}})
+                self.assertEqual(self.run_verb("committed", "--commit", other, *repo), pending)
+                self.assertEqual(self.state()[phase_reservation.PENDING_FIELD], {
+                    **cast(dict[str, object], ACTIVE["active_phase_reservation"]), "checkpoint_commit": other})
+        self.assertEqual(self.run_verb("clear", "--released", other, *repo), (0, "phase 34h: cleared\n", ""))
+
+    def test_committed_keeps_a_ticket_record_when_berth_holds_another_commit(self) -> None:
+        self.hold()
+        before = self.state()
+        other = self.commit_tree("The same work on main")
+        self.board({"r1": {"status": "outstanding", "protected_tip": other}})
+        code, _, errors = self.run_verb("committed", "--commit", other, "--repo", str(self.repo))
+        self.assertEqual(code, 2)
+        self.assertTrue(errors.endswith(f"the phase is {phase_reservation.PENDING}, not active\n"), errors)
+        self.assertEqual(self.state(), before)
 
     def test_committed_records_the_full_id_of_any_commit_name(self) -> None:
         for ticket in ("names-1", ""):

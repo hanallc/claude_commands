@@ -35,7 +35,8 @@ from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 from scripts.lib import build_folders_test_support, finished_output, removal_guard
 from scripts.lib import (
-    build_folders, conf_fixture, main_publish, output_sweep_request, process_start, process_stop, step_report,
+    build_folders, conf_fixture, main_publish, output_sweep_request, process_start, process_stop, session_folder,
+    step_report,
 )
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
@@ -722,6 +723,105 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 berth.assert_called_once()
                 self.assertEqual(marker.read_text().strip(), second)
                 self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_the_merge_releases_a_record_whose_checkpoint_another_commit_replaced(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, merged = self._saved_item_merge()
+            commit = request.commit
+            old = self.git("commit-tree", f"{commit}^{{tree}}", "-p", f"{commit}^", "-m", "first try", cwd=self.unit)
+            later = self.git("commit-tree", f"{commit}^{{tree}}", "-p", commit, "-m", "later work", cwd=self.unit)
+            for case, saved, status, tip, released in (
+                    ("held at the merged checkpoint", old, "outstanding", commit, True),
+                    ("ended at the merged checkpoint", old, "released_after_checkpoint", commit, True),
+                    ("held at the saved checkpoint", old, "outstanding", old, False),
+                    ("still active", old, "active", "", False),
+                    ("a later checkpoint is saved", later, "outstanding", commit, False)):
+                with self.subTest(case=case):
+                    run = self.root / case.replace(" ", "-")
+                    directory = phase_reservation.phase_directory(run, request.phase)
+                    _ = phase_reservation.enroll(directory, request.phase, "board_ready")
+                    _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+                    _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+                    self.assertTrue(phase_reservation.record_active(
+                        directory, phase_reservation.Acquisition("r1", "c1", commit)))
+                    phase_reservation.committed(directory, saved)
+                    state = directory / phase_reservation.STATE_FILE
+                    before = state.read_bytes()
+                    with (mock.patch.object(merge_checkpoint, "_checkpoint_work",
+                                            return_value=phase_reservation.CheckpointWork(run, request.phase)),
+                          mock.patch.object(phase_reservation, "_lifecycle",
+                                            return_value={"status": status, "protected_tip": tip}),
+                          mock.patch.object(phase_reservation, "_berth") as berth,
+                          mock.patch.object(merge_checkpoint, "record"),
+                          mock.patch.object(merge_checkpoint, "record_land"),
+                          mock.patch.object(merge_checkpoint, "end_phase_scratch")):
+                        if released:
+                            merge_checkpoint.finish_checkpoint(request, merged, "green")
+                            self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), commit)
+                            self.assertFalse(state.exists())
+                        else:
+                            with self.assertRaisesRegex(checkpoint_gate.Stop, "different checkpoint"):
+                                merge_checkpoint.finish_checkpoint(request, merged, "green")
+                            self.assertEqual(state.read_bytes(), before)
+                        berth.assert_not_called()
+
+    def test_the_release_uses_the_present_folder_of_the_run(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, merged = self._saved_item_merge()
+            runs = Path(self.env["UNIT_HISTORY_DIR"]) / "runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            for case, moved, holders in (("moved", True, ("new",)), ("never moved", False, ("old",)),
+                                         ("no folder", True, ()), ("two folders", True, ("new", "copy"))):
+                with self.subTest(case=case):
+                    sessions = self.root / case.replace(" ", "-")
+                    # The old folder stays after a move, without the record of the run.
+                    saved = sessions / "old-name/run/run-1" if moved else sessions / "old/unit"
+                    (saved / "tmp").mkdir(parents=True)
+                    _ = (runs / "run-1.jsonl").write_text(json.dumps({
+                        "schema_version": 1, "event_type": "checkpoint", "phase_id": request.phase, "run_id": "run-1",
+                        "checkpoint_commit": request.commit, "owner_staff_id": request.unit.staff_id,
+                        "session_dir": str(saved)}) + "\n")
+                    os.environ[session_folder.ROOT_ENV] = str(sessions)
+                    directories: list[Path] = []
+                    for holder in holders:
+                        run = sessions / holder / "unit"
+                        run.mkdir(parents=True, exist_ok=True)
+                        _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
+                            "run_id": "run-1", recorder_state.WORK_NAMES_KEY: {request.phase: "L5"}}))
+                        directory = phase_reservation.phase_directory(run, request.phase)
+                        self.assertEqual(directory, sessions / holder / "L5")
+                        directories.append(directory)
+                        _ = phase_reservation.enroll(directory, request.phase, "board_ready")
+                        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+                        _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+                        held = phase_reservation.Acquisition("r1", "c1", request.commit)
+                        self.assertTrue(phase_reservation.record_active(directory, held))
+                        phase_reservation.committed(directory, request.commit)
+                    with (mock.patch.object(phase_reservation, "_lifecycle", side_effect=[
+                              {"status": "active"},
+                              {"status": "released_after_checkpoint", "protected_tip": request.commit}]),
+                          mock.patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+                          mock.patch.object(phase_reservation, "_berth") as berth,
+                          mock.patch.object(checkpoint_gate, "report") as report,
+                          mock.patch.object(merge_checkpoint, "record") as record,
+                          mock.patch.object(merge_checkpoint, "record_land"),
+                          mock.patch.object(merge_checkpoint, "end_phase_scratch")):
+                        merge_checkpoint.finish_checkpoint(request, merged, "green")
+                    record.assert_called_once()
+                    if len(holders) == 1:
+                        report.assert_not_called()
+                        berth.assert_called_once_with(self.unit, "release", "r1", session_key="fixture-key")
+                        self.assertEqual((directories[0] / phase_reservation.RELEASED_FILE).read_text().strip(),
+                                         request.commit)
+                        continue
+                    berth.assert_not_called()
+                    report.assert_called_once()
+                    step, state, line = cast(tuple[str, str, str], report.call_args.args)
+                    self.assertEqual((step, state), ("record", "warning"))
+                    self.assertIn(f"phase {request.phase}, checkpoint {request.commit[:7]}: reservation "
+                                  + ("r1" if holders else "unknown") + " can stay active", line)
+                    for folder in (saved, *(sessions / holder / "unit" for holder in holders)):
+                        self.assertIn(str(folder), line)
 
     def test_bound_release_uses_the_same_earlier_run_as_the_merge(self) -> None:
         fixture_list_items(self.env, 2467)
