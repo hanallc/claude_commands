@@ -33,6 +33,9 @@ An exit keeps the duties on their current row. An exited row cannot receive duti
 
 `DELIVERY_FAMILY` names the family of each delivery duty. `staff.can_take_duty` and `staff.move_duty` allow only a unit that runs on that family.
 `models_registry.member_family` gives the family of the unit. An unknown family is refused.
+The holder keeps its family. Each staff write that moves it to the other family is refused, and the model commands refuse before they stop a session.
+A model change for all units leaves the holder out when it would change its family, and names it.
+`agents exit` of a holder works and prints that urgent mail of the family waits.
 The JSON row of a holder has the integer `delivery_generation`. The staff writer sets it in the same transaction as each staff edit.
 The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
 Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
