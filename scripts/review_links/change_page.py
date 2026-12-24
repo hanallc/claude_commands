@@ -52,6 +52,7 @@ from scripts.production.issues import Issue
 from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, duty_alert, next_item, showrunners, staff
 from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.unrouted_alert import retry_saved_words as retry_saved_words
 from scripts.production.delivery_state import (
     NoSavedListKeeper, NoQuestionSendOwner, NoQuestionSendReceipt, QuestionAttempt, QuestionAttemptMissing,
     QuestionSendOwner, QuestionSendReceipt, QuestionSendState, QuestionSource,
@@ -2864,7 +2865,7 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, identity)
     evidence = unrouted_alert.timer_round.get()
-    if (evidence and purpose == "console words" and not _retry_words.get()
+    if (evidence and purpose == "console words" and not unrouted_alert.retry_requested()
             and isinstance(owner, staff.LegacyOwner)):
         wait = evidence.waiting(key, owner.row, message)
         if wait and unrouted_alert.status_unchanged(identity, wait.reason):
@@ -2906,26 +2907,10 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     return DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
 
 
-_retry_words = ContextVar("retry_words", default=False)
-
-
-def retry_requested() -> bool:
-    return _retry_words.get()
-
-
-@contextmanager
-def retry_saved_words() -> Generator[None]:
-    token = _retry_words.set(True)
-    try:
-        yield
-    finally:
-        _retry_words.reset(token)
-
-
 def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000", *(("--retry-words",) if _retry_words.get() else ()),
+            "--repeat-minutes", "52560000", *(("--retry-words",) if unrouted_alert.retry_requested() else ()),
             *(("--urgent",) if urgent else ()))
 
 

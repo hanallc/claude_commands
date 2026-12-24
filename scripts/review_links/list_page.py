@@ -43,7 +43,7 @@ from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.review_links import for_you, for_you_page, form_nonce, list_question_delivery, needs_me_items
 from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import image_store, images, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
+from scripts.review_links import former_owner, image_store, images, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
@@ -5721,7 +5721,7 @@ def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, m
     failures: list[change_page.DeliveryFailure] = []
     for person in people:
         if person not in members.rows_by_id:
-            if not notice_alerts.former_owner_received(key, person):
+            if not former_owner.former_owner_received(key, person):
                 failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
         else:
             failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,

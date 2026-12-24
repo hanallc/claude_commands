@@ -8226,8 +8226,8 @@ def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedb
             if owner:
                 result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
             else:
-                from scripts.review_links import notice_alerts
-                result = (AssignmentDelivery.ACCEPTED if notice_alerts.former_owner_received(saved.request, recipient)
+                from scripts.review_links import former_owner
+                result = (AssignmentDelivery.ACCEPTED if former_owner.former_owner_received(saved.request, recipient)
                           else AssignmentFailure("the owner has no staff row"))
         except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             result = AssignmentFailure(" ".join(str(error).splitlines()))
