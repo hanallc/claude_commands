@@ -706,7 +706,7 @@ Reports read local evidence without an AWS call or a coordination file.
 `gate_type_window_days=14` sets the matrix and trend window; the trend ends with totals and median times for all shown days.
 Each active peer report shows its last successful exchange and latest failure.
 The report gives `buildlog sync` and `buildlog sync resume` actions when needed.
-Target status separates confirmed results from slots retained for cleanup.
+Target status separates confirmed results from claims retained for cleanup.
 
 Positive numeric settings use the readable lower bound `# range: 0.001..`.
 Zero-permitted settings retain `# range: 0..`. Whole-number settings retain their existing limits.
@@ -792,7 +792,7 @@ Confirmed delivery prevents further attempts.
 `controller.json` retains instance evidence, action intent, capacity retry time, and the drain deadline.
 `instance_type=m7a.4xlarge` selects the Spot price history.
 `aws_timeout_s=30` bounds each AWS command. `snapshot_max_age_s=60` bounds queue evidence.
-The controller reads only the saved admission snapshot and excludes rows that left for a local execution slot.
+The controller reads only the saved admission snapshot and excludes rows that left for a local start.
 `permission_ttl_s=90` bounds remote spending permission.
 The controller transfers admission evidence through Tailscale SSH, separately from buildlog synchronization.
 `remote_state_directory` stores the admission envelope, boot binding, idle evidence, and interruption record on the target.
@@ -804,7 +804,6 @@ The remote agent records interruption before it signals active process groups.
 The runner reports `aws_interrupted=<generation>` after interruption. The sender retains this evidence and the original queue time.
 `idle_stop_minutes` controls the remote idle stop. `drain_max_minutes` bounds a controlled drain without resetting its deadline.
 Confirmed stopping, stopped, or terminated evidence releases only unchanged claims captured for that target and generation.
-A retained `.linux-run.json` marker includes boot identity. Recovery preserves new processes that reuse an earlier PID.
 
 Commands read the SSH, retry, storage, hold and claim settings from this file.
 Block and claim settings use the same units as `mac_test.conf`.

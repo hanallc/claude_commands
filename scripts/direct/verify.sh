@@ -6354,7 +6354,7 @@ start_token_wait() {
             token_wait_superseded token_wait_note token_wait_clock token_wait_announce token_wait_orphaned \
             count_token_waiters_ahead token_waiter_runs_verify after_tree_change phase_wait_start phase_wait_finish \
             phase_wait_holder_flags build_hold_check_local build_hold_applies build_hold_nothing_held build_hold_call \
-            buildlog_target_admitted buildlog_memory_python build_hold_check_result build_check_stop build_check_record_failure
+            buildlog_memory_python build_hold_check_result build_check_stop build_check_record_failure
     } > "$state" || return $?
     open_verify_wait_gate "$state.start" || return $?
     [[ $- != *m* ]] || monitor=1

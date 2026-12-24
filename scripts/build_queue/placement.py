@@ -373,15 +373,14 @@ class PlacementDestination:
 
 
 def is_gate_guest_destination(destination: PlacementDestination) -> bool:
-    """Recognize the fixed Claude guest slot in an SSH assignment."""
-    return destination.provider == "ssh" and destination.scope == RepositoryScope("claude") and destination.slot == 1
+    """Recognize the Claude guest scope in an SSH assignment. A Hana GPU or Cargo scope has a repository key."""
+    return destination.provider == "ssh" and destination.scope == RepositoryScope("claude")
 
 
 def is_saved_gate_guest_destination(destination: PlacementDestination) -> bool:
     """Recognize the guest scope and the older unscoped guest assignment."""
     return (is_gate_guest_destination(destination)
-            or (destination.provider == "ssh" and destination.slot == 0
-                and is_legacy_gate_guest_target(destination.target)))
+            or (destination.provider == "ssh" and is_legacy_gate_guest_target(destination.target)))
 
 
 def is_legacy_gate_guest_target(name: str) -> bool:

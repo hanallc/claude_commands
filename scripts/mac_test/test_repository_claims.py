@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import io
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -442,12 +442,10 @@ class RepositoryClaimTests(unittest.TestCase):
 
         self.assertEqual(status, 13)
         answer = offload.read_claim_answer(offload.CommandOutput(status, output, ""))
-        self.assertIsInstance(answer, offload.TakenOverMacClaim)
+        self.assertEqual(answer, offload.TakenOverMacClaim("fake-linux"))
         self.assertEqual(set(self.claims("linux")), {102})
         retained = self.claims("linux")[102]
         self.assertEqual(retained.get("remote_host"), before.get("remote_host"))
-        if isinstance(answer, offload.TakenOverMacClaim):
-            self.assertEqual(answer.slot, 1)
 
     def test_dead_request_does_not_write_claim_state(self) -> None:
         root = self.repository("project", "https://github.com/nate/project.git")
@@ -463,51 +461,15 @@ class RepositoryClaimTests(unittest.TestCase):
                  for path in paths.directory.rglob("*.json")}
         self.assertEqual(after, before)
 
-    def test_linux_mirrors_use_the_build_folder_rule_without_percent_encoding_the_key(self) -> None:
-        cases = (
-            (eligibility.KnownRepository("checkout", "https://example.com/one/hana"), "hana-33d435bf"),
-            (eligibility.KnownRepository("checkout", "https://example.com/two/hana"), "hana-020748b0"),
-            (eligibility.KnownRepository("project", "git-root:" + "1" * 40), "project-c8446dca"),
-        )
-        mirrors: set[str] = set()
-        for repository, name in cases:
-            with self.subTest(repository=repository):
-                mirror = offload.remote_mirror(repository, "linux", 2)
-                self.assertEqual(mirror, f".local/state/build-target/mirror/{name}/linux-s2")
-                self.assertNotIn("%", mirror)
-                self.assertIn("%", repository.path_key)
-                mirrors.add(mirror)
-        self.assertEqual(len(mirrors), len(cases))
-        self.assertEqual(offload.remote_mirror(eligibility.KnownRepository("other-copy", cases[0][0].key), "linux", 2),
-                         offload.remote_mirror(cases[0][0], "linux", 2))
-
-    def test_linux_mirrors_use_distinct_paths_for_each_origin_and_number(self) -> None:
-        first = self.repository("one/project", "ssh://git@example.com/a/project.git")
-        second = self.repository("two/project", "https://example.com/b/project.git")
-        first_id = eligibility.repository_identity(first)
-        second_id = eligibility.repository_identity(second)
-        self.assertIsInstance(first_id, eligibility.KnownRepository)
-        self.assertIsInstance(second_id, eligibility.KnownRepository)
-        if not isinstance(first_id, eligibility.KnownRepository) or not isinstance(second_id, eligibility.KnownRepository):
-            self.fail("Repository identity must resolve before selecting a mirror")
-        mirrors = [offload.remote_mirror(first_id, "linux", 1), offload.remote_mirror(first_id, "linux", 2),
-                   offload.remote_mirror(second_id, "linux", 1)]
-
-        self.assertEqual(len(set(mirrors)), 3)
-        for mirror, slot in zip(mirrors, (1, 2, 1), strict=True):
-            path = PurePosixPath(mirror)
-            self.assertEqual(path.parts[:4], (".local", "state", "build-target", "mirror"))
-            self.assertEqual(len(path.parts), 6)
-            self.assertEqual(path.name, f"linux-s{slot}")
-            self.assertNotIn("..", path.parts)
-
-    def test_invalid_legacy_numbers_never_confirm_a_claim(self) -> None:
-        for output in ("claimed\nslot: 0\n", "claimed\nslot: -1\n", "claimed\nslot: x\n",
-                       "claimed\nslot: 1\nslot: 2\n"):
-            with self.subTest(output=output):
-                output += 'claim_identity={"claim_id":"claim-a","episode":"episode-a","attempt":"attempt-a"}\n'
-                answer = offload.read_claim_answer(offload.CommandOutput(0, output, ""))
-                self.assertIsInstance(answer, offload.MacClaimNotConfirmed)
+    def test_legacy_number_lines_do_not_change_the_claim_answer(self) -> None:
+        identity = 'claim_identity={"claim_id":"claim-a","episode":"episode-a","attempt":"attempt-a"}\n'
+        for number in ("", "slot: 1\n", "slot: x\n"):
+            with self.subTest(number=number):
+                fresh = offload.read_claim_answer(offload.CommandOutput(0, "claimed\n" + number + identity, ""))
+                self.assertEqual(fresh, offload.FreshMacClaim())
+                taken = offload.read_claim_answer(
+                    offload.CommandOutput(13, "leftovers: old-host\n" + number + identity, ""))
+                self.assertEqual(taken, offload.TakenOverMacClaim("old-host"))
 
     def test_origin_name_does_not_move_a_legacy_mac_mirror_or_claim(self) -> None:
         root = self.repository(".claude", "https://github.com/nate/claude_commands.git")
@@ -550,18 +512,15 @@ class RepositoryClaimTests(unittest.TestCase):
         self.release("linux", 102)
         self.assertEqual(self.claim("linux", root, 102, remote=True)[0], 0)
 
-    def test_target_platform_selects_the_mirror_and_claim_layout(self) -> None:
+    def test_target_platform_selects_the_claim_layout(self) -> None:
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace(
             "targets=mac,linux,natedev", "targets=mac,linux,darwin,natedev")
             + "kind.darwin=ssh\nplatform.darwin=macos\nsettings.darwin=mac.conf\n"
             + "enabled.darwin=on\nlanes.darwin.project=1\n")
         root = self.repository("project", "https://github.com/nate/project.git")
-        identity = eligibility.repository_identity(root)
-        if not isinstance(identity, eligibility.KnownRepository):
-            self.fail("The repository must have a known identity")
         with self.assertRaisesRegex(ValueError, "needs a fixed folder holder"):
-            _ = offload.remote_mirror(identity, "darwin")
+            _ = offload.remote_mirror()
         self.assertEqual(self.claim("darwin", root, 101)[0], 0)
         self.assertEqual(self.claim("darwin", root, 102)[0], 11)
         saved = claim_state.mac_repository_identity(str(root))
@@ -569,7 +528,6 @@ class RepositoryClaimTests(unittest.TestCase):
         self.assertTrue((mac_test.state_paths("darwin").claims / saved.claim_file).exists())
         _ = registry.write_text(registry.read_text().replace("platform.mac=macos", "platform.mac=linux"))
 
-        self.assertTrue(offload.remote_mirror(identity, "mac", 2).endswith("/mac-s2"))
         self.assertEqual(self.claim("mac", root, 103)[0], 0)
         self.assertNotIn("slot", self.claims("mac")[103])
 
@@ -614,11 +572,11 @@ class RepositoryClaimTests(unittest.TestCase):
                 start = invocation.index("~/.claude/scripts/lint/lint") + 1
                 self.assertEqual(invocation[start:], ["nextest", *expected])
 
-    def test_saved_numbered_ssh_assignment_adopts_its_exact_reservation(self) -> None:
+    def test_saved_ssh_assignment_adopts_its_exact_reservation(self) -> None:
         source = self.repository("project", "https://github.com/nate/project.git")
         paths = mac_test.state_paths("linux")
         scope = claim_state.RepositoryScope("project", "https://github.com/nate/project")
-        destination = placement.PlacementDestination("ssh", "linux", "fake-linux", scope, 2)
+        destination = placement.PlacementDestination("ssh", "linux", "fake-linux", scope)
         owner = placement.SubmittingOwner("fixture", 101, "start-101")
         assignment = placement.PlacementAssignment("episode", "attempt", destination,
             execution_identity.SourceKeyKnown("source"), owner, NoOwningSession(), 0)
@@ -626,8 +584,6 @@ class RepositoryClaimTests(unittest.TestCase):
                                              "episode", "attempt")
         self.assertEqual(self.claim("linux", source, owner.pid, request_identity=identity)[0], 0)
         claim, = claim_state.read_claims(paths)
-        legacy = claim.path.with_name(f"{claim.path.stem}.slot-2.json")
-        _ = claim.path.rename(legacy)
 
         runner = self.arguments("linux", source, 102, remote=True)
         runner.from_pid = owner.pid
@@ -638,26 +594,10 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(mac_test.command_claim(runner, paths), 0)
 
         saved, = claim_state.read_claims(paths)
-        self.assertEqual((saved.path, saved.scope), (legacy, scope))
+        self.assertEqual((saved.path, saved.scope), (claim.path, scope))
         self.assertEqual(claim_state.claim_identity(saved.record), identity)
         self.assertEqual((saved.record["pid"], saved.record.get("remote_host")), (102, destination.host))
-        self.assertEqual(output.getvalue().splitlines(), ["slot: 2", "claimed"])
-
-    def test_legacy_linux_claim_holds_repository_until_its_owner_ends(self) -> None:
-        source = self.repository("project", "https://github.com/nate/project.git")
-        paths = mac_test.state_paths("linux")
-        self.assertEqual(self.claim("linux", source, 101)[0], 0)
-        claim, = mac_test.read_claims(paths)
-        legacy = claim.path.with_name(claim.path.stem + ".slot-2.json")
-        _ = claim.path.rename(legacy)
-
-        self.assertEqual(self.claim("linux", source, 102)[0], 11)
-        self.assertTrue(legacy.is_file())
-        self.dead.add(101)
-
-        self.assertEqual(self.claim("linux", source, 102)[0], 0)
-        self.assertFalse(legacy.exists())
-        self.assertTrue(claim.path.is_file())
+        self.assertEqual(output.getvalue().splitlines(), ["claimed"])
 
 
 if __name__ == "__main__":

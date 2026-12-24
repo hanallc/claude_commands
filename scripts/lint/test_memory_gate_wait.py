@@ -119,7 +119,6 @@ buildlog_memory_python() {
 }
 case "$TEST_WAIT_PATH" in
     mac) OSTYPE=darwin; unset BUILDLOG_MEMINFO ;;
-    target) OSTYPE=linux-gnu; BUILDLOG_CALLER=verify-linux ;;
     full) OSTYPE=linux-gnu; BUILDLOG_CALLER=verify ;;
 esac
 status=0
@@ -136,8 +135,7 @@ printf '%s|%s\n' "$status" "$BUILDLOG_MEM_OUTCOME"
             root = Path(work)
             environment = {**memory_gate_shell_environment(), **config_environment(root), "BUILDLOG_CALLER": "",
                            "TEST_CLIENT_OWNER": str(root / "client-owner")}
-            for path, status, outcome in (("mac", 0, "Granted"), ("target", 0, "Granted"),
-                                          ("full", 0, "Granted"), ("full", 37, "Refused")):
+            for path, status, outcome in (("mac", 0, "Granted"), ("full", 0, "Granted"), ("full", 37, "Refused")):
                 with self.subTest(path=path, status=status):
                     result = subprocess.run(["bash", "-c", shell, "test", str(gate)],
                         env={**environment, "TEST_WAIT_PATH": path, "TEST_CLIENT_STATUS": str(status)},

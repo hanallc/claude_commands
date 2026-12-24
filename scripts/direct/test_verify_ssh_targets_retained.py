@@ -221,7 +221,7 @@ if output_size:
             assert isinstance(scope, claim_state.RepositoryScope), scope
             claim_path = mac_test.claim_path(state, scope)
             claim_path.parent.mkdir(parents=True, exist_ok=True)
-            paths = [claim_path.with_name(f"{claim_path.stem}.slot-{number}.json") for number in (1, 2)]
+            paths = [claim_path, claim_path.with_name("saved-legacy.json")]
             for number, path in enumerate(paths, start=1):
                 pid = 2147482999 + number
                 mac_test.write_json(path, {
@@ -229,11 +229,11 @@ if output_size:
                     "attempt": f"saved-attempt-{number}", "submitting_session": "", "pid": pid,
                     "proc_start": f"start-{pid}", "worktree": str(self.root), "what": "test hana",
                     "since": f"2026-11-01T00:00:0{number}+00:00", "remote_host": "test-mac",
-                    "repo_name": scope.name, "repo_key": scope.key, "slot": number,
+                    "repo_name": scope.name, "repo_key": scope.key,
                 })
         return paths
 
-    def test_queue_retry_cleans_retained_slots_after_their_owners_exit(self) -> None:
+    def test_queue_retry_cleans_retained_claims_after_their_owners_exit(self) -> None:
         self.configure("natedev,mac")
         self.enable_mac()
         claims = self.retain_mac_claims()
@@ -264,7 +264,7 @@ if output_size:
         self.assertFalse(any(path.exists() for path in claims))
         self.assertEqual(controls.claims("mac"), ())
 
-    def test_retained_slots_stay_owned_when_retry_cannot_confirm_cleanup(self) -> None:
+    def test_retained_claims_stay_owned_when_retry_cannot_confirm_cleanup(self) -> None:
         self.configure_mac_pair("natedev,mac,spare")
         claims = self.retain_mac_claims()
         _ = self.hold_memory()

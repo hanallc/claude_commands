@@ -543,11 +543,8 @@ The watcher keeps result collection and loser stopping.
 `CloudQueueRead` extends the local queue reading with cloud rows and the slot limit.
 Local queue readings keep their existing wire form when no cloud row exists.
 
-Linux target steps set `BUILDLOG_CALLER=verify-linux`.
-`memory_gate.sh` grants these steps without a local admission socket or a natedev hold check.
-Target slots and the target build budget provide admission there.
-AWS admission still requires the spending guard.
-Other Linux callers keep the local admission and hold checks.
+AWS admission requires the spending guard.
+Each Linux caller uses the local admission and hold checks.
 
 ### Temporary build folders
 
