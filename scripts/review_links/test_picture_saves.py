@@ -5,8 +5,10 @@ import base64
 import json
 import shutil
 import threading
+from contextlib import redirect_stderr
 from dataclasses import replace
 from http.client import RemoteDisconnected
+from io import StringIO
 from pathlib import Path
 from typing import cast, final
 from unittest.mock import patch
@@ -17,7 +19,7 @@ from scripts.build_queue import admission_wire, kill_action
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import producer_map, the_list
+from scripts.production import list_records, producer_map, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_page, image_store, images, list_page, new_item_dialog, pasted_image, picture_saves, review_link, review_page,
@@ -168,6 +170,20 @@ class PictureSaveTests(ReviewLinksServerFixture):
         alert_labels = {"list": f"{item.id} Move the gate", "question": question, "kill": "Builds Kill " + run.reference}
         unknown = send_hold.UnknownDestination(kind="unknown", path="/elsewhere")
         self.assertEqual(picture_saves.alert_owner(self.root, unknown), (producer_map.NO_ROW, "/elsewhere"))
+        # A missing record has no owner. A read fault goes up, so the next check tries again.
+        listed = send_hold.ListPicture(kind="list", keeper=keeper.id, item="L999")
+        parts = filing.key.split("/")
+        absent = "/".join((*parts[:3], "Q999", *parts[4:]))
+        missing: tuple[tuple[send_hold.PictureDestination, str], ...] = (
+            (listed, "L999"),
+            (send_hold.QuestionPicture(kind="question", image="absent", question="absent"), "absent"),
+            (send_hold.ReviewPicture(kind="review", row=f"question/{owner.id}/absent.md"), f"question/{owner.id}/absent.md"),
+            (send_hold.FiledSubmission(kind="submission", submission=absent), absent))
+        for target, name in missing:
+            with self.subTest(missing=target["kind"]), redirect_stderr(StringIO()):
+                self.assertEqual(picture_saves.alert_owner(self.root, target), (producer_map.NO_ROW, name))
+        with patch.object(list_records, "load", side_effect=PermissionError("not readable")), self.assertRaises(PermissionError):
+            _ = picture_saves.alert_owner(self.root, listed)
         for kind, path, fields, reply in cases:
             with (self.subTest(destination=kind), capture_sender("send_message") as sent,
                   patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):

@@ -6618,7 +6618,9 @@ The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Kill and settings are such saves.
 An applied save with a missing picture also uses `save.receipt_alert_minutes`. The limit starts when the server applies the save.
-That alert names the item and gives the count of the pictures that arrived. It uses the same recipients as an open save.
+That alert names the item and gives the count of the pictures that arrived.
+It goes to the producer of the item, the recorded recipient of a Kill or the owner of a Mockups image.
+With no known owner, it goes to the holder of `unrouted_alert_recipient`.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.

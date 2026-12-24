@@ -996,7 +996,7 @@ window.keepWords=keepGoWords;window.restoreFailures=restoreAnswerFailures;
 window.readWords=checkGoWords;window.keepWords=keepGoWords;window.pendingRows=pendingStudioRows;
 window.loadWords=()=>{unresolvedActionWords.clear();answerNotices.clear();restoreGoWords();};
 window.openDialogCard=item=>{activeDialogCard=item && {kind:'list',item};};
-window.placeNotice=placeAnswerNotice;
+window.placeNotice=placeAnswerNotice;window.goAddress=goPath;
 })();"""
         with patch.object(list_page, "SCRIPT", script):
             self.browser_action_sequence(r"""
@@ -1058,6 +1058,19 @@ window.placeNotice=placeAnswerNotice;
  detail.replaceChildren(...body);
  await read();
  check(unsent()===1 && field().value==='Closed words.' && !kept(),'The item is open again, so its words return to the field.');
+ clear();
+
+ second.replaceWith(place);
+ const press={path:new URL(goAddress,location.href).pathname,
+  body:new URLSearchParams({keeper,id,ask:'A1',token:'signed',page:'',words:'Sent words.'}).toString()};
+ saveOutbox.active.set('press',press);
+ await start('Sent words.');
+ check(!page().includes('Sent words.'),'The outbox still sends the Go, so no notice shows.');
+ press.confirmed=true;
+ await read();
+ check(page().includes('You wrote: “Sent words.”'),'A confirmed press that waits for its pictures does not hide the notice.');
+ saveOutbox.active.delete('press');
+ returnRow();
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")

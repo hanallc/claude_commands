@@ -122,7 +122,10 @@ def _place(root: Path, target: send_hold.ListPicture | send_hold.ReviewPicture |
 
 
 def alert_owner(root: Path, target: send_hold.PictureDestination) -> tuple[staff.StaffId | producer_map.NoRow, str]:
-    """Name the person who gets the alert for a missing picture, and the item. A fault leaves the owner unknown."""
+    """Name the person who gets the alert for a missing picture, and the item.
+
+    A missing or damaged record has no owner. Another read fault goes to the caller, which tries again.
+    """
     label = "none"
     try:
         match target["kind"]:
@@ -146,7 +149,7 @@ def alert_owner(root: Path, target: send_hold.PictureDestination) -> tuple[staff
             return place.owner, place.label
         listed = list_records.load(place.keeper, place.item)
         return listed.producer, f"{place.item} {listed.title}"
-    except (OSError, ValueError, KeyError, RuntimeError) as error:
+    except (FileNotFoundError, ValueError, KeyError, RuntimeError) as error:
         print(f"Studio picture alert: no owner for {label}: {error}", file=sys.stderr)
         return producer_map.NO_ROW, label
 

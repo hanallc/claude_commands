@@ -121,8 +121,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
     await retryAfter(delays[Math.min(attempt,delays.length-1)]);
    }
    try{
-    if(row.capture) file=await captureImage(entry,row.capture,file);
-    if(!file) return; // The tries ended before the server made the image.
+    // The tries can end before the server makes the image.
+    if(row.capture && !(file=await captureImage(entry,row.capture,file))) return;
     body=await file.arrayBuffer();
    }catch{} // Zero bytes name a picture that nobody can read.
   }
@@ -141,11 +141,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
  function lastPress(){
   // Only the open page keeps a press that the browser cannot store.
-  const presses=[...active.values()].filter(entry=>!entry.stored && !entry.confirmed && !canceled.has(entry));
+  const presses=[...active.values()].filter(entry=>!entry.stored && !canceled.has(entry));
   try{
    presses.push(...Object.keys(localStorage).filter(key=>key.startsWith(prefix)).map(read).filter(entry=>entry?.stored));
   }catch{}
-  return presses.filter(entry=>entry.pressedAt && !entry.final)
+  // The words of a confirmed press arrived. Only its pictures can still wait.
+  return presses.filter(entry=>entry.pressedAt && !entry.final && !entry.confirmed)
    .sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
  // Only the open page that made the press can take its pictures back.
@@ -216,7 +217,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(stage==='confirm'){
      if(response.status===404 && ['missing','undone','confirmed'].includes(outcome) ||
         response.ok && response.status!==202 && state!=='pending'){
-      if(entry.pictures?.length && response.status!==204) entry.keepSeconds=JSON.parse(await response.clone().text()).keep_seconds;
+      if(entry.pictures?.length) entry.keepSeconds=JSON.parse(await response.clone().text()).keep_seconds;
       return response;
      }
      if(state==='pending'){

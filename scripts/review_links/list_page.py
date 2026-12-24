@@ -13491,7 +13491,7 @@ async function sendLostGoWords(item,pressed=false){
 function savingGoWords(data){
  const identity=goWordsId(data);
  return [...saveOutbox.active.values()].some(entry=>{
-  if(entry.final || !entry.body || entry.path!==new URL(goPath,location.href).pathname) return false;
+  if(entry.final || entry.confirmed || !entry.body || entry.path!==new URL(goPath,location.href).pathname) return false;
   const body=new URLSearchParams(entry.body);
   return !body.has('delivery-mode') && goWordsId(body)===identity;
  });

@@ -406,6 +406,10 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
             for _ in range(2):
                 _ = self.apply_with_pictures(holds, keeper, item.id)
             clock.return_value = START + 3600
+            # A temporary read fault does not select another recipient.
+            with patch.object(list_records, "load", side_effect=PermissionError("The item is not readable.")):
+                receipt_alert.check_saves(holds, stopped=False)
+            alert.assert_not_called()
             alert.side_effect = (OSError("The sender is not available."), change_page.DeliveryConfirmed())
             receipt_alert.check_saves(holds, stopped=False)
             self.assertEqual(alert.call_count, 2)
@@ -414,6 +418,7 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
             receipt_alert.check_saves(holds, stopped=False)
             self.assertEqual(alert.call_count, 3)
             self.assertEqual(alert.call_args_list[0], alert.call_args_list[2])
+            self.assertEqual({call.args[0] for call in alert.call_args_list}, {keeper.id})
         self.assertIn("The sender is not available.", errors.getvalue())
 
     def test_a_missing_picture_starts_the_alert_check(self) -> None:

@@ -2423,7 +2423,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
 
         def do_POST(self) -> None:
             if self.path.startswith("/send-hold/") and self.path.endswith("/confirm"):
-                self.response(204, "text/plain", b"")
+                self.send_json(200, {})
                 return
             if self.path == "/restart":
                 self.fixture().token = RESTARTED_TOKEN

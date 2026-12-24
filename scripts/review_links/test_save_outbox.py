@@ -44,6 +44,17 @@ addEventListener('console-save-failed',event=>{
 """
 
 
+# Mark the page when the clock of OUTAGE passes 120 seconds.
+MARK_END = """
+const wait=window.setTimeout;
+window.setTimeout=(...args)=>{
+ const timer=wait(...args);
+ if(elapsed>120000) document.body.dataset.ended='1';
+ return timer;
+};
+"""
+
+
 @final
 class SaveOutboxTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
@@ -142,7 +153,7 @@ class SaveOutboxTests(unittest.TestCase):
                     fields = cast(dict[str, object], json.loads(body))
                     if "page_capture" in fields:
                         case.page_copies.append(fields)
-                        self.reply("{}", 503 if len(case.page_copies) == 1 else 202)
+                        self.reply("{}", 503 if case.refuse_pictures or len(case.page_copies) == 1 else 202)
                         case.copy_sent.set()
                         return
                     if not fields.get("request_id"):
@@ -546,17 +557,70 @@ document.documentElement.append(script);
 """, [])
         self.until("document.title==='kept'")
 
+    def seed_entry(self, *rows: dict[str, object], file: str = "", age: int = 0, **fields: object) -> str:
+        """Store a confirmed press from an earlier page, with its picture rows. Return its hold ID."""
+        hold = "c" * 24
+        pictures = [{"id": f"picture-{number}", "number": number, "type": "image/png", "tooLarge": False, **row}
+                    for number, row in enumerate(rows, 1)]
+        entry = {"key": "console-save:" + hold, "id": hold, "hold": hold, "path": "/answer?item=7", "body": "words=Keep",
+                 "headers": [], "stored": True, "timeout": 3000, "order": 0, "delay": 0, "confirmed": True,
+                 "pictures": pictures, **fields}
+        self.pages["/seed"] = "<script>" + save_outbox.SCRIPT + """</script><script>
+addEventListener('pageshow',()=>setTimeout(async()=>{
+ const entry=ENTRY,file=FILE;
+ if(file) for(const row of entry.pictures)
+  await saveOutbox.draftTransaction('readwrite',store=>store.put({file:new Blob([file])},row.id));
+ localStorage.setItem(entry.key,JSON.stringify({...entry,pressedAt:Date.now()-AGE}));
+ document.title='seeded';
+},0));
+</script>""".replace("ENTRY", json.dumps(entry)).replace("FILE", json.dumps(file)).replace("AGE", str(age))
+        _ = self.enterContext(self.browser.page(self.origin + "/seed", 1000, 760))
+        self.until("document.title==='seeded'")
+        return hold
+
+    def test_an_entry_of_an_older_page_gets_the_limit_and_sends_its_picture(self) -> None:
+        self.refuse_pictures = True
+        hold = self.seed_entry({"name": "old.png"}, file="image")
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.assertTrue(self.refusals.acquire(timeout=10))
+        self.assertEqual(self.browser.script("""
+const entry=JSON.parse(localStorage.getItem(localStorage.key(0)));
+return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())];
+""", []), [self.keep_seconds, 1, False])
+        self.refuse_pictures = False
+        self.until("!saveOutbox.active.size && !localStorage.length")
+        self.assertEqual([row[0] for row in self.confirmations], [f"/send-hold/{hold}/confirm"])
+        self.assertEqual(set(self.uploads["old.png"]), {(hold, "1", b"image", "")})
+        self.assertEqual(self.posts, [])
+
+    def test_a_picture_without_a_file_goes_out_empty_once(self) -> None:
+        capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
+        hold = self.seed_entry({"name": "absent.png"}, {"name": "copy.png", "capture": capture},
+                               age=31000, keepSeconds=self.keep_seconds)
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.until("window.saveOutbox && !saveOutbox.active.size && !localStorage.length")
+        self.assertEqual(self.uploads, {"absent.png": [(hold, "1", b"", "")], "copy.png": [(hold, "2", b"", "")]})
+        self.assertEqual(self.page_copies, [])
+
+    def test_the_tries_for_a_page_image_stop_after_the_limit(self) -> None:
+        self.refuse_pictures = True
+        capture = {"path": "/console/review/new-item", "page": "review", "key": "copy"}
+        _ = self.seed_entry({"name": "copy.png", "capture": capture}, file="{}", keepSeconds=120)
+        self.pages["/console"] = "<script>" + OUTAGE + MARK_END + "</script>" + self.pages["/console"]
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.until("document.body?.dataset.ended")
+        copies = len(self.page_copies)
+        self.assertGreater(copies, 3)
+        _ = self.browser.script("document.body.dataset.end=performance.now()+300;", [])
+        self.until("performance.now()>Number(document.body.dataset.end)")
+        self.assertEqual(len(self.page_copies), copies)
+        self.assertEqual(self.uploads, {})
+        self.check_kept_picture()
+
     def test_the_tries_stop_after_the_limit_and_the_picture_stays(self) -> None:
         self.refuse_pictures = True
         self.keep_seconds = 120
-        self.open_picture_sender(OUTAGE + """
-const wait=window.setTimeout;
-window.setTimeout=(...args)=>{
- const timer=wait(...args);
- if(elapsed>120000) document.body.dataset.ended='1';
- return timer;
-};
-""")
+        self.open_picture_sender(OUTAGE + MARK_END)
         kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
         self.until(f"!document.querySelector('textarea').value && {kept} && document.body.dataset.ended")
         self.check_kept_picture()
