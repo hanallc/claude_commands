@@ -440,6 +440,7 @@ class FindingComparisons(LedgerTestCase):
                     original.backup(copy)
                 with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON),
                       mock.patch.object(style_config, "finding_source", return_value=reader),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1),
                       closing(ledger.Ledger(self.repo, database)) as read):
                     answers.append(read.finding_site(finding, tip))
             with self.subTest(source=source):

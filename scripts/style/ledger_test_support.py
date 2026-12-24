@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 from scripts.berth import work_name
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 
 import io
 import json
@@ -602,6 +603,8 @@ class LedgerTestCase(WriterComparisonCase):
         super().setUpClass()
         # Use the Python reader by default for the class.
         _ = cls.enterClassContext(python_reader())
+        # A busy disk can hold each sync for seconds, and no fixture must survive a power failure.
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         config = cls.template_repo.parent / "config"
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
@@ -614,6 +617,7 @@ class LedgerTestCase(WriterComparisonCase):
         for sample in (cls.template_repo / ".git/hooks").glob("*.sample"):
             sample.unlink()  # Git never runs a sample hook, and each test copies fewer files.
         _ = fixture.git("config", "maintenance.auto", "false")
+        _ = fixture.git("config", "core.fsync", "none")
         _ = fixture.git("config", "user.name", "Ledger tests")
         _ = fixture.git("config", "user.email", "ledger-tests@example.invalid")
         fixture.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\nresolver = "2"\n')

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 from typing import ClassVar, cast, final, override
 
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
@@ -111,11 +112,12 @@ class StandingCheckpointTests(unittest.TestCase):
             **os.environ, **private, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root / "home"),
             "STYLE_LEDGER_STATE_DIR": str(self.root / "state"),
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.catalog.parent),
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"),
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             fake_fmt.STATE: str(self.root / "fmt"),
         }
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env)))
+        _ = self.enterContext(disk_syncs_skipped())
         self.assertTrue(copies.gates_root().is_relative_to(self.root))
         self.doc = self.style / "docs/sample-style-production.md"
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
@@ -123,6 +125,8 @@ class StandingCheckpointTests(unittest.TestCase):
         self.rule = "global:rust/names.md"
 
     def build_fixture(self) -> None:
+        # The fixture needs no disk sync: a busy disk can hold each one for seconds.
+        self.write(self.root / "gitconfig", "[core]\n\tfsync = none\n")
         self.catalog.mkdir(parents=True)
         # Tier E catalog rules have no cells.
         with private_class_catalog(self.root):
