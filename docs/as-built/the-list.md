@@ -114,9 +114,10 @@ That refusal names the findings of all sent fields. Each finding starts with its
 Its end names the length limit of each text field and each fixed rule, so the corrected call can keep them. A limit that cannot be read is left out.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
-Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
-So the refusal of one new item does not spend or clear the refusal of another.
-A successful `add` clears all refusals of its draft.
+Each new item of a caller has its own `add` draft, and the title identifies it.
+An `add` with another title can be an edit or a different item. It gets no model review when it shares one text of a refused draft, or its owner, unit, type, requester and related items.
+That `add` takes only the shared texts and settings from the draft. The refusal of the first item stays, so its corrected `add` passes.
+A successful `add` clears all refusals of the draft with its title.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
