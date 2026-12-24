@@ -15515,6 +15515,19 @@ def ordinary_review(options: Options) -> bool:
     return options.review_delivery and not options.once_per_key and options.kept_entry is None
 
 
+def worker_session(route: object) -> str:
+    """Return the current session of a pane worker, or no text for another route."""
+    return str(route.row.current_session or "") if isinstance(route, PaneWorkerRecipient) else ""
+
+
+def count_worker_copy(options: Options, session: str, review_key: str | None, person: str) -> None:
+    """Count a submitted worker copy for its review notice. A kept row names its own notice."""
+    if (kept := options.kept_entry) is not None:
+        review_key, person = (kept["key"], kept.get("review_recipient", "")) if "review_notice" in kept else (None, "")
+    if session and review_key and person:
+        record_worker_session(review_key, person, session)
+
+
 def _send_review_text(options: Options, text: str, membership: staff.StaffSnapshot,
                       delivery_access: ExitStack, notices: ExitStack,
                       owner: staff.StaffOwner | UnqualifiedStaffLookup, urgent_wait: UrgentWait) -> Result:
@@ -15624,8 +15637,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
               else emergency_lifetime() if emergency else None)
     if key and ordinary_review(options):
         session = (conversation_recipient(mailbox).conversation
-                   if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox)
-                   else str(route.row.current_session) if isinstance(route, PaneWorkerRecipient) else "")
+                   if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox) else worker_session(route))
         missed = retry_missed_review(key, stable.value, attempt_recipient.value, session, retry_words=options.retry_words)
         if isinstance(missed, UnreadableReviewQueue):
             reason = "The retry deadline passed."
@@ -16164,13 +16176,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                          retry_worker=(keep_review or options.kept_entry is not None
                                                        and options.kept_entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)))
             submitted = isinstance(result, WorkerMessageUnconfirmed)
-            if submitted and route.row.current_session:
-                kept = options.kept_entry
-                if kept is None:
-                    if keep_review and key:
-                        record_worker_session(key, stable.value, str(route.row.current_session))
-                elif "review_notice" in kept and kept["key"] and (person := kept.get("review_recipient")):
-                    record_worker_session(kept["key"], person, str(route.row.current_session))
+            if submitted:
+                count_worker_copy(options, worker_session(route), key if keep_review else None, stable.value)
             if (submitted and _can_keep_transport(options, message, pause_delivery)
                     or keep_review and result.outcome == "retry"):
                 if (no_notice := reply_without_notice(message, started, membership)) is not None:
