@@ -2353,6 +2353,29 @@ class LeftoverPartProofTests(unittest.TestCase):
         self.assertEqual(records.count('"leftover part"'), 3, records)
 
 
+BUILD_OUTPUT_PROOF = """
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, hold, listing, digest, *folders = sys.argv[1:]
+holders = []
+for folder in folders:
+    child = subprocess.Popen([sys.executable, "-c", hold, folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True)
+    assert child.stdout.readline() == "ready\\n"
+    holders.append(child)
+result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lib/removal_guard.py"),
+                         "remove", "--list", listing, "--sha256", digest], capture_output=True, text=True)
+for child in holders:
+    child.stdin.close()
+    child.wait(timeout=10)
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class BuildOutputProofTests(unittest.TestCase):
     """List 2828: with its proof record, the build-output kind removes the listed rows of its four reasons only."""
@@ -2369,9 +2392,10 @@ class BuildOutputProofTests(unittest.TestCase):
     def rows(self, sandbox: RemovalSandbox, listing: Path) -> list[removal_guard.ListedEntry]:
         return [removal_guard.ListedEntry.parse(line) for line in sandbox.host_path(listing).read_text().splitlines()]
 
-    def remove(self, sandbox: RemovalSandbox, listing: Path) -> str:
+    def remove(self, sandbox: RemovalSandbox, listing: Path, *used: Path) -> str:
+        """Remove the rows of one list while a process works in each used folder."""
         digest = hashlib.sha256(sandbox.host_path(listing).read_bytes()).hexdigest()
-        result = sandbox.script("scripts/lib/removal_guard.py", "remove", "--list", str(listing), "--sha256", digest)
+        result = sandbox.python("-c", BUILD_OUTPUT_PROOF, str(LINUX_CHECKOUT), HOLD, str(listing), digest, *map(str, used))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -2384,11 +2408,11 @@ class BuildOutputProofTests(unittest.TestCase):
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "report")
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
-        finished = {name: output(build, name) for name in ("gone", "gone-busy", "gone-changed", "gone-other")}
-        for name in ("idle", "live", "live-busy", "live-changed"):
+        finished = {name: output(build, name) for name in ("gone", "gone-busy", "gone-used", "gone-changed", "gone-other")}
+        for name in ("idle", "live", "live-busy", "live-used", "live-changed"):
             sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
         idle = output(build, "idle")
-        live = {name: cargo_output(build, name) for name in ("live", "live-busy", "live-changed")}
+        live = {name: cargo_output(build, name) for name in ("live", "live-busy", "live-used", "live-changed")}
         parts = {PRIVATE / name / "debug" / part for name in live
                  for part in ("deps", ".fingerprint", "incremental/proof-0abc/s-a-1-svh")}
 
@@ -2422,7 +2446,7 @@ class BuildOutputProofTests(unittest.TestCase):
             # A build in another process namespace holds these leases.
             for name in ("gone-busy", "live-busy"):
                 fcntl.flock(builds.enter_context((build / "proof/unit" / f"{name}.lock").open("w")), fcntl.LOCK_EX)
-            printed = self.remove(sandbox, reviewed)
+            printed = self.remove(sandbox, reviewed, PRIVATE / "gone-used/debug", PRIVATE / "live-used/debug")
 
         removed = {finished["gone"], idle, *(live["live"][key] for key in ("deps", "fingerprint", "older"))}
         for folder in removed:
@@ -2434,6 +2458,7 @@ class BuildOutputProofTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^removed ", printed, re.M)), len(removed), printed)
         self.assertIn(f"kept {str(PRIVATE / 'gone-other')!r}: the reason {other!r} is in no approved kind", printed)
         self.assertEqual(printed.count("holds a lease"), 4, printed)
+        self.assertEqual(len(re.findall(r"^kept '/build/proof/unit/(?:gone|live)-used[/'].*: pid \d+", printed, re.M)), 4, printed)
         self.assertEqual(printed.count("contents changed since the list was written"), 4, printed)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
 

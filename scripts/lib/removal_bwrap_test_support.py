@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from typing import override
 from unittest import mock
 
 from scripts.lib import build_folders, conf, conf_fixture, removal_approval, removal_proof
@@ -25,13 +26,20 @@ CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "folder_s
 ROOT_CONFIGS = ("build_folders.conf", "lint.conf", "mac_test.conf", "scratch.conf")
 
 
+class ProvedRule(removal_proof.RemovalProof):
+    """A sweep rule whose proof record always exists."""
+
+    @override
+    def proved(self) -> bool:
+        return True
+
+
 def proved_build_output() -> AbstractContextManager[object]:
     """Let a test in this process remove build output, as if the live proof record exists."""
     from scripts.lint import sweep
 
-    rule = mock.Mock(spec=removal_proof.RemovalProof)
-    rule.attach_mock(mock.Mock(return_value=True), "proved")
-    return mock.patch.object(sweep, "BUILD_OUTPUT_RULE", rule)
+    rule = sweep.BUILD_OUTPUT_RULE
+    return mock.patch.object(sweep, "BUILD_OUTPUT_RULE", ProvedRule(rule.rule, rule.record, rule.reasons))
 
 
 def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
@@ -136,7 +144,9 @@ class RemovalSandbox:
         return True
 
     def configure(self) -> None:
-        """Write the private roots and staff record."""
+        """Write the private roots, the staff record, each approval and the build output proof."""
+        from scripts.lint import sweep
+
         self.fixture.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in (self.build, self.temporary, self.home / ".claude" / "sessions"):
             self.host_path(path).mkdir(parents=True, exist_ok=True)
@@ -167,7 +177,7 @@ class RemovalSandbox:
         ]}))
         _ = self.outside.write_text("outside the removal fixture\n")
         self.approve(*removal_approval.RemovalKind)
-        self.write_proof(f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json")
+        self.write_proof(sweep.BUILD_OUTPUT_RULE.record)
 
     def write_proof(self, record: str) -> None:
         """Write the proof record of one sweep rule, with three list names."""
