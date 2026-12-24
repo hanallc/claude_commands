@@ -63,6 +63,20 @@ if TYPE_CHECKING:
 PAUSE_MESSAGE_KINDS: tuple[BaseKind, ...] = ("unit", "showrunner", "producer")
 
 
+class MailboxOwner(StrEnum):
+    """The program that saves and delivers the mail for `staff:<id>` of one row."""
+
+    SEND_PY = "send.py"
+    CARGO_COURIER = "cargo-courier"
+
+
+@dataclass(frozen=True)
+class UnknownMailboxOwner:
+    """The row names an owner that this copy does not know. No sender can use the row."""
+
+    value: object
+
+
 class Duty(StrEnum):
     SCRATCH_FOLDER_CLEANER = "scratch-folder-cleaner"
     SIMPLIFY_REPORTS = "simplify-reports"
@@ -995,6 +1009,14 @@ class StaffRow:
     @property
     def is_document_worker(self) -> bool:
         return self.is_live_document_worker or self.kind == "test_worker" and isinstance(self.job_binding, DocumentJobBinding)
+
+    @property
+    def mailbox_owner(self) -> MailboxOwner | UnknownMailboxOwner:
+        """Read the optional `mailbox` field. A row without the field keeps its mail with send.py."""
+        if "mailbox" not in self.unknown_fields:
+            return MailboxOwner.SEND_PY
+        value = self.unknown_fields["mailbox"]
+        return MailboxOwner.CARGO_COURIER if value == MailboxOwner.CARGO_COURIER else UnknownMailboxOwner(value)
 
     @property
     def current_and_former_names(self) -> tuple[str, ...]:
@@ -3025,6 +3047,19 @@ def decode_authority_snapshot(text: str) -> StaffSnapshot:
 def local_snapshot() -> StaffSnapshot:
     """Read only this machine's retained record; never contact its remote owner."""
     return _load()
+
+
+def local_recipient(target: str) -> StaffRow | UnresolvedStaffName:
+    """Find the row for a staff address, staff ID, path or unique name in this machine's record.
+
+    A `session:`, `codex:`, `uds:` or `worker:` address names another mailbox and no row.
+    """
+    record = local_snapshot()
+    kind, separator, identity = target.partition(":")
+    if separator:
+        row = record.by_id(StaffId(identity)) if kind == "staff" else None
+        return row if row is not None else UnresolvedStaffName.UNLISTED
+    return record.by_path(target) or record.resolve_member_reference(target)
 
 
 def wait_for_writes() -> None:
