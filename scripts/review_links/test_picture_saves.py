@@ -203,7 +203,7 @@ class PictureSaveTests(ReviewLinksServerFixture):
                 for name in ("gate1.png", "gate2.png"):
                     self.assertEqual(messages.count(name), 1, messages)
                 if kind == "kill":
-                    self.assertEqual(sent.call_args.args[0], f"session:{owner.current_session}")
+                    self.assertEqual(sent.call_args.args[0], f"staff:{owner.id}")
                 if kind == "question":
                     view = images.image_review(self.server.delivery_status, image_store.read_record(directory / question))
                     saved, = view.record.get("questions", [])
