@@ -2056,6 +2056,19 @@ def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, obj
     return {"words_receipt": True, "words_delivery": state, **held_delivery_result(outcome)}
 
 
+@dataclass(frozen=True)
+class SendSubject:
+    """The List item and the request or ask of one send."""
+
+    keeper: str
+    identity: str
+    request: str
+
+    @classmethod
+    def of(cls, fields: dict[str, list[str]], name: Literal["request", "ask"]) -> SendSubject:
+        return cls(*(fields.get(key, [""])[0] for key in ("keeper", "id", name)))
+
+
 # The send of a saved action still runs, so the page asks again.
 SEND_CONTINUES: dict[str, object] = {"words_receipt": True, "words_delivery": "pending"}
 
@@ -5983,7 +5996,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
-                    retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
+                    retries = list_page.saved_words_retries(server.root, server.store_folder, fields, server.item_sends(fields))
                 self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete,
                                          "missing": retries.missing, "lost": retries.lost})
                 return
@@ -6254,7 +6267,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         and (not studio_words or isinstance(words_outcome, change_page.DeliveryConfirmed))):
                     self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
-        with server.item_delivery(pending or has_words) as check:
+        with server.item_delivery(pending or has_words, SendSubject.of(fields, "request") if has_words else None) as check:
             try:
                 if check:
                     reply["delivery"] = check
@@ -6273,13 +6286,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links delivery status: {error}", file=sys.stderr)
 
     def reply_then_send(self, reply: dict[str, object], send: Callable[[], change_page.DeliveryOutcome | None], name: str,
-                        fault: str = "") -> None:
+                        fault: str = "", *, subject: SendSubject | None = None) -> None:
         """Answer a saved action before its send. The page reads the result of the send with the delivery key of the answer.
 
         Without a result from `send`, the page reads the saved record. `fault` names the action in the text of a server error.
         """
         server = cast(ReviewLinksServer, self.server)
-        with server.item_delivery(True) as check:
+        with server.item_delivery(True, subject) as check:
             try:
                 self.json_response(200, {**reply, "delivery": check})
             finally:
@@ -6342,7 +6355,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with change_page.retry_saved_words():
                 return list_page.deliver_with_outcome(delivery, retry_words=True)
 
-        self.reply_then_send(SEND_CONTINUES, send, "List words")
+        self.reply_then_send(SEND_CONTINUES, send, "List words", subject=SendSubject.of(fields, "request"))
 
     def go_post(self) -> None:
         """Write the ledger record, close the ask and send the Go. A Go from any device counts, natedev included."""
@@ -6384,7 +6397,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     with sending, change_page.retry_saved_words():
                         return list_page.deliver_go(server.store_folder, saved_go, retry_words=True)
 
-                self.reply_then_send(SEND_CONTINUES, send_again, "List Go")
+                self.reply_then_send(SEND_CONTINUES, send_again, "List Go", subject=SendSubject.of(fields, "ask"))
                 return
             if mode == "status":
                 if self.send_continues(fields):
@@ -6432,7 +6445,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 outcome = list_page.deliver_go(server.store_folder, go_id)
             return None if carries_words else outcome
 
-        self.reply_then_send(reply, send, "List Go", "" if carries_words else f"the {label}")
+        self.reply_then_send(reply, send, "List Go", "" if carries_words else f"the {label}",
+                             subject=SendSubject.of(fields, "ask"))
 
     def go_words_post(self) -> None:
         """Say which of the Go words that a browser keeps are on the server."""
@@ -7690,6 +7704,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
         self.refusal_index_check: RepairCheck = RepairCheck(self.refusal_index.folder_stamps)
         self._item_deliveries: dict[str, threading.Event] = {}
+        self._item_sends: dict[SendSubject, str] = {}
         self._send_results: dict[str, tuple[float, change_page.DeliveryOutcome]] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
@@ -8022,8 +8037,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self._staff_snapshot = StaffSnapshotUnloaded()
 
     @contextmanager
-    def item_delivery(self, pending: bool) -> Generator[str]:
-        """Return a temporary key for this delivery's status."""
+    def item_delivery(self, pending: bool, subject: SendSubject | None = None) -> Generator[str]:
+        """Return a temporary key for this delivery's status. A page that loads during the send finds the key by `subject`."""
         if not pending:
             yield ''
             return
@@ -8031,12 +8046,23 @@ class ReviewLinksServer(ThreadingHTTPServer):
         done = threading.Event()
         with self._item_delivery_lock:
             self._item_deliveries[check] = done
+            if subject is not None:
+                self._item_sends[subject] = check
         try:
             yield check
         finally:
             with self._item_delivery_lock:
                 done.set()
                 del self._item_deliveries[check]
+                if subject is not None and self._item_sends.get(subject) == check:
+                    del self._item_sends[subject]
+
+    def item_sends(self, fields: dict[str, list[str]]) -> dict[str, str]:
+        """Return the delivery key of each send of this item that runs now, by its request."""
+        item = SendSubject.of(fields, "request")
+        with self._item_delivery_lock:
+            return {subject.request: check for subject, check in self._item_sends.items()
+                    if (subject.keeper, subject.identity) == (item.keeper, item.identity)}
 
     @contextmanager
     def show_saved_repair(self, hold_id: str, reply: dict[str, object]) -> Generator[None]:

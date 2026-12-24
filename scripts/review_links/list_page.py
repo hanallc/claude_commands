@@ -5036,6 +5036,8 @@ class SavedWordsRetry(TypedDict):
     kind: Literal["list", "go", "priority", "tell"]
     fields: dict[str, str]
     preview: WordsRetryPreview
+    delivery: NotRequired[str]
+    """The delivery key of the send that runs now. The page waits for its result."""
 
 
 def words_preview_members() -> staff.StaffSnapshot:
@@ -5194,8 +5196,13 @@ def _go_words_state(root: Path, ledger: Path, signed: str, stored: Sequence[Sent
     return "unsaved"
 
 
-def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) -> SavedWordsRetries:
-    """Return signed retries for the saved words on one List item."""
+def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]],
+                        sends: Mapping[str, str] | None = None) -> SavedWordsRetries:
+    """Return signed retries for the saved words on one List item.
+
+    `sends` has the delivery key of each send that runs now, by its request.
+    """
+    sends = sends or {}
     if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
         raise question_record.AnswerRefused("use the form on this page")
     keeper, identity, _, _ = _signed_list_request(root, fields)
@@ -5215,8 +5222,11 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         kind = "priority" if isinstance(notice.priority, list_records.PriorityWordsRequest) else "list"
         if notice.typed_words and notice.action == "tell":
             kind = "tell"
-        retries.append(SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
-                                      preview=list_words_preview(keeper, notice, members, missing)))
+        retry = SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
+                                preview=list_words_preview(keeper, notice, members, missing))
+        if request in sends:
+            retry["delivery"] = sends[request]
+        retries.append(retry)
     for ask in item.asks:
         if not ask.go_id:
             continue
@@ -5238,17 +5248,22 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
             print(f"review-links List Go {ask.go_id}: record does not match the request", file=sys.stderr)
             complete = False
             continue
-        if go_ledger.sending(entry):
+        sending = go_ledger.sending(entry)
+        if sending and ask.ask_id not in sends:
             complete = False
             continue
         preview = go_words_preview(entry, members)
         if not preview["words"] or not preview["recipients"]:
+            complete = complete and not sending
             continue
         token = signed_token(secret, keeper, identity, go_ledger.token_prefix(ask.ask_id))
         retry_fields = dict(keeper=keeper, id=identity, ask=ask.ask_id, token=token, words=preview["words"])
         if isinstance(ask.status, list_records.ChoiceAnswered):
             retry_fields["answer"] = ask.status.answer
-        retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
+        retry = SavedWordsRetry(kind="go", fields=retry_fields, preview=preview)
+        if ask.ask_id in sends:
+            retry["delivery"] = sends[ask.ask_id]
+        retries.append(retry)
     return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()),
                              tuple(lost))
 
@@ -8702,9 +8717,28 @@ function placeChoiceFailure(row,message){
   target.append(copy);
  }
 }
+// A person leaves "Not sent to" while the page sends the words again.
+function missingPeople(row){
+ const missing=new Set(JSON.parse(row.querySelector('[data-choice-failure]')?.dataset.missing ?? '[]'));
+ const records=[...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].filter(record=>!record.go);
+ for(const {sending,failed} of records) if(sending) for(const name of failed ?? []) missing.delete(name);
+ for(const {sending,failed} of records) if(!sending) for(const name of failed ?? []) missing.add(name);
+ return [...missing];
+}
+function placeMissingPeople(row){
+ const missing=missingPeople(row);
+ placeChoiceFailure(row,missing.length ? 'Not sent to '+missing.join(', ')+'.' : '');
+}
+// The saved row still names the people of these words until the next page refresh.
+function dropMissingPeople(key,delivered=[]){
+ const line=rowIn(content,key)?.querySelector('[data-choice-failure]');
+ if(line?.dataset.missing) line.dataset.missing=JSON.stringify(JSON.parse(line.dataset.missing).filter(name=>!delivered.includes(name)));
+}
 function placeListNotices(){
- for(const line of content.querySelectorAll('[data-choice-failure]'))
-  placeChoiceFailure(line.closest('[data-list-item]'));
+ for(const line of content.querySelectorAll('[data-choice-failure]')){
+  const row=line.closest('[data-list-item]');
+  if(row && line.dataset.missing) placeMissingPeople(row);else placeChoiceFailure(row);
+ }
  for(const key of answerNotices.keys()) placeAnswerNotice(key);
  for(const [notice,{key,fixed}] of undoItems){
   const place=fixed && activeListCard()?.item?.dataset.key===key
@@ -9933,7 +9967,9 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
  for(const row of rows){
   for(const [ask,message] of Object.entries(JSON.parse(row.dataset.answerFailures ?? '{}'))){
    // The notice of words that the server does not have stays, because only checkGoWords can end it.
-   if(!message && [...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].some(record=>(record.unsaved || record.lost==='unsent') && record.data.get('ask')===ask)) continue;
+   // While the page sends the words again, the card shows the pending text.
+   if([...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].some(record=>record.go && record.data.get('ask')===ask &&
+    (record.sending || !message && (record.unsaved || record.lost==='unsent')))) continue;
    if(message || answerNotices.get(row.dataset.key)?.get(ask)?.saved) answerNotice(row,message,true,ask,true);
   }
  }
@@ -9956,7 +9992,7 @@ function installListDetail(item,view=tableView){
    const notice=detail.querySelector('[data-send-status]');
    if(notice) showActionFailure(notice,view.actionNotice(item));
   }
-  void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
+  void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'),undefined,view);
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
   if(item.hasAttribute('data-focus-answer')){
    const source=item.dataset.focusAnswer;
@@ -12444,13 +12480,8 @@ function returnGoWords(records,field){
 }
 function bindActionWordsRetries(item,view){
  const rowHost=rowIn(content,item.dataset.key) ?? item;
- const original=rowHost.querySelector('[data-choice-failure]')?.dataset.missing;
- const failures=new Set(JSON.parse(original ?? '[]'));
  const records=unresolvedActionWords.get(item.dataset.key);
- for(const record of records?.values() ?? []){
-  if(!record.go) for(const name of record.failed ?? []) failures.add(name);
- }
- placeChoiceFailure(rowHost,failures.size ? 'Not sent to '+[...failures].join(', ')+'.' : '');
+ placeMissingPeople(rowHost);
  const detail=recordDetails(item);
  const source=detail?.querySelector('[data-saved-words-retries]');
  const host=detail?.querySelector('[data-feedback-form]') ?? source?.parentElement;
@@ -12469,10 +12500,12 @@ function bindActionWordsRetries(item,view){
  controls.retrySignature=signature;
  for(const [request,retry] of records){
   if(closed && !works?.includes(retry.go ? retry.data.get('ask') : request)) continue;
-  if(retry.typedTell && (retry.sending || !retry.failed?.length)){
+  // The server has no save of a lost Go, and it did not confirm the save of an unknown priority.
+  const pending=retry.sending && !retry.lost && (!retry.priority || retry.saved || retry.preview);
+  if(pending || retry.typedTell && !retry.failed?.length){
    const status=document.createElement('li');
    status.setAttribute('role','status');
-   status.textContent=retry.sending ? 'Saved. Delivery is pending.' : 'The sender has not confirmed delivery.';
+   status.textContent=pending ? 'Saved. Delivery is pending.' : 'The sender has not confirmed delivery.';
    controls.append(status);
   }
   if(retry.sending) continue;
@@ -12505,7 +12538,7 @@ function bindActionWordsRetries(item,view){
    const current=unresolvedActionWords.get(item.dataset.key)?.get(request);
    if(!row.isConnected || !current || current.sending) return;
    if(current.lost){await sendLostGoWords(item,true);return;}
-   if(current.go) answerNotice(item,'',true,current.data.get('ask'));
+   if(current.go) answerNotice(item,'',true,current.data.get('ask'),true);
    await checkActionWords(item,view.startAction(item),current.data,{...current,view,retry:true});
   };
   row.append(context);
@@ -12546,7 +12579,7 @@ function confirmTell(key,record){
  try{repairRequests.rememberDraft(key,drafts.get(key));}
  catch(error){if(notice) showActionFailure(notice,error.message);}
 }
-async function restoreSavedWordsRetries(item,source,retry){
+async function restoreSavedWordsRetries(item,source,retry,view=tableView){
  const key=item.dataset.key;
  if(readingSavedWords.has(key) || (!retry && (!source || source.hasAttribute('data-loaded')))) return;
  if(!source && retry.go) return;
@@ -12566,14 +12599,15 @@ async function restoreSavedWordsRetries(item,source,retry){
   if(!Array.isArray(retries)) return;
   source?.toggleAttribute('data-loaded',complete===true);
   const records=unresolvedActionWords.get(key) ?? new Map();
-  const pendingIds=new Set();
-  for(const {kind,fields,preview} of retries){
+  const pendingIds=new Set(),running=[];
+  for(const {kind,fields,preview,delivery} of retries){
    const go=kind==='go',priority=kind==='priority',identity=go ? goWordsId(new URLSearchParams(fields)) : fields.request;
    pendingIds.add(identity);
    const existing=records.get(identity);
    if(checked.has(identity) || existing?.sending) continue;
-   if(go && preview.failed?.length)
-    answerNotice(item,preview.what+' Not sent to '+preview.failed.join(', ')+'.',true,fields.ask,true);
+   if(delivery) running.push([identity,delivery]);
+   if(go && (delivery || preview.failed?.length))
+    answerNotice(item,delivery ? '' : goMissing(preview),true,fields.ask,true);
    if(existing){
     Object.assign(existing,{lost:false,stored:false,unsaved:false,refused:'',preview});
     if(complete===true || preview.failed?.length) existing.failed=preview.failed;
@@ -12612,6 +12646,11 @@ async function restoreSavedWordsRetries(item,source,retry){
   if(pending && field && !field.value && !drafts.get(key)?.stamp){
    field.value=pending.preview.words;
    field.dispatchEvent(new Event('input'));
+  }
+  // The send of these words runs now, so the page waits for its result.
+  for(const [identity,check] of running){
+   const record=records.get(identity);
+   void checkActionWords(item,undefined,record.data,{...record,view,check,sending:true,unknown:false});
   }
   bindOpenActionWordsRetries(key);
   void sendLostGoWords(item);
@@ -12711,8 +12750,9 @@ async function checkGoWords(){
  }
  for(const item of new Map(held.map(({key,item})=>[key,item])).values()) void sendLostGoWords(item);
 }
+const goMissing=({what,failed})=>what+' Not sent to '+failed.join(', ')+'.';
 async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,confirmed,
- typedTell=false,priority=data.get('action')==='top'}={}){
+ typedTell=false,sending=retry || typedTell,priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=go ? goWordsId(data) : data.get('request'),ask=go ? data.get('ask') : identity;
  readingSavedWords.get(key)?.add(identity);
  if(go) keepGoWords(data);
@@ -12721,11 +12761,11 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
  const previous=previousRecords.get(identity);
  const checking=priority || previous || typedTell || go && unknown ?
-  {data,path,go,priority,typedTell,unknown:go && unknown,confirmed:confirmed ?? previous?.confirmed,preview:previous?.preview,failed:previous?.failed,saved:previous?.saved,sending:retry || typedTell} : undefined;
+  {data,path,go,priority,typedTell,unknown:go && unknown,confirmed:confirmed ?? previous?.confirmed,preview:previous?.preview,failed:previous?.failed,saved:previous?.saved,sending} : undefined;
  if(checking){
   previousRecords.set(identity,checking);
   unresolvedActionWords.set(key,previousRecords);
-  if(retry || typedTell) bindOpenActionWordsRetries(key);
+  if(sending) bindOpenActionWordsRetries(key);
  }
  const readResult=retry=>{
   const options={signal:listRequestSignal()};
@@ -12756,6 +12796,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    if(result.words_delivery!=='pending') break;
    if(latestActionWordsChecks.get(latestKey)!==latest) return;
    check=result.delivery ?? check;
+   if(checking?.sending && !checking.saved){checking.saved=true;bindOpenActionWordsRetries(key);}
   }
   if(priority && response.status!==200) throw new Error('The priority result is unavailable.');
   if(go && !result.send_failure && !['delivered','lost'].includes(result.words_delivery)) throw new Error('The sender has not confirmed delivery.');
@@ -12795,8 +12836,10 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    (preview?.failed ?? result.send_failure?.replace(/^Delivery failed: /,'').split(', ') ?? preview?.recipients) : previous?.failed;
   records.set(identity,{data,path:go ? path : actionPath,go,priority,preview,confirmed,typedTell,failed,unknown,absent:neverSaved,
    saved:Boolean(previous?.saved || check || result.words_receipt)});
- }else if(priority || result.words_receipt || !error)
+ }else if(priority || result.words_receipt || !error){
+  if(!go && result.words_delivery==='delivered') dropMissingPeople(key,checking?.failed);
   records.delete(identity);
+ }
  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
  if(priorityRefused || priorityDelivered) forgetPriorityWords(key,identity);
  if(priority && (unknown || retry)) refreshAfterListSave(true);
@@ -12812,7 +12855,10 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  }
  if(go){
   if(message.trim()){
-   answerNotice(item,goDeliveryNotice(result,message.trim()),true,ask,Boolean(result.send_failure));
+   const preview=result.words_retry_preview;
+   // A failed Retry shows the same text as before the press.
+   answerNotice(item,sending && preview?.failed?.length ? goMissing(preview) : goDeliveryNotice(result,message.trim()),
+    true,ask,Boolean(result.send_failure));
    if(neverSaved || result.hold) void checkGoWords();
    return;
   }
@@ -12822,7 +12868,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  if(submission===null) return;
  if(message.trim())
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:message.trim()});
- else if(retry && (!priority || priorityDelivered))
+ else if(sending && (!priority || priorityDelivered))
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
 }
 
@@ -13348,7 +13394,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const currentCard=activeListCard()?.item ?? tableView.openItem;
  if(currentCard){
   const retry=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>!record.sending && !record.lost);
-  void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry);
+  void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry,activeListCard()?.view);
   void sendLostGoWords(currentCard);
  }
  void checkGoWords();

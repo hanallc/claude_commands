@@ -12,7 +12,7 @@ import threading
 import time
 import unittest
 import unittest.mock as mock
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
@@ -3255,6 +3255,107 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         pointer("mouseMoved", {"x": 0, "y": 0})
                         self.studio_wait("window.redrawApplied===true")
                         self.assertIs(self.studio_evaluate("window.hoverExpired"), False)
+
+    def failed_words(self, kind: str, words: str) -> list_records.ListItem:
+        """Save the words of one action or answer, and let the first send fail."""
+        root = self.root / "reviews"
+        item = self.add("Fix the menu", item_type=list_records.ItemType.BUG)
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            if kind == "works":
+                submission = list_page.submit(root, urlencode(self.fields(item, kind, words=words)))
+                outcome = list_page.deliver_with_outcome(submission)
+            else:
+                if kind == "answer":
+                    ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
+                                           what="Check the totals.", why="The report needs a check.", config=False,
+                                           requester=OWNER.id, source=OWNER.name,
+                                           details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report.")).ask
+                else:
+                    ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what="Run it.",
+                                           why="It needs approval.", config=False, requester=MORTY.id, source=MORTY.name)
+                token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+                body = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page=list_page.PAGE_PATH, words=words,
+                            **({"answer": "Undo"} if kind == "answer" else {}))
+                receipt, _ = list_page.save_go(root, root, urlencode(body), "192.0.2.2")
+                outcome = list_page.deliver_go(root, receipt)
+        self.assertIsInstance(outcome, change_page.FailedDelivery)
+        return item
+
+    def check_pending_retry(self, kind: str, label: str) -> None:
+        """Fail one Retry, load the page during a second Retry, and check the texts from each press to the end."""
+        pending, sent, missing = "Saved. Delivery is pending.", "Sent the saved words.", "Not sent to "
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            item = self.failed_words(kind, "The menu shows the choice again.")
+            first: Future[None] = Future()
+            second: Future[None] = Future()
+            sends = [first]
+            pressed, entered = threading.Event(), threading.Event()
+
+            def hold(*_args: object, **_options: object) -> None:
+                if not pressed.is_set():
+                    raise OSError("The owner is offline.")
+                entered.set()
+                sends[-1].result(TEST_HANG_GUARD_SECS)
+
+            row = f"""document.querySelector('[data-number="{item.number}"]')"""
+            retry = f"recordDetails({row})?.querySelector('[data-action-words-retries] button')"
+            shows = "document.body.innerText.includes({})".format
+            show = "?show=" + ("closed" if kind == "works" else "all")
+
+            def open_item(origin: str) -> None:
+                self.open_studio_review_fixture(origin, show)
+                self.studio_wait(f"Boolean({row}?.getClientRects().length)")
+                _ = self.studio_evaluate(f"recordIsOpen({row}) || {row}.querySelector('.list-toggle').click()")
+                # Each painted frame shows one of the two texts.
+                _ = self.studio_evaluate(f"""(()=>{{
+ globalThis.bothTexts=0;
+ const look=()=>{{
+  if({shows(json.dumps(missing))} && ({shows(json.dumps(pending))} || {shows(json.dumps(sent))})) globalThis.bothTexts++;
+  requestAnimationFrame(look);
+ }};
+ globalThis.watchTexts=()=>requestAnimationFrame(look);
+}})()""")
+
+            with (patch.object(change_page, "send_to_staff", side_effect=hold),
+                  patch.object(change_page, "alert_delivery_failures", return_value=True),
+                  self.studio_review_server() as origin):
+                try:
+                    open_item(origin)
+                    self.studio_wait(f"{retry}?.textContent==={json.dumps(label)} && {shows(json.dumps(missing))}")
+                    _ = self.studio_evaluate("watchTexts()")
+                    pressed.set()
+                    _ = self.studio_evaluate(f"{retry}.click()")
+                    self.assertIs(self.studio_evaluate(f"{shows(json.dumps(pending))} && !{shows(json.dumps(missing))}"), True)
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    first.set_exception(OSError("The owner is still offline."))
+                    self.studio_wait(f"{retry}?.textContent==={json.dumps(label)} && {shows(json.dumps(missing))}")
+                    self.assertIs(self.studio_evaluate(shows(json.dumps(pending))), False)
+
+                    sends.append(second)
+                    entered.clear()
+                    _ = self.studio_evaluate(f"{retry}.click()")
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    self.assertEqual(self.studio_evaluate("globalThis.bothTexts"), 0)
+                    open_item(origin)
+                    self.studio_wait(f"{shows(json.dumps(pending))} && !{shows(json.dumps(missing))} && !{retry}")
+                    _ = self.studio_evaluate("watchTexts()")
+                finally:
+                    second.set_result(None)
+                self.studio_wait(f"{shows(json.dumps(sent))} && !{shows(json.dumps(pending))} && !{retry}")
+                self.assertEqual(self.studio_evaluate("globalThis.bothTexts"), 0)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_retry_words_shows_the_pending_text_until_its_send_ends(self) -> None:
+        self.check_pending_retry("works", "Retry words")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_retry_go_shows_the_pending_text_until_its_send_ends(self) -> None:
+        self.check_pending_retry("go", "Retry Go delivery")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_retry_answer_shows_the_pending_text_until_its_send_ends(self) -> None:
+        self.check_pending_retry("answer", "Retry answer delivery")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:

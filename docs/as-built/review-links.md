@@ -3680,6 +3680,9 @@ That message says who left. The producer gets it also with a copy of the Go, and
 If the producer left the staff too, the failure stays visible. An alert goes past a producer who gets no message.
 The sender records missing recipients in each saved request.
 The row and the open card show “Not sent to <names>.” for missing recipients.
+During a Retry, the open card shows “Saved. Delivery is pending.” in place of this line and the button, and the row hides this line.
+After a page load during the send, the row keeps the line until the item opens.
+When the send ends with a confirmation, “Sent the saved words.” comes. When the send fails, “Not sent to <names>.” and the button come back.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
 The request becomes alerted only when at least one showrunner receives the alert.
@@ -3936,6 +3939,10 @@ The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
 The server answers **Retry Go delivery** and **Retry words** before the send. The page asks for the result with the new delivery key.
+During the send, the open card shows “Saved. Delivery is pending.” in place of “Not sent to <names>.” and the button.
+The server keeps the delivery key of each running send in its memory, by its item and request or ask (`ReviewLinksServer.item_sends`).
+When the item opens during the send, the page gets this key with the saved delivery. It shows the pending text and waits for the result.
+A send that the List timer starts, and the first send of **Make top priority**, have no such key.
 The retry shows the ask's **What** text beside the saved words and recipients.
 An open or closed card lists both answer words and List feedback that still need delivery.
 The page reads the Go ledger for a closed item when you open its card.
