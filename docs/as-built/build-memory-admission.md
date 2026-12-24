@@ -885,7 +885,7 @@ A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in p
 
 A waiting step's hover puts each field on its own line: the wait time, the reason, and `Runs on`.
 `Runs on` is one line that names the targets that can take the step now.
-A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
+A local wait can list both natedev and the Mac, either machine alone, or neither machine.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
 A waiting row with several candidates shows why each machine must wait.
 The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
@@ -3526,7 +3526,17 @@ The AWS progress record has no working path.
 The CI summary and hand-made Mac Linux runs have no `Folder` field.
 The hover shows the machines that the step named under `Targets`, as the Machine column icons.
 A waiting row's `Machine` cell shows one icon at half opacity for each machine that can take the step, in the feed's order.
-A waiting CI step has one target: the host machine, where the CI runners run (`memory_feed.ci_target_notes`). The running CI row shows the same machine.
+The feed checks the current switches and the last probe results on each page read.
+A machine that is off or does not answer has no queue place for the step. It has no icon while another machine can take the step.
+When each machine of the step is off or does not answer, the cell shows each of them in a red circle with a line (nate, 2026-12-23, List 2918).
+The same rule applies to a kept place and to an AWS launch that waits for a slot.
+The feed sends these machines in `off_targets` of the row. The row has no reason line for them, and its hover gives the reason.
+A machine that a fixed reason excludes, such as the repository, is not in `off_targets`.
+A busy machine, a full machine, or a machine on hold stays in the list.
+A machine that waits for an earlier run stays in the list.
+The feed omits a machine during retry backoff after a failed probe. An unreadable backoff record alone does not exclude a machine.
+If no machine can take the step for another reason, the cell shows a dash. The reason names the machine and the cause.
+A waiting CI step can use only the host where the CI runners run.
 Hover a target in the Machine cell to see `Runs on`, `Place`, and `Waiting for`.
 Each line shows the target icon, the place in that target's queue, and the current wait.
 The feed counts placement waits in admission order for each target.
@@ -3560,6 +3570,9 @@ Waiting step names wrap inside that width.
 A hyphenated word stays together and ends in an ellipsis if it exceeds the available width.
 The row tooltip shows the full name.
 A legend under the table shows each target icon with its name.
+The legend shows each machine that is off or does not answer in the same red circle. The page draws it again on each reading from `off_targets` of the feed.
+That list has the machines from the switches, the last probes and the `off_targets` of each row, so the legend agrees with the rows.
+The `aws` icon has the circle when each gate scaler is off.
 AWS uses a cloud icon. The `claude-aws` icon adds a Linux badge.
 The machine colors apply to SVG symbols and to machine names outside the tooltip.
 Emoji use their own colors.
@@ -3740,6 +3753,7 @@ Free swap is not room: zram swap uses RAM, and on 2026-12-10 swap ran out before
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
 The first waiting row on the Builds page shows its reason below its label.
+A row that shows its machines in red circles has no reason below its label. Its hover gives the reason.
 The caller and the Builds page describe a wait behind a step as “behind {step}, which waits for {reason}”.
 The text uses the same reason as the blocking row.
 A confirmed move publishes the new order and place numbers at once when the published view matches the queue revision before the move.

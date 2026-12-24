@@ -3263,10 +3263,12 @@ try {
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-gpu']});
           const cloudWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
             key:'shot-aws-wait', targets:['aws']};
+          const cloudOff = {...cloudWait, key:'shot-aws-off', targets:[], off_targets:['aws']};
           const ci = {key:'shot-ci',name:'hana CI',ci_label:'hana CI',queued:true,started_at:reading.read_at-120,
             machine:'natedev',used:0.5,reserved:0,counted:0.5};
           reading.walk = [rust, guest, mac, ci];
           reading.waiters = [waiting];
+          reading.off_targets = ['mac', 'mac-linux', 'aws'];
           const runAgeMinutes = 3;
           const pacificTime = new Intl.DateTimeFormat('en-US', {
             timeZone:'America/Los_Angeles', hourCycle:'h23', hour:'2-digit', minute:'2-digit', timeZoneName:'short',
@@ -3295,7 +3297,7 @@ try {
           }
           const navigateQueueRows = async width => {
             const showHandle = !shootBefore && width === 1440;
-            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait]} : reading;
+            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait,cloudOff]} : reading;
             // The narrow layout checks use the read-only view.
             queueFixture = showHandle ? servedReading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
@@ -3319,6 +3321,7 @@ try {
           const expectedIcon = name => [name, name, ...machineGraphics[name]];
           const runningIcon = name => [...expectedIcon(name), 'img', 'run'];
           const waitingIcons = names => names.map(name => [...expectedIcon(name), 'img', 'dim']);
+          const offIcon = name => [`${name} (not available)`, ...expectedIcon(name).slice(1)];
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           // At 800 px the walk uses compact gaps. At 900 px the font metrics determine the gaps.
           let rows;
@@ -3340,7 +3343,7 @@ try {
                 icon?.querySelector('svg use')?.getAttribute('href'),
                 icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
               const rowIcons = key => [...(table(key)?.querySelectorAll('td.machine .machine-icon') ?? [])].map(icon =>
-                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))]);
+                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim', 'off'].find(state => icon.classList.contains(state))]);
               const sizes = selector => [...walk.querySelectorAll(selector)].map(icon => {
                 const {width, height} = icon.getBoundingClientRect();
                 return [width, height];
@@ -3355,6 +3358,7 @@ try {
                 names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.step').textContent]),
                 icons:keys.map(rowIcons),
                 cloudIcons:rowIcons('wait:shot-aws-wait'),
+                cloudOffIcons:rowIcons('wait:shot-aws-off'),
                 iconSizes:sizes('td.machine .machine-icon'),
                 badgeSizes:sizes('td.machine .machine-badge'),
                 wrappedIcons:[...walk.querySelectorAll('tbody td.machine')].filter(cell =>
@@ -3378,12 +3382,16 @@ try {
                 ['admin-console','builds','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
                 [runningIcon('natedev')],waitingIcons(waiting.targets)]);
-              if (queueRowsProof && width === 1440) assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+              if (queueRowsProof && width === 1440) {
+                assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+                assert.deepEqual(rows.cloudOffIcons, cloudOff.off_targets.map(name => [...offIcon(name), 'img', 'off']));
+              }
               const iconWidth = rows.tight ? 24 : 28;
               assert.ok(rows.iconSizes.every(([w,h]) => w === iconWidth && h === 24), 'A machine icon changed box size.');
               assert.ok(rows.badgeSizes.every(([w,h]) => w === 14 && h === 14), 'A symbol badge changed box size.');
               assert.deepEqual(rows.wrappedIcons, [], `A Machine icon row wraps at ${width} px.`);
-              assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name => [name, ...expectedIcon(name)]));
+              assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name =>
+                [name, ...(reading.off_targets.includes(name) ? offIcon(name) : expectedIcon(name))]));
               assert.deepEqual(rows.colors, Array.from({length:3},()=>['role.unit-director','role.showrunner']));
               assert.equal(rows.heading, 'Waiting, in queue order');
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
@@ -3638,20 +3646,22 @@ try {
               targets:['natedev', 'claude-aws'], because:'natedev: AWS is on',
               machine_waits:[{machine:'natedev', place:1, reason:'AWS is on'},
                 {machine:'claude-aws', place:1, reason:'AWS slot'}]},
+            {...wait, place:undefined, key:'busy', name:'busy', targets:['natedev'], because:'natedev: the target is busy'},
           ];
           const reading = {...base, walk:running, waiters:waiting,
             held_places:[{kind:'held', key:'mac-kept', unit:'sample', position:2,
               kept_until:'20:00', step:'test', targets:['mac']}],
             move_revision:undefined};
           const cases = [
-            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
+            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6'], ['wait:busy', '9']]],
             ['mac', ['mac', 'mac-linux'],
               [['held:mac-kept', '2'], ['wait:mac', '3'], ['wait:mac-linux', '4'], ['wait:either', '6'], ['wait:fallback', '7']]],
             ['cloud', ['hana-gpu', 'aws', 'claude-aws'],
               [['wait:hana-gpu', '5'], ['wait:claude-aws', '8']]],
           ];
           const allWaiting = [['wait:natedev', '1'], ['held:mac-kept', '2'], ['wait:mac', '3'],
-            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8']];
+            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8'],
+            ['wait:busy', '9']];
           const filterCenters = `(() => {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');

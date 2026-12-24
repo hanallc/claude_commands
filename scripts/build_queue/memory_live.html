@@ -370,11 +370,14 @@ __PAGE_FRAME_STYLE__
 .machine-icon > .machine-badge { width: 14px; height: 14px; }
 .machine-icon[data-badge]::after { content: attr(data-badge); font: 14px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
 .machine-icon.dim { opacity: 0.5; }
+/* nate, 12-23 (List 2918): a machine that is off or does not answer shows its icon in a red circle with a line. */
+.machine-icon.off > svg:first-child { width: 18px; height: 18px; }
+.machine-icon > .machine-off { position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; stroke: var(--error); }
 /* A machine icon inside a line of words takes the height of the words (nate, L2918). */
 .wait-note .machine-icon, .tip dd.long .machine-icon { width: 1.2em; height: 1em; vertical-align: -0.15em; }
 .wait-note .machine-icon svg, .tip dd.long .machine-icon svg { width: 1em; height: 1em; }
 /* nate, 12-01 (List 1080): a waiting row's dim icons have the same box as the running icon. */
-.machine-icon:is(.run, .dim) { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
+.machine-icon:is(.run, .dim), .walk-table .machine-icon.off { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
 .machine-icon.run { box-shadow: 0 0 0 1px var(--ink-3); }
 .walk-table th.machine svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
 .scale { margin-right: var(--bar-details); margin-left: calc(var(--amt) + var(--gap)); font-size: 0.75rem; color: var(--ink-2); margin-top: 6px; }
@@ -1229,17 +1232,19 @@ function machineIconStyle(name, kind) {
   return {...icon, badge:HANA_MACHINE_BADGES.get(kind) ?? HANA_MACHINE_BADGES.get(icon.defaultHanaKind)};
 }
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
-// An unknown machine shows its name. The state is "run", "dim" or "".
+// An unknown machine shows its name. The state is "run", "dim", "off" or "".
 function machineIcon(name, state = "", tip = "", kind) {
   const icon = machineIconStyle(name, kind);
-  if (!icon) return machineName(name, tip);
+  const off = state === "off";
+  if (!icon) return machineName(name, tip) + (off ? " (not available)" : "");
   const trigger = tip ? ` data-tip="${esc(tip)}"` : "";
   const mark = `<svg aria-hidden="true"><use href="#machine-${icon.symbol}"></use></svg>`;
+  const offMark = off ? `<svg class="machine-off" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11"/><path d="M4.2 4.2 19.8 19.8"/></svg>` : "";
   const badge = icon.badgeSymbol
     ? `<svg class="machine-badge" aria-hidden="true"><use href="#machine-${icon.badgeSymbol}"></use></svg>` : "";
   return `<span class="machine machine-icon${state && " " + state}" data-machine="${esc(name)}"` +
-    `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
-    `${mark}${badge}</span>`;
+    `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}${off ? " (not available)" : ""}">` +
+    `${mark}${offMark}${badge}</span>`;
 }
 // "natedev or mac" and "natedev" give each machine name its color.
 function machineParts(text) {
@@ -2575,7 +2580,7 @@ function bothLocalMachines(runsOn) {
   return names.length === 2 && names.includes('natedev') && names.includes('mac');
 }
 function routeFields(row) {
-  return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
+  return [machineField('Runs on', row.runs_on ?? (row.kind === 'cloud' ? 'AWS' : '')),
     ...(row.wait_lines?.length || (bothLocalMachines(row.runs_on) && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
@@ -2739,8 +2744,12 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
     if (machineWaitTable.length) rows.push(...machineWaitTable);
     else {
-      rows.push(...(candidateReasons.length ? candidateReasons
-        : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
+      if (row.targets?.length === 0 && row.reason && row.because === row.reason) {
+        rows.push(...detailRows('Waits for', row.reason));
+      } else {
+        rows.push(...(candidateReasons.length ? candidateReasons
+          : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
+      }
       if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     }
     if (row.order_note) rows.push(field('Order', row.order_note));
@@ -2825,6 +2834,7 @@ function tooltipRows(key, rawData) {
       {...staffField('Unit', [unit], 'unit'), group:true}, field('Failed run', row.failed_run),
       field('Failed step', row.failed_step || '—'), field(row.ended === 'no_result' ? 'Ended at' : 'Failed at', row.failed_at),
       field('Kept until', row.kept_until), ...(row.approved_move ? approvedMoveFields(row.approved_move) : []),
+      ...detailRows('Because', row.reason),
       aboutUnit('long', 'If the next run of unit ', `${match} arrives before ${row.kept_until}, ` +
         `it starts from place ${row.position}. Runs behind place ${row.position} do not wait for it.`)];
   }
@@ -3308,9 +3318,12 @@ function placeTip(x, y) { placeTipAt(tip, x, y); }
 const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
 const $ = (id) => document.getElementById(id);
-$("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
-  .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("") +
-  `<span>Hana AWS · ${HANA_MACHINE_BADGES.get("cpu")} CPU · ${HANA_MACHINE_BADGES.get("gpu")} GPU</span>`;
+function renderMachineKey(offTargets = []) {
+  $("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
+    .map(name => `<span class="key">${machineIcon(name, offTargets.includes(name) ? "off" : "")}${name}</span>`).join("") +
+    `<span>Hana AWS · ${HANA_MACHINE_BADGES.get("cpu")} CPU · ${HANA_MACHINE_BADGES.get("gpu")} GPU</span>`;
+}
+renderMachineKey();
 // The widest supported gate wait has one icon for each machine family.
 const machineFamilies = new Set([...MACHINE_ICONS.values()].map(({symbol, emoji}) => symbol ?? emoji));
 $("walk").style.setProperty("--machine-icon-count", machineFamilies.size);
@@ -3455,6 +3468,7 @@ function render(d) {
   $("cap-reason").textContent = hasCap(d) ? "" : capUnavailableNote(shown);
   latest = d;
 
+  renderMachineKey(d.off_targets);
   showQueue(d);
   renderBuildLimits(d.build_limits);
   renderSwap(d);
@@ -5528,8 +5542,11 @@ function renderWalk(d) {
     const span = waiting ? ` colspan="${WAITING_MACHINE_SPAN}"` : "";
     return `<td class="machine"${span}>${icons || "—"}</td>`;
   };
-  const waitingTargetCell = (targets, tip = "", kinds) =>
-    targetCell((targets ?? []).map(name => machineIcon(name, "dim", tip, kinds?.[name])).join(""), true);
+  // When each of them is off or does not answer, the cell shows them with the off mark.
+  const waitingTargetCell = (targets, offTargets, tip = "", kinds) => {
+    const [names, state] = targets?.length ? [targets, "dim"] : [offTargets ?? [], "off"];
+    return targetCell(names.map(name => machineIcon(name, state, tip, kinds?.[name])).join(""), true);
+  };
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
@@ -5583,7 +5600,7 @@ function renderWalk(d) {
       const state = w.move && (w.move.row_id === lifted ? " queue-lift"
         : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
-      const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
+      const target = waitingTargetCell(w.targets, w.off_targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
       // List 595: a kept place offers nate one action, a New item about it.
       cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w));
@@ -5596,7 +5613,7 @@ function renderWalk(d) {
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
-    const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
+    const target = waitingTargetCell(w.targets?.length || !w.machine || w.off_targets?.length ? w.targets : [w.machine], w.off_targets,
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     // nate via the producer, Dec 11 (List 2696): a merge row shows its progress whole, and its time says what it counts.
     const mergeRow = w.key?.startsWith("land-group:");
@@ -5606,9 +5623,12 @@ function renderWalk(d) {
     cells(place, labels, mergeRow ? `${waited} since start` : waited, w.pid, target, null, tip, rowClass,
       "—", w.name, "", "—", {}, w.merge_group);
     const moved = approvedMoveNote(w.approved_move);
+    // nate, 2026-12-23 (List 2918): the marked icons tell that no machine is available. The hover gives the reason.
+    const showsOff = !w.targets?.length && w.off_targets?.length > 0;
     const note = moved || w.order_note
-      || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
-    const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
+      || (!showsOff && ["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
+    const showReason = !showsOff
+      && (w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason);
     const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
     const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${grip(w)}${mergeRow ? rowLabel(labels, moved) : rowLabel(labels, note, reason, candidateReasons)}` +
@@ -5651,8 +5671,8 @@ function machineMatches(machine, reading, provider) {
 }
 
 function queueRowMatches(row, reading) {
-  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
-  const targets = row.targets?.length ? row.targets : [row.machine];
+  if (machineFilter === "natedev" && /(^| · )natedev: AWS is on(?:;| · |$)/.test(row.because ?? "")) return false;
+  const targets = [row.targets, row.off_targets].find(names => names?.length) ?? [row.machine];
   return targets.some(machine => machineMatches(machine, reading, row.target_providers?.[machine]));
 }
 
