@@ -19,6 +19,33 @@ The sealed copy has one server. The live run also restarts the server on the Mac
 
 The stop continues until simone decides and the director runs row 7.
 
+## 0. Read the facts of the Mac
+
+Do this 90 minutes before the start: on Dec 26 at 12:30 +07, for the start at 14:00 +07.
+The commands only read. They do not stop the List and change no data.
+
+```sh
+cd ~/.claude
+git rev-parse HEAD
+scripts/lib/py -c 'from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(), sep="\n")'
+```
+
+The second line of the facts is the Mac. Send these three values to workqueue:
+
+1. `checkout`: the commit of the checkout on the Mac.
+2. `loaded`: the revision that the Mac server runs.
+3. `started`: the start time of the Mac server.
+
+Expect no error. `checkout` and `loaded` must both be the commit that `git rev-parse HEAD` prints.
+
+Row 0 fails if the command gives an error, if the Mac does not answer, or if one of the two values is different.
+Then the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
+After a repair of the Mac, repeat row 0 from its first command.
+
+Row 0 does not replace the facts command of row 1. Main can change between the two rows.
+Keep the Mac on until row 7 is complete. The run restarts the server on the Mac.
+If the Mac does not answer during the run, the run restores the old data and exits with status 1.
+
 ## 1. Prepare the release
 
 1. Wait for workqueue to confirm that main is held from row 1 to row 7.
