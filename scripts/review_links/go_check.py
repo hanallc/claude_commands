@@ -5,7 +5,7 @@ import argparse
 import json
 import subprocess
 import sys
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from typing import cast
 from urllib.parse import urlencode
 
@@ -46,6 +46,8 @@ def _get(path: str, query: dict[str, str]) -> go_ledger.GoCheckAnswer:
         connection.request("GET", path + "?" + urlencode(query))
         response = connection.getresponse()
         payload = cast(object, json.loads(response.read()))
+    except HTTPException as error:  # The server stopped during its answer.
+        raise OSError(f"the answer is not complete: {error}") from error
     finally:
         connection.close()
     fields = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
@@ -71,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         answer = ask_server(go_id, caller.id)
     except (OSError, ValueError) as error:
-        print(f"go refused: the server is not available ({error}).")
+        print(f"go refused: the server is not available ({error}). Run the same command again.")
         return 1
     if answer["ok"]:
         print(f"go ok: {answer['text']}")

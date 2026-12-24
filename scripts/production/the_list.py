@@ -12744,15 +12744,17 @@ GO_NOT_STARTED = "not-started"
 
 
 def require_go_return(ask: Ask, reason: str, *, caller: staff.StaffRow) -> None:
-    """Refuse the return of a Go that is not running. An older Go has no running state, so its ledger record decides.
+    """Refuse the return of an ask that is not a running Go. An older Go has no running state, so its ledger record decides.
 
     Only the target ran the check, so only the target knows that no part of the action ran.
     """
     validate_one_line(reason, "Go result")
+    if ask.kind is not AskKind.GO:
+        raise ListError(f"{ask.ask_id} is an ask of the kind {ask.kind}; only a Go can wait for its start again")
     if caller.id != ask.target:
         target = staff.snapshot().by_id(ask.target)
         raise ListError(f"only {target.name if target is not None else ask.target}, the target of this Go, can return it")
-    if ask.kind is not AskKind.GO or not isinstance(ask.status, (GoRunning, AskGiven)):
+    if not isinstance(ask.status, (GoRunning, AskGiven)):
         raise ListError(f"{ask.ask_id} is {ask.state}; only a running Go can wait for its start again")
 
 
