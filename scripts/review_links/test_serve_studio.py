@@ -4,11 +4,11 @@ from scripts.build_queue import kill_action, memory_files
 from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, unapplied_saves
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, list_settings, change_review, change_routing, investigation, new_records, record_store,
+    list_destination, list_records, list_settings, plan_approval, plan_press, list_exchange, change_review, change_routing, investigation, new_records, record_store,
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
-    console_paths, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_submissions,
+    console_paths, new_item_dialog, page_frame, question_record, receipt_alert, reply_proofs, reply_tokens, review_submissions,
     answer_sources, change_browser, change_page, console, image_store, images, list_page, review_actions,
     review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_cache, studio_page,
     test_review_page,
@@ -904,7 +904,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 key = send_hold.new_hold_id()
                 headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key,
                            "Content-Type": "application/x-www-form-urlencoded"}
-                with self.unavailable_signature(failures) as resume:
+                refused = threading.Event()
+                keep = serve.ReviewLinksHandler.keep_unproved
+
+                def record(handler: serve.ReviewLinksHandler, error: ValueError, *, seen: threading.Event = refused) -> bool:
+                    kept = keep(handler, error)
+                    if kept:
+                        seen.set()
+                    return kept
+
+                with self.unavailable_signature(failures) as resume, patch.object(serve.ReviewLinksHandler, "keep_unproved", record):
                     status, marker, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
                     self.assertEqual((status, marker, reply.get("hold")), (202, "held", key), reply)
                     path = self.server.store_folder / send_hold.HOLD_FOLDER / f"{key}.json"
@@ -914,13 +923,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     resume.set()
                     if case != "direct":
                         self.assertTrue(self.server.send_holds.send_now(key))
+                    if case == "wrong signature":
+                        self.assertTrue(refused.wait(TEST_HANG_GUARD_SECS), "The server did not check the signature.")
+                        self.assertNotIsInstance(self.server.send_holds.result(key, wait=0), send_hold.HeldResponse)
+                        kept = cast(send_hold.PendingFile, json.loads(path.read_text()))
+                        self.assertEqual(parse_qs(base64.b64decode(kept["body"]).decode())["words"], [words])
+                        self.assertEqual(list_records.load(keeper.id, item.id), item)
+                        continue
                     result = self.server.send_holds.result(key, wait=TEST_HANG_GUARD_SECS)
                 assert isinstance(result, send_hold.HeldResponse), result
                 saved = list_records.load(keeper.id, item.id)
-                if case == "wrong signature":
-                    self.assertEqual(result.status, 400, result.body)
-                    self.assertEqual(saved, item)
-                    continue
                 self.assertEqual(result.status, 200, result.body)
                 edits = [entry.what for entry in saved.log[len(item.log):]
                          if isinstance(entry.what, list_records.FieldChange)]
@@ -1012,6 +1024,156 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         if attempt:
             outcome = self.server.review_attempts.outcome(attempt, self.server.delivery_status)
             self.assertIsInstance(outcome, serve.SavedReviewAttempt)
+
+    def test_one_press_finishes_on_the_same_server(self) -> None:
+        self.check_automatic_plan_repeat(restart=False)
+
+    def test_a_new_server_finishes_the_open_press(self) -> None:
+        self.check_automatic_plan_repeat(restart=True)
+
+    def check_automatic_plan_repeat(self, *, restart: bool) -> None:
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("producer", name="editor")
+        list_settings.write_model(list_records.folder(keeper.id), list_settings.Model.NEW)
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        plan = the_list.add(keeper.id, "Prepare the release", owner=keeper.id, source="nate",
+                            changes={"item_type": list_records.ItemType.PLAN, "state": list_records.ItemState.NEW})
+        _ = the_list.reserve_numbers(keeper.id, 2)
+        text = (f"### Item 2 — Draft\n**Owner:** {keeper.name}\n**After:** none\n"
+                + f"### Item 3 — Review\n**Owner:** {owner.name}\n**After:** none\n")
+        revision = hashlib.sha256(text.encode()).hexdigest()
+        path = plan_approval.approved_text(keeper.id, revision)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(text, encoding="utf-8")
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, plan), list_page.form_secret(self.root))
+        body = urlencode({"keeper": keeper.id, "id": plan.id, "request": request, "token": token,
+                          "action": "approve-plan", "revision": revision, "words": "Work on now", "until": ""})
+        key = send_hold.new_hold_id()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REQUEST_HEADER: key}
+        start = the_list.work_on_now
+        calls: list[str] = []
+        sent_before: list[int] = []
+        replies: list[send_hold.HeldResponse] = []
+        defer = send_hold.DirectSave.defer_reply
+
+        def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+            replies.append(response)
+            return defer(save, response)
+
+        def interrupt(keeper: staff.StaffId, identity: str, request: str, *,
+                      check: Callable[[list_records.ListItem], None]) -> list_records.ListItem:
+            calls.append(identity)
+            if identity == "L3":
+                sent_before.append(sent.call_count)
+                if calls.count(identity) < 3:
+                    raise OSError("The item is busy.")
+            return start(keeper, identity, request, check=check)
+
+        with capture_sender("send_to_staff") as sent, patch.object(the_list, "work_on_now", interrupt):
+            with (patch.object(send_hold, "result_wait", return_value=0),
+                  patch.object(send_hold.DirectSave, "defer_reply", record)):
+                code, marker, reply = self.held_http("POST", studio_page.PAGE_PATH, body.encode(), headers=headers)
+            self.assertEqual((code, marker, reply.get("hold")), (202, "held", key), reply)
+            response, = replies
+            self.assertEqual((response.status, json.loads(response.body)), (202, {"outcome": "pending"}))
+            if restart:
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            pending = plan_press.read(keeper.id, plan.id)
+            assert isinstance(pending, plan_press.OpenPress)
+            self.assertEqual(pending.request, request)
+            self.assertEqual([row.number for row in pending.lines], [2])
+            self.assertTrue(self.list_posts.wait_until_none_run())
+            # The pass that completes the press sends this notice.
+            first, = the_list.feedback_requests(list_records.load(keeper.id, "L2")).values()
+            self.assertEqual(first.state, "pending")
+            sent.assert_not_called()
+            if restart:
+                restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                                  send_hold.replay_to(self.server.bound_address, self.port))
+                _ = self.enterContext(patch.object(self.server, "send_holds", restarted))
+                _ = self.enterContext(patch.object(self.server, "new_item_token", "a later token"))
+                restarted.recover()
+            result = self.server.send_holds.result(key, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual(result.status, 200, result.body)
+            done = plan_press.read(keeper.id, plan.id)
+            assert isinstance(done, plan_press.CompletePress)
+            self.assertEqual(done.request, pending.request)
+            self.assertEqual(done.texts, {2: "Started", 3: "Started"})
+        self.assertEqual((calls, sent_before), (["L2", "L3", "L3", "L3"], [0, 0, 0]))
+        expected: list[tuple[staff.StaffId, str, str]] = []
+        for identity, recipient in (("L2", keeper.id), ("L3", owner.id)):
+            item = list_records.load(keeper.id, identity)
+            self.assertEqual((item.state, item.working_count), (list_records.ItemState.WORKING, 1))
+            notice, = the_list.feedback_requests(item).values()
+            self.assertEqual(notice.state, "sent")
+            expected.append((recipient, change_page.SENDER, notice.words))
+        self.assertCountEqual([call.args for call in sent.call_args_list], expected)
+
+    def test_tell_and_a_later_approval_finish_before_the_open_approval_repeats(self) -> None:
+        keeper = self.configure_list_keeper()
+        list_settings.write_model(list_records.folder(keeper.id), list_settings.Model.NEW)
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=60\nsave.receipt_alert_minutes=60\n")
+        plan = the_list.add(keeper.id, "Prepare the release", owner=keeper.id, source="nate",
+                            changes={"item_type": list_records.ItemType.PLAN, "state": list_records.ItemState.NEW})
+        text = f"### Item 2 — Draft\n**Owner:** {keeper.name}\n**After:** none\n"
+        revision = hashlib.sha256(text.encode()).hexdigest()
+        path = plan_approval.approved_text(keeper.id, revision)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(text, encoding="utf-8")
+
+        def post(action: str, words: str, status: int) -> str:
+            fields = list_page.signed_tag_request(self.root, keeper.id, plan.id)
+            data = dict(keeper=keeper.id, id=plan.id, **fields, action=action, words=words, until="")
+            if action == "approve-plan":
+                data["revision"] = revision
+            key = send_hold.new_hold_id()
+            headers = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REQUEST_HEADER: key}
+            code, _, reply = self.held_http("POST", studio_page.PAGE_PATH, urlencode(data).encode(), headers=headers)
+            self.assertEqual(code, status, reply)
+            self.assertTrue(self.list_posts.wait_until_none_run())
+            return key
+
+        with capture_sender("send_to_staff") as sent, patch.object(send_hold, "result_wait", return_value=0):
+            _ = the_list.reserve_numbers(keeper.id, 1)
+            with patch.object(the_list, "add", side_effect=OSError("The item is busy.")):
+                first = post("approve-plan", "Work on now", 202)
+                source = list_records.folder(keeper.id) / f"{plan.id}.md"
+                receipt_alert.check_saves(self.server.send_holds, stopped=False)
+                start = time.time()
+                with (patch.object(time, "time", return_value=start) as clock,
+                      patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+                    for minutes, count in ((59, 0), (60, 1), (120, 1)):
+                        clock.return_value = start + 60 * minutes
+                        receipt_alert.check_saves(self.server.send_holds, stopped=False)
+                        self.assertEqual(alert.call_count, count)
+                alert.assert_called_once_with(
+                    plan.producer, change_page.SENDER,
+                    f"An approval needs attention\nList: {source}\nRow: {plan.id}\n"
+                    + "Last error: The approval has not finished.\nThe press is saved. The server repeats it.", purpose="alert",
+                    key=change_page.review_delivery_key(source, plan.id, first, purpose="approval"))
+            pending = plan_press.read(keeper.id, plan.id)
+            assert isinstance(pending, plan_press.OpenPress)
+            _ = post("tell", "Check the draft.", 200)
+            note, = the_list.feedback_requests(list_records.load(keeper.id, plan.id)).values()
+            self.assertEqual((note.words, note.state), ("Check the draft.", "sent"))
+            self.assertEqual(plan_press.read(keeper.id, plan.id), pending)
+            _ = post("approve-plan", "Add to queue", 200)
+            done = plan_press.read(keeper.id, plan.id)
+            assert isinstance(done, plan_press.CompletePress)
+            self.assertEqual((done.button, done.replaced), ("Add to queue", (pending.request,)))
+            self.assertIs(list_records.load(keeper.id, "L2").state, list_records.ItemState.QUEUED)
+            before = the_list.records(keeper.id)
+            self.assertTrue(self.server.send_holds.send_now(first))
+            result = self.server.send_holds.result(first, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual(result.status, 200, result.body)
+            self.assertEqual(plan_press.read(keeper.id, plan.id), done)
+            self.assertEqual(the_list.records(keeper.id), before)
+            sent.assert_called_once_with(keeper.id, change_page.SENDER,
+                                         f"{note.origin}: nate's words for item {plan.number}\n{note.words}")
 
     def test_direct_list_save_retries_after_a_failed_read(self) -> None:
         keeper = self.configure_list_keeper()
@@ -2670,7 +2832,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
                 self.assertTrue(reply_proofs.read(saved.details.proof_identity(saved.id)).reply == proof)
             bind(server)
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        with (patch.object(staff, "is_owner", return_value=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("Authority unavailable")) as authority,
               patch.object(serve, "loaded_module_stamps", return_value={}),
@@ -2715,7 +2877,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         _ = saved.path.write_bytes(legacy)
         shutil.rmtree(record_store.state_root() / "review-folders")
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        with (patch.object(staff, "is_owner", return_value=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())) as authority,
               patch.object(serve, "loaded_module_stamps", return_value={}),

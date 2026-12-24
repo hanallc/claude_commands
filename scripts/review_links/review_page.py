@@ -2082,7 +2082,7 @@ class ReviewSnapshotCache:
         if self.initialize_on_start:
             try:
                 with admission.operation(wait=False) as entered:
-                    if entered is admission.Admission.ADMITTED:
+                    if entered is admission.Admission.ADMITTED and staff.is_owner():
                         _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
             except (review_submissions.ProofMoveNoteFailure, record_store.ReviewScanRefusal) as error:
                 raise OSError(f"Cannot start Review links because the reply proof move failed. {error}") from None

@@ -3345,12 +3345,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             _ = release.wait(TEST_HANG_GUARD_SECS)
             go_post(handler)
 
-        def save(root: Path, store: Path, body: str, client: str, *, go_id: str,
+        def save(root: Path, store: Path, body: str, client: str, *, go_id: str, token_checked: bool,
                  review_records: list_page.ImmediateReviewRecords) -> tuple[str, list_page.SavedActionState | None]:
             saves.append(body)
             if refusal:
                 raise ValueError(refusal)
-            return save_go(root, store, body, client, go_id=go_id, review_records=review_records)
+            return save_go(root, store, body, client, go_id=go_id, token_checked=token_checked, review_records=review_records)
 
         with (patch.object(serve.ReviewLinksHandler, "go_post", wait_then_go),
               patch.object(list_page, "save_go", side_effect=save),
