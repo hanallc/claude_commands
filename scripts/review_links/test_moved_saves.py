@@ -8,7 +8,7 @@ import os
 import threading
 import zlib
 from collections import Counter
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr
 from dataclasses import replace
@@ -23,6 +23,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review, item_changes, record_store
 from scripts.production.change_review_test_support import pictured_changes
+from scripts.production import producer_map
 from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_exchange import ConversationAction, Nate
@@ -1667,9 +1668,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
     def moved_submission(self, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
         """File one old question of nate, give it a List item and register it as the move does."""
         case, _, row = self.filed_studio_team_question()
-        saved = self.staged_legacy_question(replace(
-            case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper), words=words,
-            page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper), words=words,
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        saved = self.staged_legacy_question(request)
         record = update_registration.read_question_record(saved.path)
         review_actions.ensure_submission_list_item(saved.address)
         item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
@@ -1677,6 +1678,47 @@ class MovedSaveTests(ReviewLinksServerFixture):
             record, item, ListDestination(row.keeper, item.number), staff.snapshot(), was_open=True))
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
         return saved, item.id, row.keeper
+
+    def runner_question(self, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
+        """Ask a showrunner a question from New item after the move of the questions."""
+        case, _, row = self.filed_studio_team_question()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        saved = review_submissions.submit(replace(
+            case.submission_request(new_item_dialog.SubmissionKind.QUESTION, case.ready_submission_recipient().id), words=words,
+            page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        return saved, item.id, row.keeper
+
+    def question_agents(self, saved: review_submissions.SavedSubmission) -> tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow]:
+        """Return the showrunner that nate asked, its producer and the holder of the last resort duty."""
+        waiting = new_item_dialog.read_submission_key(saved.key)
+        runner = staff.snapshot().by_id(waiting.recipient_id)
+        assert runner is not None
+        producer = fixture_member("producer", name="page-producer")
+        last = fixture_member("producer", name="last-producer")
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, last.id)
+        rows = producer_map.ProducerMapSnapshot({runner.id.lower(): producer.id.lower()})
+        _ = self.enterContext(patch.object(producer_map, "read_rows", return_value=rows))
+        return runner, producer, last
+
+    def record_order(self, saved: review_submissions.SavedSubmission, identity: str, sent: list[tuple[staff.StaffId, str]]
+                     ) -> Callable[..., None]:
+        """Check that each order has the full question and the full answer command, and keep it."""
+        def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+            self.assertTrue(urgent and once_key)
+            self.assertTrue(text.startswith("URGENT: nate asked a question on List item "))
+            self.assertTrue(text.endswith(f"nate's question: {saved.words}"))
+            self.assertRegex(text, f"the_list.py answer {identity} --keeper .* --question {saved.id} --text '<your answer>'")
+            self.assertNotIn(saved.reply_token, text)
+            sent.append((recipient.id, text))
+        return record
+
+    def answer_as(self, member: staff.StaffRow, identity: str, question: str, words: str) -> str:
+        """Run the answer command as this member. Return its refusal, or no text after a save."""
+        with redirect_stderr(io.StringIO()) as errors, patch.dict(os.environ, {"CODEX_THREAD_ID": member.current_session}):
+            code = the_list.main(["answer", identity, "--question", question, "--text", words])
+        self.assertEqual(code, 1 if errors.getvalue() else 0)
+        return errors.getvalue()
 
     def test_a_notice_of_a_moved_question_has_the_words_of_the_item(self) -> None:
         saved, identity, keeper = self.moved_submission("Which width should the page use?")
@@ -1722,24 +1764,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
     def test_a_waiting_new_item_question_gets_both_orders_and_the_late_mark(self) -> None:
         """List 5816: the first message to the producer was lost, and no reminder found the question for three days."""
         words = "Why does the page show unknown?"
-        saved, identity, keeper = self.moved_submission(words)
+        saved, identity, keeper = self.runner_question(words)
+        runner, producer, _ = self.question_agents(saved)
         store, members = list_records.item_store(keeper), staff.snapshot()
         item = list_records.load(keeper, identity)
         waiting, = the_list.waiting_native_questions(item)
-        self.assertEqual((waiting.question.question_id, waiting.key), (saved.id, saved.key))
+        self.assertEqual((waiting.question.question_id, waiting.asked), (saved.id, runner.id))
         asked = datetime.fromisoformat(waiting.question.asked_at)
-        reply = change_page.reply_command(saved.key, saved.reply_token)
         sent: list[tuple[staff.StaffId, str]] = []
-
-        def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
-            self.assertTrue(urgent and once_key)
-            self.assertTrue(text.startswith(f"URGENT: nate asked a question on List item {item.number} at "))
-            self.assertTrue(text.endswith(f"nate's question: {words}"))
-            sent.append((recipient.id, text))
-
-        def remind(minutes: int) -> None:
-            with patch.object(the_list, "now", return_value=asked + timedelta(minutes=minutes)):
-                the_list.remind_unanswered_questions(store, members)
 
         def shown_late() -> bool:
             _ = the_list.refresh_list_projections()
@@ -1750,35 +1782,33 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertEqual(the_list.question_late(row, keeper), late)
             return late
 
+        def remind(minutes: int) -> None:
+            with patch.object(the_list, "now", return_value=asked + timedelta(minutes=minutes)):
+                the_list.remind_unanswered_questions(store, members)
+
         with (patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
-              patch.object(the_list, "_send_assignment_notice", side_effect=record) as send):
+              patch.object(the_list, "_session_stopped", return_value=False),
+              patch.object(the_list, "_send_assignment_notice", side_effect=self.record_order(saved, identity, sent)) as send):
             remind(9)
             self.assertEqual(sent, [])
-            send.side_effect = list_records.ListError(f"failed: {reply}")
+            recorded = cast(object, send.side_effect)
+            send.side_effect = list_records.ListError("The send failed.")
             with redirect_stderr(io.StringIO()) as errors:
                 remind(10)
-            self.assertIn("[reply token]", errors.getvalue())
-            self.assertNotIn(saved.reply_token, errors.getvalue())
-            send.side_effect = record
+            self.assertIn("The send failed.", errors.getvalue())
+            send.side_effect = recorded
             remind(11)
             remind(12)
-            self.assertEqual([recipient for recipient, _ in sent], [waiting.owner])
-            self.assertIn(reply, sent[0][1])
+            self.assertEqual([recipient for recipient, _ in sent], [runner.id])
             self.assertFalse(shown_late())
-            # Another producer gets the second order. The reply code stays with the owner of the question.
-            other = next(row.id for row in members.rows if row.id != waiting.owner)
-            the_list.save_item(store, replace(list_records.load(keeper, identity), producer=other))
             parked = replace(list_records.load(keeper, identity), parked_until=asked + timedelta(days=9))
-            receipts = store.folder() / ".question-reminders"
-            _ = (receipts / f"{identity}-{saved.id}-owner").write_text(asked.isoformat())
             with patch.object(list_records, "load", return_value=parked):
                 remind(30)
             self.assertEqual(len(sent), 1)
             remind(30)
             remind(300)
-            self.assertEqual([recipient for recipient, _ in sent], [waiting.owner, other])
-            self.assertIn(f"new_item.py resend-reply {saved.key}\n", sent[1][1])
-            self.assertNotIn(saved.reply_token, sent[1][1])
+            self.assertEqual([recipient for recipient, _ in sent], [runner.id, producer.id])
+            self.assertIn(f"it still has no answer from {runner.name}.", sent[1][1])
             self.assertTrue(shown_late())
             # A row saved before the version that names the waiting questions is made again.
             entry, = store.folder().parent.glob(f".*-projection/{identity}.json.z")
@@ -1786,27 +1816,114 @@ class MovedSaveTests(ReviewLinksServerFixture):
             del cast(dict[str, str], row["studio_fields"])["waiting_question_ids"]
             _ = entry.write_bytes(zlib.compress(json.dumps({**row, "version": 11}).encode()))
             self.assertTrue(shown_late())
-            self.assertTrue(review_submissions.answer(saved.key, "The model line was hidden.", saved.reply_token))
+            self.assertEqual(self.answer_as(producer, identity, saved.id, "The model line was hidden."), "")
             self.assertEqual(the_list.waiting_native_questions(list_records.load(keeper, identity)), ())
             self.assertFalse(shown_late())
-            for receipt in receipts.iterdir():
+            for receipt in (store.folder() / ".question-reminders").iterdir():
                 receipt.unlink()
             remind(600)
             self.assertEqual(len(sent), 2)
 
-    def test_the_answer_command_names_the_working_command_for_a_new_item_question(self) -> None:
-        saved, identity, keeper = self.moved_submission("Why does the page show unknown?")
+    def test_a_question_goes_on_when_its_agent_is_not_available(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        store, members = list_records.item_store(keeper), staff.snapshot()
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        asked = datetime.fromisoformat(waiting.question.asked_at)
+        sent: list[tuple[staff.StaffId, str]] = []
+        stopped: set[staff.StaffId] = set()
+
+        def is_stopped(member: staff.StaffRow) -> bool:
+            return member.id in stopped
+
+        def receivers(minutes: int) -> list[staff.StaffId]:
+            sent.clear()
+            with patch.object(the_list, "now", return_value=asked + timedelta(minutes=minutes)):
+                the_list.remind_unanswered_questions(store, members)
+            return [recipient for recipient, _ in sent]
+
+        with (patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+              patch.object(the_list, "_session_stopped", side_effect=is_stopped),
+              patch.object(the_list, "_send_assignment_notice", side_effect=self.record_order(saved, identity, sent))):
+            # An account move stops a session for a short time. The question stays with its agent.
+            stopped.add(runner.id)
+            self.assertEqual(receivers(1), [])
+            stopped.clear()
+            self.assertEqual(receivers(2), [])
+            stopped.add(runner.id)
+            self.assertEqual(receivers(3), [])
+            self.assertEqual(receivers(4), [producer.id])
+            self.assertIn(f"{runner.name} is not available.", sent[0][1])
+            # The waits start again at the new agent. The question does not go back.
+            stopped.clear()
+            self.assertEqual(receivers(13), [])
+            self.assertEqual(receivers(14), [producer.id])
+            stopped.add(producer.id)
+            self.assertEqual(receivers(15), [])
+            self.assertEqual(receivers(16), [last.id])
+            self.assertIn(f"{producer.name} is not available.", sent[0][1])
+
+    def test_each_agent_on_the_route_can_answer_and_the_first_answer_stays(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        runner, producer, last = self.question_agents(saved)
+        outsider = fixture_member("producer", name="page-outsider")
         path = list_records.item_store(keeper).path(identity)
         before = path.read_bytes()
-        member = staff.snapshot().by_id(keeper)
-        assert member is not None
-        for question in (saved.id, "Q99999"):
-            with (self.subTest(question=question), redirect_stderr(io.StringIO()) as errors,
-                  patch.dict(os.environ, {"CODEX_THREAD_ID": member.current_session})):
-                self.assertEqual(the_list.main(["answer", identity, "--question", question, "--text", "It was hidden."]), 1)
-            self.assertIn("This question came from New item, and its answer needs a reply code.", errors.getvalue())
-            self.assertIn(f"new_item.py resend-reply {saved.key}", errors.getvalue())
+        self.assertIn(f"Only {runner.name} or {producer.name} or {last.name} can answer this question.",
+                      self.answer_as(outsider, identity, saved.id, "It was hidden."))
+        self.assertIn(saved.id, self.answer_as(last, identity, "Q99999", "It was hidden."))
         self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.answer_as(last, identity, saved.id, "It was hidden."), "")
+        after = path.read_bytes()
+        self.assertEqual(self.answer_as(last, identity, saved.id, "It was hidden."), "")
+        for agent, words in ((runner, "It was hidden."), (last, "It was not there.")):
+            with self.subTest(agent=agent.name):
+                self.assertIn(f"{last.name} already answered this question. The first answer stays.",
+                              self.answer_as(agent, identity, saved.id, words))
+        self.assertEqual(path.read_bytes(), after)
+        native, = the_list.native_questions(list_records.load(keeper, identity))
+        assert native.reply is not None
+        self.assertEqual((native.reply.sender, native.reply.words), (last.id, "It was hidden."))
+
+    def test_an_old_command_with_a_code_and_the_new_command_save_one_answer(self) -> None:
+        saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+        _, producer, _ = self.question_agents(saved)
+        self.assertTrue(review_submissions.answer(saved.key, "It was hidden.", saved.reply_token))
+        self.assertIn("already answered this question.", self.answer_as(producer, identity, saved.id, "It was lost."))
+        native, = the_list.native_questions(list_records.load(keeper, identity))
+        assert native.reply is not None
+        self.assertEqual(native.reply.words, "It was hidden.")
+
+    def test_the_route_of_a_question_has_each_agent_one_time(self) -> None:
+        runner = fixture_member("showrunner", name="route-runner")
+        unit = fixture_member("unit", name="route-unit", parent=runner.id)
+        producer = fixture_member("producer", name="route-producer")
+        last = fixture_member("producer", name="route-last")
+        keeper = fixture_member("producer", name="route-keeper")
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, last.id)
+        members, exited = staff.snapshot(), staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+
+        def without(*gone: staff.StaffRow) -> staff.StaffSnapshot:
+            ids = {row.id for row in gone}
+            return replace(members, rows=tuple(
+                replace(row, exited=exited) if row.id in ids else row for row in members.rows))
+
+        cases = (
+            ("the unit", unit, producer, members, (unit, producer, last)),
+            ("the producer", producer, producer, members, (producer, last)),
+            ("the duty holder", last, producer, members, (last,)),
+            ("the duty holder is the producer", unit, last, members, (unit, last)),
+            ("a retired unit", unit, producer, without(unit), (producer, last)),
+            ("a retired unit and showrunner", unit, None, without(unit, runner), (last,)),
+            ("a retired unit and producer", unit, producer, without(unit, producer), (last,)),
+            ("no duty holder", unit, producer, without(unit, producer, last), (keeper,)),
+        )
+        for name, asked, mapped, record, expected in cases:
+            rows = {runner.id.lower(): mapped.id.lower()} if mapped is not None else {}
+            with (self.subTest(name=name),
+                  patch.object(producer_map, "read_rows", return_value=producer_map.ProducerMapSnapshot(rows))):
+                self.assertEqual([row.name for row in the_list.question_route(asked.id, record, keeper.id)],
+                                 [row.name for row in expected])
 
     def test_reply_and_resend_agree_for_a_stored_question(self) -> None:
         case, _, row = self.filed_studio_team_question()

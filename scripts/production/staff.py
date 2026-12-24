@@ -96,9 +96,12 @@ class Duty(StrEnum):
     KEPT_BRANCHES = "kept-branches"
     # The showrunner whose name fills the agent values of push text examples (List 3021).
     SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
+    # The producer that answers a New item question when the asked agent and its producer are gone (List 5816).
+    MISSING_AGENT_QUESTIONS = "missing-agent-questions"
 
 
-SHOWRUNNER_DUTIES = frozenset((Duty.SAMPLE_ALERT_MESSAGE_AGENT,))
+# Only one kind of staff can hold each of these duties.
+DUTY_KINDS: Mapping[Duty, Kind] = {Duty.SAMPLE_ALERT_MESSAGE_AGENT: "showrunner", Duty.MISSING_AGENT_QUESTIONS: "producer"}
 
 
 @dataclass(frozen=True)
@@ -7073,9 +7076,9 @@ class DutyMove(NamedTuple):
 
 
 def can_take_duty(row: StaffRow, duties: Iterable[Duty] = ()) -> bool:
-    """Tell if the row can hold each duty. Only a showrunner holds a showrunner duty."""
-    kinds = ("showrunner",) if SHOWRUNNER_DUTIES.intersection(duties) else ("unit", "showrunner", "producer")
-    return row.kind in kinds and _current_staff_row(row) and not isinstance(row.exited, Exited)
+    """Tell if the row can hold each duty. DUTY_KINDS names the duties for one kind of staff."""
+    kinds = {DUTY_KINDS[duty] for duty in duties if duty in DUTY_KINDS}
+    return row.kind in ("unit", "showrunner", "producer") and kinds <= {row.kind} and _current_staff_row(row) and not isinstance(row.exited, Exited)
 
 
 def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) -> DutyMove:
@@ -7098,7 +7101,7 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
         old = duty_holder(record, duty)
         new = record.resolve_member_reference(to)
         if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new, (duty,)):
-            kinds = "showrunner" if duty in SHOWRUNNER_DUTIES else "unit, showrunner, or producer"
+            kinds = DUTY_KINDS.get(duty, "unit, showrunner, or producer")
             raise StaffRefused(f"{to}: choose an active {kinds} by staff ID or unique name")
         if expected_holder is not None:
             if not isinstance(old, StaffRow) or old.id != expected_holder:
