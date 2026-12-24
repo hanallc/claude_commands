@@ -700,6 +700,10 @@ If the second check fails, retirement keeps the parent and reports the reason.
 It removes the parent if the parent is empty or contains only the free, marked lock file with one link.
 If retirement cannot verify the output, it reports the reason and keeps the output.
 
+Before it removes the checkout, retirement saves each branch tip that the local `origin/main` history does not contain.
+It prints the restore command of each saved tip. If the save fails, retirement keeps the checkout and the branches.
+[Saved commits](worktrees.md#saved-commits) describes the hidden ref.
+
 Retirement also checks the checkout parent, even without a verified output.
 It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
 If retirement cannot read the repository name, it reports the reason and keeps the folder.
