@@ -178,6 +178,7 @@ scripts/lib/py scripts/list_stop/list_stop.py status
 ```
 
 Expect `switched`. Both servers must show R and new start times.
+Do not restart or read `max` in this row. It has no List folder and no model setting. Its List pages, saves and List commands go to natedev, and natedev uses the new model at once.
 The List and org chart must load. Each owner read must succeed.
 If the report shows a List page notice, simone checks the missing sources before the decision.
 A notice alone does not indicate a record fault.
