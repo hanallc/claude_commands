@@ -3385,6 +3385,14 @@ def _delivery_owner(row: StaffRow) -> tuple[object, ...]:
             isinstance(row.exited, Exited))
 
 
+def _require_kept_delivery_family(previous: StaffRow, row: StaffRow) -> None:
+    """Refuse each staff write that moves a holder to another family. An earlier fault does not stop other writes."""
+    family = _profile_registry().member_family(row)
+    if previous.id == row.id and _profile_registry().member_family(previous) != family:
+        for lock in delivery_locks(row, leaving_for=family):
+            raise StaffRefused(lock.refusal)
+
+
 def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[StaffRow]) -> None:
     """Give a delivery holder a new number when its owner facts change. A duty never gets the same number again."""
     for index, row in enumerate(proposed):
@@ -3392,6 +3400,7 @@ def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[S
         duty = next((value for value in row.duties if value in DELIVERY_FAMILY), None)
         if duty is not None:
             previous = next((member for member in original if duty in member.duties), row)
+            _require_kept_delivery_family(previous, row)
             generation = previous.delivery_generation
             if not isinstance(generation, int):
                 generation = 1
@@ -7129,14 +7138,47 @@ def _duty_kinds(duty: Duty) -> tuple[Kind, ...]:
     return ("unit",) if duty in DELIVERY_FAMILY else ("unit", "showrunner", "producer")
 
 
+class DeliveryLock(NamedTuple):
+    """A delivery duty keeps its holder on one family, because mail of that family waits for the holder."""
+
+    name: str
+    duty: Duty
+
+    @property
+    def family(self) -> str:
+        return DELIVERY_FAMILY[self.duty].capitalize()
+
+    @property
+    def move_command(self) -> str:
+        return f"agents duty move {self.duty} --to STAFF"
+
+    @property
+    def refusal(self) -> str:
+        return (f"{self.name} delivers mail for {self.family}. Choose a {self.family} model, "
+                f"or move the duty first: {self.move_command}.")
+
+    @property
+    def left_out(self) -> str:
+        return (f"{self.name} stays on {self.family}, because it delivers mail for {self.family}. "
+                f"To change it, move the duty first: {self.move_command}.")
+
+    @property
+    def exited(self) -> str:
+        return (f"Urgent mail for {self.family} waits until {self.name} runs again or the duty moves: "
+                f"{self.move_command}.")
+
+
+def delivery_locks(row: StaffRow, *, leaving_for: str = "") -> tuple[DeliveryLock, ...]:
+    """The locks of a delivery holder. With a new family, only the locks that forbid it."""
+    return tuple(DeliveryLock(row.name, duty) for duty in row.duties
+                 if duty in DELIVERY_FAMILY and leaving_for not in ("assigned", DELIVERY_FAMILY[duty]))
+
+
 def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
-    """Refuse a second delivery duty, or a holder that is not proved to run on the family of the duty."""
+    """Refuse a holder that is not proved to run on the family of the duty."""
     family = DELIVERY_FAMILY.get(duty)
     if family is None:
         return
-    for held in row.duties:
-        if held in DELIVERY_FAMILY and held != duty:
-            raise StaffRefused(f"{row.name} holds {held}. One unit cannot hold both delivery duties.")
     actual = _profile_registry().member_family(row)
     if actual != family:
         reason = f"The family of {row.name} is unknown" if actual == "assigned" else f"{row.name} runs on {actual.capitalize()}"

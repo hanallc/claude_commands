@@ -48,13 +48,6 @@ class DeliveryDutyTests(StaffTestCase):
         self.assertEqual(staff.move_duty(CODEX, codex.id), staff.DutyMove("none", codex.name))
         self.assertEqual((self.holder().id, self.holder(CODEX).id), (claude.id, codex.id))
 
-    def test_one_unit_cannot_hold_both_delivery_duties(self) -> None:
-        unit = self.unit("claude-unit", ".claude3")
-        _ = staff.move_duty(CLAUDE, unit.id)
-        self.assert_refused(CODEX, unit.id, "claude-unit holds claude-delivery. One unit cannot hold both delivery duties.")
-        _ = staff.move_duty(staff.Duty.GATE_ALERTS, unit.id)
-        self.assertEqual(self.holder().duties, (CLAUDE, staff.Duty.GATE_ALERTS))
-
     def test_only_the_holder_has_a_generation_and_a_move_makes_it_grow(self) -> None:
         first, second = self.unit("first", ".claude3"), self.unit("second", ".claude4")
         self.assertNotIn("delivery_generation", first.to_json())
@@ -107,20 +100,42 @@ class DeliveryDutyTests(StaffTestCase):
                 self.assertEqual(self.holder().delivery_generation, expected)
                 self.assertEqual(returned.delivery_generation, expected)
 
-    def test_a_family_switch_makes_the_generation_grow_one_time(self) -> None:
-        unit = self.unit("courier", ".claude3")
+    def test_no_staff_write_moves_a_holder_to_another_family(self) -> None:
+        unit, free = self.unit("courier", ".claude3"), self.unit("free", ".claude4")
         _ = staff.move_duty(CLAUDE, unit.id)
         at = datetime.now(timezone.utc)
-        source = staff.record_switch_source(self.holder(), "claude", "natedev", started_at=at)
-        fenced = staff.fence_switch_owner(source)
-        self.assertEqual(self.holder().delivery_generation, 1)
+        codex_home = staff.SessionHome(self.root / ".codex2")
         target = staff.native_id(fixture_runtime_id("courier-codex"))
+        fenced = staff.fence_switch_owner(staff.record_switch_source(self.holder(), "claude", "natedev", started_at=at))
         proof = staff.NativeOwnerStart("codex", "natedev", at + timedelta(seconds=1))
-        published = staff.publish_switch_owner(fenced, target, proof, home=staff.SessionHome(self.root / ".codex2"))
-        self.assertEqual(published, self.holder())
-        self.assertEqual(published.delivery_generation, 2)
-        self.assertEqual(staff.end_live_switch(published), self.holder())
-        self.assertEqual(self.holder().delivery_generation, 2)
+        before = self.staff_state()
+        with self.assertRaises(staff.StaffRefused) as refusal:
+            _ = staff.publish_switch_owner(fenced, target, proof, home=codex_home)
+        self.assertEqual(str(refusal.exception), "courier delivers mail for Claude. Choose a Claude model, "
+                         + "or move the duty first: agents duty move claude-delivery --to STAFF.")
+        self.assertEqual(self.staff_state(), before)
+        _ = staff.move_duty(CLAUDE, free.id)
+        fenced = staff.without_duties(fenced)
+        self.assertEqual(staff.publish_switch_owner(fenced, target, proof, home=codex_home).home, codex_home)
+        changes: tuple[tuple[str, Callable[[], staff.StaffRow]], ...] = (
+            ("home", lambda: staff.set_home(free.id, codex_home)),
+            ("session", lambda: staff.update_current_session(
+                free.current_session, staff.native_id(fixture_runtime_id("free-codex")), home=codex_home)),
+        )
+        for name, change in changes:
+            before = self.staff_state()
+            with self.subTest(change=name), self.assertRaisesRegex(staff.StaffRefused, "^free delivers mail for Claude"):
+                _ = change()
+            self.assertEqual(self.staff_state(), before)
+
+    def test_an_earlier_family_fault_does_not_stop_other_staff_writes(self) -> None:
+        unit, other = self.unit("courier", ".claude3"), self.unit("other")
+        _ = staff.move_duty(CLAUDE, unit.id)
+        path = staff.record_path()
+        _ = path.write_text(path.read_text().replace(str(self.root / ".claude3"), str(self.root / ".codex2")))
+        self.assertEqual(staff.rename(other.id, "renamed").name, "renamed")
+        self.assertEqual(staff.rename(unit.id, "courier-two").name, "courier-two")
+        self.assertEqual(staff.set_home(unit.id, staff.SessionHome(self.root / ".claude3")).id, unit.id)
 
     def test_a_saved_generation_must_be_an_integer_of_one_or_more(self) -> None:
         unit = self.unit("courier", ".claude3")
