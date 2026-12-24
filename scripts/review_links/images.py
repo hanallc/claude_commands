@@ -2567,7 +2567,7 @@ async function submit(event) {
   let answerId;
   try {
     const response = await hold.post(location.pathname, {
-      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored, closedStatus: status,
       itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
       buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
       onRequestId: id => {

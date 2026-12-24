@@ -2270,6 +2270,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    const button = form(id).querySelector('button[value=' + action + ']');
    button.form.dispatchEvent(new SubmitEvent('submit', {bubbles:true, cancelable:true, submitter:button}));
    check(!shown(id), 'The ' + action + ' card leaves at the press.');
+   check(form(id).querySelector('[data-image-status]').hidden, 'The stored ' + action + ' save shows no status.');
  }
  check(posts.length === 3, 'Each press sends its answer.');
  for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
@@ -2282,6 +2283,24 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    check(form(id).querySelector('[data-image-status]').textContent.startsWith('Fixture failure'),
          'The ' + action + ' card shows the failure.');
  }
+ // The browser stores no copy of the next save.
+ const store = Storage.prototype.setItem;
+ Storage.prototype.setItem = function(key, value) {
+   if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+   store.call(this, key, value);
+ };
+ const id = IDS.feedback, status = () => form(id).querySelector('[data-image-status]');
+ const send = () => form(id).querySelector('button[value=feedback]');
+ for (let step = 0; step < 80 && send().disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ send().click();
+ check(posts.length === 4, 'The next press sends its answer.');
+ check(shown(id) && form(id).elements.feedback.readOnly, 'The card stays closed in view.');
+ check(!status().hidden && status().textContent === 'This box is closed until the save is confirmed. Keep this page open.',
+       'The closed box says why.');
+ posts[3](new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
+ for (let step = 0; step < 80 && send().disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!form(id).elements.feedback.readOnly && status().textContent.startsWith('Fixture failure'),
+       'The refusal opens the box and replaces the reason.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("IDS", json.dumps(dict(zip(("approved", "feedback", "question"), identities)))).replace(

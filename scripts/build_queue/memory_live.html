@@ -528,7 +528,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 #kill-results { margin: 8px 0; white-space: pre-line; }
 #kill-dialog { position: fixed; inset: auto; margin: 0; width: min(470px, calc(100vw - 24px));
   max-height: calc(100dvh - 24px); padding: 17px 20px 16px; border: 0; border-radius: 12px;
-  box-shadow: 0 10px 30px #0008; background: #efeeea; color: #1b1b1a; font-size: .95rem; }
+  box-shadow: 0 10px 30px #0008; background: #efeeea; color: #1b1b1a; font-size: .95rem;
+  --error: #b83126; }
 #kill-dialog.outside { position: absolute; }
 #outside-queue:not([hidden])::after { content: ""; display: block; height: var(--kill-space, 0px); }
 #kill-dialog::backdrop { background: transparent; }
@@ -1085,6 +1086,7 @@ __BUILDS_PAGE_DIALOGS__
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
     <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
+    <p class="action-failure" id="kill-closed" role="alert" hidden></p>
     <div class="kill-buttons">
       <button id="kill-cancel" type="button" autofocus>Cancel</button>
       <button id="kill-submit" type="submit">Kill the run</button>
@@ -5024,7 +5026,7 @@ $("kill-form").addEventListener("submit", async event => {
             });
           },
           // Without a browser copy, the words stay in view until the server has them.
-          onStored: stored => { if (stored) close(); }},
+          onStored: stored => { if (stored) close(); }, closedStatus: $("kill-closed")},
         undefined, held(true), undefined, held(false))
       : fetch(KILL_PATH, {method: "POST", body});
     if (!window.heldFetch) close();

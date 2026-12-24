@@ -872,6 +872,7 @@ class ListPageTests(ListPageFixture):
  for(const action of ['answer-question','question']){
   submit(action,reply);
   check(!reply.getClientRects().length,'immediate response');
+  check(reply.querySelector('[role=alert]').hidden,'A stored save shows no status.');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
   await waitForAction(()=>reply.getClientRects().length);
@@ -883,6 +884,9 @@ class ListPageTests(ListPageFixture):
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
  const posts=requests.length;
  check(field.readOnly,'The words cannot change while the save waits.');
+ const notice=reply.querySelector('[role=alert]');
+ const closed=()=>!notice.hidden && notice.textContent==='This box is closed until the save is confirmed. Keep this page open.';
+ check(closed(),'The closed box says why.');
  check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
  reply.querySelector('[value="answer-question"]').click();
  check(requests.length===posts,'One press sends one save.');
@@ -896,6 +900,11 @@ class ListPageTests(ListPageFixture):
  check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>!field.readOnly);
+ submit('answer-question',reply);
+ check(closed(),'Each wait says why the box is closed.');
+ finishPost({});
+ await waitForAction(()=>!reply.isConnected);
+ check(notice.hidden && !notice.textContent,'The reason goes away at the reply.');
 """, add_item=False, open_number=item.number)
 
     def test_browser_answer_without_a_reply_waits_under_the_outage_page(self) -> None:

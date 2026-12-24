@@ -1398,7 +1398,7 @@ async function save(row,form,outcome){
  }
  try{
   // Without a browser copy, the words stay in view until the server has them.
-  const options={onUndo,onStored:stored=>{if(stored) leave();},itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+  const options={onUndo,onStored:stored=>{if(stored) leave();},closedStatus:state,itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
    method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();

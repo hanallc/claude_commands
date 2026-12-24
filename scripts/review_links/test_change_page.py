@@ -6423,6 +6423,7 @@ class ChangePageTests(unittest.TestCase):
    const saving=save(row,form,action);
    if(current===row || waiting().includes(row)) failures.push(action+' did not advance at once.');
    await motion.settled();
+   if(!row.querySelector('[data-save-state]').hidden) failures.push(action+' shows a status for a stored save.');
    reply(Response.json({reason:'Try again.'},{status:400}));
    await saving;
    if(current!==row) saveNotice.querySelector('button').click();
@@ -6459,13 +6460,19 @@ class ChangePageTests(unittest.TestCase):
   if(current!==row || form.hidden || field.value!=='Keep my words.') failures.push('The words left before the reply.');
   if(!field.readOnly || open() || [...form.querySelectorAll('button[name=outcome]')].some(button=>!button.disabled))
    failures.push('The answer can change before the reply.');
+  const state=row.querySelector('[data-save-state]');
+  const closed=()=>!state.hidden && state.textContent==='This box is closed until the save is confirmed. Keep this page open.';
+  if(!closed()) failures.push('The closed box gives no reason.');
   reply(Response.json({reason:'The server refused it.'},{status:409}));
   await saving;
+  if(state.hidden || state.textContent!=='The server refused it.') failures.push('The refusal did not replace the reason.');
   if(current!==row || form.hidden || field.value!=='Keep my words.' || !open()) failures.push('The refusal did not open the box again.');
   const again=save(row,form,'feedback');
   await motion.settled();
+  if(!closed()) failures.push('The second wait gives no reason.');
   reply(Response.json({answer:''}));
   await again;
+  if(!state.hidden || state.textContent) failures.push('The reason stays after the reply.');
   if(current===row || waiting().includes(row)) failures.push('The answer did not advance after the reply.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

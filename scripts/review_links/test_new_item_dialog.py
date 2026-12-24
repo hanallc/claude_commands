@@ -4084,6 +4084,54 @@ window.fetch = async (path, options = {}) => {
         self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_a_send_that_the_browser_cannot_store_says_why_the_dialog_is_closed(self) -> None:
+        probe = r"""
+const failures = [], nativeFetch = window.fetch, store = Storage.prototype.setItem;
+const dialog = document.querySelector('#review-new-item'), words = dialog.querySelector('textarea');
+const send = dialog.querySelector('[type="submit"]'), error = dialog.querySelector('.new-item-error');
+const check = (ok, message) => { if (!ok) failures.push(message); };
+const until = async (test, message) => {
+ const end = performance.now() + 8000;
+ while (!test()) {
+  if (performance.now() > end) throw new Error(message);
+  await new Promise(resolve => setTimeout(resolve, 10));
+ }
+};
+let reply;
+window.fetch = async (path, options = {}) => {
+ if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
+ if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc'}]});
+ const item = JSON.parse(options.body);
+ if (!item.request_id || item.page_capture) return Response.json({}, {status:503});
+ return new Promise(resolve => { reply = resolve; });
+};
+Storage.prototype.setItem = function(key, value) {
+ if (key.startsWith('console-save:')) throw new DOMException('Full', 'QuotaExceededError');
+ store.call(this, key, value);
+};
+(async () => {
+ try {
+  document.querySelector('[data-owner-new]').click();
+  await until(() => dialog.querySelector('[name="recipient_id"]:checked'), 'The recipient did not load.');
+  dialog.querySelector('[name="kind"][value="investigation"]').click();
+  dialog.querySelector('[name="include_page"]').click();
+  words.value = 'Keep these words until the server confirms.';
+  words.dispatchEvent(new Event('input', {bubbles:true}));
+  send.click();
+  await until(() => reply, 'The Send did not start.');
+  check(dialog.open && words.disabled, 'The dialog stays closed for changes in view.');
+  check(!error.hidden && error.textContent === 'This box is closed until the save is confirmed. Keep this page open.',
+        'The closed dialog says why.');
+  reply(Response.json({error:'The server refused this Send.'}, {status:409}));
+  await until(() => !words.disabled, 'The refusal did not open the dialog.');
+  check(!error.hidden && error.textContent.startsWith('The server refused this Send.'), 'The refusal replaces the reason.');
+ } catch (error) { failures.push(String(error)); }
+ await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_recovers_two_unresolved_drafts_after_reload(self) -> None:
         page = bug_fixture_page(script=TWO_LIST_DRAFTS_PROBE).replace(
             b'data-page-owner="review"', b'data-page-owner="list"')

@@ -11819,7 +11819,8 @@ function bindAgentReply(form,item,view){
  form.restoreReply=()=>{
   const draft=agentDrafts.get(key);
   field.value=draft?.words ?? '';
-  showActionFailure(notice,draft?.error);
+  // A copy that opens during the wait also says why it is closed.
+  showActionFailure(notice,draft?.sending && draft.stored===false ? heldFetch.closedText : draft?.error);
   form.hidden=Boolean(draft?.sending && draft.stored);
   sync();
  };
@@ -11862,6 +11863,9 @@ function bindAgentReply(form,item,view){
    if(result.applied===false && !result.words_saved){pending.sending=false;showDraft();return;}
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
+   // The server has the answer, so each copy leaves as after a stored save.
+   pending.stored=true;
+   showDraft();
    if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
    queueMicrotask(releaseDraftRows);
    const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');

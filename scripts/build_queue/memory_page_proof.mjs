@@ -2358,6 +2358,7 @@ try {
                 await evaluate(`document.querySelector('#kill-submit').click()`);
                 await started;
                 assert.equal(await evaluate(`document.querySelector('#kill-dialog').open`), false, name);
+                assert.equal(await evaluate(`document.querySelector('#kill-closed').hidden`), true, 'A stored Kill shows no reason.');
                 if (column === '2') {
                   const firstReply = killPostReply;
                   const again = new Promise(resolve => server.once('kill-post', resolve));
@@ -2417,6 +2418,10 @@ try {
                 const dialog = () => evaluate(`[document.querySelector('#kill-dialog').open,
                   document.querySelector('#kill-words').value, document.querySelector('#kill-words').readOnly,
                   document.querySelector('#kill-cancel').disabled, document.querySelector('#kill-submit').disabled]`);
+                const closedReason = () => evaluate(`(() => {
+                  const status = document.querySelector('#kill-closed');
+                  return status.hidden ? '' : status.textContent;
+                })()`);
                 const escape = async () => {
                   for (const type of ['keyDown', 'keyUp']) {
                     await call('Input.dispatchKeyEvent', {type, key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
@@ -2464,8 +2469,10 @@ try {
                 }
                 for (let press = 0; press < 3; press += 1) await escape();
                 assert.deepEqual(await dialog(), [true, 'Use the next slot.', true, true, true], name);
+                assert.equal(await closedReason(), 'This box is closed until the save is confirmed. Keep this page open.', name);
                 killPostReply(column === '2' ? stoppingResult : refusal);
                 await evaluate('window.killSubmit');
+                assert.equal(await closedReason(), '', 'The reason goes away at the reply.');
                 if (column !== '2') {
                   assert.deepEqual(await dialog(), [true, 'Use the next slot.', false, false, false], name);
                   await escape();
