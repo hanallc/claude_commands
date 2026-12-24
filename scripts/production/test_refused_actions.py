@@ -42,6 +42,16 @@ OWNER = staff.StaffRow(staff.StaffId(fixture_runtime_id("owner")), "showrunner",
 UNIT = staff.StaffRow(staff.StaffId(fixture_runtime_id("unit")), "unit", "report", staff.ReportsTo(OWNER.id),
                      current_session=staff.StaffId(fixture_runtime_id("unit-session")),
                      unit_type=staff.UnitDetails("direct"))
+_PAUSED = (" No part of it ran, including any file writes or edits in it. This is not a denial: auto mode hasn't decided yet, "
+           + "so sending it again doesn't count as retrying a denied call. ")
+# The real pauses of Claude Code 2.1.357, with a shorter end.
+PAUSES = (
+    f"Auto mode paused this call because it needs a fact to judge it.{_PAUSED}A shell command looks that up.",
+    f"Auto mode paused this call because it needs to see a file to judge it.{_PAUSED}A file read shows that file.",
+    f"Auto mode paused this call because it needs to see what a path holds to judge it.{_PAUSED}A listing shows that.",
+    "Auto mode did not run this call because it comes after a call that is waiting for a lookup. This is not a denial. "
+    + "The lookup, added to this same response, is for the earlier call.",
+)
 PRODUCER = staff.StaffRow(staff.StaffId(fixture_runtime_id("producer")), "producer", "bob", staff.StaffRoot(),
                           current_session=staff.StaffId(fixture_runtime_id("producer-session")))
 
@@ -377,6 +387,40 @@ class RefusedActionTests(RefusedActionFixture):
         state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
         self.assertEqual(state["refusals"][identity].get("denials"), {
             self.identity("response"): dict(at=NOW + MINUTE, tool="REPL", text=code, omitted=0, reason="[Git Destructive].")})
+
+    def test_a_pause_of_auto_mode_is_not_a_refusal(self) -> None:
+        for index, reason in enumerate(PAUSES):
+            self.call(f"pause-{index}", "mv old new", NOW - MINUTE, reason=reason)
+        self.scan()
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual((self.alerts, self.reminders, self.pending()), ([], [], ""))
+
+    def test_a_denial_and_an_unknown_reason_keep_their_notices(self) -> None:
+        reasons = ("[Undermining Oversight].",
+                   "Auto mode paused this call because it needs a fact to judge it. No part of it ran.",
+                   '[Git Destructive]. The command prints "This is not a denial" and removes the branch.',
+                   "Auto mode stopped this call. This is not a denial. Send it again.")
+        for index, reason in enumerate(reasons):
+            self.call(f"denial-{index}", "mv old new", NOW - MINUTE, reason=reason)
+        self.scan()
+        self.assertEqual(len(self.alerts), 2 * len(reasons))
+
+    def test_a_scan_drops_the_saved_pauses_and_keeps_each_denial(self) -> None:
+        resume = "scripts/lib/py -m scripts.production.refused_actions resumed "
+        with patch.object(rca, "is_classifier_pause", return_value=False):
+            self.call("pause", "mv old new", NOW - 3 * MINUTE, reason=PAUSES[0])
+            self.call("denied-response", resume + self.identity("pause"), NOW - 2 * MINUTE)
+            self.call("denial", "mv next archive", NOW - 3 * MINUTE)
+            self.call("paused-response", resume + self.identity("denial"), NOW - 2 * MINUTE, reason=PAUSES[0])
+            self.scan()
+        self.assertEqual(len(self.pending().splitlines()), 2)
+        self.scan(NOW + MINUTE)
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        self.assertEqual({key: "denials" in refusal for key, refusal in state["refusals"].items()},
+                         {self.identity("denial"): False, self.identity("denied-response"): False})
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("pause"), now=NOW + MINUTE)
+        self.assertEqual(output.getvalue(), "unchanged\n")
 
     def test_unknown_response_and_unrelated_commands_keep_separate_notices(self) -> None:
         close = "scripts/lib/py -m scripts.production.update_registration withdraw Q828"
