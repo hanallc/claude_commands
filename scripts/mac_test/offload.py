@@ -3129,7 +3129,8 @@ def mac_cleanup_seconds(config: OffloadConfig | eligibility.SshProbeSettings) ->
 
 def after_verdict_seconds(config: OffloadConfig, request: OffloadRequest) -> float:
     """The leftover cleanup time, plus the trim time when the run trims its mirror after the verdict."""
-    trims = not request.returns_files and not uses_target_dir(request.nextest_words)
+    trims = (not request.returns_files and not uses_target_dir(request.nextest_words)
+             and eligibility.deletes_build_output(config.values))
     return config.leftover_timeout_s + (mac_cleanup_seconds(config) if trims else 0.0)
 
 
@@ -3160,6 +3161,9 @@ def ensure_mac_disk_floor(
     disk = check_mac_disk_floor(probe, floor)
     if isinstance(disk, MacDiskReady):
         return disk
+    values = config.values if isinstance(config, OffloadConfig) else config.configuration.values()
+    if not eligibility.deletes_build_output(values):
+        return SweepShort(disk.free_gib)
     owner = command_capture.CAPTURE_OWNER.get() or controller
     try:
         directory = eligibility.state_directory()
@@ -3401,6 +3405,8 @@ def remote_cleanup_command(config: OffloadConfig, request: OffloadRequest, repos
     """
     if uses_target_dir(request.nextest_words):
         return "echo mac_cleanup=skipped"
+    if not eligibility.deletes_build_output(config.values):
+        return "echo mac_cleanup=kept"
     from scripts.copies import copies
 
     budget = config.values.get(f"mac_budget_gib.{repository.name}", config.default_target_budget_gib)
@@ -3497,7 +3503,7 @@ def remote_test_command(
     else:
         cleanup_command = remote_cleanup_command(config, request, repository)
     preparation = [f"cd {shlex.quote(folder)}"]
-    if not custom_target:
+    if eligibility.deletes_build_output(config.values) and not custom_target:
         # The cleanup ignores its own errors. Keep a failed cd visible.
         preparation.append(f"{{ {removal_script(target, config.abandoned_session_minutes)}; }}")
     forced_config = "LINT_CONFIG_FORCE=1 " if request.verb == "doc" else ""

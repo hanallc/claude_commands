@@ -1218,6 +1218,8 @@ class ModelPreview(TypedDict):
     observed_account: NotRequired[str]
     status: NotRequired[str]
     members: NotRequired[list[ProfileMemberResult]]
+    # One text for each unit that keeps its program, because it delivers mail for that program.
+    left_out: NotRequired[list[str]]
     exit_code: NotRequired[int]
 
 

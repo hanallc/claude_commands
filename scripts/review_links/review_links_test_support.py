@@ -451,7 +451,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
                         + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
                         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
                 with (configuration / "review_links.conf").open("a", encoding="utf-8") as settings:
-                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n")
+                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n"
+                                       + "# whole: 1..\nconsole_down.after_seconds=10\n"
+                                       + "# whole: 1..\nconsole_down.no_answer_seconds=60\n"
+                                       + "# whole: 1..\nconsole_down.ask_minutes=15\n")
             if worker_move:
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"

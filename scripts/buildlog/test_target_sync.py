@@ -290,6 +290,25 @@ class TargetSyncTests(unittest.TestCase):
         self.assertEqual(sync.read_status(), mac_before)
         self.assertFalse(self.status("fake-spare").ok)
 
+    def test_a_second_mac_never_uses_the_status_of_the_first(self) -> None:
+        """List 2782: `sync.json` tells its readers how old the records of `mac` are."""
+        _ = (self.registry.parent / "second.conf").write_text("host=fake-second\nci_repo=\n")
+        _ = self.registry.write_text(self.registry.read_text().replace(
+            "targets=mac,spare,natedev\n",
+            "targets=second,mac,natedev\nkind.second=ssh\nplatform.second=macos\nsettings.second=second.conf\n"
+            + "sync.hosts.second=fake-second\n"))
+        with redirect_stdout(io.StringIO()):
+            sync.sync_target("mac")
+        mac_status = self.status("fake-mac")
+        self.assertIsInstance(sync.read_target_status("second"), sync.NeverSynced)
+
+        self.unavailable.add("fake-second")
+        with redirect_stdout(io.StringIO()):
+            sync.sync_target("second")
+
+        self.assertFalse(self.status("fake-second").ok)
+        self.assertEqual(sync.read_status(), mac_status)
+
     def test_inactive_aws_target_receives_no_connection(self) -> None:
         _ = self.registry.write_text(self.registry.read_text().replace("targets=mac,spare,natedev", "targets=mac,natedev"))
 

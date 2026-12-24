@@ -1056,6 +1056,8 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
         else:
             _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
+        for lock in staff.delivery_locks(held) if isinstance(held.exited, staff.Exited) else ():
+            print(lock.exited)
     return code
 
 
