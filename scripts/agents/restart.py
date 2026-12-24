@@ -44,6 +44,7 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import worker_lifecycle, code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
+from scripts.agents.profile_switch_pane import NoSourcePane, ProfileSwitchPane as ProfileSwitchPane
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, IdleRestartBusy, shutdown_state_root
 from scripts.herdr import pane_launch
 from scripts.direct import phase_reservation
@@ -54,7 +55,6 @@ from scripts.whoami.account import UnknownAccountName, UnreadableAccount, named_
 UNKNOWN_ERROR_STEP = "Nate sends this error to the top-level showrunner."
 
 if TYPE_CHECKING:
-    from scripts.agents.profile_switch_journal import NoSourcePane
     from scripts.herdr.worker_panes import AllWorkers, SelectedWorkerRows as WorkerRowSelection
     from scripts.production.worker import RestoreReport
 
@@ -131,34 +131,6 @@ def account_matches(kind: Literal["claude", "codex"], environment: dict[str, str
 @dataclass(frozen=True)
 class DirectorSwitchAdmission:
     """The existing director or producer role will retain its staff row."""
-
-
-@dataclass(frozen=True)
-class ProfileSwitchPane:
-    session: str
-    pane: str
-    terminal: str
-
-    def verify(self, client: herdr.Herdr) -> None:
-        if client.session != self.session:
-            raise ValueError("the Herdr session does not match the saved switch")
-        herdr.forget_pane_evidence(self.session, self.pane)
-        try:
-            terminal = client.command_terminal(self.pane)
-        except herdr_types.HerdrFailure as error:
-            if isinstance(client.pane_row(self.pane), pane_reader.NoPane):
-                raise herdr_types.HerdrFailure(f"{self.pane}: the saved pane is missing", "pane_not_found") from error
-            raise
-        if terminal != self.terminal:
-            raise ValueError("the terminal does not match the saved switch")
-
-    def observe(self, client: herdr.Herdr, family: staff.NativeFamily, *, native: str = "") -> herdr.ForegroundLaunch:
-        self.verify(client)
-        foreground = client.foreground_launch(self.pane, family)
-        self.verify(client)
-        if native and foreground.process.current_identity != native:
-            raise ValueError("the destination native ID does not match the saved switch")
-        return foreground
 
 
 class UnreservedProfileStart(Enum):

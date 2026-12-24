@@ -55,12 +55,13 @@ from scripts.message import session_records, session_send
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_failures, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.profile_switch_journal import (
-    NoSourcePane, NoSourceSettings,
+    NoSourceSettings,
     NoProfileRollbackFence as NoProfileRollbackFence,
     ProfileSwitchJournal as ProfileSwitchJournal,
     ProfileSwitchStep as ProfileSwitchStep,
     legacy_destination_owner, saved_switch_pane, settings_from_profile,
 )
+from scripts.agents.profile_switch_pane import NoSourcePane, ProfileSwitchPane
 from scripts.herdr import launch_records, pane_launch
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind, is_test_role
@@ -88,7 +89,7 @@ from scripts.agents.stop_results import shutdown_state_root
 
 if TYPE_CHECKING:
     from scripts.agents.shutdown_failures import RestartFailureNotice
-    from scripts.agents.restart import ProfileSwitchLaunch, ProfileSwitchPane, ProfileWorkState, StopReadArguments, StopTargetArguments
+    from scripts.agents.restart import ProfileSwitchLaunch, ProfileWorkState, StopReadArguments, StopTargetArguments
     from scripts.herdr import worker_panes
     from scripts.notify.push_texts import RenderedPush
     from scripts.production import unit_lookup, worker
@@ -2131,8 +2132,6 @@ def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herd
 
 
 def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwitchPane | NoSourcePane:
-    from scripts.agents.restart import ProfileSwitchPane
-
     try:
         client = herdr.Herdr(herdr.shared_session())
         panes = client.listed("pane")
@@ -2153,8 +2152,6 @@ def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwit
 
 def _finish_profile_panes(journal: ProfileSwitchJournal) -> None:
     """Name the current pane and close only the previous terminals."""
-    from scripts.agents.restart import ProfileSwitchPane
-
     member = journal.source.id
     try:
         client = herdr.Herdr(herdr.shared_session())
