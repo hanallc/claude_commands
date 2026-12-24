@@ -144,7 +144,6 @@ OPEN_FILES = frozenset((
     "scripts/production/hand_made_guest.py",
     "scripts/production/hand_made_mac.py",
     "scripts/production/log_backup.py",
-    "scripts/production/the_list.py",
     "scripts/rebuild/need.py",
     "scripts/review_links/branch_page.py",
     "scripts/review_links/for_you.py",

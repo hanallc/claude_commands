@@ -20,6 +20,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdo
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from types import ModuleType
 from typing import Literal, cast, override
 from unittest import mock
 from urllib.parse import urlencode
@@ -175,6 +176,42 @@ class TidyWrappedTests(unittest.TestCase):
         with reply_proofs.publishing(identity, retained):
             pass
         return identity, retained
+
+    def test_mac_wrap_sends_the_records_to_natedev_before_it_removes_state(self) -> None:
+        doc = self.doc("done", "wrapped")
+        own = self.state_files("done")
+        owner = self.owner("done")
+        unit = fixture_member("unit", name="done-unit", parent=owner.id)
+        # Only this program runs as the Mac. The staff fixture stays on this machine.
+        command = mock.Mock(side_effect=[1, 0])
+        mac_staff = ModuleType("staff")
+        vars(mac_staff).update(vars(staff), is_owner=lambda: False, record_command=command)
+        with mock.patch.object(tidy_wrapped, "staff", mac_staff):
+            refused = self.run_tidy(doc)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("natedev did not close the records", refused.stderr)
+            # The log copy is already in the permanent backup. The other state stays for the next run.
+            self.assertTrue(all(path.exists() for path in own[:2]))
+            result = self.run_tidy(doc)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertFalse(any(path.exists() for path in own))
+        self.assertEqual([found.args[1] for found in command.call_args_list], [["--owner", owner.id, unit.id]] * 2)
+
+    def test_natedev_closes_a_wrapped_production_without_its_document(self) -> None:
+        doc, child, parent = self.review_wrap_fixture()
+        saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.BUG, child.id))
+        doc.unlink()
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertEqual(tidy_wrapped.main(["--owner", child.id]), 1)
+        self.assertIn("not wrapped", errors.getvalue())
+        self.assertTrue(saved.path.exists())
+        wrapped = replace(child, doc=staff.WrappedDoc("mac", doc))
+        members = staff.StaffSnapshot(tuple(wrapped if row.id == child.id else row for row in staff.snapshot().rows))
+        with mock.patch.object(staff, "snapshot", return_value=members):
+            self.assertEqual(tidy_wrapped.main(["--owner", child.id]), 0)
+        self.assertEqual([item.id for item in investigation.records(parent.id)], [saved.id])
+        self.assertFalse(saved.path.exists())
 
     def test_wrap_moves_open_user_reports_and_their_receipts(self) -> None:
         doc, child, parent = self.review_wrap_fixture()

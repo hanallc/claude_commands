@@ -10,6 +10,8 @@ It finds the user's Codex sessions in Herdr panes and account daemons.
 `scripts/message/roster.py` only lists. `send.py` selects identity from staff and checks transport through the roster. It reaches a staff member on either machine. `broadcast.py` selects roles, a production's unit directors, or a unit's workers on both machines. Each kind of session lists its own kind natively where it can and uses the roster for the rest; the instruction texts say which tool to use. Every message to the user passes one gate, `scripts/notify/pushover.py`, which refuses a message that neither states the user's action (`--action`) nor says none is needed (`--no-action`). A headless reviewer then checks each push for clarity before it is posted (`docs/as-built/message-clarity.md`). Shutdown tests run under a guard that fails a test, instead of sending, when it reaches a real send.
 
 Outside tests, `session_send.send_argv` defaults to `~/.claude/scripts/message/send.py` when available. Tests and hosts without that file use the checkout sender.
+`send_argv` starts `cargo-courier send` when the staff row of the recipient has `"mailbox": "cargo-courier"` and the command uses only options that cargo-courier accepts. It then gives the address `staff:<id>`. The `send.conf` key `courier.program` names the program; without the key it is `cargo-courier`. No staff row has the field, so each send starts `send.py`.
+A `session:` or `codex:` address has no such record and starts `send.py`. The selection does not protect the old mailbox, because the row can change after the read.
 
 ### Data flow
 

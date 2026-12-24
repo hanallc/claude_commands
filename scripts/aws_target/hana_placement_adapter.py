@@ -193,6 +193,19 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False
     return _gpu_granted_sizes(transport, standard_spot=standard_spot, configuration=configuration)
 
 
+def open_setup(transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
+    """Read the setup of the Hana checks when the GPU test lane is closed, else the setup of the GPU tests."""
+    from scripts.build_targets import target_config
+    from scripts.lib import conf
+
+    try:
+        checks_only = isinstance(target_config.lane_limit(conf.read('build_targets'), 'hana-gpu', 'hana', gpu_tests=True,
+                                                          required=True), target_config.ClosedLane)
+    except conf.Unusable:
+        checks_only = False  # gpu_setup returns the refusal that names this key
+    return gpu_setup(transport, standard_spot=checks_only)
+
+
 def _gpu_lane_refusal(*, gpu_tests: bool = False) -> str:
     from scripts.aws_target import key_refusal
     from scripts.build_targets import target_config

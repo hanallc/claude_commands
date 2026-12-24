@@ -267,7 +267,7 @@ def target_state(target: LocalTarget | SshTarget) -> TargetState:
         if isinstance(transport, HanaGpuNextestTransport):
             from scripts.build_targets.targets import Unreachable
 
-            setup = hana_placement.gpu_setup(transport)
+            setup = hana_placement.open_setup(transport)
             if isinstance(setup, hana_placement.HanaStepRefused):
                 return Unreachable(setup.reason)
     return read_target_state(target)

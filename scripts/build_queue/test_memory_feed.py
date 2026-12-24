@@ -1688,8 +1688,7 @@ document.getElementById("result").textContent =
         ):
             with self.subTest(cause=cause, local=local, guest=guest):
                 host, mac, scaler = gate_candidates(guest)
-                hosts = tuple(replace(host, eligibility=state, destination=replace(host.destination, slot=slot))
-                              for slot, state in enumerate(local))
+                hosts = tuple(replace(host, eligibility=state) for state in local)
                 candidates = (*hosts, mac, replace(scaler, eligibility=aws))
                 row, = self.placement_wait_page("/fixture/claude_commands", candidates, reason=cause)["waiters"]
                 self.assertEqual(row.get("because"), because)

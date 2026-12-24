@@ -253,15 +253,19 @@ from pathlib import Path
 import shlex
 import sys
 
-from scripts.production.fake_ssh import STAFF_COMMAND, publication_reply
+from scripts.production.fake_ssh import STAFF_COMMAND, printed_marker, publication_reply
 
-command = shlex.split(sys.argv[-1])
+work, marker = printed_marker(sys.argv[-1])
+command = shlex.split(work)
 if command[:2] != STAFF_COMMAND:
     raise SystemExit("unexpected staff publication command")
 reply = publication_reply(command[2:], sys.argv[-2], Path(__file__).parent.parent)
 sys.stdout.write(reply.stdout)
 sys.stderr.write(reply.stderr)
-raise SystemExit(reply.status)
+if marker:
+    # SSH to the Mac ends with 0 for each command, so the caller reads the printed exit code.
+    sys.stdout.write(f"\\n{marker}{reply.status}\\n")
+raise SystemExit(0 if marker else reply.status)
 '''
 
 

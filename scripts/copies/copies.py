@@ -4069,7 +4069,14 @@ def mirror_removal_location(tree: Path) -> tuple[Path, Path | UseConfiguredValue
     from_build_mirror = path.is_relative_to(canonical) and (root.is_relative_to(build_alias) or root.is_relative_to(build))
     if (from_build_alias or from_build_mirror) and not path.is_relative_to(build):
         raise build_folders.RemovalTreeChanged(f"{tree}: the mirror alias leaves the build root")
-    return path, canonical if path.is_relative_to(canonical) else UseConfiguredValue.CURRENT
+    linux = (Path.home() / ".local/state/build-target/mirror").resolve()
+    if path.is_relative_to(canonical):
+        boundary = canonical
+    elif tree.is_relative_to(linux):
+        boundary = linux
+    else:
+        boundary = UseConfiguredValue.CURRENT
+    return path, boundary
 
 
 def mirror_publication_names(tree: Path, *paths: Path, build: Path | None = None

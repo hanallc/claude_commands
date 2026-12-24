@@ -642,7 +642,7 @@ class SnapshotCodecTests(unittest.TestCase):
             _ = codec.parse_snapshot_value({"state": "ready", "value": {"kind": "Other"}}, Reading)
 
     def test_a_saved_destination_with_a_slot_reads_as_the_destination_without_one(self) -> None:
-        # Rows from before List 357 merge 3 hold slot 0 or 1. Assignments are compared as whole values.
+        # Older rows and older clients hold slot 0 or 1. The queue compares whole assignments.
         destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
         saved = cast(dict[str, object], codec.snapshot_value(destination))
         self.assertNotIn("slot", saved)

@@ -55,8 +55,9 @@ def admission_command() -> list[str]:
 def parse_placement(output: str) -> MacPlacement:
     for line in reversed(output.splitlines()):
         fields = line.split("\t")
-        if len(fields) == 5:
-            return MacPlacement(*fields[2:])
+        # An older queue client prints one more field before the episode.
+        if len(fields) in (5, 6):
+            return MacPlacement(fields[2], fields[-2], fields[-1])
     raise ValueError("the queue returned no placement")
 
 

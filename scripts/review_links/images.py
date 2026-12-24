@@ -452,6 +452,18 @@ def _owner_reference(token: str, record: image_store.ImageRecord) -> str:
     return _owner_reference_signature(token, record["id"], reference) + "." + reference
 
 
+def sign_form_again(fields: Mapping[str, str], local: str, owner: Callable[[], str]) -> dict[str, str]:
+    """Sign a picture form of this machine for the owner machine. Give nothing for a wrong token."""
+    identity = fields["image"]
+    if not secrets.compare_digest(fields["token"].encode(), request_token(local, identity).encode()):
+        return {}
+    signed = {"token": request_token(owner(), identity)}
+    signature, _, reference = fields.get("owner_reference", "").partition(".")
+    if secrets.compare_digest(signature.encode(), _owner_reference_signature(local, identity, reference).encode()):
+        signed["owner_reference"] = _owner_reference_signature(owner(), identity, reference) + "." + reference
+    return signed
+
+
 def _read_owner_reference(token: str, identity: str, signed: str) -> image_store.ImageAnswers:
     signature, _, reference = signed.partition(".")
     if not secrets.compare_digest(signature.encode(), _owner_reference_signature(token, identity, reference).encode()):
@@ -2322,16 +2334,32 @@ function stopVideo(video) {
   video.starting = false;
   video.pause();
 }
+function videoStatus(video) {
+  return fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store', signal: pageRequestSignal()})
+    .then(reply => reply.status, () => 0);
+}
+const videoSent = status => status === 200 || status === 206;
+function showVideo(video, shown) {
+  const player = video.parentElement;
+  video.hidden = player.querySelector('.video-bar').hidden = !shown;
+  player.querySelector('p').hidden = shown;
+}
+// The text stays until the server sends the file.
+async function showReturnedVideo(video) {
+  if (!videoSent(await videoStatus(video)) || !video.missing || !video.isConnected) return;
+  video.missing = false;
+  video.reloadedAt = undefined;
+  showVideo(video, true);
+  video.load();
+}
 async function videoFailed(video) {
   const {error} = video;
   let missing = false;
   if (error.code !== MediaError.MEDIA_ERR_DECODE) {
     // Code 4 is an unknown format or a failed request. The status and a second load show which one.
-    const status = error.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? 0 :
-      await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store', signal: pageRequestSignal()})
-        .then(reply => reply.status, () => 0);
+    const status = error.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? 0 : await videoStatus(video);
     if (video.error !== error || !video.isConnected) return;
-    const sent = status === 200 || status === 206;
+    const sent = videoSent(status);
     missing = status === 404 || status === 416;
     if (!sent && !missing) return stopVideo(video);
     if (sent && video.reloadedAt === undefined) {
@@ -2344,9 +2372,7 @@ async function videoFailed(video) {
   }
   stopVideo(video);
   video.missing = missing;
-  const player = video.parentElement;
-  video.hidden = player.querySelector('.video-bar').hidden = true;
-  player.querySelector('p').hidden = false;
+  showVideo(video, false);
 }
 function bindVideo(player) {
   const video = player.querySelector('video'), button = player.querySelector('button');
@@ -2413,12 +2439,12 @@ function bindVideo(player) {
   };
 }
 // Both lists must stay connected during moveBefore. A file URL includes the picture id.
-// A player with a missing file or a failed first load gives its place to the new player, which loads the file again.
+// A player with a failed first load gives its place to the new player, which loads the file again.
 function replaceImages(fresh) {
   const players = new Map();
   for (const video of list.querySelectorAll('.video-slot video')) {
     const empty = !video.starting && video.error && !video.readyState && !video.currentTime;
-    if (video.hidden ? !video.missing : !empty) players.set(video.src, video);
+    if (video.hidden || !empty) players.set(video.src, video);
   }
   const moves = [];
   for (const slot of fresh.querySelectorAll('.video-slot')) {
@@ -2448,6 +2474,7 @@ function replaceImages(fresh) {
       mark.before(slot);
     }
     mark.remove();
+    if (video.missing) showReturnedVideo(video);
   }
   list.remove();
 }
@@ -2862,4 +2889,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

@@ -38,7 +38,7 @@ from scripts.production.production_doc import (
 )
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote
-from scripts.lib import conf, git_files
+from scripts.lib import conf, git_files, ssh_command
 from scripts.lib.user_zone import user_zone
 from scripts.production import unit_config
 from scripts.message import session_send
@@ -2047,6 +2047,13 @@ def orphan_checkpoint_lines(checkpoints: Sequence[checkpoint_store.Checkpoint], 
     return lines
 
 
+def _own_production() -> str:
+    name = showrunners.own_name()
+    if not name:
+        print("unit_phases: this session is no production's showrunner; pass --production <staff name>", file=sys.stderr)
+    return name
+
+
 def main(arguments: list[str], columns: int | None = None) -> int:
     match arguments:
         case ["--help"] | ["-h"]:
@@ -2055,10 +2062,8 @@ def main(arguments: list[str], columns: int | None = None) -> int:
         case ["--production", name]:
             pass
         case []:
-            name = showrunners.own_name()
+            name = _own_production()
             if not name:
-                print("unit_phases: this session is no production's showrunner; pass --production <staff name>",
-                      file=sys.stderr)
                 return 1
         case _:
             print("usage: unit_phases.py [--production <staff name>]", file=sys.stderr)
@@ -2120,5 +2125,28 @@ def main(arguments: list[str], columns: int | None = None) -> int:
     return 0
 
 
+def command(arguments: list[str]) -> int:
+    """Make the board on natedev, because the queues, the maps and the List are there. The Mac sends its pane width."""
+    match arguments:
+        case ["--columns", width, *rest] if width.isdecimal():
+            return main(rest, int(width))
+        case _:
+            columns = display_cells.pane_columns()
+    if staff.is_owner():
+        return main(arguments, columns)
+    pane = [] if columns is None else ["--columns", str(columns)]
+    try:
+        if not arguments:
+            # natedev cannot see the Claude process of the Mac that names the production.
+            name = _own_production()
+            if not name:
+                return 1
+            arguments = ["--production", name]
+        return ssh_command.show(staff.owner_read(__file__, [*pane, *arguments]))
+    except (ssh_command.OwnerSilent, staff.StaffUnreadable) as error:
+        print(f"unit_phases: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:], display_cells.pane_columns()))
+    raise SystemExit(command(sys.argv[1:]))

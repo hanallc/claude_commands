@@ -515,7 +515,7 @@ SSH_ATTEMPT_COLUMNS: list[Column] = [
     ("repo_identity", "TEXT", "normalized origin identity"),
     ("queued_at", "REAL", "original queue timestamp"),
     ("departed_at", "REAL", "SSH departure timestamp"),
-    ("slot", "INTEGER", "reserved repository slot; rows before 2026-12-25 only"),
+    ("slot", "INTEGER", "reserved repository slot; older rows only"),
     ("outcome", "TEXT", "passed, failed, lost, or declined"),
     ("completion", "TEXT", "confirmed or missing completion evidence"),
     ("cleanup", "TEXT", "confirmed or unconfirmed cleanup evidence"),
