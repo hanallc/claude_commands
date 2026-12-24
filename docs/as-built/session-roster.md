@@ -435,12 +435,16 @@ It sets `POLL_MS` to 500, `BATCH` to 20, and `REPLY_WINDOW_MS` to 30 minutes.
 
 **Courier module (off)**
 
-`hooks/courier.ts` is not loaded: `hooks.json` and `register.ts` do not name it.
-`registerCourier(program)` returns the `register` of a session that sends the pending requests of cargo-courier.
+The module is not loaded: `hooks.json` names only `register.ts`, and `register.ts` does not use the module.
+`hooks/courier.ts` has the parts: `createCourier(program)` holds the one `listen`, and `callsFor($)` gives the engine calls.
+`hooks/courier_register.ts` has the `register` that uses them. It starts `cargo-courier` from the `PATH`.
+Claude Code loads only a `register` that is a function in its own file, with each `on("<event>", hook)` in it. `hooks.json` can name one file only.
+Only a start of the real Claude Code shows that `courier_register.ts` loads. The plugin tests do not show it.
 The present `listen` of cargo-courier refuses this command, because it still needs `--generation`. Phase 7 of the plan of hermes brings the form that the lines below describe.
 
-- At `session.start` it starts `<program> listen --session <id>` with `$.process.open`. `$.process.spawn` is not usable, because its input is `/dev/null` and `listen` ends with its input.
+- At `session.start` it starts `cargo-courier listen --session <id>` with `$.process.open`. `$.process.spawn` is not usable, because its input is `/dev/null` and `listen` ends with its input.
 - A clear, a resume or a branch gives the process another session ID, and no `session.start` fires. The module reads the ID again after `session.load`.
+- At `session.end` the module stops the `listen` of the session that ended, and no hook waits for that. A `session.load` after it starts a new `listen`, also for the same session ID.
 - The same session ID starts nothing more. A new session ID closes a running `listen` and then starts a new one.
 - `listen` does not read the staff record. It starts at any time and serves the session until its input ends. The endpoint belongs to the session. The sender reads the holder of `claude-delivery` from the staff record at each send.
 - A start of `listen` fails only while an old `listen` of the same session still holds the folder, or after a system error.
@@ -448,7 +452,8 @@ The present `listen` of cargo-courier refuses this command, because it still nee
 - The sender decides the result. The module writes no receipt and tries no request again.
 - When `listen` ends or cannot start, the module starts it again after 1 s. Each further wait doubles, to at most 60 s. A run of 60 s sets the wait to 1 s again.
 - Errors go to `errors/` with the start `courier: `. Each error text of `listen`, and its end, gives one report until a run of 60 s. Another text between them does not repeat the first one. After 100 texts the module forgets them. No report holds the text of a message.
-- `callsFor($)` in `courier.ts` supplies the engine calls of this module. Its waits use `$.clock.after`.
+- The end of Claude aborts the open and read calls of `listen` about 30 ms before `session.end`. Thus a failed open or read gives its report only with the next start of `listen`. An end during the wait drops that report. A request in progress at the end can leave a report.
+- The waits use `$.clock.after`.
 
 **Files and formats**
 
@@ -953,7 +958,7 @@ Release recalculates the priority of a kept decision.
 - `scripts/message/codex_daemon.py` — daemon reader and `queue`
 - `scripts/message/send.py` — one recipient, any address, either machine, the user; tagged outbox text and route log fields
 - `scripts/message/postmaster.py` — outbox client, named attempt/reply/recipient states, cleanup and status
-- `mods/postmaster/hooks/{protocol,outbox,replies,register}.ts` — JSON validators, polling, reply routes and shared hook startup; `courier.ts` — the Courier module, not loaded; `mods/postmaster/.claude-plugin/plugin.json`, `hooks/hooks.json`, `tsconfig.json` — manifest, module list, strict type check
+- `mods/postmaster/hooks/{protocol,outbox,replies,register}.ts` — JSON validators, polling, reply routes and shared hook startup; `courier.ts`, `courier_register.ts` — the Courier module, not loaded; `mods/postmaster/.claude-plugin/plugin.json`, `hooks/hooks.json`, `tsconfig.json` — manifest, module list, strict type check
 - `scripts/production/broadcast.py` — groups on both machines
 - `scripts/message/top_level.py` — top-level Claude sessions here
 - `scripts/notify/user_action.py`, `scripts/notify/pushover.py` — the message-to-user gate; `scripts/notify/review.py` — the clarity review

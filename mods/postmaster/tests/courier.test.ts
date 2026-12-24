@@ -1,9 +1,12 @@
-import { describe, expect, mock, test } from "claude-code/testing";
-import type { ChildPiece, HttpInit, HttpResponse, On, SessionSendArgs, SessionSendResult } from "claude-code";
+import { describe, expect, test } from "claude-code/testing";
+import type {
+  Args, ChildPiece, EngineInterface, HttpInit, HttpResponse, On, SessionSendArgs, SessionSendResult,
+} from "claude-code";
 import type { CourierCalls } from "../hooks/courier";
 import {
-  FIRST_WAIT_MS, GOOD_RUN_MS, LONGEST_WAIT_MS, MOST_REPORTED_TEXTS, REQUEST_TIMEOUT_MS, createCourier, registerCourier,
+  FIRST_WAIT_MS, GOOD_RUN_MS, LONGEST_WAIT_MS, MOST_REPORTED_TEXTS, REQUEST_TIMEOUT_MS, createCourier,
 } from "../hooks/courier";
+import { register } from "../hooks/courier_register";
 
 const program = "/test-bin/cargo-courier";
 const held = "cargo-courier listen: another process listens for this generation";
@@ -33,6 +36,7 @@ function fakeProcess(argv: readonly string[], closed: () => void) {
   const pieces: ChildPiece[] = [];
   let wakeReader = (): void => {};
   let isClosed = false;
+  let isAborted = false;
   const give = async (piece: ChildPiece): Promise<void> => {
     pieces.push(piece);
     wakeReader();
@@ -41,12 +45,19 @@ function fakeProcess(argv: readonly string[], closed: () => void) {
   return {
     argv,
     isClosed: () => isClosed,
+    /** The engine aborts the call that waits. */
+    abort: async (): Promise<void> => {
+      isAborted = true;
+      wakeReader();
+      await settle();
+    },
     stdout: (text: string) => give({ stream: "stdout", text }),
     stderr: (text: string) => give({ stream: "stderr", text }),
     exit: (code: number) => give({ exit: { code, signal: null } }),
     killed: (signal: string) => give({ exit: { code: null, signal } }),
     read: async (): Promise<ChildPiece> => {
       for (;;) {
+        if (isAborted) throw new Error("the call was aborted");
         if (isClosed) throw new Error("the token ended");
         const piece = pieces.shift();
         if (piece !== undefined) return piece;
@@ -111,6 +122,7 @@ function fakeCourier() {
       void courier.followSession(calls);
       await settle();
     },
+    endSession: courier.endSession,
     advance: async (ms: number): Promise<void> => {
       now += ms;
       for (const timer of [...timers]) {
@@ -326,6 +338,7 @@ describe("courier listen process", () => {
     const fake = fakeCourier();
     fake.onBeforeOpen(async () => { throw new Error("no program"); });
     await fake.startSession();
+    expect(fake.reports).toEqual([]);
     await fake.advance(FIRST_WAIT_MS);
     expect(fake.waits).toEqual([FIRST_WAIT_MS, 2 * FIRST_WAIT_MS]);
     expect(fake.reports).toEqual(["listen failed: no program"]);
@@ -384,44 +397,159 @@ describe("courier listen process", () => {
       .toEqual([["session-1", true], ["session-2", false]]);
     expect(fake.timers.size).toBe(0);
   });
+
+  test("the end of the session gives no report, also when it aborts the read first", async () => {
+    const fake = await startedCourier();
+    await fake.listen().abort();
+    expect(fake.reports).toEqual([]);
+    fake.endSession("session-1");
+    await fake.advance(LONGEST_WAIT_MS);
+    expect(fake.reports).toEqual([]);
+    expect(fake.processes.length).toBe(1);
+  });
+
+  test("an aborted read during the session gives its report with the next start", async () => {
+    const fake = await startedCourier();
+    await fake.listen().abort();
+    await fake.advance(FIRST_WAIT_MS);
+    expect(fake.reports).toEqual(["listen failed: the call was aborted"]);
+    expect(fake.processes.length).toBe(2);
+  });
+
+  test("a start after an end opens a new listen for the same session when the old one is closed", async () => {
+    const fake = await startedCourier();
+    fake.endSession("session-1");
+    await fake.startSession();
+    expect(fake.order).toEqual(["open session-1", "closed session-1", "open session-1"]);
+    expect(fake.listen().isClosed()).toBe(false);
+    expect(fake.reports).toEqual([]);
+  });
+
+  test("a late end of an old session leaves the listen of the new session", async () => {
+    const fake = await startedCourier();
+    await fake.startSession("session-2");
+    fake.endSession("session-1");
+    await settle();
+    expect(fake.listen().argv).toEqual([program, "listen", "--session", "session-2"]);
+    expect(fake.listen().isClosed()).toBe(false);
+    await fake.startSession();
+    expect(fake.processes.length).toBe(2);
+  });
 });
 
-/** Answers the engine calls beneath the hooks. The open of listen never ends. */
-function hookEngine(on: On) {
-  const passed: string[] = [];
+type HookEvent = "session.start" | "session.load" | "session.end";
+
+/**
+ * Runs the hooks of the module with an engine of the test. The kit loads only the modules that `hooks.json` names,
+ * and it puts the hooks that a test registers in one plugin with the fakes.
+ */
+function fakeHooks() {
+  const hooks = new Map<string, unknown>();
+  const on: On = (event: string, hook: unknown) => {
+    hooks.set(event, hook);
+    return { catch: () => {} };
+  };
+  register(on, {});
+  const opened: (readonly string[])[] = [];
   let session = "session-1";
-  let signalOpen: (argv: readonly string[]) => void = () => {};
-  const opened = new Promise<readonly string[]>(resolve => { signalOpen = resolve; });
-  mock.env(on, { HOME: "/test-home", XDG_STATE_HOME: "/test-state" });
-  on("fs.exists", () => ({ value: false }));
-  on("fs.list", () => ({ value: [] }));
-  on("fs.write", () => ({ value: undefined }));
-  on("session.id", () => ({ value: session }));
-  // The module under test has the hook without a matcher, and a second one on the same event needs a matcher.
-  on("session.start", { cwd: "/test-home" }, (_$, e) => { passed.push("start"); return { cwd: e.cwd }; });
-  on("session.load", { id: "session-2" }, () => { passed.push("load"); session = "session-2"; return { id: session }; });
-  on("process.open", async (_$, e) => {
-    signalOpen(e.argv);
-    await new Promise<void>(() => {});
-    return { value: {} };
-  });
-  return { passed, opened };
+  const engine = {
+    session: { id: async () => session },
+    process: {
+      /** The open of listen never ends. */
+      open: ({ argv }) => {
+        opened.push(argv);
+        return new Promise<never>(() => {});
+      },
+    },
+  } satisfies { session: Pick<EngineInterface["session"], "id">; process: Pick<EngineInterface["process"], "open"> };
+  return {
+    opened,
+    changeSession: (id: string): void => { session = id; },
+    /** Gives the results of the hook so far. A hook that waits for the open of listen gives none. */
+    run: async <E extends HookEvent>(event: E, input: Args<E>, next: (e: unknown) => Promise<unknown>): Promise<unknown[]> => {
+      const hook = hooks.get(event);
+      if (typeof hook !== "function") throw new Error(`The module has no hook for ${event}`);
+      const results: unknown[] = [];
+      const take = (result: unknown): void => { results.push(result); };
+      void Promise.resolve(hook(engine, input, next)).then(take, take);
+      await settle();
+      return results;
+    },
+  };
 }
 
 describe("courier hooks", () => {
-  test("session.start passes to next and does not wait for the open of listen", async ($, on) => {
-    registerCourier(program)(on, {});
-    const fake = hookEngine(on);
-    expect(await $.session.start({ cwd: "/test-home", surface: null, isInteractive: false })).toEqual({ cwd: "/test-home" });
-    expect(fake.passed).toEqual(["start"]);
-    expect(await fake.opened).toEqual([program, "listen", "--session", "session-1"]);
+  const startInput: Args<"session.start"> = { cwd: "/test-home", surface: null, isInteractive: false };
+  const loadInput: Args<"session.load"> = { id: "session-2" };
+  const endInput: Args<"session.end"> = { reason: "resume", sessionId: "session-1", resume: { id: "session-1" } };
+  const listenOf = (session: string): string[] => ["cargo-courier", "listen", "--session", session];
+
+  test("session.start passes to next and does not wait for the open of listen", async () => {
+    const fake = fakeHooks();
+    const passed: unknown[] = [];
+    const results = await fake.run("session.start", startInput, async e => { passed.push(e); return { cwd: "/next-answer" }; });
+    expect(passed).toEqual([startInput]);
+    expect(results).toEqual([{ cwd: "/next-answer" }]);
+    expect(fake.opened).toEqual([listenOf("session-1")]);
   });
 
-  test("session.load passes to next, and then listen gets the new session ID", async ($, on) => {
-    registerCourier(program)(on, {});
-    const fake = hookEngine(on);
-    expect(await $.session.load({ id: "session-2" })).toEqual({ id: "session-2" });
-    expect(fake.passed).toEqual(["load"]);
-    expect(await fake.opened).toEqual([program, "listen", "--session", "session-2"]);
+  test("session.load passes to next, and then listen gets the new session ID", async () => {
+    const fake = fakeHooks();
+    const passed: unknown[] = [];
+    let openedBeforeAnswer = -1;
+    const results = await fake.run("session.load", loadInput, async e => {
+      passed.push(e);
+      await settle(20);
+      openedBeforeAnswer = fake.opened.length;
+      fake.changeSession("session-2");
+      return { id: "session-2" };
+    });
+    expect(passed).toEqual([loadInput]);
+    expect(openedBeforeAnswer).toBe(0);
+    expect(results).toEqual([{ id: "session-2" }]);
+    expect(fake.opened).toEqual([listenOf("session-2")]);
+  });
+
+  test("session.start and session.load with the same session ID open one listen", async () => {
+    const fake = fakeHooks();
+    await fake.run("session.start", startInput, async () => ({ cwd: "/test-home" }));
+    await fake.run("session.load", { id: "session-1" }, async () => ({ id: "session-1" }));
+    expect(fake.opened).toEqual([listenOf("session-1")]);
+  });
+
+  test("a session.load that fails gives its error, and listen follows the present session ID", async () => {
+    const fake = fakeHooks();
+    const error = new Error("the load failed");
+    const results = await fake.run("session.load", loadInput, () => Promise.reject(error));
+    expect(results).toEqual([error]);
+    expect(fake.opened).toEqual([listenOf("session-1")]);
+  });
+
+  test("session.end passes to next, and the session.load around it opens a listen for the same session ID", async () => {
+    const fake = fakeHooks();
+    await fake.run("session.start", startInput, async () => ({ cwd: "/test-home" }));
+    const passed: unknown[] = [];
+    let ended: unknown[] = [];
+    await fake.run("session.load", { id: "session-1" }, async () => {
+      ended = await fake.run("session.end", endInput, async e => { passed.push(e); return { sessionId: "session-1" }; });
+      return { id: "session-1" };
+    });
+    await settle();
+    expect(passed).toEqual([endInput]);
+    expect(ended).toEqual([{ sessionId: "session-1" }]);
+    expect(fake.opened).toEqual([listenOf("session-1"), listenOf("session-1")]);
+  });
+
+  test("a late session.end of the old session leaves the listen of the new session", async () => {
+    const fake = fakeHooks();
+    await fake.run("session.start", startInput, async () => ({ cwd: "/test-home" }));
+    const load = async (): Promise<unknown[]> => fake.run("session.load", loadInput, async () => {
+      fake.changeSession("session-2");
+      return { id: "session-2" };
+    });
+    await load();
+    await fake.run("session.end", endInput, async () => ({ sessionId: "session-1" }));
+    await load();
+    expect(fake.opened).toEqual([listenOf("session-1"), listenOf("session-2")]);
   });
 });

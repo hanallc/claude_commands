@@ -1,4 +1,4 @@
-import type { ChildPiece, EngineInterface, HttpResponse, Register, Timer, TimerCall } from "claude-code";
+import type { ChildPiece, EngineInterface, HttpResponse, Timer, TimerCall } from "claude-code";
 import { errorText, reportOutboxError } from "./outbox";
 
 export const FIRST_WAIT_MS = 1_000;
@@ -141,12 +141,18 @@ function listenFor(calls: CourierCalls, program: string, session: string): Liste
   const start = async (): Promise<void> => {
     if (isStopped()) return;
     state = { status: "opening" };
+    let failure: string | undefined;
     try { await run(); }
-    catch (error) { reportNew(`listen failed: ${errorText(error)}`); }
+    catch (error) { failure = `listen failed: ${errorText(error)}`; }
     if (isStopped()) return;
     noteGoodRun();
     goodAtMs = Infinity;
-    state = { status: "waiting", timer: calls.after(waitMs, () => { void start(); }) };
+    // The end of Claude aborts the calls before `session.end`, so a failed call gives its report only after the wait.
+    const startAgain = (): void => {
+      if (failure !== undefined) reportNew(failure);
+      void start();
+    };
+    state = { status: "waiting", timer: calls.after(waitMs, startAgain) };
     waitMs = Math.min(waitMs * 2, LONGEST_WAIT_MS);
   };
   const stop = async (): Promise<void> => {
@@ -177,10 +183,20 @@ export function createCourier(program: string) {
       await current.start();
     } catch (error) { calls.report(`listen did not start: ${errorText(error)}`); }
   };
-  return { followSession };
+  /**
+   * Stops the listen of `session`. A late end of an older session does not stop the present listen.
+   * The close can take time, and the next listen waits for it, also for the same session.
+   */
+  const endSession = (session: string): void => {
+    if (session !== listen.session) return;
+    const closed = listen.stop();
+    listen = { ...NO_LISTEN, stop: () => closed };
+  };
+  return { followSession, endSession };
 }
 
-function callsFor($: EngineInterface): CourierCalls {
+/** Gives the engine calls of this module. */
+export function callsFor($: EngineInterface): CourierCalls {
   const errorCalls = {
     env: { get: (name: string) => {
       if (name === "HOME") return $.env.get("HOME");
@@ -203,21 +219,5 @@ function callsFor($: EngineInterface): CourierCalls {
     after: (ms, fn) => $.clock.after(ms, fn),
     now: Date.now,
     report: text => { void reportOutboxError(errorCalls, `courier: ${text}`); },
-  };
-}
-
-/** Sends each pending request of cargo-courier through this session. No module registers it yet. */
-export function registerCourier(program: string): Register {
-  return on => {
-    const { followSession } = createCourier(program);
-    on("session.start", ($, e, next) => {
-      void followSession(callsFor($));
-      return next(e);
-    });
-    // A clear, a resume or a branch gives the process another session ID without a `session.start`.
-    on("session.load", async ($, e, next) => {
-      try { return await next(e); }
-      finally { void followSession(callsFor($)); }
-    });
   };
 }

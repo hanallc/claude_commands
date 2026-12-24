@@ -2,7 +2,7 @@ import { BATCH, PATHS, POLL_MS, VERSION, isEntryId, isFieldlessOutcome, isOutbox
 import type { Heartbeat, Outbox, OutboxClaim, OutboxEntry, OutboxResult, PostmasterCalls, Replies, RouteToken } from "./protocol";
 
 /** The calls that write one error report. */
-type ErrorCalls = Pick<PostmasterCalls, "env" | "now"> & { fs: Pick<PostmasterCalls["fs"], "write"> };
+type ErrorCalls = Pick<PostmasterCalls, "env" | "now"> & { fs: { write(path: string, text: string): Promise<void> } };
 type EntryRead = { status: "valid"; entry: OutboxEntry } | { status: "unreadable" };
 type PendingResult = { path: string; result: OutboxResult };
 type RouteWithdrawal = { kind: "awaiting durable write"; token: RouteToken } | { kind: "durable" };
