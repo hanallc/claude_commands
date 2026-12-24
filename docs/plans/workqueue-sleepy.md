@@ -30,6 +30,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-sleepy.md and do 
 - **Invariants:**
   - The model switch stays off on the real List. No owner has a queue map before its move, so each command works as before until then. Source: plan version 7, section 5, Stage 4.
   - A proof writes only to a fresh sealed copy (`docs/as-built/list-copy.md`). Source: `unit-rules.md`.
+  - A change gets two full proofs on a sealed copy at most: one when its code is complete, and one last before the live stop. Make another proof only if a proof fails, or if a program that the proof loads changed. For a changed item text, a test line or a join with no change in those programs, compare the maps or the trees. Source: workqueue, 2026-12-24.
   - Add no check, guard or refusal without the yes of nate. Source: `unit-rules.md`.
   - New code goes into a new module. A shared file gets only the connection. Source: `unit-rules.md`.
   - Lock order: the unit queue lock, List admission, the queue order lock, the List lock. Source: `docs/as-built/list-stop.md` and `queue_item`.
@@ -288,9 +289,10 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 1. Use `owner_mapping.py` and `owner_transfer.py` of Phases 9 and 10. Do each row of the table "The owner move" of plan version 7. Where the table names morty, read simone.
 2. Each owner first reads its queue entries and add-on entries, and marks each one "keep" or "drop" with a reason.
 3. nate checks one or two plans in the mapping before the write.
-4. A List stop starts only when nate is here and workqueue says so.
+4. A List stop starts only on the word of workqueue. simone asks nate with the cutover approval if nate must be here for each stop. Until the answer, plan neither with it nor without it.
 5. Item 1103 becomes the Plan item of this project.
 6. Move the work folder rule and the ended work cleanup together, if a folder changes.
+7. The two owners are sleepy (item 1103) and hana/cables. cables has each kind of old entry: queue, plan, phase, "-next" and add-on. workqueue asks hana for cables. No other owner moves before one owner did one full item from the List, start to Delivered. Source: simone, 2026-12-24.
 
 **Files:**
 - `docs/as-built/showrunner-automation.md` — the owners that work from the List
@@ -318,9 +320,16 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 **Goal:** each other owner works from the List.
 
 **Spec:**
-1. Move one owner at a time, with the procedure of Phase 11.
+1. Move one owner at a time, with the procedure of Phase 11. This means one List stop at a time. The next owner moves while the owners before it work on their full items.
 2. A style team gets its one style item. Its tickets stay in its style list.
 3. Keep one list of the owners: moved, next, and not moved.
+4. A fault in the work of a moved owner stops further moves until the cause is known.
+5. Each moved owner tells workqueue when its first full item is Delivered or has a fault.
+6. Owners with no old work can go in any order. An owner with no map file stays on the old source, thus each one moves.
+7. The six owners with the most entries go last of the owners with old work: builds/queue, builds/verify, devtools, hana/assembly, sdlc/phases and admin-console. They have 508 of the 842 entries (count of 2026-12-24).
+8. The keep or drop marks of these owners start after the cutover report of 2026-12-26 09:00 +07.
+9. The rule for nate and the stops is the same as in Phase 11.
+10. Source of points 1 and 4 to 9: simone, 2026-12-24. They need no new code.
 
 **Files:**
 - `docs/as-built/showrunner-automation.md` — the owners that work from the List
