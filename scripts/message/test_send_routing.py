@@ -51,7 +51,7 @@ from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, r
 from scripts.message import roster
 from scripts.message import sessions, session_records
 from scripts.accounts import accounts
-from scripts.agents import shutdown, staff_record
+from scripts.agents import shutdown, staff_record, unit_retirement
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.staff_test_support import (
@@ -102,7 +102,7 @@ class SendTests(SendFixture):
         claim = staff.RetirementCheckoutClaim(token, send.machine(), retired, retired)
         production = Production(self.root / "plan.md", "fixture", "main", self.root, self.root / "log.md",
                                 ZoneInfo("UTC"), parent)
-        unit = shutdown.RetiringUnit(production, row.name, self.root / "retired", "retired", row)
+        unit = unit_retirement.RetiringUnit(production, row.name, self.root / "retired", "retired", row)
         attempts: list[send.Message] = []
 
         def deliver(message: send.Message, _timeout: float) -> send.Result:
@@ -281,7 +281,7 @@ class SendTests(SendFixture):
     def test_scan_reports_each_directory_failure_on_every_attempt(self) -> None:
         _ = self.director_batch()
         entries = Path.iterdir
-        for folder in (send.STATE / "queue", shutdown.retirement_journal_folder()):
+        for folder in (send.STATE / "queue", review_hold.retirement_journal_folder()):
             def denied(path: Path) -> Iterator[Path]:
                 if path == folder:
                     raise PermissionError(f"cannot list {folder}")
@@ -432,8 +432,8 @@ class SendTests(SendFixture):
                 with (mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group),
                       mock.patch.object(send, "complete_postmaster_fallback", save_receipt),
                       mock.patch.object(send, "time", wraps=time) as timer):
-                    timer.monotonic.side_effect = monotonic
-                    timer.sleep.side_effect = pause
+                    cast(mock.Mock, timer.monotonic).side_effect = monotonic
+                    cast(mock.Mock, timer.sleep).side_effect = pause
                     if collisions == "deadline":
                         with redirect_stderr(io.StringIO()):
                             self.assertEqual(shutdown.scan_director_group_recovery(), 0)
@@ -531,7 +531,7 @@ class SendTests(SendFixture):
             with self.subTest(case="empty"):
                 self.assertEqual(shutdown.scan_director_group_recovery(), 0)
                 self.assertEqual(errors.getvalue(), "")
-            errors.seek(0)
+            _ = errors.seek(0)
             _ = errors.truncate()
             send.enqueue(send.Message(target, "send.py", "Grouped messages", "Retired report.",
                                       "producer-batch:gone", once_per_key=True, review_batch=True),
@@ -683,7 +683,7 @@ class SendTests(SendFixture):
         del self.staff_rows["recipient"]
         token = "fixture-retirement"
         with mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}):
-            journal = shutdown.retirement_journal(row)
+            journal = unit_retirement.retirement_journal(row)
             journal.parent.mkdir(parents=True)
             _ = journal.write_text(json.dumps({"completed_row": row.to_json(), "cleanup_token": token,
                 "session": row.current_session, "worktree": str(checkout), "checkout": str(checkout),

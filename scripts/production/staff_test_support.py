@@ -51,6 +51,8 @@ from scripts.production.development_roles import base_kind, staff_kind
 if TYPE_CHECKING:
     from scripts.message import send
 
+# A live worker moves only with an open task, so its tests are in test_worker_switch.py.
+LIVE_DIRECTOR_KINDS: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
 # stderr that the test reads, so the folder is removed at exit instead (List 2840).
@@ -67,9 +69,10 @@ def foreign_hostname() -> Generator[None]:
         _ = startup.write_text('import os, socket\nsocket.gethostname = lambda: os.environ.get("GATE_TEST_HOST", "gate-fixture")\n')
         pythonpath = os.pathsep.join((directory, os.environ.get("PYTHONPATH", "")))
         from scripts.production import production_lifecycle, update_registration
-        from scripts.agents import shutdown
+        from scripts.agents import shutdown, unit_retirement
 
         with (mock.patch.object(shutdown, "local_machine", side_effect=lambda: remote.local_machine()),
+              mock.patch.object(unit_retirement, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(production_lifecycle, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(update_registration, "local_machine", side_effect=lambda: remote.local_machine()),
               mock.patch.object(socket, "gethostname", return_value="gate-fixture"),

@@ -681,9 +681,11 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/member_launch.py` | read | local_snapshot finds the staff row for the requested session, staff ID or exact unit worktree. |
 | `scripts/agents/shutdown.py` | write | begin_resume, confirm_retired_copy_cleanup, exit, finish_resume, finish_retired_copy_cleanup, finish_unit_retirement, pause, remove_retired_unit, remove_showrunner_for_retirement, remove_unit_for_retirement, rename, resume, set_hold |
 | `scripts/agents/shutdown_record.py` | read | snapshot, read and write staff rows in a profile switch journal |
+| `scripts/agents/unit_retirement.py` | read | StaffRow, WorktreeUnfilled, operation_fds |
 | `scripts/agents/stop_results.py` | read | StaffRow and backend types (type check only) |
 | `scripts/agents/stop_resume.py` | write | initial_snapshot, row_operation, slot_operation, ensure, native_id, set_home, resume, set_hold, child_environment, update_current_session, record_switch_source, fence_switch_owner, publish_switch_owner, end_live_switch |
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
+| `scripts/agents/worker_switch.py` | read | StaffRow, StaffSnapshot.parent_of, WorkerName, RecordedOwnership, backend; worker.dispatch_receipt, forget_session_receipts; worker_admission.transcript_source |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | Passes the text of staff.json to statusline.jq, which finds the row of the session and its parent (shell, jq) |

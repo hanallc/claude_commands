@@ -17,7 +17,7 @@ from scripts.production import staff, worker_admission
 from scripts.production.staff_test_support import fixture_worker
 
 
-from scripts.agents import remote, shutdown
+from scripts.agents import remote, shutdown, unit_retirement
 from scripts.production import unit_lookup
 from scripts.production import unit_move
 from scripts.production import staff_sources
@@ -145,6 +145,7 @@ class RunProcessTests(StaffTestCase):
                 with (mock.patch.object(conf, "read", wraps=conf.read) as reads,
                       mock.patch.object(shutdown, "retirement_command_line", wraps=self.arguments) as arguments,
                       mock.patch.object(shutdown, "local_machine", return_value=hostname),
+                      mock.patch.object(unit_retirement, "local_machine", return_value=hostname),
                       mock.patch.object(staff, "snapshot", side_effect=AssertionError("local staff is unavailable")),
                       mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("local staff is unavailable")),
                       redirect_stderr(errors)):
