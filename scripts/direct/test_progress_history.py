@@ -12,7 +12,8 @@ from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.lib import unit_runs
+from scripts.lib import session_folder, unit_runs
+from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.agents import detached_runs
 from scripts.usage.agents_log import Assignment
 
@@ -11105,6 +11106,17 @@ class LastDispatchTests(StaffTestCase):
 
 
 class StaffProgressHistoryTests(StaffTestCase):
+    def test_a_worker_address_uses_the_owner_of_its_own_ended_run(self) -> None:
+        bind_private_run_roots(self, self.root)
+        showrunner, unit, worker = self.tree()
+        sessions = self.root / "session"
+        folder = sessions / "models/unit"
+        self.write_json(folder / unit_runs.ENDED_RUNS_DIR / "first.json", {"run_id": "first", unit_runs.OWNER_FIELD: unit.id})
+        self.write_json(folder / unit_runs.STATE_FILE, {"run_id": "second", unit_runs.OWNER_FIELD: showrunner.id})
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(sessions), "UNIT_RUN_ROOT": ""}):
+            self.assertEqual(progress_history._supplier_address(f"worker:first/{worker.id}"),  # pyright: ignore[reportPrivateUsage]
+                             progress_history.NamedSupplier("codex:" + worker.current_session))
+
     def test_run_end_recovery_lists_open_runs_from_the_retained_record(self) -> None:
         run = self.root / "run"
         row = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))

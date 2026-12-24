@@ -2053,6 +2053,23 @@ echo "$*" >> {shlex.quote(str(calls))}
             phase_reservation.release_checkout(owner, self.second, self.main, confirm_removal=True)
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_release_with_a_missing_checkout_keeps_the_berth_read_error(self) -> None:
+        directory, later = self.recorded_checkpoint(self.second)
+        gone = self.second / "gone"
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(f"{gone}\n")
+        owner = replace(next(row for row in staff.snapshot().rows if row.kind == "unit"), run=staff.OpenRun(self.session))
+        earlier = self.git(self.second, "rev-parse", f"{later}~1")
+        before = phase_reservation.read_state(directory)
+        unread = "Berth cannot read reservation r2: ledger busy"
+        for checkpoint, reason in ((earlier, unread), (later, f"{gone} is missing.*{unread}")):
+            with (self.subTest(checkpoint=checkpoint),
+                  mock.patch.object(phase_reservation, "_berth", return_value={"message": "ledger busy"}),
+                  self.assertRaisesRegex(phase_reservation.StateRefused, reason)):
+                _ = phase_reservation.release_bound_checkpoint(
+                    owner, "2", checkpoint, checkpoint, work=phase_reservation.CheckpointWork(self.session, "2"),
+                    repository=self.main)
+            self.assertEqual(phase_reservation.read_state(directory), before)
+
     def test_claim_moves_from_home_before_the_first_touch(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")
@@ -4684,11 +4701,18 @@ class HeldForTicketTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(decide(payload), 0)
             self.assertEqual(output.getvalue(), "")
-            phase_reservation.committed(first, self.checkpoint, repo=self.repo)
             earlier = ["release-checkpoint", "--phase", "34h", "--commit", self.checkpoint]
             with contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(phase_reservation.main(earlier), 2)
-            self.assertIn("the bound checkout does not contain the checkpoint in the merged commit", errors.getvalue())
+            self.assertIn("reservation r1 of phase 34h stays held: its record names no checkpoint", errors.getvalue())
+            self.assertEqual([shlex.split(part)[2] for part in errors.getvalue().split("`")[1::2]],
+                             ["committed", "release-checkpoint"])
+            phase_reservation.committed(first, self.checkpoint, repo=self.repo)
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(phase_reservation.main(earlier), 2)
+            self.assertIn("reservation r1 of phase 34h stays active", errors.getvalue())
+            command, = errors.getvalue().split("`")[1::2]
+            self.assertEqual(shlex.split(command), ["python3", phase_reservation.__file__, *earlier])
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
                 code = phase_reservation.main([*earlier, "--merged", "HEAD"])
                 self.fail(f"release-checkpoint returned {code} with a merge override")
@@ -4696,10 +4720,14 @@ class HeldForTicketTests(unittest.TestCase):
             self.assertEqual(phase_reservation.read_state(first)["kind"], phase_reservation.PENDING)
             self.assertFalse(any(call[1:3] == ["release", "r1"] for call in self.berth_calls()))
             arguments = ["release-checkpoint", "--phase", "35", "--commit", later_checkpoint]
-            for expected in ("released reservation r2", "no bound reservation released"):
+            for expected in ("released reservation r2", f"phase 35 was released before at checkpoint {later_checkpoint}"):
                 with contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(phase_reservation.main(arguments), 0)
                 self.assertEqual(output.getvalue(), expected + "\n")
+            with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(phase_reservation.main(["release-checkpoint", "--phase", "36", "--commit", later_checkpoint]), 2)
+            self.assertEqual((output.getvalue(), errors.getvalue()),
+                             ("", "phase_reservation: phase 36 has no reservation record\n"))
             production = production_doc.ProductionDocument(self.repo / "production.md", "fixture", "main",
                 self.repo, self.repo / "log.md", ZoneInfo("UTC")).for_owner(successor)
             unit = merge_checkpoint.Unit(owner.name, self.repo / "plan.md", self.repo, "fixture", owner.id)
@@ -4771,6 +4799,10 @@ class HeldForTicketTests(unittest.TestCase):
             self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.PENDING)
             code, _, errors = self.run_verb("release", "--repo", str(self.repo), "--reservation", "r1")
             self.assertEqual((code, errors), (0, ""))
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(phase_reservation.main(["release-checkpoint", "--phase", "34h", "--commit", checkpoint]), 0)
+            self.assertEqual(output.getvalue(), "released reservation r1\n")
+            self.assertEqual(phase_reservation.read_state(directory), {})
         self.assertEqual([json.loads(line) for line in keys.read_text().splitlines()], [["r1", key]])
 
     def test_profile_switch_retries_a_saved_berth_binding_before_releasing_work(self) -> None:
@@ -5052,6 +5084,31 @@ class HeldForTicketTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn(f"the phase is {phase_reservation.PENDING}, not active", errors)
         self.assertEqual(self.state(), pending)
+
+    def test_committed_needs_no_step_when_the_record_names_a_later_checkpoint(self) -> None:
+        repo = ("--repo", str(self.repo))
+        later = self.commit("Later checkpoint")
+        self.assertEqual(self.run_verb("committed", "--commit", later, *repo)[0], 0)
+        before = self.state()
+        for status, tip in (("active", ""), ("outstanding", later)):
+            with self.subTest(status=status):
+                self.board({"r1": {"status": status, "protected_tip": tip}})
+                code, _, errors = self.run_verb("committed", "--commit", self.checkpoint, *repo)
+                self.assertEqual(code, 2)
+                self.assertIn(f"the record already names the later checkpoint {later}, which contains {self.checkpoint}. "
+                              + "No step is needed.", errors)
+                self.assertNotIn("`", errors)
+                self.assertEqual(self.state(), before)
+
+    def test_a_failed_berth_read_gives_the_reason_of_berth(self) -> None:
+        with mock.patch.object(phase_reservation, "_berth", return_value={"message": "ledger busy"}):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "Berth cannot read reservation r1: ledger busy"):
+                _ = phase_reservation._lifecycle(self.repo, "r1")  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(phase_reservation.lifecycle(self.repo, "r1"), "")
+        unknown = {"message": "unknown reservation", "payload": {"data": {
+            "reservation_id": "r1", "status": "unknown_reservation"}}}
+        with mock.patch.object(phase_reservation, "_berth", return_value=unknown):
+            self.assertEqual(phase_reservation._lifecycle(self.repo, "r1"), {})  # pyright: ignore[reportPrivateUsage]
 
     def test_committed_accepts_another_commit_only_when_berth_holds_the_reservation_there(self) -> None:
         repo = ("--repo", str(self.repo))

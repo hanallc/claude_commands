@@ -866,6 +866,35 @@ class TheListTests(unittest.TestCase):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [])
 
+    def test_each_agent_that_gets_an_order_can_answer_with_its_command(self) -> None:
+        store, members = list_records.item_store(MORTY.id), staff.snapshot()
+        # RUNNER owns the item. The first order goes to the recipient, or to the owner when the recipient is the keeper.
+        for recipient, agents in ((OTHER, (OTHER, BOB)), (MORTY, (RUNNER, BOB))):
+            for answerer in agents:
+                with self.subTest(recipient=recipient.name, answerer=answerer.name):
+                    item = self.add("Answer nate")
+                    asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?", recipient=recipient.id)
+                    the_list.save_item(store, replace(item, producer=BOB.id, questions=(asked,)))
+                    texts: dict[staff.StaffId, str] = {}
+
+                    def record(target: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
+                               texts: dict[staff.StaffId, str] = texts) -> None:
+                        self.assertTrue(urgent and once_key)
+                        texts[target.id] = text
+
+                    with patch.object(the_list, "_send_assignment_notice", side_effect=record):
+                        for minutes in (10, 20):
+                            with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                                the_list.remind_unanswered_questions(store, members)
+                    self.assertEqual(list(texts), [agent.id for agent in agents])
+                    command = texts[answerer.id].splitlines()[1].replace("<your answer>", "It ran out of disk.")
+                    _, _, *args = shlex.split(command)
+                    with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
+                        self.assertEqual(self.command(*args), (0, f"answered {item.id}\n", ""))
+                    question, = list_records.load(MORTY.id, item.id).questions
+                    assert question.answer is not None
+                    self.assertEqual(question.answer.text, "It ran out of disk.")
+
     def test_late_working_reason(self) -> None:
         item = replace(self.add(), state=list_records.ItemState.WORKING)
         self.assertEqual(the_list.late_reason(replace(item, eta=START - timedelta(seconds=1)), START),
@@ -2847,7 +2876,7 @@ else:
         active = interrupted.run_deliveries[0]
         self.assertEqual(active.notices[0], list_records.ScheduledNotice(list_records.RunNotice.OWNER_START,
                                                                     list_records.NoticeState.SENDING))
-        code, _, error = self.command("confirm", "--id", item.id, "--run", active.key)
+        code, _, error = self.command("confirm", "--id", item.id)
         self.assertEqual(code, 1)
         self.assertIn("waiting for its owner instruction", error)
         recovered_at = START + timedelta(minutes=3)
@@ -5354,10 +5383,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         path = folder / f"{legacy.id}.md"
         _ = (list_records.folder(MORTY.id) / path.name).rename(path)
         before = path.read_bytes()
-        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OWNER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
+                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(the_list.records(MORTY.id), [item])
         legacy = self.legacy_item(BOB, list_records.ItemState.WORKING)
@@ -5367,7 +5396,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             self.assertEqual(self.command("answer", legacy.id, "--question", "Q1", "--text", "Answer",
                                           "--keeper", BOB.id),
-                             (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
+                             (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
         self.assertEqual(list_records.load(BOB.id, legacy.id), opened)
         self.assertEqual(self.notices, [])
 
@@ -6656,6 +6685,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, ask.ask_id, reason="Again.", caller=OWNER)["ok"])
             self.assertEqual(list_records.load(MORTY.id, item.id), before)
 
+    def test_a_return_of_an_approval_or_a_choice_names_the_kind_of_the_ask(self) -> None:
+        ledger = self.root / "reviews"
         for details in (list_records.NoGoDetails.APPROVAL, list_records.ChoiceDetails(("Keep", "Undo"), "We continue.")):
             item = self.add()
             choice = isinstance(details, list_records.ChoiceDetails)
@@ -6665,7 +6696,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIsInstance(ask, list_records.AskOpened if choice else list_records.Ask)
             _ = the_list.give_go(MORTY.id, item.id, "A1", "d" * 32, source="nate", answer="Keep" if choice else "")
             before = list_records.load(MORTY.id, item.id)
-            self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER)["ok"])
+            kind = "choice" if choice else "approval"
+            self.assertEqual(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER),
+                             {"ok": False, "text": f"A1 is an ask of the kind {kind}; only a Go can wait for its start again"})
             self.assertEqual(list_records.load(MORTY.id, item.id), before)
 
     def test_a_returned_go_does_not_keep_the_item_unread_after_a_later_go(self) -> None:
@@ -7328,7 +7361,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                          (1, "", "the_list: This question already has an answer.\n"))
         self.assertEqual(path.read_bytes(), before)
 
-        cases = ((MORTY.id, False, OTHER), (MORTY.id, False, MORTY), (MORTY.id, True, MORTY),
+        # BOB is the new producer. The question goes to OTHER, and an old question goes to MORTY.
+        cases = ((MORTY.id, False, OTHER), (MORTY.id, False, MORTY), (MORTY.id, False, BOB), (MORTY.id, True, MORTY),
                  (BOB.id, False, OTHER))
         for keeper, legacy_question, answerer in cases:
             with self.subTest(keeper=keeper, legacy_question=legacy_question, answerer=answerer.name):
@@ -7351,11 +7385,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         self.assertEqual(command[2:4], ["--keeper", keeper])
                         args = tuple("The check passed." if value == "<answer>" else value for value in command)
                 reassigned = the_list.update(keeper, assigned.id, {"producer": BOB.id}, source="morty")
-                refused_producers = ((BOB, OTHER) if legacy_question else (BOB,)) if keeper == MORTY.id else ()
-                for refused in refused_producers:
-                    with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": refused.current_session}):
-                        self.assertEqual(self.command(*args),
-                            (1, "", "the_list: Only the question recipient or the List producer can answer.\n"))
+                # The old producer, or the item owner when the question names another recipient, gets no order.
+                refused = OTHER if legacy_question else RUNNER
+                with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": refused.current_session}):
+                    self.assertEqual(self.command(*args),
+                        (1, "", "the_list: Only the question recipient, the item producer or the List producer can answer.\n"))
                 self.assertEqual(list_records.load(keeper, assigned.id), reassigned)
                 morty_item = list_records.load(MORTY.id, assigned.id)
                 with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": answerer.current_session}):
@@ -9226,6 +9260,38 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         self.assertEqual((code, error), (0, ""))
                 self.assertEqual(shown(item)[1:], (1 + (kind is list_records.AskKind.APPROVAL), later))
                 self.assertTrue(shown(item)[0])
+
+    def test_the_last_ask_of_equal_words_takes_a_newer_request_out_of_needs_me(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        status = change_page.DeliveryStatus(self.root / "reviews")
+
+        def at(minutes: int) -> datetime:
+            return START + timedelta(minutes=minutes)
+
+        def waits_after_ask(item: str, request: str, minutes: int,
+                            route: the_list.OrdinaryQuestion | the_list.QuestionBack) -> bool:
+            with patch.object(the_list, "now", return_value=at(minutes)):
+                _ = list_question_delivery.ask_question(
+                    MORTY.id, item, list_records.PageRequest(request, "question", "Which report?"), status, route=route)
+            return the_list.nate_waits_for_team(list_records.load(MORTY.id, item))
+
+        for back in (False, True):
+            with self.subTest(question_back=back):
+                route: the_list.OrdinaryQuestion | the_list.QuestionBack = the_list.OrdinaryQuestion.ASK
+                with patch.object(the_list, "now", return_value=START):
+                    item = self.add()
+                    if back:
+                        question = the_list.ask_question(MORTY.id, item.id, RUNNER, "Which view?", waits=True, request="view")
+                        route = the_list.QuestionBack(question.question_id)
+                self.assertTrue(waits_after_ask(item.id, "first", 1, route))
+                with patch.object(the_list, "now", return_value=at(2)):
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                         what="Publish the report.", why="The meeting needs it.", config=False,
+                                         requester=MORTY.id, source="morty")
+                self.assertFalse(the_list.nate_waits_for_team(list_records.load(MORTY.id, item.id)))
+                self.assertTrue(waits_after_ask(item.id, "again", 3, route))
+                asked, = list_records.load(MORTY.id, item.id).questions
+                self.assertEqual((asked.words, asked.answer), ("Which report?", None))
 
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_question(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
