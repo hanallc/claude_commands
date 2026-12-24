@@ -7648,13 +7648,15 @@ _LATE_QUESTION = "late"
 
 @dataclass(frozen=True)
 class QuestionHolders:
-    """The agents that had one New item question, in order. The last one has it since this time.
+    """The agents that had one New item question, in order. The last one is its present agent since this time.
 
-    The first save comes after the order to the asked agent, or when the question goes on before that order.
+    The first save comes before the first order. While the order to the present agent is not delivered,
+    order_reason has the words that say why this agent gets it. The delivery removes them.
     """
     agents: tuple[staff.StaffId, ...]
     since: datetime
     late: bool = False
+    order_reason: str = ""
 
 
 def _holders_path(receipts: Path, item_id: str, question_id: str) -> Path:
@@ -7663,25 +7665,39 @@ def _holders_path(receipts: Path, item_id: str, question_id: str) -> Path:
 
 def _read_holders(path: Path) -> QuestionHolders | None:
     try:
-        time_word, mark, *agents = path.read_text(encoding="utf-8").split()
+        state, _, order_reason = path.read_text(encoding="utf-8").partition("\n")
     except FileNotFoundError:
         return None
+    time_word, mark, *agents = state.split()
     since = _stored_moment(time_word)
     if since is None or not agents:
         raise ValueError(f"Cannot read the agents of the question in {path}.")
-    return QuestionHolders(tuple(staff.StaffId(agent) for agent in agents), since, mark == _LATE_QUESTION)
+    return QuestionHolders(tuple(staff.StaffId(agent) for agent in agents), since, mark == _LATE_QUESTION,
+                           order_reason.strip())
+
+
+@contextmanager
+def _report_file_fault(path: Path) -> Generator[None]:
+    """Report a fault in a file of a New item question, and go on. The order goes out, and its key stops a second copy."""
+    try:
+        yield
+    except OSError as error:
+        print(f"the_list: {path.name}: question reminder: {error}", file=sys.stderr)
 
 
 def _save_holders(path: Path, holders: QuestionHolders) -> None:
-    path.parent.mkdir(mode=0o700, exist_ok=True)
     mark = _LATE_QUESTION if holders.late else "waiting"
-    write_text_atomic(path, " ".join((holders.since.isoformat(), mark, *holders.agents)) + "\n", new_file_mode=0o600)
+    state = " ".join((holders.since.isoformat(), mark, *holders.agents))
+    order_reason = f"{holders.order_reason}\n" if holders.order_reason else ""
+    with _report_file_fault(path):
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        write_text_atomic(path, f"{state}\n{order_reason}", new_file_mode=0o600)
 
 
 def _native_question_late(path: Path) -> bool:
     try:
         return path.read_text(encoding="utf-8", errors="replace").split()[1:2] == [_LATE_QUESTION]
-    except FileNotFoundError:
+    except OSError:
         return False
 
 
@@ -7809,13 +7825,15 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
 def _available_for_question(member: staff.StaffRow, receipts: Path, subject: str) -> bool:
     """A stopped session must show in two checks, because an account move stops a session for a short time."""
     seen = receipts / f"{subject}-stopped-{member.id}"
-    if not _session_stopped(member):
-        seen.unlink(missing_ok=True)
-        return True
-    if seen.exists():
-        return False
-    receipts.mkdir(mode=0o700, exist_ok=True)
-    write_text_atomic(seen, now().isoformat() + "\n", new_file_mode=0o600)
+    stopped = _session_stopped(member)
+    with _report_file_fault(seen):
+        if not stopped:
+            seen.unlink(missing_ok=True)
+        elif seen.exists():
+            return False
+        else:
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            write_text_atomic(seen, now().isoformat() + "\n", new_file_mode=0o600)
     return True
 
 
@@ -7849,21 +7867,14 @@ def _holders_from_receipts(item: ListItem, native: NativeQuestion, route: tuple[
     return QuestionHolders(tuple(dict.fromkeys(agents)), max(sent for sent, _ in orders.values()), second is not None)
 
 
-@dataclass(frozen=True)
-class QuestionStep:
-    """The state of a New item question now, and the agent that gets an order for this reason."""
-    holders: QuestionHolders
-    target: staff.StaffRow | None = None
-    reason: str = ""
-
-
-def _question_step(native: NativeQuestion, saved: QuestionHolders | None, route: tuple[staff.StaffRow, ...],
-                   members: staff.StaffSnapshot, moment: datetime, available: Callable[[staff.StaffRow], bool]
-                   ) -> QuestionStep:
-    """Decide the order that is due for one question from New item.
+def _next_holders(native: NativeQuestion, saved: QuestionHolders | None, route: tuple[staff.StaffRow, ...],
+                  members: staff.StaffSnapshot, moment: datetime, available: Callable[[staff.StaffRow], bool]
+                  ) -> QuestionHolders:
+    """Return the state of one question from New item now. An order is due while this state has an order reason.
 
     The asked agent gets one order after the owner wait. The question goes on to the next agent of its route
     after the producer wait with no answer, or at once when its present agent is gone. It never goes back.
+    The wait starts at the first try of an order, and again at its delivery. So a failed send never stops the question.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
     # A question with no readable time is old, so its first order is due now.
@@ -7883,38 +7894,49 @@ def _question_step(native: NativeQuestion, saved: QuestionHolders | None, route:
             name = member.name if member is not None else "the agent before you"
             reason = (f"{name} is no longer its agent" if place is None else f"{name} is not available" if gone
                       else f"it still has no answer from {name}")
-            return QuestionStep(holders, target, reason)
-    if saved is None and waited and place is not None:
-        return QuestionStep(holders, route[place], "it has no answer")
-    return QuestionStep(holders)
+            return QuestionHolders((*holders.agents, target.id), moment, holders.late, reason)
+    if saved is None and waited:
+        return replace(holders, since=moment, order_reason="it has no answer")
+    return holders
 
 
 def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.StaffId, receipts: Path,
                           members: staff.StaffSnapshot, moment: datetime) -> None:
-    """Send the order that is due for one question from New item, then save the agents that had the question."""
+    """Save the present agent of one question from New item, then send the order that is due."""
     question_id = native.question.question_id
     route = question_route(native.asked, members, keeper)
     if not route:
         raise ListError("No agent can answer the question.")
     path = _holders_path(receipts, item.id, question_id)
-    saved = _read_holders(path)
+    try:
+        saved = _read_holders(path)
+        # One machine writes and reads this file, and an earlier run wrote it. So a later time is damage.
+        if saved is not None and saved.since > moment:
+            raise ValueError(f"The time in {path} is in the future.")
+    except (ValueError, OSError) as error:
+        # The route starts again. A second copy of an order is better than a question that stops.
+        print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+        saved = None
     if saved is None and (saved := _holders_from_receipts(item, native, route, receipts)) is not None:
         _save_holders(path, saved)
-    step = _question_step(native, saved, route, members, moment,
-                          partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"))
-    if saved is not None and step.holders != saved:
-        # The item shows Late also when the send fails.
-        _save_holders(path, step.holders)
-    if step.target is None:
+    holders = _next_holders(native, saved, route, members, moment,
+                            partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"))
+    if saved is None and not holders.order_reason:
         return
-    text = _question_order_text(f"List item {item.number}", native.question, step.reason,
+    if holders != saved:
+        # The wait and the Late mark must not depend on the result of the send.
+        _save_holders(path, holders)
+    if not holders.order_reason:
+        return
+    target = members.by_id(holders.agents[-1])
+    if target is None:
+        raise ListError(f"The agent {holders.agents[-1]} has no staff row.")
+    text = _question_order_text(f"List item {item.number}", native.question, holders.order_reason,
                                 question_answer_command(keeper, item.id, question_id))
     since = now()
     # The key stops a second copy when the job ends between the send and the save.
-    _ = _send_assignment_notice(step.target, text, urgent=True,
-                                once_key=f"list-question-late:{path.name}:{step.target.id}")
-    agents = tuple(dict.fromkeys((*step.holders.agents, step.target.id)))
-    _save_holders(path, replace(step.holders, agents=agents, since=since))
+    _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{path.name}:{target.id}")
+    _save_holders(path, replace(holders, since=since, order_reason=""))
 
 
 def _open_native_questions(store: record_store.NumberedRecords, headers: QuestionHeaders
@@ -7973,7 +7995,7 @@ def _question_answerers(keeper: staff.StaffId, item: ListItem, native: NativeQue
     route = question_route(native.asked, members, keeper)
     holders: QuestionHolders | None = None
     # An unreadable record must not stop an answer.
-    with suppress(ValueError):
+    with suppress(ValueError, OSError):
         holders = _read_holders(_holders_path(_question_receipts(folder(keeper)), item.id, native.question.question_id))
     identities = dict.fromkeys((*(row.id for row in route), *(holders.agents if holders is not None else ())))
     return tuple(row for identity in identities if (row := members.by_id(identity)) is not None)
@@ -15681,6 +15703,12 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                 answer_change = cast(Callable[[list[str]], int], import_module("scripts.review_links.change_page").main)
                 return answer_change(["answer-question", "--item", change, "--question", question, "--text", text])
             native = next((native for native in native_questions(item) if native.question.question_id == question), None)
+            listed = next((row for row in item.questions if row.question_id == question), None)
+            native_saved = listed_saved = f"answered {item.id}"
+            if native is not None and listed is not None:
+                # The two questions have the same ID, so the output names the one that got the answer.
+                native_saved += f': the question from New item, "{native.question.words}"'
+                listed_saved += f': the List question, "{listed.words}"'
             native_first = (native is not None and native in waiting_native_questions(item)
                             and caller in _question_answerers(keeper, item, native, record))
             if item.conversation is not None and not native_first:
@@ -15688,7 +15716,7 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                               if message.request == f"reply/{question}"), None)
                 key = console_text.key_for_identity("reply", f"list/{keeper}/{identity}/{question}")
                 if prior is not None and prior.sender == caller.id and prior.words == console_text.saved_form(text, key):
-                    print(f"answered {item.id}")
+                    print(listed_saved)
                     return 0
             # A List question can have the same ID. An open question gets the answer. When both are open,
             # the New item question is first for an agent that can answer it. A repeat of its answer saves nothing.
@@ -15696,13 +15724,13 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if native is not None and (native_first or not still_open
                                        or _repeats_native_answer(keeper, item, native, text, caller)):
                 answer_native_question(keeper, item, native, text, caller, record)
-                print(f"answered {item.id}" + (f". A List question with the ID {question} is still open. "
-                                               + "Answer it with the same command and other words." if still_open else ""))
+                print(native_saved + (f". A List question with the ID {question} is still open. "
+                                      + "Answer it with the same command and other words." if still_open else ""))
                 return 0
             result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(_answer_refusal(item, question, result.reason))
-            print(f"answered {item.id}")
+            print(listed_saved)
             return 0
         if name == "go-result" and cast(str, args.state) == GO_NOT_STARTED:
             # The server owns the ledger, so this works from each machine and from a session that cannot write there.
