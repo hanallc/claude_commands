@@ -151,6 +151,15 @@ class ReceiptReaderTests(unittest.TestCase):
                     self.assertFalse(check().waits)
                     self.assertFalse(check().waits)
 
+    def test_an_appended_key_change_gives_a_new_snapshot(self) -> None:
+        with TemporaryDirectory() as folder, patch.object(send, "STATE", Path(folder)):
+            seen = {waiting_notice.FormerOwners().snapshot}
+            for number, name in enumerate(("keys.json", "keys.changes", "keys.changes"), 2):
+                with (send.STATE / name).open("a") as stream:
+                    _ = stream.write("{}\n")
+                seen.add(waiting_notice.FormerOwners().snapshot)
+                self.assertEqual(len(seen), number)
+
     def test_only_a_staff_mailbox_needs_a_send_to_wake_delivery(self) -> None:
         from scripts.message import review_hold
         from scripts.production import staff
