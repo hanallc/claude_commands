@@ -35,8 +35,8 @@ BINARY = "cargo-style"
 LIBRARY = "libcargo_style_ticket.so"
 DATABASE = Path("state/cargo-liner/ledger.sqlite")
 REPOS = ("cargo-liner", "nate_style", "hanadocs")
-# Publication checks refuse a mount below a managed root. This path is below no managed root.
-INSIDE = Path("/tmp/trial")
+# Publication checks refuse a mount below a managed root, and cargo-style refuses a build folder below /tmp.
+INSIDE = Path("/var/trial")
 PUBLICATION = Path(".local/state/build-publication")
 
 
