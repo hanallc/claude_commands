@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import final, override
 from unittest import mock
 
@@ -191,7 +192,7 @@ class RetireDiscardTests(RetireUnitFixture):
         waiting = [True]
 
         def stop_in_the_middle(path: Path, *, ignore_errors: bool = False) -> None:
-            if waiting and path == retirement_discard.last_name(self.worktree):
+            if waiting:
                 waiting.clear()
                 (path / ".git").unlink()
                 (path / "work.txt").unlink()
@@ -199,7 +200,8 @@ class RetireDiscardTests(RetireUnitFixture):
             delete(path, ignore_errors=ignore_errors)
 
         state = self.state()
-        with mock.patch.object(shutil, "rmtree", stop_in_the_middle), self.assertRaises(KeyboardInterrupt):
+        with (mock.patch.object(retirement_discard, "shutil", SimpleNamespace(rmtree=stop_in_the_middle)),
+              self.assertRaises(KeyboardInterrupt)):
             _ = self.retire("--discard", state)
         self.assertTrue(retirement_discard.last_name(self.worktree).exists())
         code, output = self.retire()
