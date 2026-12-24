@@ -255,6 +255,7 @@ const settle = () => new Promise(setImmediate);
         class MachinesRouteServer(HTTPServer):
             root: Path = folder
             store_folder: Path = folder
+            forward: None = None
             mode: serve.ServerMode = serve.ServerMode.LIVE
 
         server = self.enterContext(MachinesRouteServer(('127.0.0.1', 0), serve.ReviewLinksHandler))
@@ -539,6 +540,7 @@ global.requestSettingSave = fields => {
         class MachinesRouteServer(HTTPServer):
             root: Path = folder
             store_folder: Path = folder
+            forward: None = None
             mode: serve.ServerMode = serve.ServerMode.LIVE
             bound_address: str = '127.0.0.1'
             new_item_token: str = 'fixture-token'
