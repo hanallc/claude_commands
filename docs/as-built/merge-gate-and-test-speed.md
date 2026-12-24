@@ -1151,6 +1151,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   For a matching direct test scope, one systemd query checks for a finite runtime limit and SIGKILL.
   A process with an existing limit keeps its current folder and reads no test limit configuration.
   A Linux process with a user systemd manager moves into a `claude-direct-test-*` scope under its nearest slice, with the runtime limit and SIGKILL.
+  The scope name carries the session id of the agent that started the test. After the test, the observer stops the scope, reads its result and clears a failed scope.
   The test and its browser share the memory limit in `config/test_times.conf` (`direct_test.memory_limit_mib`, default 2048 MiB).
   The scope uses a lower `memory.max` if any cgroup between the process and that slice sets one.
   It also takes the lowest `memory.high` and `memory.swap.max` from those cgroups.

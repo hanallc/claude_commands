@@ -70,7 +70,7 @@ from scripts.build_queue import approved_moves, cloud_progress, limits_view, pla
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_alerts
+from scripts.build_queue import admission_alerts, aws_bill_categories
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
@@ -3776,7 +3776,7 @@ class ReportRefresh:
     def current(self, *, scheduled: bool) -> tuple[str, bool]:
         """Return the report and whether this call read it again."""
         try:
-            status = index.index_path().stat()
+            status = index.read_path_in(root()).stat()
             identity = status.st_dev, status.st_ino
             if self.page is None or identity != self.identity:
                 self.close()
@@ -6478,6 +6478,14 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
             admission_state.SourceAlert(source.alert_key("", script.program), message))
 
 
+def refresh_aws_costs(instant: int, previous: aws_costs.AwsCosts | None) -> aws_costs.AwsCosts:
+    try:
+        return aws_bill_categories.read_report(instant)
+    except aws_costs.SPEND_READ_ERRORS as error:
+        print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
+        return previous if previous is not None else aws_costs.empty_costs(instant)
+
+
 def check_mac_builds(notified: set[tuple[int, float]]) -> None:
     """Read the Mac builds and send their alerts. This work needs no open page."""
     queue_view.refresh_mac_builds()
@@ -6531,7 +6539,6 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     report_costs: aws_costs.AwsCosts | None = None
     cost_read: Future[aws_costs.AwsCosts] | None = None
     costs_due = False
-    costs_at = 0
     feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
@@ -6591,15 +6598,9 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
         timeline_due |= refresh_report
         if costs_due and cost_read is None:
             costs_due = False
-            costs_at = int(time.time())
-            cost_read = background_read.start(partial(aws_costs.read_saved_costs, costs_at), "aws-costs-refresh")
+            cost_read = background_read.start(partial(refresh_aws_costs, int(time.time()), report_costs), "aws-costs-refresh")
         if cost_read is not None and (args.once or cost_read.done()):
-            try:
-                report_costs = cost_read.result()
-            except aws_costs.SPEND_READ_ERRORS as error:
-                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
-                if report_costs is None:
-                    report_costs = aws_costs.empty_costs(costs_at)
+            report_costs = cost_read.result()
             cost_read = None
             refresh_report = True
         if refresh_report and report_costs is not None:

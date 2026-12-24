@@ -211,6 +211,12 @@ def nav_quota(root: Path) -> NavQuota:
     return {"level": alert.level, "name": alert.name}
 
 
+def is_setting(fields: Mapping[str, list[str]]) -> bool:
+    """Keep move commands, login reads and profile actions on their own routes."""
+    return set(fields) in ({"context_role", "context_tokens"}, {"key", "value"},
+                           {"credit_account", "credit_use"}, {"quota_account", "quota_level", "quota_reset"})
+
+
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
     """Clear the alert if the request names the current level and window."""
     from scripts.review_links.console_tune import Refused, SaveFailed, Saved
@@ -676,6 +682,20 @@ class ContextWindowSaved:
     notice: str = ""
 
 
+def _context_receipt(role: models_registry.CompactRole) -> Path:
+    return review_link.review_root() / f".context-publication-{role}.json"
+
+
+def context_notice(role: models_registry.CompactRole, window: int) -> str:
+    """Return the publication warning for the current limit of this role."""
+    try:
+        fields = cast(dict[str, object], json.loads(_context_receipt(role).read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return ""
+    notice = fields.get("notice")
+    return notice if fields.get("window") == window and isinstance(notice, str) else ""
+
+
 def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
     from scripts.review_links.console_tune import Refused, SaveFailed
 
@@ -696,11 +716,19 @@ def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveF
         window = RoleContextWindows.from_registry(saved.text).windows.get(role, models_registry.AutomaticWindow.AUTO)
         if window is models_registry.AutomaticWindow.AUTO and requested is not models_registry.AutomaticWindow.AUTO:
             raise ValueError(f"The registry has no saved max context for {role}.")
+        limit = 0 if window is models_registry.AutomaticWindow.AUTO else window
+        receipt = _context_receipt(role)
+        notice = ""
+        if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
+            notice = f"Max context is saved locally. Publication failed. {saved.detail}"
+            atomic_file.write_text_atomic(receipt, json.dumps({"window": limit, "notice": notice}), new_file_mode=0o600)
+        elif saved.changed or saved.publication is models_registry.RegistryPublication.SHARED:
+            receipt.unlink(missing_ok=True)
+        else:
+            notice = context_notice(role, limit)
+        return ContextWindowSaved(role, window, notice)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return SaveFailed(f"Max context could not be saved. {error}")
-    if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
-        return ContextWindowSaved(role, window, f"Max context is saved locally. Publication failed. {saved.detail}")
-    return ContextWindowSaved(role, window)
 
 
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
@@ -3039,6 +3067,11 @@ font:inherit;font-size:.82rem;line-height:1.35;font-weight:600;cursor:pointer}
 .role-profiles [data-pilot-profiles] button[data-move-profile-entry=remove]{border-color:var(--line);
 background:var(--card);color:var(--ink-2)}
 .role-profiles [data-pilot-profiles] button:disabled{opacity:.5;cursor:default}
+[data-pilot-profiles] [data-move-running]{margin-left:0}
+button.move-failed[data-workers-move]{width:9rem}
+[data-accounts] button.move-failed,.role-profiles button.move-failed,.role-profiles [data-pilot-profiles] button.move-failed{display:block;margin:4px 0 0;
+border:0;padding:0;background:none;color:var(--error);font:inherit;font-size:.82rem;text-align:left;
+white-space:normal;overflow-wrap:anywhere;cursor:pointer}
 .move-preview-status{display:flex;justify-content:space-between;gap:8px;margin:0 0 8px}
 .move-preview-status span+span{color:var(--ink-2)}
 .move-preview-rows{min-height:0;max-height:20rem;overflow:auto;scrollbar-gutter:stable;
@@ -3137,7 +3170,8 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
 SCRIPT = (
-    page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
+    page_frame.HELD_SEND_SCRIPT + page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT
+    + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
     + latest_save.SCRIPT + page_frame.COPY_SCRIPT + "(() => {\n"
     + f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
@@ -3193,9 +3227,12 @@ function saveContext(editor,tokens){
     try{
      const body=new URLSearchParams({context_role:role,
       context_tokens:window==='' ? contextAuto : String(Number(window)-contextReserve)});
-     const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+     const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
+      slot:'context/'+role,replace:true,itemName:role,buttonName:'Max context',
       headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
      const result=await pageSaveReply(response);
+     if(result.replaced) return result;
+     if(result.applied && result.window===undefined) return window;
      if(result.state!=='saved' || !Number.isInteger(result.window)){
       throw new Error(result.reason || 'Max context could not be saved.');
      }
@@ -3459,14 +3496,14 @@ async function requestMove(action,fields){
   const failure=response.status<500 ? new PageSaveRefusal(result.reason) : new Error(result.reason);
   throw Object.assign(failure,{reason:result.reason,refused:result.state==='refused'});
  }
- if(action!=='preview') noteSaveSuccess('Accounts');
+ if(action!=='preview' && result.state!=='moving') noteAccountSuccess('Accounts');
  return result;
 }
 const moveReadFailure='The Accounts move data could not be read.';
 const moveEndpoint={
  readFailed:false,
  members:[],accounts:[],profiles:[],roles:[],model_labels:{},capacity:{},ready:false,
- queued_profiles:[],
+ queued_profiles:[],moves:[],
  preview_move:fields=>requestMove('preview',fields),
  apply_move:fields=>requestMove('submit',fields),
 };
@@ -3482,6 +3519,8 @@ function updateMoveScrollCue(){
 }
 new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows);
 const moveRequests=new Map();
+// A move of this page, until the server names it.
+const pressedMoves=new Map();
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
@@ -3503,16 +3542,16 @@ function leaveAtPress(button,node=button){
   if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
  };
 }
-const pendingCreditChanges=new Set();
+const pendingCreditChanges=new Map(), quotaSaves=new Set();
 let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
-let quotaButton=null, quotaSaving=false;
+let quotaButton=null;
 const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
  : view.querySelector('[data-context-editing]') ? 'Max context is being edited.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
  : pendingCreditChanges.size ? 'Credit use is being saved.'
  : loginReading ? 'Login dates are being read.'
- : quotaSaving ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
+ : quotaSaves.size ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
 const sortSelector='th[aria-sort]';
 const sortKey=header=>header.dataset.accountSort ?? header.dataset.modelSort ?? header.dataset.roleSort;
 const sortTables=new WeakMap();
@@ -3686,10 +3725,10 @@ document.addEventListener('click',async event=>{
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({clear_moves:batch}).toString()});
   await pageSaveReply(response);
-  noteSaveSuccess('Accounts');
+  noteAccountSuccess('Accounts');
  }catch(error){
   if(history.isConnected) history.replaceWith(before);
-  showSaveFailure(failure,'Accounts',error);
+  showAccountFailure(failure,'Accounts',error);
  }finally{
   if(!hold()) void updates.refresh(true);
  }
@@ -3711,9 +3750,9 @@ document.addEventListener('click',async event=>{
   const response=await fetch(location.pathname,{method:'POST',signal,
    headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString()});
   await pageSaveReply(response);
-  noteSaveSuccess('Accounts');
+  noteAccountSuccess('Accounts');
  }catch(error){
-  back();showSaveFailure(failure,'Accounts',error);
+  back();showAccountFailure(failure,'Accounts',error);
  }finally{
   pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
@@ -3802,7 +3841,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
 // A running move asks the server more often, so each stop and start shows at once.
 function movePeriod(){
  const main=document.querySelector('main');
- return view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds : main.dataset.refreshSeconds;
+ return view.querySelector('[data-move-active]') || memberMoves().some(move=>move.state==='moving') ? main.dataset.moveRefreshSeconds : main.dataset.refreshSeconds;
 }
 const updates=createPageRefresh(refresh, movePeriod, hold);
 function position(){
@@ -3852,26 +3891,23 @@ popup.addEventListener('keydown',event=>{
 async function publish(save){
  const pending=queue(save.key);
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   slot:'color/'+save.key,replace:true,itemName:save.name,buttonName:'Save',
    body:new URLSearchParams({key:save.key,value:save.value}).toString()});
-  await pageSaveReply(response);
+  const result=await pageSaveReply(response);
+  if(result.replaced) return;
   noteSaveSuccess('Accounts');
   for(const button of swatches(save.key)) button.dataset.savedColor=save.value;
  }catch(error){
-  // After a timeout the save can still finish, so the color stays. The next refresh shows the true color.
-  const unknown=saveTimeoutWords(error);
-  if(unknown){for(const button of swatches(save.key)) button.dataset.savedColor=save.value;}
-  else{
-   for(const button of swatches(save.key)) button.dataset.savedColor=save.oldColor;
-   paint(save.key,save.oldColor);
-   if(selected?.dataset.colorKey===save.key){picker.value=pickerColor(selected,save.oldColor);readHex();}
+  if(pending.at(-1)===save){
+   const color=savedColor(save.key);
+   paint(save.key,color);
+   if(selected?.dataset.colorKey===save.key){picker.value=pickerColor(selected,color);readHex();}
+   showSaveFailure(message,'Accounts',error,save.name+': '+pageSaveLine(error));
   }
-  showSaveFailure(message,'Accounts',error,save.name+': '+pageSaveLine(error));
  }finally{
-  pending.shift();pendingSaves.delete(save);
-  const next=pending[0];
-  if(next){next.oldColor=savedColor(save.key);void publish(next);}
+  pending.splice(pending.indexOf(save),1);pendingSaves.delete(save);
   if(selected?.dataset.colorKey!==save.key) restore(save.key);
   updates.changed();
   if(!pendingSaves.size) void updates.refresh(true);
@@ -3880,10 +3916,10 @@ async function publish(save){
 popup.querySelector('[data-color-save]').addEventListener('click',()=>{
  if(!readHex()){picker.reportValidity();return;}
  const button=selected,key=button.dataset.colorKey,pending=queue(key);
- const save={key,name:button.dataset.colorName,value:picker.value,oldColor:button.dataset.savedColor};
+ const save={key,name:button.dataset.colorName,value:picker.value};
  paint(key,save.value);pending.push(save);pendingSaves.add(save);
  showActionFailure(message);close(false);
- if(pending.length===1) void publish(save);
+ void publish(save);
 });
 addEventListener('resize',position);addEventListener('scroll',position,{passive:true});
 function closeMoveDialog(){
@@ -4045,8 +4081,9 @@ function renderPilotProfiles(card,history){
  for(const role of moveEndpoint.roles){
   const row=addRow(role.name,role.profile,!role.editable);
   row.dataset.pilotRole=role.role;
-  const actions=row.insertCell();
-  if(role.editable) actions.append(profileEntry('Move',role.role,'role'));
+  const actions=row.insertCell(), move=memberMove({role:role.role});
+  if(role.editable && move?.state!=='moving') actions.append(profileEntry('Move',role.role,'role'));
+  if(move) actions.append(memberMoveState(role.role,move,profileEntry('',role.role,'role')));
   const group=members.filter(member=>member.role===role.role);
   if(!group.length) continue;
   const toggle=document.createElement('button'), mark=document.createElement('span');
@@ -4069,6 +4106,10 @@ function renderPilotProfiles(card,history){
    const saved=history.get(member.id), retry=pendingRemoval(saved);
    const row=addRow(member.name,member.profile,member.live,member.override), actions=row.insertCell();
    children.push(row);row.dataset.profileMember=member.id;
+   const current=memberMove({group:member.group,member:member.id},saved);
+   if(current?.state==='moving'){
+    actions.append(memberMoveState(member.id,current,profileEntry('',member.group,'change',member.id)));continue;
+   }
    if(!liveCodexWorker(member) || codexCapacity.some(([,ready])=>workerChoices(member,targets,ready).length)){
     const move=profileEntry('Move',member.group,'change',member.id);
     move.setAttribute('aria-label','Move '+member.name);
@@ -4077,7 +4118,9 @@ function renderPilotProfiles(card,history){
    if(member.override || retry){
     actions.append(profileEntry(retry ? 'Retry removal' : 'Remove',member.group,'remove',member.id));
    }
-   if(saved?.length) actions.append(memberMoveMark(member.id,receiptState(saved.at(-1))));
+   if(current) actions.append(memberMoveState(member.id,current,
+    profileEntry('',member.group,current.target.remove_override ? 'remove' : 'change',member.id)));
+   else if(saved?.length) actions.append(memberMoveMark(member.id,receiptState(saved.at(-1))));
   }
   expand(openProfileRoles.has(role.role));
  }
@@ -4125,14 +4168,71 @@ function renderMemberProfiles(){
    const setting=row.querySelector('[data-job-setting]');
    setting.textContent=job.profile;setting.title=job.source;
   }
-  const state=states.get(job?.id);
+  const state=states.get(job?.id), button=row.querySelector('[data-move-profile-key]');
+  const move=job && memberMove({profile_key:job.profile_key},history.get(job.id));
   row.querySelector('[data-move-member-mark]')?.remove();
-  if(state) row.append(memberMoveMark(job.id,state));
+  if(move){
+   button.hidden ||= move.state==='moving';
+   const again=button.cloneNode();
+   again.hidden=false;again.dataset.moveProfileEntry=move.target.remove_override ? 'remove' : 'change';
+   row.append(memberMoveState(job.id,move,again));
+  }else if(state) row.append(memberMoveMark(job.id,state));
  }
  renderPilotProfiles(card,history);
+ renderWorkersMove();
  const replacement=launcher && findProfileEntry(launcher.dataset);
  if(replacement){moveButton=replacement;replacement.setAttribute('aria-expanded','true');}
  restore?.();
+}
+function moveScopeKey(scope){return JSON.stringify(Object.entries(scope).sort());}
+function memberMoves(){
+ const moves=new Map(moveEndpoint.moves.map(move=>[moveScopeKey(move.scope),move]));
+ for(const [key,move] of pressedMoves) moves.set(key,move);
+ return [...moves.values()];
+}
+// The running or failed move of a row. A saved failure keeps its row state after the server starts again.
+function memberMove(scope,receipts=[]){
+ const key=moveScopeKey(scope), move=memberMoves().find(move=>moveScopeKey(move.scope)===key);
+ if(move && move.state!=='ended') return move;
+ const latest=receipts.at(-1);
+ if(latest?.target && receiptState(latest)==='failed') return latest;
+}
+function memberMoveState(id,move,again){
+ if(move.state==='moving'){
+  const mark=memberMoveMark(id,move.target.remove_override ? 'removing' : 'moving');
+  mark.tabIndex=-1;mark.dataset.moveRunning=moveScopeKey(move.scope);mark.moveEntry={...again.dataset};
+  return mark;
+ }
+ again.dataset.moveMemberMark=id;again.className='move-failed error';
+ again.textContent=moveFailureText(move);
+ return again;
+}
+function moveFailureText(move){
+ return (move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
+}
+function moveRowValues({role,member,profile_key}){
+ const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
+  moveEndpoint.members.find(row=>row.id===(member ?? profile_key));
+ return JSON.stringify([row?.profile,row?.account,row?.override]);
+}
+function workersNext(){
+ return [...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup==='workers');
+}
+function runningMove(scope){
+ return [...view.querySelectorAll('[data-move-running]')].find(mark=>mark.dataset.moveRunning===scope);
+}
+// The account card starts a move of all test workers. That move has no row in Role profiles.
+function renderWorkersMove(){
+ const old=view.querySelector('[data-workers-move]'), focused=old && old===document.activeElement;
+ old?.remove();
+ const button=workersNext(), move=button && memberMove({role:'worker'});
+ if(move){
+  const again=button.cloneNode();
+  again.removeAttribute('aria-label');
+  const state=memberMoveState('workers',move,again);
+  state.dataset.workersMove='';button.after(state);
+  if(focused) state.focus({preventScroll:true});
+ }else if(focused) button?.focus({preventScroll:true});
 }
 function memberMoveMark(id,state){
  const mark=document.createElement('span');
@@ -4154,8 +4254,11 @@ function configurePilotMove(button,accountRole){
  const profileMembers=member ? [member] : moveEndpoint.members.filter(member=>
   !member.live && (role.role==='worker' ? member.group==='workers' : member.role===role.role && !member.override));
  const scope=key ? {profile_key:key} : member ? {group:member.group,member:member.id} : {role:role.role};
- const pending=[...moveRequests.values()].reverse().find(request=>
-  JSON.stringify(request.scope)===JSON.stringify(scope) &&
+ const failed=memberMove(scope,member && moveHistoryByMember().get(member.id));
+ const again=failed?.state==='failed' && ([...moveRequests.values()].find(({request_id})=>request_id===failed.request_id) ??
+  {key:JSON.stringify([scope,failed.target]),scope,target:failed.target});
+ const pending=[again,...[...moveRequests.values()].reverse()].find(request=>
+  request && JSON.stringify(request.scope)===JSON.stringify(scope) &&
   Boolean(request.target.remove_override)===(entry==='remove'));
  const [nextFamily,nextModel,nextEffort]=(pending?.target.profile ?? profile).split(':');
  const savedTarget=moveAccountButton?.dataset.nextTarget;
@@ -4595,7 +4698,7 @@ function outstandingReceipt(member){
  return state==='pending' || state==='failed';
 }
 function moveStateTone(state){
- return state==='failed' ? 'error' : state==='pending' ? 'warning' : '';
+ return state==='failed' ? 'error' : ['pending','moving','removing'].includes(state) ? 'warning' : '';
 }
 function moveStateSummary(states){
  return ['pending','failed','proved','saved'].filter(state=>states.includes(state))
@@ -4619,10 +4722,6 @@ function currentMoveRow(receipts,state){
  earlier.append(...receipts.slice(0,-1).reverse().map(receipt=>moveMemberRow(receipt,receiptState(receipt))));
  history.append(summary,earlier);row.append(history);
  return row;
-}
-function moveReceiptUpdate(published,reading){
- if(published.member_id!==reading.member_id || !outstandingReceipt(published)) return published;
- return {...published,state:reading.state,proof:reading.proof,reason:reading.reason};
 }
 function renderMoveReceipts(board=view){
  const section=board.querySelector('[data-move-results]');
@@ -4688,7 +4787,7 @@ document.addEventListener('click',async event=>{
   await readMoveReceipts();
  }catch(failure){
   cancelingMoves.delete(id);back();renderQueuedProfiles();
-  showSaveFailure(view.querySelector('[data-queued-profile-error]'),'Accounts',failure);
+  showAccountFailure(view.querySelector('[data-queued-profile-error]'),'Accounts',failure);
  }finally{
   cancelingMoves.delete(id);
  }
@@ -4698,10 +4797,11 @@ async function refreshMoveReceipts(version){
   const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
   if(!response.ok) throw new Error(moveReadFailure);
   const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error,
-   queued_profiles=[]}=await response.json();
+   queued_profiles=[],moves=[]}=await response.json();
   if(version!==moveDataVersion || moveButton || moveSaving) return;
+  const period=movePeriod();
   Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,
-   queued_profiles,ready:true,readFailed:false});
+   queued_profiles,moves,ready:true,readFailed:false});
   moveReceipts.clear();
   for(const receipt of receipts){
    moveReceipts.set(moveReceiptKey(receipt),receipt);
@@ -4714,6 +4814,18 @@ async function refreshMoveReceipts(version){
      preview_id:receipt.preview_id,members:[...members,receipt],accepted:true});
    }
   }
+  for(const [key,move] of pressedMoves){
+   if(!move.answered) continue;
+   const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id);
+   if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
+   else if(move.lost){
+    const error=move.lost;
+    move.lost=null;move.state='failed';move.reason=error.reason || 'The server did not answer. Try again.';
+    void showSaveFailure(document.createElement('span'),'Accounts',error,moveFailureText(move));
+   }else if(moves.some(other=>other.state==='moving' && moveScopeKey(other.scope)===key) ||
+    (move.row ??= moveRowValues(move.scope))!==moveRowValues(move.scope)) pressedMoves.delete(key);
+  }
+  if(movePeriod()!==period) updates.restart();
  }catch(error){
   if(error.name==='AbortError' || version!==moveDataVersion) return;
   moveEndpoint.readFailed=true;
@@ -4722,7 +4834,7 @@ async function refreshMoveReceipts(version){
  }
  for(const [key,draft] of moveRequests){
   const receipts=[...moveReceipts.values()].filter(member=>member.request_id===draft.request_id);
-  if(draft.accepted && receipts.length && !receipts.some(outstandingReceipt)) moveRequests.delete(key);
+  if(draft.accepted && receipts.length && !receipts.some(receipt=>receiptState(receipt)==='pending')) moveRequests.delete(key);
  }
  renderMoveReceipts();
  renderMemberProfiles();
@@ -4857,6 +4969,11 @@ function keepMoveFocus(){
  if(focused?.matches('[data-move-profile-entry]')){
   return ()=>findProfileEntry(focused.dataset)?.focus({preventScroll:true});
  }
+ if(focused?.matches('[data-move-running]')){
+  const {moveEntry,dataset}=focused, scope=dataset.moveRunning;
+  return ()=>(runningMove(scope) ?? (moveEntry.moveProfileEntry ? findProfileEntry(moveEntry) : workersNext()))
+   ?.focus({preventScroll:true});
+ }
  if(focused?.matches('[data-next-button]')){
   const group=focused.dataset.moveGroup;
   return ()=>[...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup===group)
@@ -4902,12 +5019,12 @@ async function saveMove(form,button=null){
    const fault=response.ok || response.status>=500;
    if(!button) throw fault ? new Error(reason) : new PageSaveRefusal(reason);
    const refused=response.status===400 && JSON.parse(retryRefusals).includes(result?.reason);
-   if(fault) showSaveFailure(failure,'Accounts',new Error(reason),fallback);
+   if(fault) showAccountFailure(failure,'Accounts',new Error(reason),fallback);
    else showActionFailure(failure,refused ? result.reason : fallback);
   }
-  else{saved=true;noteSaveSuccess('Accounts');}
+  else{saved=true;noteAccountSuccess('Accounts');}
  }catch(error){
-  showSaveFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
+  showAccountFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
  }finally{
   if(!saved) back?.();
   pendingMoves.delete(save);updates.changed();
@@ -4916,35 +5033,38 @@ async function saveMove(form,button=null){
 }
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-credit-account]') : null;
- if(!button || button.disabled) return;
- const {creditAccount}=button.dataset, previous=button.getAttribute('aria-checked');
- const on=previous!=='true', switches=creditSwitches(creditAccount);
- const focused=switches.includes(document.activeElement) ? document.activeElement : null;
- pendingCreditChanges.add(creditAccount);
- for(const item of switches){item.setAttribute('aria-checked',String(on));item.disabled=true;}
+ if(!button) return;
+ const {creditAccount}=button.dataset, shown=button.getAttribute('aria-checked');
+ const on=shown!=='true', switches=creditSwitches(creditAccount);
+ // The switch stays usable during a save. Only the last press sets what it shows.
+ const change=pendingCreditChanges.get(creditAccount) ?? {live:shown,press:0};
+ const press=++change.press;
+ pendingCreditChanges.set(creditAccount,change);
+ for(const item of switches) item.setAttribute('aria-checked',String(on));
  showActionFailure(message);
  updates.abandon();
  let saved=false;
- let live=previous;
  try{
-  const response=await fetch(location.pathname,{method:'POST',
+  const response=await heldFetch.setting(location.pathname,{method:'POST',
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   slot:'credit/'+creditAccount,replace:true,itemName:creditAccount,buttonName:'Credit use',
    body:new URLSearchParams({credit_account:creditAccount,credit_use:on ? 'on' : 'off'})});
   let result;
   try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
   if(!response.ok){
-   if(typeof result.credit_use==='boolean') live=String(result.credit_use);
+   if(typeof result.credit_use==='boolean') change.live=String(result.credit_use);
    const reason=result.reason || 'Credit use could not be saved.';
    throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
   }
+  if(result.replaced) return;
+  change.live=String(on);
   saved=true;noteSaveSuccess('Accounts');
  }catch(error){
-  for(const item of switches) item.setAttribute('aria-checked',live);
+  if(press!==change.press) return;
+  for(const item of switches) item.setAttribute('aria-checked',change.live);
   showSaveFailure(message,'Accounts',error,creditAccount+': '+pageSaveLine(error));
  }finally{
-  pendingCreditChanges.delete(creditAccount);
-  for(const item of switches) item.disabled=false;
-  if(focused && document.activeElement===document.body) focused.focus({preventScroll:true});
+  if(press===change.press) pendingCreditChanges.delete(creditAccount);
   updates.changed();
   if(saved && !hold()) void updates.refresh(true);
  }
@@ -4984,7 +5104,9 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
  if(!button || moveButton) return;
- if(!moveEndpoint.ready && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
+ // The profiles on the page are older than a move that the server did not confirm yet.
+ const old=!moveEndpoint.ready || [...pressedMoves.values()].some(move=>move.state==='moving');
+ if(old && (isPilotNext(button) || button.hasAttribute('data-move-profile-entry'))){
   await readMoveReceipts();
   if(!button.isConnected){
    const group=button.dataset.moveGroup;
@@ -5100,48 +5222,42 @@ function showMemberSubmission(state){
  actions.querySelector('[data-move-member-mark]')?.remove();
  actions.append(memberMoveMark(pilotEntry.member.id,state));
 }
+// The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
+async function startMove(draft){
+ const {scope,target,preview_id,request_id}=draft;
+ const move={scope,target,request_id,state:'moving',reason:''};
+ pressedMoves.set(moveScopeKey(scope),move);
+ moveDataReading=null;moveDataVersion++;
+ closeMoveDialog();renderMemberProfiles();
+ runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
+ try{
+  await moveEndpoint.apply_move({scope,target,preview_id,request_id});
+ }catch(error){
+  if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
+  // The server can have this request. The next read of the moves shows if it does.
+  else move.lost=error;
+ }
+ move.answered=true;
+ moveDataReading=null;moveDataVersion++;
+ renderMemberProfiles();updates.restart();
+ if(!hold()) void updates.refresh(true);
+}
 async function submitSharedMove(){
  const draft=moveDraft;
  if(!draft) return;
  const {key,scope,target,preview_id,request_id}=draft;
  const when=draft.unknownSubmission ? draft.unknownSubmission.when : profileWhen();
- if(!when) moveRequests.set(key,draft);
+ if(!when){await startMove(draft);return;}
  moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
  const controls=draft.unknownControls ?? [...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
  hideMoveDialog();
  showMemberSubmission('pending');
- let accepted=false, reason='';
- let refused=false, failedMember;
- let fault=null;
+ let accepted=false, reason='', refused=false, fault=null;
  try{
-  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when ? {when} : {})});
-  if(when){
-   if(result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
-   delete draft.unknownSubmission;accepted=true;return;
-  }
-  const members=result.members ?? [];
-  const receipts=members.filter(member=>member.operation_id).map(member=>{
-   const key=moveReceiptKey(member);
-   const previous=moveReceipts.get(key);
-   const receipt=previous ? moveReceiptUpdate(previous,member)
-    : {...member,request_id,scope,target,profile_key:moveButton.dataset.moveProfileKey};
-   moveReceipts.set(key,receipt);
-   return receipt;
-  });
-  renderMoveReceipts();
-  renderMemberProfiles();
-  failedMember=members.find(member=>member.state==='failed');
-  if(failedMember || !receipts.length){
-   if(!failedMember && !result.reason && target.profile && target.account) throw new Error('The move result is unavailable.');
-   delete draft.unknownSubmission;
-   reason=failedMember?.reason || result.reason || '';
-   return;
-  }
-  delete draft.unknownSubmission;
-  draft.accepted=true;
-  if(!receipts.some(outstandingReceipt)) moveRequests.delete(key);
-  accepted=true;
+  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,when});
+  if(result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
+  delete draft.unknownSubmission;accepted=true;
  }catch(error){
   reason=error?.reason || 'The move result is unavailable. Try again.';
   if(!(error instanceof PageSaveRefusal)) fault=error;
@@ -5149,35 +5265,27 @@ async function submitSharedMove(){
    delete draft.unknownSubmission;
    moveRequests.delete(key);moveDraft=null;movePreview.hidden=true;refused=true;
    if(pilotEntry) pilotEntry.retry=null;
-  }else if(when || (target.profile && target.account)){
+  }else{
    draft.unknownSubmission={when};
    draft.unknownControls=controls;
-   const action=when ? 'schedule' : 'move';
-   reason='The '+action+' result is unavailable. Select Save to check the same request.';
+   reason='The schedule result is unavailable. Select Save to check the same request.';
   }
  }finally{
   for(const control of controls) control.disabled=Boolean(draft.unknownSubmission) && control!==moveSubmit;
   if(refused) moveSubmit.disabled=true;
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){
-   if(!when && (target.profile && !target.profile.startsWith(pilotEntry.family+':') ||
-    target.remove_override && membersChangeFamily(draft))){
-    moveEndpoint.ready=false;moveDataReading=null;moveDataVersion++;
-   }
    closeMoveDialog();
    void updates.refresh(true);
   }
   else{
-   showMemberSubmission(refused || failedMember ? 'failed' : 'pending');
+   showMemberSubmission(refused ? 'failed' : 'pending');
    showMoveDialogAgain();
    moveError.textContent=reason;moveError.hidden=!reason;
-   if(fault) showSaveFailure(moveError,'Accounts',fault,reason);
+   if(fault) showAccountFailure(moveError,'Accounts',fault,reason);
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
   }
  }
-}
-function membersChangeFamily({members}){
- return members.some(({actual_profile,desired_profile})=>actual_profile?.split(':')[0]!==desired_profile?.split(':')[0]);
 }
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
@@ -5227,7 +5335,7 @@ async function submitMoveDialog(){
    capacityRefused=now && result.state==='capacity-refused';
    if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
   }
-  if(accepted) noteSaveSuccess('Accounts');
+  if(accepted) noteAccountSuccess('Accounts');
   else if(response.ok || response.status>=500) fault=new Error(result?.reason || 'The server did not confirm the save.');
  }catch(error){
   // Use the action's message for a failed request.
@@ -5241,7 +5349,7 @@ async function submitMoveDialog(){
   else{
    showMoveDialogAgain();
    showMoveFailure(now,busy,focused,reason);
-   if(fault) showSaveFailure(moveError,'Accounts',fault,moveError.textContent);
+   if(fault) showAccountFailure(moveError,'Accounts',fault,moveError.textContent);
   }
  }
 }
@@ -5255,7 +5363,7 @@ function closeQuota(restoreFocus){
 }
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-quota-account]') : null;
- if(!button || quotaSaving) return;
+ if(!button) return;
  const wasOpen=button===quotaButton;
  closeQuota(false);
  if(wasOpen) return;
@@ -5280,17 +5388,18 @@ document.addEventListener('keydown',event=>{
 });
 // The warning of the account leaves at the press. A failed clear brings it back.
 quotaClear.addEventListener('click',async()=>{
- if(!quotaButton || quotaSaving) return;
+ if(!quotaButton) return;
  const button=quotaButton, {quotaAccount,quotaLevel,quotaReset}=button.dataset;
  const cell=button.closest('td'), hadFocus=quotaPanel.contains(document.activeElement);
  const icons=[...view.querySelectorAll('[data-quota-account]')].filter(icon=>icon.dataset.quotaAccount===quotaAccount);
- quotaSaving=true;showActionFailure(message);updates.abandon();
+ quotaSaves.add(quotaAccount);showActionFailure(message);updates.abandon();
  closeQuota(false);
  for(const icon of icons) icon.hidden=true;
  if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   slot:'quota/'+quotaAccount,itemName:quotaAccount,buttonName:'Clear',
    body:new URLSearchParams({quota_account:quotaAccount,quota_level:quotaLevel,quota_reset:quotaReset})});
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
@@ -5300,7 +5409,7 @@ quotaClear.addEventListener('click',async()=>{
   for(const icon of icons) icon.hidden=false;
   showSaveFailure(message,'Accounts',error);
  }finally{
-  quotaSaving=false;updates.changed();
+  quotaSaves.delete(quotaAccount);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });

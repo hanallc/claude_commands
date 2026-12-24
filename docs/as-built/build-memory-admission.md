@@ -651,6 +651,7 @@ If a run starts with a local gate request, the grant saves its queue row ID and 
 Each later step receives its own queue row ID.
 The service uses the rank to sort queued steps of the run.
 A planned run keeps its memory hold until the next grant, including a grant on another target.
+The hold ends earlier when each waiting step of the run can use only another machine (see the verify run slot).
 An earlier request can take the memory from a later continuation that claims a hold.
 The last step releases the hold when it ends.
 A caller can end its plan early. Later releases from the active reservation create no hold.
@@ -674,7 +675,7 @@ Without `--replace`, a new run replaces no waiting run.
 
 Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
 The ids do not change the command match, the build key or the saved result.
-The option has no effect in the AWS line.
+The option works in each line, the AWS line included.
 
 Each named run must wait in the same unit and repository.
 If any id fails this check, the service refuses the new run before it enters the line.
@@ -1907,6 +1908,14 @@ A `+<toolchain>` word or a set `RUSTUP_TOOLCHAIN` selects the toolchain, and the
 Before a building command, the wrapper reads `LoadState` and `ActiveState` of `sccache.service` with one `systemctl --user show` call.
 When the unit is loaded and not active, the wrapper runs `systemctl --user start sccache.service`. Its `ExecStartPre` stops a stray server first.
 Reason (List 890): a client that finds no server starts one in its own cgroup. That can be an agent pane with a memory limit, and a stop there ends the cache for all builds.
+sccache puts each variable that starts with `CARGO_` into its key.
+Verify, the numbered copies and the gates give Cargo the build folder of one worktree in `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`.
+So the wrapper sets `RUSTC_WRAPPER` to `scripts/build_hold/shared_keys/sccache` when the nearest Cargo config with a `rustc-wrapper` names `sccache`.
+That script removes the folder, route and session variables and starts sccache, so worktrees share the compiled crates of the registry.
+With no `sccache` on PATH, it starts the compiler directly.
+Cargo and the tests keep the variables. A wrapper that the caller chose stays, also an empty one.
+`test_cargo_wrapper.test_worktrees_give_sccache_the_same_cargo_variables` proves the variables and the choice of the wrapper.
+A crate that includes a file from its `OUT_DIR`, such as `serde_core`, still has a result for each worktree, and so do the crates that use it.
 A call already in `builds.slice` runs at once, unless it runs under `builds-detached.slice`.
 Such a call comes from a queued step or an editor scope, so it has no second queue place.
 A queued step or a reserved `queue_place` program of a detached run also runs its calls at once.
@@ -2186,7 +2195,7 @@ On 2026-11-15 a natedev hold stopped two gates whose builds waited for or ran on
 The drain also keeps each run that natedev took, also between its steps (`hold_enforcer.taken_runs`).
 A kept run is its run controller process. A later step under that process is kept.
 A taken run is one of these:
-- the owner of a verify run slot, which holds natedev from the first local grant to the end of the outer verify call;
+- the owner of a verify run slot, which holds natedev from the first local grant until the queue releases the slot or the outer verify call ends. A run that gave its slot back is not a taken run by this rule;
 - the run of a live local reservation;
 - the owner of a live local reservation with no run.
 The drain keeps the run and the outermost working process of its step, so a step stays kept when its run controller exits.
@@ -2255,6 +2264,12 @@ A Verify run takes its natedev repository slot with its first local memory grant
 The slot belongs to the outer Verify process.
 If the caller returns all local grants before any step starts, the service releases the slot.
 The run keeps its slot between local steps.
+When the waiting steps of the run can use only another machine, the queue releases the slot and the planned memory hold in its next pass (List 5996).
+Only a fixed exclusion of natedev counts: a Mac fact, a pin to another machine, or a closed lane.
+A busy Mac, a full or switched-off natedev, or a wait for memory releases neither.
+While it waits, a Hana GPU mend or Clippy repair keeps both, because it runs on natedev after its AWS claim.
+A speculative copy releases neither, because it repeats a step of the run.
+A later natedev step of the run waits in the usual order for its slot and its full need.
 When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
 If a local grant still uses the slot, the queue checks again when that grant ends.
 The slot becomes free when the last local grant ends during the remote step.
@@ -2283,6 +2298,7 @@ Each other local run counts while it holds a memory reservation: `gate`, `test-a
 `REPOSITORY_RUN_STEPS` lists these steps. The queue knows a Cargo command by its step, so a script, a detached run, and a direct `cargo` call count too.
 `cargo run`, `cargo fmt`, and commands that build nothing do not count. A CI job of GitHub does not count.
 A Cargo command below a Verify run that holds a slot uses that slot. It does not count a second time and does not wait for its parent.
+The queue reads the parents of the command, also above its own run. So the push check of a merge run uses the slot of that merge run.
 Cargo inside a step that the queue started makes no queue row, so the step counts one time.
 `lanes.natedev.claude_commands` applies the same rule to its repository.
 

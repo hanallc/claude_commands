@@ -477,6 +477,15 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
     )),
+    *kept_sites("scripts/production/test_old_numbers_end.py", Access.CONFIG, Effect.PRIVATE_WRITE,
+                "Write the producer map in the configuration folder of the investigation fixture.", (
+        ("test_investigations", '_ = conf.path("producer_map").write_text('),
+    )),
+    *kept_sites("scripts/production/test_old_numbers_end.py", Access.STATE, Effect.READ,
+                "Read the number folder in the state folder that the page fixture or the style fixture made.", (
+        ("test_proposals",
+         'self.assertEqual(list((record_store.state_root() / "record-ids").glob("proposal.*")), [])'),
+    )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,
                 "Read the state of the grandchild that the fixture sender records.", (
         ("test_sender_timeout_kills_a_grandchild_holding_the_output_pipe",

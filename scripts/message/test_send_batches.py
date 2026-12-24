@@ -3004,6 +3004,8 @@ class SendTests(SendFixture):
                     messages.append(dict(item, key="detached-run:done", message_id="done"))
                 if case.endswith(":"):
                     item["key"] = case + "earlier"
+                    item["text"] = send.delay_notice_body("first reader", "Read the first report.", False,
+                                                          shown_sender="writer", message_id="3b0c6d1e-5f2a-4c7b-9d8e-1a2b3c4d5e6f")
                 saved = json.dumps({
                     "typed_at": None, "messages": messages, "releasing": None, "ready": False,
                     "timer": {"unit": timer.unit, "epoch": at.timestamp() + 60}, "paused": [],
@@ -3023,6 +3025,7 @@ class SendTests(SendFixture):
                         self.assertEqual(escalation.to, f"uds:{self.root / 'owner.sock'}")
                         self.assertEqual(escalation.key, f"group-delay:{case}")
                         self.assertTrue(send.once_accepted(f"group-delay:{case}"))
+                        self.assertIn(str(item["text"]), escalation.text)
                         continue
                     if case in ("one address", "three addresses"):
                         _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
@@ -3046,7 +3049,7 @@ class SendTests(SendFixture):
                             opening = " ".join(delivered_notice.text.split()[:10])
                             self.assertIn(f"({address})", opening)
                             self.assertIn(f"{address}-{index}", opening)
-                            self.assertIn("Contact the producer", opening)
+                            self.assertIn("Contact the owner", opening)
                             self.assertEqual(delivered_notice.to, f"uds:{self.root / 'fixture.sock'}")
                             self.assertIn(str(item["text"]), delivered_notice.text)
                             self.assertIn(repeat_guard.digest("literal-v2\0" + delivered_notice.text), guard.floods)
@@ -3062,8 +3065,11 @@ class SendTests(SendFixture):
                             first = staff.StaffSnapshot((*rows, second))
                         with mock.patch.object(staff, "authority_snapshot", return_value=first):
                             send.report_overdue_messages(key)
-                        self.assertEqual(self.relayed, [])
+                        # The holder learns of a late message without a sender, and later of the removed reader.
+                        self.assertEqual([message.to for message in self.relayed],
+                                         [f"uds:{self.root / 'owner.sock'}"] if case == "present first" else [])
                         self.assertNotIn(f"group-delay:{case}", send.read_key_states())
+                        self.relayed.clear()
                     if case == "stop":
                         with mock.patch.object(send, "send", side_effect=SystemExit), self.assertRaises(SystemExit):
                             send.report_overdue_messages(key)
@@ -3077,7 +3083,8 @@ class SendTests(SendFixture):
                         continue
                     if case == "shared receipt":
                         send.report_overdue_messages(key)
-                        known, = self.relayed
+                        unknown, known = self.relayed
+                        self.assertEqual(unknown.to, f"uds:{self.root / 'owner.sock'}")
                         self.assertEqual(known.to, f"uds:{self.root / 'fixture.sock'}")
                         self.assertIn("missed the release time", known.text)
                         continue
@@ -3140,8 +3147,11 @@ class SendTests(SendFixture):
                             {"id": "result", "messages": [dict(item, message_id="result", key="detached-run:done")]}]
                         write_text_atomic(key.state_path, json.dumps(record))
                         send.report_overdue_messages(key)
-                        separate, = self.relayed
-                        self.assertIn("has no staff record", separate.text)
+                        separate = next(message for message in self.relayed if "has no staff record" in message.text)
+                        result = next(message for message in self.relayed if message is not separate)
+                        self.assertEqual(result.key, "group-delay:result:no-sender")
+                        self.assertEqual(len(self.relayed), 2)
+                        self.relayed[:] = [separate]
                         write_text_atomic(key.state_path, saved)
                     if case == "refused":
                         with mock.patch.object(send, "relay", return_value=send.RefusedRelayRequest("refused", "no credit")):
@@ -3181,6 +3191,193 @@ class SendTests(SendFixture):
                 self.assertTrue(send.once_accepted(delivered.key or ""))
                 self.assertFalse(review_hold.has_producer_batch(key))
                 del self.staff_rows["recipient"]
+
+    def test_removed_reader_reports_groups_after_the_release_starts(self) -> None:
+        at = self.producer_batch()
+        self.session("fixture", "fixture")
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        key = review_hold.BatchRecipientKey("recipient")
+        producer = self.staff_rows["recipient"]
+        for place in ("reservation", "pause transfer"):
+            for case, reader in (("notice", "owner"), ("removed sender", "owner"), ("sender", "fixture")):
+                with self.subTest(place=place, case=case):
+                    self.relayed.clear()
+                    receipt = f"{place} {case}"
+                    item: dict[str, object] = {
+                        "sender": "fixture", "sent": at.timestamp(), "text": f"Please read the {receipt}.",
+                        "native_id": "session:fixture", "key_recipient": "staff:recipient", "once_per_key": False,
+                        "key": "group-delay:earlier" if case == "notice" else "producer-handoff:first",
+                        "sender_staff_id": "fixture" if case == "sender" else "removed",
+                        "message_id": receipt, "release_by": at.timestamp() + 60, "notice_at": at.timestamp() + 120,
+                    }
+                    group: dict[str, object] = {"id": receipt, "messages": [item]}
+                    record: dict[str, object] = {
+                        "typed_at": None, "messages": [], "releasing": None, "ready": False, "timer": None,
+                        "paused": [], "wait": "group",
+                    }
+                    if place == "reservation":
+                        record["releasing"] = group
+                    else:
+                        record["paused"] = [{"receipt": f"producer-batch:{receipt}", "resume_key": "agents-resume:first",
+                                             "messages": [item]}]
+                    write_text_atomic(key.state_path, json.dumps(record))
+                    with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                        if case == "notice" or place == "pause transfer":
+                            send.report_overdue_messages(key)
+                            self.assertEqual(self.relayed, [])
+                        with mock.patch.dict(self.staff_rows):
+                            del self.staff_rows["recipient"]
+                            send.report_overdue_messages(key)
+                            send.report_overdue_messages(key)
+                            notice, = self.relayed
+                            self.assertEqual(notice.to, f"uds:{self.root / (reader + '.sock')}")
+                            self.assertEqual(notice.key, f"group-delay:{receipt}")
+                            self.assertIn(str(item["text"]), notice.text)
+                            if case != "sender" or place == "pause transfer":
+                                self.assertIn("has no delivery receipt", notice.text)
+                            if case == "notice":
+                                item["message_id"] = f"accepted {receipt}"
+                                send.record_once(f"producer-batch:{receipt}")
+                                write_text_atomic(key.state_path, json.dumps(record))
+                                send.report_overdue_messages(key)
+                                self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(self.staff_rows["recipient"], producer)
+
+    def test_each_late_message_without_a_reader_or_a_sender_gives_a_notice(self) -> None:
+        at = self.producer_batch()
+        self.session("owner", "owner")
+        self.session("spare", "spare")
+        key = review_hold.BatchRecipientKey("recipient")
+        owner = self.staff_rows["owner"]
+        messages = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        spare = replace(owner, id=staff.StaffId("spare"), name="spare", current_session=staff.StaffId("spare"),
+                        duties=(staff.Duty.UNROUTED_ALERTS,))
+        for case in ("late result", "program sender", "no message holder", "two message holders", "late holder", "no holder",
+                     "partial record"):
+            with self.subTest(case=case), mock.patch.dict(self.staff_rows, owner=messages, spare=spare):
+                self.relayed.clear()
+                item: dict[str, object] = {
+                    "sender": "nightly check", "sent": at.timestamp(), "text": f"Please read the {case}.",
+                    "native_id": "unavailable", "key_recipient": "staff:recipient", "once_per_key": False,
+                    "key": "detached-run:done" if case == "late result" else "report:first",
+                    "message_id": case, "release_by": at.timestamp() + 60, "notice_at": at.timestamp() + 120,
+                }
+                record: dict[str, object] = {
+                    "typed_at": None, "messages": [item], "releasing": None, "ready": False, "timer": None,
+                    "paused": [], "wait": "group",
+                }
+                if case == "late result":
+                    del self.staff_rows["recipient"]
+                    record |= {"messages": [], "paused": [{
+                        "receipt": "producer-batch:late", "resume_key": "agents-resume:first", "messages": [item]}]}
+                if case == "no message holder":
+                    self.staff_rows["owner"] = owner
+                if case == "no holder":
+                    self.staff_rows |= {"owner": owner, "spare": replace(spare, duties=())}
+                if case == "late holder":
+                    self.staff_rows["owner"] = owner
+                    self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], duties=messages.duties)
+                if case == "two message holders":
+                    self.staff_rows["second"] = replace(messages, id=staff.StaffId("second"), name="second")
+                write_text_atomic(key.state_path, json.dumps(record))
+                rows = staff.StaffSnapshot(
+                    tuple(self.staff_rows.values()),
+                    completeness=staff.StaffCompleteness.INCOMPLETE if case == "partial record" else staff.StaffCompleteness.COMPLETE)
+                with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)),
+                      mock.patch.object(staff, "authority_snapshot", return_value=rows)):
+                    send.report_overdue_messages(key)
+                    send.report_overdue_messages(key)
+                if case in ("partial record", "no holder"):
+                    self.assertEqual(self.relayed, [])
+                    continue
+                notice, = self.relayed
+                reader = "spare" if case.endswith("holder") or case.endswith("holders") else "owner"
+                self.assertEqual(notice.to, f"uds:{self.root / (reader + '.sock')}")
+                self.assertIn("nightly check", notice.text)
+                self.assertIn(case, notice.text)
+
+    def test_a_pause_file_without_a_reader_gives_one_notice_for_its_messages(self) -> None:
+        _ = self.producer_batch()
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        hold = review_hold.DirectorPauseHold(staff.StaffId("recipient"), "agents-resume:recipient:first",
+                                             review_hold.PausedDirector())
+
+        def keep(text: str) -> None:
+            hold.keep_review((review_hold.ReviewMessage(
+                sender="fixture", sent=1.0, text=text, native_id="session:fixture", key_recipient="staff:recipient",
+                once_per_key=False, key=text),), 2.0)
+
+        def scan() -> list[str]:
+            for _ in range(3):
+                _ = send.release_waiting_batches()
+            return [message.text for message in self.relayed]
+
+        keep("The first question.")
+        self.assertEqual(scan(), [])
+        del self.staff_rows["recipient"]
+        partial = staff.StaffSnapshot(tuple(self.staff_rows.values()), completeness=staff.StaffCompleteness.INCOMPLETE)
+        with mock.patch.object(staff, "authority_snapshot", return_value=partial):
+            self.assertEqual(scan(), [])
+        first, = scan()
+        self.assertIn(str(hold.path), first)
+        self.assertIn("The first question.", first)
+        self.assertIn("Number of new messages: 1.", first)
+        self.assertIn(send.machine(), first)
+        self.assertIn("The first question.", hold.path.read_text())
+        self.assertTrue(hold.path.read_text().endswith(review_hold.PAUSE_FILE_REPORTED))
+        keep("The second question.")
+        _, second = scan()
+        self.assertIn("Number of new messages: 1.", second)
+        self.assertIn("The second question.", second)
+
+    def test_a_pause_file_that_cannot_be_read_gives_a_notice_and_the_next_file_too(self) -> None:
+        _ = self.producer_batch()
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        hold = review_hold.DirectorPauseHold(staff.StaffId("recipient"), "agents-resume:recipient:first",
+                                             review_hold.PausedDirector())
+        hold.keep_review((review_hold.ReviewMessage(
+            sender="fixture", sent=1.0, text="The first question.", native_id="session:fixture",
+            key_recipient="staff:recipient", once_per_key=False, key="first"),), 2.0)
+        del self.staff_rows["recipient"]
+        damaged = hold.path.with_name("0" * 64 + ".held.md")
+        _ = damaged.write_bytes(b"\xff")
+        lock = hold.path.with_name(hold.path.name.removesuffix(".held.md") + ".lock")
+        with file_lock.exclusive_within(lock, 1) as result:
+            self.assertIs(result, file_lock.LockResult.ACQUIRED)
+            _ = send.release_waiting_batches()
+        self.assertFalse(hold.path.read_text().endswith(review_hold.PAUSE_FILE_REPORTED))
+        for _ in range(2):
+            _ = send.release_waiting_batches()
+        self.assertTrue(hold.path.read_text().endswith(review_hold.PAUSE_FILE_REPORTED))
+        unread, first = [item["text"] for item in send.read_queue(send.queue_path("staff:owner"))]
+        self.assertIn(str(damaged), unread)
+        self.assertIn("cannot read it", unread)
+        self.assertIn("The first question.", first)
+        self.assertEqual(damaged.read_bytes(), b"\xff")
+
+    def test_late_notices_with_the_same_first_words_each_arrive(self) -> None:
+        at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        self.session("fixture", "fixture")
+        key = review_hold.BatchRecipientKey("recipient")
+        messages: list[dict[str, object]] = [{
+            "sender": "fixture", "sent": at.timestamp(), "native_id": "session:fixture",
+            "text": f"One two three four five six seven eight nine ten {index}.",
+            "key": f"report:{index}", "key_recipient": "staff:recipient", "once_per_key": False,
+            "sender_staff_id": "fixture", "message_id": f"message-{index}",
+            "release_by": at.timestamp() + 60, "notice_at": at.timestamp() + 120} for index in range(3)]
+        write_text_atomic(key.state_path, json.dumps({
+            "typed_at": None, "messages": messages, "releasing": None, "ready": False, "timer": None,
+            "paused": [], "wait": "group"}))
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            send.report_overdue_messages(key)
+        self.assertEqual(len(self.relayed), 3)
+        for index, notice in enumerate(self.relayed):
+            self.assertIn("missed the release time", notice.text)
+            self.assertIn(f"message-{index}", notice.text)
 
     @contextmanager
     def scheduled_sender(self) -> Generator[ScheduledSends]:
@@ -4191,6 +4388,30 @@ class SendTests(SendFixture):
             self.assertEqual(times_by_row, {"Left": [0, 60, 180], "Right": [1, 61, 181],
                                             "Detached run: split": [0, 30, 62, 92, 122, 152, 182]})
 
+        with self.subTest(case="one wake serves each missed row"):
+            self.session("missed", "missed")
+            missed = self.staff_rows["missed"].id
+            owner = send.staff_queue_key(missed)
+            send.queue_run_result(missed, "missed", "Detached run: missed")
+            for name in ("Left", "Middle", "Right"):
+                send.enqueue(send.Message(owner, "fixture", "Report", name, name, socket_reply=True), "busy", at,
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+
+            def fail_row(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                if entry["text"] in ("Left", "Middle", "Right"):
+                    turns.append(entry["text"])
+                return send.Result("retry", "offline")
+
+            with mock.patch.object(send, "now", return_value=at) as clock, mock.patch.object(send, "send_kept", fail_row):
+                turns.clear()
+                with mock.patch.object(send.worker_lifecycle, "effective_deadline", cutoff_deadline):
+                    send.release_kept(missed, {})
+                self.assertEqual(turns, ["Left"])
+                turns.clear()
+                clock.return_value = at + timedelta(seconds=1)
+                send.release_kept(missed, {})
+                self.assertEqual(turns, ["Middle", "Right"])
+
         for address, interval in (("staff:recipient", 30), ("peer:" + "a" * 32, 60)):
             with self.subTest(mailbox=address):
                 identity = staff.StaffId(address.removeprefix("staff:"))
@@ -4371,6 +4592,60 @@ class SendTests(SendFixture):
                         self.assertTrue(send.request_result_delivery(director))
                     self.assertNotIn("wake failed; result remains queued", errors.getvalue())
                 self.assertIn("wake failed; result remains queued", errors.getvalue())
+
+    def test_native_mailbox_wakes_after_another_drain_has_the_staff_turn(self) -> None:
+        row = self.staff_rows["recipient"]
+        native = staff.StaffId(f"session:{row.current_session}")
+        with mock.patch.object(review_hold, "start_kept_delivery") as start:
+            with send.kept_turn(send.staff_queue_key(row.id)) as acquired:
+                self.assertTrue(acquired)
+                self.assertEqual(send.deliver_kept(native), send.EXIT["failed"])
+                start.assert_not_called()
+                with review_hold.pause_lock(row.id):
+                    pass
+            start.assert_called_once_with(native)
+
+    def test_record_scans_copy_only_the_records_they_can_change(self) -> None:
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        at = send.now()
+        receipt = send.RelayTranscriptReceipt(session="reader", text="", body_sha256="digest")
+        files = review_hold.PauseFiles(staff.StaffId("recipient"), "agents-resume:recipient:now")
+        files.sealed_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = files.sealed_path.write_text("")
+        finished = [f"finished-{index}" for index in range(50)]
+        with send.key_states() as states:
+            for key in finished:
+                states[key] = {"last": {"reader": key}}
+            for key in ("first", "second"):
+                states[key] = {"last": {}, "pending": {"reader": send.PendingDelivery(
+                    started=at.isoformat(), limit_seconds=1, postmaster=send.RelayAcceptanceUnconfirmed(
+                        stage="relay-unconfirmed", entry_id=key, owner_pid=1, owner_start="", transcript_receipt=receipt))}}
+            states["waiting"] = {"last": {"recipient": at.isoformat()}, "handoffs": {
+                "recipient": send.KeyHandoff(accepted_at=at.isoformat(), wait=send.HandoffWait.RESUME)}}
+        review_hold.prepare_message_keys(send.STATE, at)
+        self.assertIsInstance(send.read_key_states(), review_hold.MessageKeyRecords)
+
+        copied: list[object] = []
+
+        def record_copy(value: object) -> object:
+            copied.append(deepcopy(value))
+            return deepcopy(value)
+
+        with mock.patch.object(review_hold, "deepcopy", side_effect=record_copy):
+            with self.subTest(scan="receipt"):
+                self.assertFalse(send.unique_old_receipt(receipt, at, "digest"))
+                self.assertFalse([key for key in finished if {"last": {"reader": key}} in copied])
+            copied.clear()
+            with self.subTest(scan="pause"):
+                send.record_once(files.continuation_key)
+                self.assertFalse([key for key in finished if {"last": {"reader": key}} in copied])
+        saved = send.read_key_states()
+        for key in ("first", "second"):
+            claim = send.pending_deliveries(saved[key])["reader"].get("postmaster")
+            assert claim is not None and claim["stage"] == "relay-unconfirmed"
+            self.assertTrue(claim.get("transcript_receipt", receipt).get("ambiguous"))
+        self.assertNotIn("handoffs", saved["waiting"])
+        self.assertEqual(saved[finished[0]], {"last": {"reader": finished[0]}})
 
     def test_ordinary_failure_cannot_block_a_later_result(self) -> None:
         director = self.result_mailboxes()
@@ -5585,7 +5860,8 @@ class SendTests(SendFixture):
                     self.assertIn(str(archive), cast(str, rows[-1]["detail"]))
                     with mock.patch.object(send, "relay", new=self.relay):
                         self.assertEqual(self.send_producer("Second report.").outcome, "kept")
-                        self.release_producer_batch(at + timedelta(minutes=4))
+                        # Release the group before its late notice is due.
+                        self.release_producer_batch(at + timedelta(minutes=3))
                     second, = self.relayed
                     self.assertIn("Second report.", self.batch_text(second))
                     self.assertNotIn("Producer report.", self.batch_text(second))
@@ -7681,6 +7957,9 @@ class SendTests(SendFixture):
             queue.assert_called_once()
             self.assertEqual(notice.call_count, limit)
             self.assertIn("disk full", errors.getvalue())
+            # The sender's warning goes to the notice reader. No holder exists here, so the archive has it.
+            texts = [path.read_text() for path in (send.STATE / "undelivered-messages").glob("*.jsonl")]
+            self.assertEqual(["Arrival is not sure" in text and "Report." in text for text in texts], [True])
             self.assertIsInstance(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch)
 
     def test_codex_producer_warns_each_sender(self) -> None:

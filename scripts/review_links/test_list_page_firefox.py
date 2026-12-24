@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 from urllib.parse import urlencode
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import staff, the_list
 from scripts.review_links import list_question_delivery
@@ -23,6 +23,30 @@ from scripts.review_links.list_page_test_support import (
 
 
 class ListPageFirefoxTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_phone_labels_the_rank_only_for_a_number(self) -> None:
+        _ = self.add("Check the page", list_records.ItemState.QUEUED, number=1)
+        _ = self.add("Read the result", number=2)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ try{
+  const cell=(number,name)=>document.querySelector('[data-number="'+number+'"] [data-label="'+name+'"]');
+  for(const name of ['Rank','ETA']){
+   const box=cell(1,name),label=getComputedStyle(box,'::before').content;
+   if(!box.getClientRects().length || !(label.includes(name) || label.includes('attr(data-label)')))
+    failures.push('The phone must show the '+name+' label.');
+  }
+  if(cell(1,'Rank').textContent!=='1') failures.push('The queued item must show rank 1.');
+  if(cell(2,'Rank').getClientRects().length) failures.push('An empty rank must use no space.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.browser_answer_visibility(markup, "", probe, viewport_width=390)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_phone_state_box_keeps_marks_and_notes_when_the_state_pill_is_hidden(self) -> None:
         before = self.add("Complete the first item", number=1)
@@ -433,15 +457,20 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  let release;
  const held=new Promise(resolve=>{release=resolve;});
  window.fetch=async (url,options)=>{
-  const action=options?.body?.get?.('action');
-  if(action!=='add-tag') return fetchPage(url,options);
-  sent.push(options.body.get('words'));
+  const body=new URLSearchParams(options?.body);
+  if(body.get('action')!=='add-tag') return fetchPage(url,options);
+  sent.push(body.get('words'));
   const response=await fetchPage(url,options);
   if(sent.length===1) await held;
   return response;
  };
  enter('first tag');
  enter('second tag');
+ const saved=Object.keys(localStorage).filter(key=>key.startsWith('console-save:'))
+  .map(key=>JSON.parse(localStorage[key])).filter(entry=>entry.slot?.startsWith('tags/'));
+ check(saved.length===2 && saved[0].slot===saved[1].slot &&
+       saved.map(entry=>new URLSearchParams(entry.body).get('words')).sort().join()==='first tag,second tag',
+       'Both edits survive a reload before the first reply.');
  check(!pending().hidden && pending().textContent==='2 tag edits pending.',
        'The field reports both pending edits.');
  await Promise.resolve();
@@ -466,8 +495,9 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  let release;
  const held=new Promise(resolve=>{release=resolve;});
  window.fetch=async (url,options)=>{
-  if(options?.body?.get?.('action')!=='remove-tag') return fetchPage(url,options);
-  removed.push(options.body.get('words'));
+  const fields=new URLSearchParams(options?.body);
+  if(fields.get('action')!=='remove-tag') return fetchPage(url,options);
+  removed.push(fields.get('words'));
   if(removed.length===1) await held;
   return fetchPage(url,options);
  };
@@ -539,7 +569,7 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  let release;
  const held=new Promise(resolve=>{release=resolve;});
  window.fetch=async (url,options)=>{
-  if(options?.body?.get?.('words')==='bad,tag') await held;
+  if(new URLSearchParams(options?.body).get('words')==='bad,tag') await held;
   return fetchPage(url,options);
  };
  enter('bad,tag');
@@ -552,35 +582,29 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         self.assertEqual(list_records.load(MORTY.id, item.id).tags, (list_records.Tag("valid"),))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_tag_removal_reads_the_record_after_a_lost_response(self) -> None:
+    def test_list_tag_removal_repeats_after_a_lost_response(self) -> None:
         item = self.add("Read the tag after a lost response", number=1)
         _ = the_list.add_tag(MORTY.id, item.id, list_records.Tag("review flow"), source="morty")
         self.check_collapsed_row_tags(r"""
  const calls=[],fetchPage=window.fetch;
  window.fetch=async (url,options)=>{
-  if(options?.body?.get?.('action')==='remove-tag'){
-   calls.push('remove');
+  if(new URLSearchParams(options?.body).get('action')==='remove-tag'){
+   calls.push(new URLSearchParams(options.body).get('request'));
    const response=await fetchPage(url,options);
    check(response.ok,'The server saved the removal.');
-   throw new Error('The save response was lost.');
-  }
-  const query=new URL(url,location.href).searchParams;
-  if(query.has('item-state')){
-   calls.push('read');
-   return fetchPage(url,options);
+   if(calls.length===1) throw new Error('The save response was lost.');
+   return response;
   }
   if(String(url)===location.pathname) throw new Error('The full page refresh is unavailable.');
   return fetchPage(url,options);
  };
  editor().querySelector('[data-value-pill] button').click();
- const error=()=>editor().querySelector('[data-tag-error]');
- await wait(()=>!error().hidden);
- check(calls.join()==='remove,read','The browser immediately reads the saved item.');
+ const undo=()=>document.querySelector('[aria-label="Undo removal of review flow"]');
+ await wait(undo);
+ check(calls.length===2 && calls[0]===calls[1],'The browser repeats the same request after a lost reply.');
  check(!row().querySelector('[data-value-pill]') && !editor().querySelector('[data-value-pill] button'),
        'The row and editor show the tags from the saved item.');
- check(error().textContent==='The save response was lost.' &&
-       document.querySelector('[aria-label="Undo removal of review flow"]'),
-       'The browser shows the error and offers Undo for the removal.');
+ check(editor().querySelector('[data-tag-error]').hidden,'The browser shows no error.');
 """)
         self.assertEqual(list_records.load(MORTY.id, item.id).tags, ())
 

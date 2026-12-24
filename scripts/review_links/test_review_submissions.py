@@ -28,7 +28,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.production.question_test_support import legacy_question_store
-from scripts.production import list_destination, list_records, list_settings
+from scripts.production import list_destination, list_records, list_settings, new_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
@@ -591,6 +591,32 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(submissions.submit(original).key, saved.key)
         self.assertEqual(len(investigation.records(OWNER)), 4)
         self.assertEqual(len(investigation.records(PRODUCER)), 1)
+
+    def test_late_pictures_preserve_the_filing_identity_and_inline_receipts(self) -> None:
+        source = submissions.save_pasted_image("image/png", PNG)
+        for index, kind in enumerate(submissions.SubmissionKind, 1):
+            with self.subTest(kind=kind):
+                draft = replace(request(kind), request_id=f"r6-{index:032x}")
+                first = submissions.submit(draft)
+                scoped = new_item_dialog.read_submission_key(first.key)
+                folder = submissions.image_folder(first)
+                prefix = image_store.DRAFT_PREFIX + "000000000002"
+                for suffix in ("", "-0123456789abcdef"):
+                    draft_folder = folder / (prefix + suffix)
+                    draft_folder.mkdir(parents=True)
+                    _ = (draft_folder / "image.png").write_bytes(b"partial")
+                for number in (2, 1, 2):
+                    submissions.attach_picture(scoped, number, source)
+                self.assertEqual(list(folder.glob(prefix + "*")), [])
+                again = submissions.submit(draft)
+                self.assertNotIsInstance(again, submissions.EditedSubmission)
+                self.assertEqual((again.key, again.payload_hash), (first.key, first.payload_hash))
+                self.assertEqual([int(image.id, 16) for image in again.details.images], [1, 2])
+                self.assertIsInstance(again.attachments, submissions.VerifiedAttachments)
+                inline = replace(draft, request_id=f"r6-{index + 100:032x}", images=(IMAGE,))
+                old = submissions.submit(inline)
+                self.assertEqual(submissions.submit(inline), old)
+                self.assertIsInstance(submissions.submit(replace(inline, images=())), submissions.EditedSubmission)
 
     def test_evidence_and_image_survive_each_native_store_round_trip(self) -> None:
         for kind in submissions.SubmissionKind:
@@ -2196,13 +2222,14 @@ class ReviewSubmissionTests(unittest.TestCase):
         occupied: list[Path] = []
 
         def file(folder: Path, owner: staff.StaffId, title: str, words: str, reason: str,
-                 details: submissions.ReviewSubmission, *, before_write: Callable[[str, Path], None]) -> Issue:
+                 details: submissions.ReviewSubmission, *, route: new_records.ListFilingRoute | None,
+                 before_write: Callable[[str, Path], None]) -> Issue:
             def sync_answer(identity: str, path: Path) -> None:
                 before_write(identity, path)
                 if not occupied:
                     occupied.append(path)
                     _ = first.path.rename(path)
-            return file_proposal(folder, owner, title, words, reason, details, before_write=sync_answer)
+            return file_proposal(folder, owner, title, words, reason, details, route=route, before_write=sync_answer)
 
         payload = replace(request(kind, "second"), words="Second proposal")
         with patch.object(proposal_issue, "file_review_proposal", side_effect=file):

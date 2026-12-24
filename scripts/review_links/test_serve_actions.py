@@ -59,7 +59,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import rebuild_row
 from scripts.review_links.review_links_test_support import (
-    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerFixture,
+    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, set_at_end, ReviewLinksServerFixture,
 )
 
 
@@ -1348,7 +1348,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     status, body = self.post('/z12345/changes.html', urlencode({
                         'row': row, 'token': token, 'outcome': 'validate', 'feedback': ''}))
                     self.assertEqual(status, 400, body)
-                    self.assertIn(page_frame.action_failure('change-save-failure', f'Not saved: {reason}').encode(), body)
+                    self.assertIn(page_frame.action_failure('change-save-failure', reason).encode(), body)
         self.assertEqual((listing.read_bytes(), claim.read_bytes(), case.fixture.messages), before)
 
     def test_selected_change_replays_the_test_owner_delivery_result_after_a_lost_redirect(self) -> None:
@@ -2991,6 +2991,24 @@ const until=async(test,message)=>{
                     self.assertEqual(first.result(timeout=TEST_HANG_GUARD_SECS)[0], 400)
                     saved.assert_called_once()
 
+    def test_a_stored_form_repeats_only_with_a_checked_or_valid_token(self) -> None:
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Host": f"127.0.0.1:{self.port}",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+        for path, fields, module, save in (
+                (for_you_page.CLEAR_PATH, {"card": "release-go"}, for_you, "clear_card"),
+                (console_tune.PAGE_PATH, {"page": "aws", "key": "daily_limit", "value": "20"}, console_tune, "save")):
+            for token, checked in (("wrong", False), ("wrong", True), (self.server.new_item_token, False)):
+                with (self.subTest(path=path, token=token, checked=checked),
+                      patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                      patch.object(for_you, "validate_clear_id"),
+                      patch.object(module, save, side_effect=ValueError("The save ended.")) as saved):
+                    held = self.server.send_holds.hold(path, headers, urlencode({**fields, "token": token}).encode(), 0,
+                                                       token_checked=checked)["hold"]
+                    result = self.server.send_holds.result(held, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(result, send_hold.HeldResponse), result
+                    refused = token == "wrong" and not checked
+                    self.assertEqual((result.status, saved.call_count), (403, 0) if refused else (400, 1), result.body)
+
     def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
         case = self.review_fixture(changes=1)
         keeper = case.prepare_list_handoff('C1')
@@ -4242,6 +4260,18 @@ const until=async(test,message)=>{
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
 
+    def test_closed_rows_read_the_status_of_their_reviews_from_their_own_address(self) -> None:
+        _ = self.review_fixture(changes=1)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Closed work", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        _ = the_list.link(owner, item.id, (f"proposal/{self.root / 'removed proposal.md'}",), source="nate")
+        _ = the_list.close(owner, item.id, "The work is complete.", source="nate")
+        with patch.object(list_page, "counts_strip", side_effect=AssertionError("The Closed rows read the counts.")):
+            updates = self.request(f"{studio_page.PAGE_PATH}?{list_page.CLOSED_REVIEWS_QUERY}")
+        self.assertEqual(updates.status, 200)
+        self.assertIn(f'data-list-review-key="{owner}/{item.id}"'.encode(), updates.body)
+        self.assertIn(b"<span data-list-review-summary>Reviews done</span>", updates.body)
+
     def test_studio_reuses_linked_review_projection_until_a_source_changes(self) -> None:
         case = self.review_fixture(changes=1)
         members = staff.snapshot()
@@ -4602,7 +4632,7 @@ const until=async(test,message)=>{
   };
  });
  selectedForm.querySelector('button[value="answer"]').click();
- try {return await result;} finally {window.fetch=fetchBefore;}
+ return await result;
 })()
 """}, browser.session)
             self.assertNotIn('exceptionDetails', result, result)
@@ -4616,10 +4646,11 @@ const until=async(test,message)=>{
                 _ = browser.read(deadline)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_called_once()
+            self.assertEqual(sent.call_args.args[0], list_records.load(keeper, identity).producer)
+            self.assertIn(words, cast(str, sent.call_args.args[2]))
             saved = list_records.load(keeper, identity)
             feedback, = (row for row in the_list.feedback_requests(saved).values() if row.action == "not-applied")
             self.assertEqual((feedback.form_words, feedback.recipient), (words, saved.producer))
-            self.assertIn(words, str(sent.call_args))
 
     def test_studio_and_full_review_card_load_attachments_from_the_same_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -5376,13 +5407,18 @@ const until=async(test,message)=>{
             fields = {"keeper": morty.id, "id": item.id, "request": request,
                     "token": list_page.request_token(self.root, morty.id, item.id, request),
                     "action": "read", "words": "Explain this simply.", "until": until}
-            verdict = {**fields, "action": "not works", "words": "x" * 10001}
-            code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
-            self.assertEqual(code, 400)
-            self.assertEqual(json.loads(body), {
-                "reason": "Use at most 10,000 characters for Not fixed.",
-                "not_fixed_receipt": {"request": request, "state": "refused"},
-            })
+            with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):
+                bug = the_list.add(morty.id, "Check the repair", owner=morty.id, source="nate",
+                                   changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
+            signed, token = list_page.signed_item_request(list_page.ListRecord(morty.id, bug), list_page.form_secret(self.root))
+            verdict = {**fields, "id": bug.id, "request": signed, "token": token,
+                       "action": "not works", "words": "x" * 10001, "until": ""}
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
+            self.assertEqual(code, 200, body)
+            self.assertEqual(json.loads(body)["not_fixed_receipt"], {"request": signed, "state": "delivered"})
+            saved = list_records.load(morty.id, bug.id)
+            self.assertEqual(the_list.feedback_requests(saved)[signed].words, verdict["words"])
             for action in ("tell", "question"):
                 for words in ("", " \t\n "):
                     with self.subTest(action=action, words=words):
@@ -5398,6 +5434,8 @@ const until=async(test,message)=>{
                     before = list_records.load(morty.id, item.id)
                     self.assertEqual(self.post(list_page.PAGE_PATH, urlencode({**fields, "token": "bad"}))[0], 400)
                     self.assertEqual(list_records.load(morty.id, item.id), before)
+                    # A refused save can end after its reply. The next save of the item then goes through a hold.
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     sent.clear()
                     completed.clear()
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
@@ -5430,20 +5468,10 @@ const until=async(test,message)=>{
             _ = list_page.submit(self.root, urlencode(fields))
             sent.clear()
             recovered = threading.Event()
-            recover = list_page.recover_pending
-            def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                                   stopping: Callable[[], bool]) -> None:
-                try:
-                    recover(ledger, send_notice=send_notice, stopping=stopping)
-                finally:
-                    recovered.set()
-            with patch.object(list_page, "recover_pending", side_effect=recover_and_finish):
-                restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-                try:
-                    self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-                    self.assertTrue(sent.is_set())
-                finally:
-                    restarted.server_close()
+            with (patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+                  self.restarted_server()):
+                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(sent.is_set())
 
     def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
         _ = self.enterContext(patch.object(self.server, "service_actions"))

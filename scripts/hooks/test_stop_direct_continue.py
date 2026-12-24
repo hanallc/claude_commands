@@ -24,6 +24,7 @@ from scripts.hooks.test_berth_hook import HookParent
 from scripts.production import staff
 from scripts.agents import remote
 from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -32,8 +33,8 @@ from scripts.lint.memory_test_support import write_config_fixture
 
 
 HOOK = Path(__file__).with_name("stop-direct-continue.py")
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="stop-direct-bytecode-")
 STOP = HookParent(str(HOOK), "scripts.hooks.context_usage", "scripts.hooks.conversation_pause", "scripts.direct.progress_history",
                   "scripts.lint.ended_work", "scripts.production.unit_queue", "scripts.agents.detached_runs",
@@ -179,7 +180,7 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         # This environment inherits no PYTHONPATH, so the hook path is the only entry.
         environment = startup_environment({
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
-            "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
+            **child_bytecode_environment(Path(BYTECODE.name)), "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(root / "state"),
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "UNIT_QUEUE_STATE_DIR": str(root / "unit-queue"),
