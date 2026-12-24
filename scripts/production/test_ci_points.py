@@ -77,7 +77,9 @@ reply=$(jq -cn --slurpfile result "$state/ci-result.json" --slurpfile others "$s
     (if $args[0:2] == ["repo", "view"] then {nameWithOwner:"example/example"}
      elif $args[0:2] == ["run", "list"] then [$result[0] | {databaseId:123, headSha, status, conclusion}]
      elif $args[0:2] == ["run", "view"] then
-         (first($others[0][] | select((.databaseId | tostring) == $args[2])) // $result[0])
+         ($args[($args | index("--json")) + 1] / ",") as $fields |
+         (first($others[0][] | select((.databaseId | tostring) == $args[2])) // $result[0]) |
+         with_entries(select(.key as $key | $fields | index($key)))
      elif $args[0:2] == ["run", "watch"] then {code:(if $result[0].conclusion == "success" then 0 else 1 end)}
      else {code:99} end)' -- "$@")
 printf '%s\n' "${reply%%$'\n'*}" >> "$state/calls.jsonl"
@@ -97,6 +99,21 @@ if [[ ${1:-} == api && " $* " == *'/actions/workflows?'* ]]; then
         exit 9
     fi
     jq -r "${@: -1}" "$state/registered-workflows.json"
+    exit 0
+fi
+if [[ ${1:-} == api && " $* " == *'/actions/runs/'* ]]; then
+    [[ " $* " == *' --hostname github.com --paginate repos/example/'*'/actions/runs/123/jobs?filter=all&per_page=30 --jq '* ]]
+    if [[ -f "$state/fail-attempts" ]]; then
+        printf 'Could not list jobs\n' >&2
+        exit 9
+    fi
+    if [[ -f "$state/no-attempts" ]]; then
+        exit 0
+    fi
+    # The two documents are two pages.
+    { cat "$state/earlier-attempts.json"
+      jq '{jobs: [.attempt as $attempt | .jobs[] | {name, conclusion, steps, run_attempt: $attempt}]}' "$state/ci-result.json"
+    } | jq -r "${@: -1}"
     exit 0
 fi
 if [[ ${GH_REPO:-} == github.com/fork/other && " $* " != *' --repo github.com/example/example '* ]]; then
@@ -162,6 +179,10 @@ fi
 if [[ ${1:-} == run && ${2:-} == watch && -n ${CI_POINTS_TEST_WATCH_HOOK:-} ]]; then
     "${TEST_PYTHON:?}" "$CI_POINTS_TEST_WATCH_HOOK"
 fi
+if [[ ${1:-} == run && ${2:-} == view && -f "$state/fail-view-${3:-}" ]]; then
+    printf 'Could not read the run\n' >&2
+    exit 9
+fi
 case "$answer" in
     '{"code":0}') exit 0 ;;
     '{"code":1}') exit 1 ;;
@@ -192,17 +213,25 @@ def workflow_source(events: object, job_name: str = "Test Suite") -> str:
     return json.dumps({"on": events, "jobs": {"checks": job}}) + "\n"
 
 
+class CiStepResult(TypedDict):
+    name: str
+    conclusion: str
+
+
 class CiJobResult(TypedDict):
     name: str
     status: str
     conclusion: str
     completedAt: str
+    steps: list[CiStepResult]
 
 
-def ci_job(name: str, conclusion: str = "success", ended: str = "2026-12-24T16:30:00Z") -> CiJobResult:
+def ci_job(name: str, conclusion: str = "success", ended: str = "2026-12-24T16:30:00Z", *,
+           test_step: str = "success") -> CiJobResult:
     """Return a job as gh shows it. An empty conclusion is an open job."""
     return {"name": name, "status": "completed" if conclusion else "queued", "conclusion": conclusion,
-            "completedAt": ended if conclusion else "0001-01-01T00:00:00Z"}
+            "completedAt": ended if conclusion else "0001-01-01T00:00:00Z",
+            "steps": [{"name": "Run tests", "conclusion": test_step}]}
 
 
 def replace_job(jobs: tuple[CiJobResult, ...], *changed: CiJobResult) -> tuple[CiJobResult, ...]:
@@ -362,6 +391,7 @@ class CiPointsTests(unittest.TestCase):
         self.write(self.stub_state / "dispatch-runs.json", "[]\n")
         self.write(self.stub_state / "dispatched-runs.json", "[]\n")
         self.write(self.stub_state / "other-runs.json", "[]\n")
+        self.write(self.stub_state / "earlier-attempts.json", '{"jobs": []}\n')
 
     def stub(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1385,7 +1415,7 @@ PY
             _ = staff.set_doc(owner.id, staff.LiveDoc(local_machine(), legacy))
             _ = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc(local_machine(), document))
         cargo_state = self.state / "cargo-liner"
-        self.write(cargo_state / "ci_run.json", json.dumps({"repo": "example/cargo-liner", "run_id": "123", "tip": tip}))
+        self.write(cargo_state / "ci_run.json", json.dumps({"repo": "github.com/example/cargo-liner", "run_id": "123", "tip": tip}))
         return cargo_state
 
     def test_collect_checks_required_jobs_on_the_production_tip(self) -> None:
@@ -1426,9 +1456,10 @@ PY
 
     def collect_beside(self, recorded: tuple[CiJobResult, ...], other: tuple[CiJobResult, ...] = GREEN_JOBS, *,
                        status: str = "completed", conclusion: str = "failure", cargo_liner: bool = False,
-                       other_status: str = "completed", other_conclusion: str = "success",
+                       other_status: str = "completed", other_conclusion: str = "success", workflow: int = 7,
+                       later: tuple[tuple[CiJobResult, ...], ...] = (),
                        **other_fields: object) -> subprocess.CompletedProcess[str]:
-        """Collect recorded run 123 while run 456 of the same commit exists."""
+        """Collect recorded run 123, in attempt 2, while run 456 and the later runs of the same commit exist."""
         tip = self.git("rev-parse", "production")
         if cargo_liner:
             state = self.cargo_liner_state()
@@ -1436,21 +1467,42 @@ PY
             state = self.state
             self.write(state / "ci_run.json", json.dumps({"repo": PUSH_REPO, "run_id": "123", "tip": tip}))
         run: dict[str, object] = {"headSha": tip, "event": "push", "workflowDatabaseId": 7}
+        green: dict[str, object] = {**run, "status": "completed", "conclusion": "success"}
         self.write(self.stub_state / "ci-result.json", json.dumps({
-            **run, "databaseId": 123, "status": status, "conclusion": conclusion if status == "completed" else "",
-            "jobs": recorded}))
+            **run, "databaseId": 123, "attempt": 2, "workflowDatabaseId": workflow, "status": status,
+            "conclusion": conclusion if status == "completed" else "", "jobs": recorded}))
         self.write(self.stub_state / "other-runs.json", json.dumps([{
             **run, "databaseId": 456, "status": other_status, "conclusion": other_conclusion, "jobs": other,
-            **other_fields}]))
+            **other_fields}, *({**green, "databaseId": 457 + index, "jobs": jobs} for index, jobs in enumerate(later))]))
         return self.run_ci("ci", "collect", "--state-dir", str(state),
                            production="cargo-liner" if cargo_liner else "example")
 
     def gh_steps(self) -> list[str]:
         return [call[1] for call in self.calls("gh") if call[0] == "run"]
 
-    def assert_accepted(self, result: subprocess.CompletedProcess[str], *texts: str) -> None:
+    def earlier_attempt(self, *jobs: CiJobResult) -> None:
+        self.write(self.stub_state / "earlier-attempts.json",
+                   json.dumps({"jobs": [{**job, "run_attempt": 1} for job in jobs]}))
+
+    def end_during_watch(self, *jobs: CiJobResult) -> None:
+        """End the recorded run without success and with these jobs during gh run watch."""
+        self.write(self.stub_state / "after-watch.json",
+                   json.dumps({"status": "completed", "conclusion": "failure", "jobs": jobs}))
+        hook = self.stub_state / "end-during-watch.py"
+        self.write(hook, textwrap.dedent('''\
+            import json, os
+            from pathlib import Path
+
+            state = Path(os.environ["CI_POINTS_TEST_STATE"])
+            result = json.loads((state / "ci-result.json").read_text())
+            result.update(json.loads((state / "after-watch.json").read_text()))
+            (state / "ci-result.json").write_text(json.dumps(result))
+            '''))
+        self.env["CI_POINTS_TEST_WATCH_HOOK"] = str(hook)
+
+    def assert_accepted(self, result: subprocess.CompletedProcess[str], *texts: str, run_id: int = 456) -> None:
         self.assert_step(result, "ci collect", True)
-        for text in ("run 456 green on", "accepted for run 123", *texts):
+        for text in (f"run {run_id} green on", "accepted for run 123", *texts):
             self.assertIn(text, result.stdout)
         self.assertEqual(result.stdout.splitlines()[-1], f"--ci-green {self.git('rev-parse', 'production')}")
 
@@ -1460,6 +1512,10 @@ PY
             self.assertIn(text, result.stdout)
         self.assertNotIn("--ci-green", result.stdout)
         self.assertEqual(list(self.state.rglob("ci_points.json")), [])
+
+    def assert_refused_without_a_search(self, result: subprocess.CompletedProcess[str], *texts: str) -> None:
+        self.assert_refused(result, *texts)
+        self.assertNotIn("list", self.gh_steps())
 
     def test_collect_accepts_another_run_after_a_cancelled_job(self) -> None:
         self.assert_accepted(self.collect_beside(CANCELLED_JOBS), "(macOS cancelled)")
@@ -1479,22 +1535,25 @@ PY
                          {"count": 0, "tip": self.git("rev-parse", "production"), "policy": "cargo-liner"})
 
     def test_collect_without_detect_changes_waits_for_the_recorded_run(self) -> None:
-        hook = self.stub_state / "end-during-watch.py"
-        self.write(hook, textwrap.dedent('''\
-            import json, os
-            from pathlib import Path
-
-            path = Path(os.environ["CI_POINTS_TEST_STATE"]) / "ci-result.json"
-            result = json.loads(path.read_text())
-            result.update(status="completed", conclusion="failure")
-            result["jobs"][-1].update(status="completed", conclusion="cancelled", completedAt="2026-12-24T16:43:29Z")
-            path.write_text(json.dumps(result))
-            '''))
-        self.env["CI_POINTS_TEST_WATCH_HOOK"] = str(hook)
+        self.end_during_watch(*without_job(CANCELLED_JOBS, "Detect Changes"))
         jobs = without_job(GREEN_JOBS, "Detect Changes")
         result = self.collect_beside(replace_job(jobs, ci_job("macOS", "")), jobs, status="in_progress")
         self.assert_accepted(result, "(macOS cancelled)")
         self.assertEqual(self.gh_steps(), ["view", "watch", "view", "list", "view"])
+
+    def test_collect_waits_when_detect_changes_is_open(self) -> None:
+        self.end_during_watch(*CANCELLED_JOBS)
+        recorded = replace_job(GREEN_JOBS, ci_job("Detect Changes", ""), ci_job("macOS", ""))
+        self.assert_accepted(self.collect_beside(recorded, status="in_progress"), "(macOS cancelled)")
+        self.assertEqual(self.gh_steps(), ["view", "watch", "view", "list", "view"])
+
+    def test_collect_accepts_another_run_when_an_earlier_failure_is_green_now(self) -> None:
+        self.earlier_attempt(ci_job("Test Suite", "failure", test_step="failure"))
+        self.assert_accepted(self.collect_beside(CANCELLED_JOBS), "(macOS cancelled)")
+
+    def test_collect_accepts_the_second_run_when_the_first_is_refused(self) -> None:
+        result = self.collect_beside(CANCELLED_JOBS, CANCELLED_JOBS, later=(GREEN_JOBS,))
+        self.assert_accepted(result, run_id=457)
 
     def test_collect_makes_no_search_when_the_recorded_run_is_green(self) -> None:
         result = self.collect_beside(GREEN_JOBS, conclusion="success")
@@ -1506,13 +1565,48 @@ PY
 
     def test_collect_refuses_a_failed_job_of_the_recorded_run_without_a_search(self) -> None:
         recorded = replace_job(CANCELLED_JOBS, ci_job("Test Suite", "failure"))
-        self.assert_refused(self.collect_beside(recorded), "Test Suite (failure)")
-        self.assertNotIn("list", self.gh_steps())
+        self.assert_refused_without_a_search(self.collect_beside(recorded), "Test Suite (attempt 2: failure)")
 
     def test_collect_refuses_a_timed_out_job_of_the_recorded_run_without_a_search(self) -> None:
         recorded = replace_job(GREEN_JOBS, ci_job("macOS", "timed_out"))
-        self.assert_refused(self.collect_beside(recorded), "macOS (timed_out)")
-        self.assertNotIn("list", self.gh_steps())
+        self.assert_refused_without_a_search(self.collect_beside(recorded), "macOS (attempt 2: timed_out)")
+
+    def test_collect_refuses_a_failure_in_an_earlier_attempt_of_an_open_job(self) -> None:
+        self.earlier_attempt(ci_job("macOS", "failure"))
+        recorded = replace_job(GREEN_JOBS, ci_job("macOS", ""))
+        self.assert_refused_without_a_search(self.collect_beside(recorded, status="queued"),
+                                             "macOS (attempt 1: failure)")
+
+    def test_collect_refuses_a_failed_step_in_an_open_job(self) -> None:
+        recorded = replace_job(GREEN_JOBS, ci_job("macOS", "", test_step="failure"))
+        self.assert_refused_without_a_search(self.collect_beside(recorded, status="in_progress"),
+                                             "macOS (attempt 2: step Run tests failure)")
+
+    def test_collect_refuses_a_failed_step_in_a_cancelled_job(self) -> None:
+        recorded = replace_job(GREEN_JOBS, ci_job("macOS", "cancelled", CANCELLED_AT, test_step="timed_out"))
+        self.assert_refused_without_a_search(self.collect_beside(recorded),
+                                             "macOS (attempt 2: step Run tests timed_out)")
+
+    def test_collect_keeps_the_recorded_reason_when_the_attempts_call_fails(self) -> None:
+        _ = (self.stub_state / "fail-attempts").touch()
+        self.assert_refused_without_a_search(self.collect_beside(CANCELLED_JOBS), "rerun macOS on", "(cancelled)",
+                                             "cannot read the attempts of run 123: ", "Could not list jobs")
+
+    def test_collect_refuses_when_the_attempts_do_not_list_the_jobs(self) -> None:
+        _ = (self.stub_state / "no-attempts").touch()
+        self.assert_refused_without_a_search(self.collect_beside(CANCELLED_JOBS), "the attempts of run 123 do not list")
+
+    def test_collect_refuses_a_recorded_run_with_no_jobs(self) -> None:
+        self.assert_refused_without_a_search(self.collect_beside(()), "run 123 has no job results")
+
+    def test_collect_refuses_a_recorded_run_with_no_workflow_id(self) -> None:
+        self.assert_refused_without_a_search(self.collect_beside(CANCELLED_JOBS, workflow=0),
+                                             "run 123 names no workflow")
+
+    def test_collect_refuses_a_cargo_liner_run_with_no_detect_changes(self) -> None:
+        result = self.collect_beside(without_job(CARGO_CANCELLED_JOBS, "Detect Changes"), CARGO_GREEN_JOBS,
+                                     cargo_liner=True)
+        self.assert_refused_without_a_search(result, "Detect Changes of run 123 is not green")
 
     def test_collect_refuses_when_detect_changes_is_not_green(self) -> None:
         recorded = replace_job(CANCELLED_JOBS, ci_job("Detect Changes", "cancelled"))
@@ -1553,6 +1647,20 @@ PY
     def test_collect_refuses_a_skip_when_a_cancelled_job_has_no_end_time(self) -> None:
         recorded = replace_job(CANCELLED_JOBS, ci_job("macOS", "cancelled", ""))
         self.assert_refused(self.collect_beside(recorded), "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_a_skip_after_the_earliest_of_two_cancelled_jobs(self) -> None:
+        recorded = (*CANCELLED_JOBS, ci_job("Windows", "cancelled", "2026-12-24T16:20:00Z"))
+        self.assert_refused(self.collect_beside(recorded, (*GREEN_JOBS, ci_job("Windows"))),
+                            "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_a_skip_in_a_cancelled_run(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, conclusion="cancelled"),
+                            "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_another_run_that_it_cannot_read(self) -> None:
+        _ = (self.stub_state / "fail-view-456").touch()
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS), "rerun macOS on",
+                            "run 456: cannot read the run: ", "Could not read the run")
 
     def test_collect_refuses_another_run_on_a_different_commit(self) -> None:
         self.assert_refused(self.collect_beside(CANCELLED_JOBS, headSha="f" * 40), f"run 456: ran on {'f' * 40}")

@@ -1472,15 +1472,23 @@ The 2026-11-24 change removed the review watch and its push.
   - Dispatch: under the merge lock, `push_direct.sh --dispatch-published` checks that origin's branch tip is the published commit. It lists `workflow_dispatch` runs of the workflow on that branch and commit (`--repo`, at most 100). It follows the newest unfinished run, reuses the newest completed run when it succeeded, and otherwise dispatches once. The follow step polls outside the lock with the same selection and never dispatches. A run list that lags can let a later retry start a second run on the same commit.
   - A failed run still runs the `--cancel-prior` step before `ci start` exits with the failure.
   - An `ssh.github.com` (SSH over 443) remote uses `github.com` for GitHub API calls and run links.
-- `ci collect`: takes the tip and its code-merge count, then reads the recorded run with `gh run view`. It stops there when that run is completed without success, or when a different run replaces it. Otherwise it waits with `gh run watch --exit-status` and reads the run again.
-  - Recorded run: it passes only when `headSha` equals the validated tip and the current tip, the run is `completed` and concluded `success`, job `Test Suite` succeeded, and every other job succeeded or was skipped. For cargo-liner, each required job must succeed, each conditional job must succeed or be skipped, and no job name can be missing, unknown or double.
-  - Other run: when the recorded run is not green, it looks for another push run of the same workflow in the same repository on the same commit. It does not wait for the end of the recorded run when the other run is sufficient. All of these conditions apply:
-    1. Each job of the recorded run is `success`, `skipped`, `cancelled` or open. A job with a different end, such as `failure` or `timed_out`, refuses without a search. Rerun a flaky test.
-    2. `Detect Changes` of the recorded run is green. A repository without this job waits for the end of the recorded run.
-    3. The other run passes the rules for a recorded run.
-    4. Each job of the two runs has `success` in the other run, unless the recorded run skipped that job. A skip counts only when it ended before the first cancelled job ended, because GitHub also skips a job when a job that it needs is cancelled.
-    5. No job name is double in one of the two runs.
-  - Result: it records `{count, tip}`, and for cargo-liner also `policy`, in `ci_points.json`. It names the run that it accepted and why, and prints `--ci-green <tip>` as the last line, which `promote-main` and `wrap` take as is. Anything else is `ci collect: failed — rerun <check> on <tip>: …`, with no flag and with the reason for each other run. A missing or empty `headSha` is never a pass.
+- `ci collect`: takes the tip and its code-merge count, then reads the recorded run with `gh run view`.
+  - Wait: it does not wait when the recorded run is completed and not green, or when a different run replaces it. Otherwise it waits with `gh run watch --exit-status` and reads the run again.
+  - Commit: `headSha` must equal the validated tip and the current tip. A missing or empty `headSha` is never a pass.
+  - Green run: the run is `completed` and concluded `success`. Job `Test Suite` succeeded, and every other job succeeded or was skipped.
+  - Green cargo-liner run: each required job succeeded, and each conditional job succeeded or was skipped. A job with an unknown name must succeed. No job name can be missing or double.
+  - Other run: when the recorded run is not green, it looks for another push run. That run has the same repository, workflow and commit. All of these conditions apply:
+    1. No job of the recorded run failed. A job failed when it ended other than `success`, `skipped` or `cancelled`, or when one of its steps failed or timed out.
+    2. Condition 1 applies to every attempt, because `gh run view` shows only the newest attempt. A job that is `success` in the newest attempt is not a failed job. Rerun a flaky test.
+    3. A failed job refuses before the search for other runs. The output names the job, the attempt and the end. A GitHub error in the read of the attempts is also a refusal.
+    4. `Detect Changes` of the recorded run is green. For cargo-liner, a missing `Detect Changes` is a refusal. It is also a refusal when only the other run has that job.
+    5. A repository without `Detect Changes` waits for the end of the recorded run.
+    6. The other run is a green run by the rules above.
+    7. Each job of the two runs has `success` in the other run, unless the recorded run skipped that job.
+    8. A skip counts only when it ended before the first cancelled job ended. GitHub also skips a job when a job that it needs is cancelled. In a run that concluded `cancelled`, no skip counts.
+    9. No job name is double in one of the two runs.
+  - Pass: it records `{count, tip}` in `ci_points.json`, and for cargo-liner also `policy`. It names the run that it accepted and why. The last line is `--ci-green <tip>`, which `promote-main` and `wrap` take as is.
+  - Refusal: it prints `ci collect: failed — rerun <check> on <tip>: …` with no flag. The line gives the reason for each other run that it read.
 - `notice clear <gate>` requires the code merge.
   It drafts `send <waiting unit>: <gate> clear — <unit> phase <N> is on <merge branch> as <merge hash>. Merge <merge branch> and continue.`
   `notice lift <gate> --log <path>` drafts `send <waiting unit>: <gate> lifted — your tests pass without <unit> phase <N> (<log>). Continue.`

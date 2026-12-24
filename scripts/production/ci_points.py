@@ -39,6 +39,18 @@ REQUIRED_CI_JOB = "Test Suite"
 # gh gives the year 0001 to a job that has not ended.
 RUN_TIME = re.compile(r"[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
+# GitHub sends the steps of each job. For a run with nine attempts, a page of 100 jobs gave HTTP 502.
+JOB_ATTEMPTS_PAGE_SIZE = 30
+# One row for each job of each attempt: name, conclusion, failed steps, attempt.
+JOB_ATTEMPTS_FILTER = r"""
+.jobs[] | [.name, .conclusion // "",
+           ([.steps[]? | select(.conclusion == "failure" or .conclusion == "timed_out")
+             | "step \(.name) \(.conclusion)"] | join(", ")),
+           .run_attempt] | @tsv
+"""
+# A job with one of these ends did not fail. An open job has an empty conclusion.
+UNFAILED_CONCLUSIONS = frozenset({"success", "skipped", "cancelled", ""})
+
 
 class CiDue(NamedTuple):
     pass
@@ -67,6 +79,7 @@ class CiJob(NamedTuple):
 
 class CiView(NamedTuple):
     run_id: str
+    attempt: int
     head: str
     event: str
     workflow_id: int
@@ -460,13 +473,13 @@ def text_field(fields: dict[str, object], key: str) -> str:
 
 def run_view(run_id: str, repo: str, checkout: Path) -> CiView:
     output = required(command("ci collect", "gh", "run", "view", run_id, "--repo", repo, "--json",
-                              "headSha,event,workflowDatabaseId,status,conclusion,jobs", cwd=checkout), "ci collect")
+                              "attempt,headSha,event,workflowDatabaseId,status,conclusion,jobs", cwd=checkout), "ci collect")
     raw = cast(object, json.loads(output))
     if not isinstance(raw, dict):
         raise PointFailure("ci collect", "invalid GitHub run result")
     view = cast(dict[str, object], raw)
     head = text_field(view, "headSha")
-    workflow_id = view.get("workflowDatabaseId")
+    attempt, workflow_id = view.get("attempt"), view.get("workflowDatabaseId")
     jobs: list[CiJob] = []
     jobs_fault = ""
     raw_jobs = view.get("jobs")
@@ -480,8 +493,9 @@ def run_view(run_id: str, repo: str, checkout: Path) -> CiView:
                               text_field(job, "completedAt")))
     else:
         jobs_fault = f"CI on {head} has no job results"
-    return CiView(run_id, head, text_field(view, "event"), workflow_id if isinstance(workflow_id, int) else 0,
-                  text_field(view, "status"), text_field(view, "conclusion"), tuple(jobs), jobs_fault)
+    return CiView(run_id, attempt if isinstance(attempt, int) else 0, head, text_field(view, "event"),
+                  workflow_id if isinstance(workflow_id, int) else 0, text_field(view, "status"),
+                  text_field(view, "conclusion"), tuple(jobs), jobs_fault)
 
 
 def recorded_view(run: CiRun, tip: str, checkout: Path) -> CiView:
@@ -523,15 +537,18 @@ def double_names(view: CiView) -> set[str]:
     return {name for name in names if names.count(name) > 1}
 
 
+def failed_jobs_refusal(failed: list[str]) -> str:
+    return f"another run cannot replace failed jobs: {', '.join(failed)}"
+
+
 def search_refusal(recorded: CiView, cargo_liner: bool) -> str:
     """Say why no other run can replace the recorded run, or return an empty text."""
     if recorded.jobs_fault or not recorded.jobs:
         return f"run {recorded.run_id} has no job results to compare with another run"
-    failed = [f"{job.name} ({job.conclusion or 'no conclusion'})" for job in recorded.jobs
-              if job.conclusion not in ("success", "skipped", "cancelled")
-              and (job.conclusion or job.status == "completed")]
+    failed = [f"{job.name} (attempt {recorded.attempt}: {job.conclusion or 'no conclusion'})" for job in recorded.jobs
+              if job.conclusion not in UNFAILED_CONCLUSIONS or (job.status == "completed" and not job.conclusion)]
     if failed:
-        return f"another run cannot replace failed jobs: {', '.join(failed)}"
+        return failed_jobs_refusal(failed)
     if doubles := double_names(recorded):
         return f"run {recorded.run_id} has a double job name: {', '.join(sorted(doubles))}"
     detect = [job for job in recorded.jobs if job.name == DETECT_CHANGES_JOB]
@@ -543,12 +560,40 @@ def search_refusal(recorded: CiView, cargo_liner: bool) -> str:
     return "" if recorded.workflow_id else f"run {recorded.run_id} names no workflow"
 
 
+def attempts_refusal(run: CiRun, recorded: CiView, checkout: Path) -> str:
+    """Name each job that failed in an attempt and is not green now, or return an empty text.
+
+    The run view shows only the newest attempt, so a rerun hides a failure there.
+    An open or cancelled job can already have a failed step.
+    """
+    host, _, repo = run.repo.partition("/")
+    rows = required(command("ci collect", "gh", "api", "--hostname", host, "--paginate",
+                            f"repos/{repo}/actions/runs/{run.run_id}/jobs?filter=all&per_page={JOB_ATTEMPTS_PAGE_SIZE}",
+                            "--jq", JOB_ATTEMPTS_FILTER, cwd=checkout), "ci collect").splitlines()
+    green = {job.name for job in recorded.jobs if job.status == "completed" and job.conclusion == "success"}
+    listed: set[str] = set()
+    failed: list[str] = []
+    for row in rows:
+        name, conclusion, failed_steps, attempt = row.split("\t")
+        listed.add(name)
+        end = failed_steps if conclusion in UNFAILED_CONCLUSIONS else conclusion
+        if end and name not in green:
+            failed.append(f"{name} (attempt {attempt}: {end})")
+    if failed:
+        return failed_jobs_refusal(failed)
+    missing = {job.name for job in recorded.jobs} - listed
+    return f"the attempts of run {run.run_id} do not list {', '.join(sorted(missing))}" if missing else ""
+
+
 def proven_skips(recorded: CiView) -> set[str]:
     """Return the jobs that ended as skipped before the first cancelled job ended.
 
     GitHub also skips a job when a job that it needs is cancelled. GitHub times
-    have whole seconds, so a skip in the same second proves nothing.
+    have whole seconds, so a skip in the same second proves nothing. A cancel of
+    the whole run can skip a waiting job before a running job stops.
     """
+    if recorded.conclusion == "cancelled":
+        return set()
     cancelled = [job.completed_at for job in recorded.jobs if job.conclusion == "cancelled"]
     if not all(RUN_TIME.fullmatch(ended) for ended in cancelled):
         return set()
@@ -581,6 +626,12 @@ def other_run_refusal(recorded: CiView, other: CiView, cargo_liner: bool) -> str
 
 def other_green_run(run: CiRun, recorded: CiView, cargo_liner: bool, checkout: Path) -> CiView | NoOtherRun:
     if refusal := search_refusal(recorded, cargo_liner):
+        return NoOtherRun(refusal)
+    try:
+        refusal = attempts_refusal(run, recorded, checkout)
+    except (PointFailure, ValueError) as error:
+        refusal = f"cannot read the attempts of run {run.run_id}: {error}"
+    if refusal:
         return NoOtherRun(refusal)
     try:
         run_ids = required(command("ci collect", "gh", "run", "list", "--repo", run.repo,
