@@ -7179,10 +7179,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Record the page the console shows, and name the other pages that hold new items."""
         server = cast(ReviewLinksServer, self.server)
 
-        def waiting_review(request: console.NewsRequest) -> frozenset[str]:
+        def waiting_review(request: console.NewsRequest) -> frozenset[str] | console.PageNotRead:
             snapshot = server.review_cache.published()
             if isinstance(snapshot, review_page.SnapshotUnavailable):
-                raise ValueError("The Review snapshot is not available.")
+                return console.PageNotRead.NO_RESULT
             return review_page.waiting_items(request, snapshot=snapshot)
 
         def read_items(pages: tuple[console.ConsolePage, ...]) -> console.NewsItemSets:
@@ -7212,7 +7212,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 # Rebuilds has no navigation entry, so its request uses an empty name.
                 if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")
-                fresh = server.news_items.report(pages, identity, read_items=read_items)
+                answer = server.news_items.report(pages, identity, read_items=read_items)
                 menu = console.menu_version(pages, server.console_rebuilds())
         except ValueError as error:
             self.browser_failure(400, "Name one console page.", error)
@@ -7220,7 +7220,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ImportError) as error:
             self.browser_failure(503, "The console is not available.", error)
             return
-        self.json_response(200, {"new": list(fresh), "menu": menu})
+        payload: dict[str, object] = {"new": list(answer.new), "menu": menu}
+        if answer.not_read:
+            payload["not_read"] = list(answer.not_read)
+        self.json_response(200, payload)
 
     def is_disks_endpoint(self, name: str) -> bool:
         """Match an endpoint beside the Disks page."""

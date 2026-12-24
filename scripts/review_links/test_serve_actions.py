@@ -3405,6 +3405,31 @@ const until=async(test,message)=>{
             self.assertTrue(cache.readers.review.active())
             self.assertFalse(cache.readers.studio.active())
 
+    def test_news_says_that_review_is_not_read_until_its_first_build(self) -> None:
+        case = self.review_fixture()
+        # With this file, the cache builds its first snapshot before the test can ask.
+        (case.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST).unlink()
+        cache = self.accounts_news_cache(case.root)
+        _ = case.question()
+        console.update_seen_items(case.root, "review", lambda _: frozenset({"old question"}))
+        seen = case.root / change_page.CONSOLE_FOLDER / console.SEEN_NAME
+        before = seen.read_bytes()
+        # The clock stands still, so only an incomplete collection makes the server collect again.
+        with patch.object(console, "monotonic", return_value=100.0):
+            for opened in ("accounts", "review"):
+                with self.subTest(opened=opened):
+                    self.assertEqual(self.post("/console/news", "open=" + opened),
+                                     (200, b'{"new": [], "menu": "menu", "not_read": ["review"]}'))
+                    self.assertEqual(seen.read_bytes(), before)
+            published = threading.Event()
+            cache.on_review_publication = published.set
+            cache.start()
+            cache.invalidate()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+            self.assertEqual(self.post("/console/news", "open=accounts"), (200, b'{"new": ["review"], "menu": "menu"}'))
+            self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": [], "menu": "menu"}'))
+            self.assertEqual(self.accounts_news(), [])
+
     @contextmanager
     def hold_review_check(self) -> Generator[threading.Event]:
         held, release = threading.Event(), threading.Event()
@@ -3574,7 +3599,7 @@ const until=async(test,message)=>{
 
         def report_together(pages: tuple[console.ConsolePage, ...], opened: str, *,
                             read_items: Callable[[tuple[console.ConsolePage, ...]], console.NewsItemSets]
-                            ) -> tuple[str, ...]:
+                            ) -> console.NewsAnswer:
             _ = tabs.wait(timeout=TEST_HANG_GUARD_SECS)
             return report(pages, opened, read_items=read_items)
 
@@ -3593,6 +3618,11 @@ const until=async(test,message)=>{
             patch.object(list_page, "waiting_updates", side_effect=hold_items) as read,
             ThreadPoolExecutor(max_workers=4) as workers,
         ):
+            # The server does not share a collection from before the first Review build.
+            published = threading.Event()
+            with patch.object(self.server.review_cache, "on_review_publication", published.set):
+                self.server.review_cache.invalidate()
+                self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
             requests = [workers.submit(self.post, "/console/news", f"open={page}")
                         for page in ("studio", "review", "settings", "images")]
             try:
