@@ -442,7 +442,8 @@ The present `listen` of cargo-courier refuses this command, because it still nee
 - At `session.start` it starts `<program> listen --session <id>` with `$.process.open`. `$.process.spawn` is not usable, because its input is `/dev/null` and `listen` ends with its input.
 - A clear, a resume or a branch gives the process another session ID, and no `session.start` fires. The module reads the ID again after `session.load`.
 - The same session ID starts nothing more. A new session ID closes a running `listen` and then starts a new one.
-- `listen` reads the holder of `claude-delivery` from the staff record and uses the generation of that row. If the row does not have this session yet, `listen` ends with an error, and the module starts it again after its wait.
+- `listen` does not read the staff record. It starts at any time and serves the session until its input ends. The endpoint belongs to the session. The sender reads the holder of `claude-delivery` from the staff record at each send.
+- A start of `listen` fails only while an old `listen` of the same session still holds the folder, or after a system error.
 - Each stdout line names the socket of one request. The module fetches the request one time and sends it one time with `$.session.send`. Requests run side by side.
 - The sender decides the result. The module writes no receipt and tries no request again.
 - When `listen` ends or cannot start, the module starts it again after 1 s. Each further wait doubles, to at most 60 s. A run of 60 s sets the wait to 1 s again.
