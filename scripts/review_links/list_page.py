@@ -12998,11 +12998,12 @@ async function restoreSavedWordsRetries(item,source,retry){
 }
 // The words of a lost Go, and unsent words that no field can take, go to the item's producer. They never count as a Go.
 async function sendLostGoWords(item,pressed=false){
- const key=item.dataset.key,failed=[];
+ const key=item.dataset.key;
  for(const [id,record] of [...(unresolvedActionWords.get(key) ?? [])]){
   if(!record.lost || record.sending || !record.data.get('words')?.trim()) continue;
   // The server can have stored the last send of unsent words, so a read of the state comes first.
   if(record.lost==='unsent' && !record.read) continue;
+  // The outbox sends these words again until the server answers, so only a refusal ends this send without a save.
   Object.assign(record,{sending:true,read:false});
   bindOpenActionWordsRetries(key);
   const body=new URLSearchParams(record.data);
@@ -13022,14 +13023,10 @@ async function sendLostGoWords(item,pressed=false){
    refreshAfterListSave(true);
   }catch(error){
    record.sending=false;
-   if(unsent && !refused) failed.push([record,error.message]);
-   else if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
+   if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
   }
   bindOpenActionWordsRetries(key);
  }
- // Each delivered text removes the notice of its ask, so the failures come last.
- for(const [record,reason] of failed)
-  if(unresolvedActionWords.get(key)?.get(goWordsId(record.data))===record) unsentGoNotice(item,record,reason);
 }
 // The outbox repeats a Go until the server answers, so these words can still arrive with their Go.
 function savingGoWords(data){

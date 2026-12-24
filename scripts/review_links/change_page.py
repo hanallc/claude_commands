@@ -4119,8 +4119,10 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                 outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
-        if isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt:
-            _ = _watch_message(status, delivery, (recipient,))
+        if (isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt
+                and _watch_message(status, delivery, (recipient,))):
+            # The sender keeps the words for this person, and the watch alerts if no receipt arrives.
+            return QuestionSendState.QUEUED
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
 
     try:
@@ -4129,7 +4131,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         page = delivery.page
         recipients: tuple[staff.StaffId | MissingRecipient, ...] = delivery.recipients or (MissingRecipient(),)
         failures: list[DeliveryFailure] = []
-        unknown = False
+        states: set[QuestionSendState] = set()
         error: Exception | None = None
         try:
             with exclusive(question_record.lock_path(page.review_list, question.question_id)):
@@ -4138,8 +4140,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                     outcome = send(recipient)
                     if isinstance(outcome, DeliveryFailure):
                         failures.append(outcome)
-                    elif outcome is QuestionSendState.UNKNOWN:
-                        unknown = True
+                    else:
+                        states.add(outcome)
         except Exception as failure:
             error = failure
         if isinstance(error, StaleQuestionAttempt):
@@ -4174,15 +4176,17 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             slots = status.slots(page, row)
             if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
                 return DeliveryUnconfirmed()
-            if unknown:
+            if QuestionSendState.UNKNOWN in states:
                 # The person can have the words. The question thread sends the same key again until a receipt arrives.
                 status.keep_unsent_question(delivery)
                 return DeliveryUnconfirmed()
-            if intent.kind == "question":
-                status.write_save_receipt(page, row, intent)
-            status.record_result_locked(delivery, NoFailedDelivery(), question_id=question.question_id)
+            queued = QuestionSendState.QUEUED in states
+            if not queued:
+                if intent.kind == "question":
+                    status.write_save_receipt(page, row, intent)
+                status.record_result_locked(delivery, NoFailedDelivery(), question_id=question.question_id)
             status.finish_intent_locked(delivery, slots, intent)
-        return DeliveryConfirmed()
+        return DeliveryUnconfirmed() if queued else DeliveryConfirmed()
     except (OSError, ValueError) as failure:
         _question_error(row, failure)
         status.keep_unsent_question(delivery)

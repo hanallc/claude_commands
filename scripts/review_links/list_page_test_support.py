@@ -3332,6 +3332,13 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   const ended=()=>{results++;};
   saveOutbox.send=(...values)=>{const answer=send(...values);answer.then(ended,ended);return answer;};
  }
+ // The server cannot answer this request, so the outbox sends it again.
+ const repeatPost=async()=>{
+  const count=requests.length;
+  top.addEventListener('console-save-failed',()=>queueMicrotask(()=>dispatchEvent(new Event('online'))),{once:true});
+  finishPost({status:503,reason:'Try again.'});
+  await waitForAction(()=>requests.length!==count);
+ };
  const waitForAction=async ready=>{
   const deadline=performance.now()+8000;
   while(!ready()){

@@ -6566,9 +6566,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             carries_words = bool(new_item_dialog.optional_feedback(fields.get("words", [""])[0]))
             label = "answer" if "answer" in fields else "Go"
-            with server.list_store_access(), server.staff_save_scope():
-                go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
-                                                   review_records=server.list_review_records())
+            try:
+                with server.list_store_access(), server.staff_save_scope():
+                    go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
+                                                       review_records=server.list_review_records())
+            except Exception:
+                # The page can read its row as soon as it has the reply.
+                sending.end()
+                raise
         except the_list.ActionChanged as error:
             self.keep_action(fields, str(error))
             return
