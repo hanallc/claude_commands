@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import final, override
@@ -18,6 +19,7 @@ from scripts.agents.shutdown_cli_test_support import (
 from scripts.lib import conf, git_rescue
 from scripts.lib.conf import UseConfiguredValue
 from scripts.production import staff, unit_move
+from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.worktree import worktrees
 
@@ -112,6 +114,28 @@ class RetireDiscardTests(RetireUnitFixture):
         self.assertEqual(git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/rescue"), self.ref(state))
         log = worktrees.discard_log().read_text(encoding="utf-8")
         self.assertIn(f"retired=alpha state={state} producer=boss ({self.producer_id}) copy={self.ref(state)}", log)
+
+    def test_one_command_moves_a_duty_and_saves_the_files(self) -> None:
+        duty = staff.Duty.SCRATCH_FOLDER_CLEANER
+        _ = staff.move_duty(duty, self.unit_staff_id)
+        unit = staff.duty_holder(staff.snapshot(), duty)
+        assert isinstance(unit, staff.StaffRow)
+        parent = staff.snapshot().parent_of(unit)
+        assert parent is not None
+        state = self.state()
+        with self.subTest("a refused recipient keeps the duty and the files"):
+            code, output = self.retire("--duty-to", f"{duty}={unit.id}", "--discard", state)
+            self.assertEqual(code, 1, output)
+            self.assert_team_stays()
+            self.assertEqual(staff.duty_holder(staff.snapshot(), duty), unit)
+            self.assertEqual(git(self.checkout, "for-each-ref", "refs/rescue"), "")
+        holder = replace(parent, duties=(duty,))
+        with mock.patch.object(shutdown, "retirement_production_of", return_value=read_production(holder)):
+            code, output = self.retire("--duty-to", f"{duty}={parent.id}", "--discard", state)
+        self.assertEqual(code, 0, output)
+        self.assert_team_ended()
+        self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+        self.assertEqual(self.saved(state, "work.txt"), "changed")
 
     def test_a_folder_with_only_new_files_is_saved_and_removed(self) -> None:
         _ = git(self.worktree, "checkout", "--", "work.txt")

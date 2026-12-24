@@ -3279,6 +3279,41 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     _copy_to_mac()
 
 
+# cargo-courier writes this file beside the staff record. A build of the live record takes less than 0.01 s.
+COURIER_INDEX = "staff.index.json"
+COURIER_INDEX_SECONDS = 5
+
+
+def _courier_program() -> str:
+    return conf.read("send").value("courier.program", str, default="cargo-courier")
+
+
+def _build_courier_index(path: Path) -> None:
+    """Give cargo-courier the index of the new record. A failure leaves the staff write complete.
+
+    The old index names the old record, so cargo-courier refuses it as stale. A private record gets no index.
+    """
+    import shutil
+    import subprocess
+
+    if "STAFF_FILE" in os.environ:
+        return
+    try:
+        program = _courier_program()
+        found = shutil.which(program)
+        if found is None:
+            if path.with_name(COURIER_INDEX).exists():
+                raise OSError(f"{program} is not in the PATH of this process")
+            return
+        built = subprocess.run([found, "staff-index", "build", "--staff", str(path)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                               timeout=COURIER_INDEX_SECONDS, check=False)
+        if built.returncode:
+            raise OSError(built.stderr or f"exit {built.returncode}")
+    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
+        print(f"staff: no new cargo-courier index: {' '.join(str(error).split())}", file=sys.stderr)
+
+
 def _copy_to_mac(*, detached: bool = True) -> None:
     """Send the latest default record under one lock, outside the writing process."""
     import subprocess
@@ -3317,6 +3352,13 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
     exit 1
 }
 mv -f "$temporary" "$directory/staff.json"
+PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+''' + f"program={shlex.quote(_courier_program())}\n" + '''if command -v "$program" >/dev/null; then
+    "$program" staff-index build --staff "$directory/staff.json" >/dev/null || {
+        echo "the Mac has the new record, but no new cargo-courier index" >&2
+        exit 1
+    }
+fi
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
         machine = remote.other_machine()
@@ -3328,7 +3370,7 @@ mv -f "$temporary" "$directory/staff.json"
         if result.returncode:
             reason = " ".join(result.stderr.split()) or f"ssh exited {result.returncode}"
             raise OSError(reason)
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
         print(f"staff: Mac copy failed: {' '.join(str(error).split())}", file=sys.stderr)
 
 
@@ -3570,6 +3612,8 @@ def _staff_transaction(
                 _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
+            # In the lock, so that an older index never replaces a newer one.
+            _build_courier_index(path)
         # Only a committed replacement of an existing session needs recovery.
         for member in proposed:
             prior = original.rows_by_id.get(member.id)
@@ -4967,11 +5011,14 @@ def end_live_switch(expected: StaffRow) -> StaffRow:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
-def fence_switch_owner(expected: StaffRow) -> StaffRow:
-    """Fence the expected native owner until a verified switch publishes a successor."""
+def fence_switch_owner(expected: StaffRow, *, new_family: str = "") -> StaffRow:
+    """Fence the expected native owner until a verified switch publishes a successor.
+
+    With a new family, a holder of a delivery duty of the other family gets no fence.
+    """
     owner = _switch_ownership(expected)
     if not is_owner():
-        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {}))
+        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {"new_family": new_family}))
     fenced = replace(expected, ownership=replace(owner, fenced=True))
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -4980,6 +5027,8 @@ def fence_switch_owner(expected: StaffRow) -> StaffRow:
             _check_switch_version(row, fenced)
             return row
         _check_switch_version(row, expected)
+        for lock in delivery_locks(row, leaving_for=new_family) if new_family else ():
+            raise StaffRefused(lock.refusal)
         changed = replace(row, ownership=fenced.ownership)
         rows[rows.index(row)] = changed
         return changed
@@ -7276,7 +7325,14 @@ class DeliveryLock(NamedTuple):
 def delivery_locks(row: StaffRow, *, leaving_for: str = "") -> tuple[DeliveryLock, ...]:
     """The locks of a delivery holder. With a new family, only the locks that forbid it."""
     return tuple(DeliveryLock(row.name, duty) for duty in row.duties
-                 if duty in DELIVERY_FAMILY and leaving_for not in ("assigned", DELIVERY_FAMILY[duty]))
+                 if duty in DELIVERY_FAMILY and leaving_for != DELIVERY_FAMILY[duty])
+
+
+def require_delivery_family(member: StaffId, family: str) -> None:
+    """Refuse a program change that takes a delivery holder off the family of its duty."""
+    row = authority_snapshot().by_id(member)
+    for lock in delivery_locks(row, leaving_for=family) if row is not None else ():
+        raise StaffRefused(lock.refusal)
 
 
 def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
@@ -7284,6 +7340,8 @@ def _require_delivery_holder(row: StaffRow, duty: Duty) -> None:
     family = DELIVERY_FAMILY.get(duty)
     if family is None:
         return
+    if isinstance(row.ownership, RecordedOwnership) and row.ownership.fenced:
+        raise StaffRefused(f"{row.name} changes its program now. {duty} needs a unit on {family.capitalize()}.")
     actual = _profile_registry().member_family(row)
     if actual != family:
         reason = f"The family of {row.name} is unknown" if actual == "assigned" else f"{row.name} runs on {actual.capitalize()}"
@@ -7304,6 +7362,20 @@ def can_take_duty(row: StaffRow, duties: Iterable[Duty] = ()) -> bool:
     return True
 
 
+def _duty_recipient(record: StaffSnapshot, duty: Duty, to: str, *, holder: StaffId | None = None) -> StaffRow:
+    """Return the member that can take the duty from the holder, or refuse it."""
+    new = record.resolve_member_reference(to)
+    kinds = _duty_kinds(duty)
+    if (not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new)
+            or new.kind not in kinds):
+        allowed = kinds[0] if len(kinds) == 1 else "unit, showrunner, or producer"
+        raise StaffRefused(f"{to}: choose an active {allowed} by staff ID or unique name")
+    _require_delivery_holder(new, duty)
+    if new.id == holder:
+        raise StaffRefused(f"{to}: choose another staff member to take the duty")
+    return new
+
+
 def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) -> DutyMove:
     """Move the duty in one write to the staff authority."""
     if not is_owner():
@@ -7322,18 +7394,9 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
     def edit(rows: list[StaffRow], _pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> DutyMove:
         record = StaffSnapshot(tuple(rows))
         old = duty_holder(record, duty)
-        new = record.resolve_member_reference(to)
-        kinds = _duty_kinds(duty)
-        if (not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new)
-                or new.kind not in kinds):
-            allowed = kinds[0] if len(kinds) == 1 else "unit, showrunner, or producer"
-            raise StaffRefused(f"{to}: choose an active {allowed} by staff ID or unique name")
-        _require_delivery_holder(new, duty)
-        if expected_holder is not None:
-            if not isinstance(old, StaffRow) or old.id != expected_holder:
-                raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
-            if new.id == old.id:
-                raise StaffRefused(f"{to}: choose another staff member to take the duty")
+        new = _duty_recipient(record, duty, to, holder=expected_holder)
+        if expected_holder is not None and (not isinstance(old, StaffRow) or old.id != expected_holder):
+            raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
         if old != new:
             if isinstance(old, StaffRow):
                 rows[rows.index(old)] = replace(old, duties=tuple(value for value in old.duties if value != duty))
@@ -7354,25 +7417,61 @@ def _require_known_retirement_duties(row: StaffRow) -> None:
         raise StaffRefused(f"{row.name} holds duties unknown to this copy: {names}. Run retirement from a current copy.")
 
 
-def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | None, *,
+def _named_duty_recipients(duties: Sequence[Duty], to: Sequence[str]) -> dict[Duty, str]:
+    """Read STAFF for all duties and DUTY=STAFF for one duty. A named duty wins over STAFF."""
+    shared: dict[Duty, str] = {}
+    named: dict[Duty, str] = {}
+    for value in to:
+        name, separator, target = value.partition("=")
+        chosen = named if separator else shared
+        covered = [duty for duty in duties if not separator or duty == name]
+        if not covered:
+            raise StaffRefused(f"{value}: choose one of these duties: {', '.join(duties)}")
+        if any(duty in chosen for duty in covered):
+            raise StaffRefused(f"{value}: give one staff member for each duty")
+        chosen.update(dict.fromkeys(covered, target if separator else value))
+    return shared | named
+
+
+def _missing_duty_recipients(record: StaffSnapshot, row: StaffRow, duties: Sequence[Duty], to: Sequence[str],
+                             list_to: str | None) -> StaffRefused:
+    """Name the eligible staff, and give the complete command."""
+    def eligible(wanted: Sequence[Duty]) -> list[StaffRow]:
+        return sorted((member for member in record.rows if member.id != row.id and can_take_duty(member, wanted)),
+                      key=lambda member: (member.kind, record.qualified_name(member), member.id))
+
+    command = ["agents", "retire", row.id]
+    if list_to is not None:
+        command.extend(("--to", list_to))
+    for value in to:
+        command.extend(("--duty-to", value))
+    recipients: list[str] = []
+    split = len(duties) > 1 and not eligible(duties)
+    for wanted in [(duty,) for duty in duties] if split else [tuple(duties)]:
+        candidates = eligible(wanted)
+        names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
+        subject = f" for {wanted[0]}" if split else ""
+        recipients.append(f"Eligible staff{subject} are {names}." if names else
+                          f"No active staff can receive {wanted[0] if split else 'duties'}.")
+        choice = candidates[0].id if candidates else "<staff>"
+        command.extend(("--duty-to", f"{wanted[0]}={choice}" if split else choice))
+    return StaffRefused(f"{row.name} holds {', '.join(row.duties)}. {' '.join(recipients)} Run {shlex.join(command)}.")
+
+
+def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: Sequence[str] = (), *,
                                list_to: str | None = None) -> bool:
-    """Require a recipient for the duties before retirement continues."""
+    """Move each duty before retirement continues. Check each recipient before the first move."""
     _require_known_retirement_duties(row)
     if not row.duties or not _current_staff_row(row):
         return False
     duties = tuple(dict.fromkeys(row.duties))
-    if to is None:
-        candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member, duties)),
-                            key=lambda member: (member.kind, record.qualified_name(member), member.id))
-        names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
-        command = ["agents", "retire", row.id]
-        if list_to is not None:
-            command.extend(("--to", list_to))
-        command.extend(("--duty-to", candidates[0].id if candidates else "<staff>"))
-        recipients = f"Eligible staff are {names}." if names else "No active staff can receive duties."
-        raise StaffRefused(f"{row.name} holds {', '.join(duties)}. {recipients} Run {shlex.join(command)}.")
-    for duty in duties:
-        _ = move_duty(duty, to, expected_holder=row.id)
+    recipients = _named_duty_recipients(duties, to)
+    if missing := [duty for duty in duties if duty not in recipients]:
+        raise _missing_duty_recipients(record, row, missing, to, list_to)
+    for duty, target in recipients.items():
+        _ = _duty_recipient(record, duty, target, holder=row.id)
+    for duty, target in recipients.items():
+        _ = move_duty(duty, target, expected_holder=row.id)
     return True
 
 
@@ -8690,7 +8789,7 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
         return bind_document_job(owner, job_id, role).owner.row
     expected = StaffRow.from_json(fields.get("expected"))
     if action == "fence-switch":
-        return fence_switch_owner(expected)
+        return fence_switch_owner(expected, new_family=str(fields.get("new_family", "")))
     if action == "end-switch":
         return end_live_switch(expected)
     if action == "publish-switch":

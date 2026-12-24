@@ -32,7 +32,7 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload
+from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload, override
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -1915,6 +1915,14 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
     return kept[1]
 
 
+def _saved_sources(data: _SavedListProjection) -> tuple[tuple[int, NewItemSource], ...]:
+    return tuple((target, NewItemSource(
+        number, question,
+        list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
+        datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
+        for target, number, question, answerer, recorded, answered in data["sources"])
+
+
 def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
     keeper = store.owner
     fields = data["fields"]
@@ -1937,11 +1945,7 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
         work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
         work["is_question"], tags)
-    sources = tuple((target, NewItemSource(
-        number, question,
-        list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
-        datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
-        for target, number, question, answerer, recorded, answered in data["sources"])
+    sources = _saved_sources(data)
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
     return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
@@ -8388,6 +8392,25 @@ _after_index_lock = threading.Lock()
 _after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
 
 
+def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: record_store.FileStamp,
+                      zone: str) -> _FolderRow | None:
+    """Read only the links of a current index entry. The complete row costs several times as much."""
+    try:
+        data = cast(_SavedListProjection, json.loads(zlib.decompress(_projection_path(path.parent, path.stem).read_bytes())))
+        if (data["version"] != _LIST_PROJECTION_VERSION or data["zone"] != zone or tuple(data["stamp"]) != stamp
+                or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance)):
+            return None
+        fields = data["fields"]
+        links = read_dependencies(cast(object, json.loads(fields["blocked_by"])))
+        return _FolderRow(stamp, int(fields["number"]),
+                          tuple(link.number for link in links if link.condition == AFTER_CONDITION),
+                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data),
+                          tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
+                          tuple(link.number for link in links))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
+        return None
+
+
 def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     """Index the links of each item. A call reads again only the rows that changed."""
     store = item_store(keeper)
@@ -8403,6 +8426,8 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             stamp = record_store.file_stamp(path)
             row = known.get(path)
             if row is None or row.stamp != stamp:
+                row = _saved_folder_row(physical / path.name, stamp, allowance, zone.key) if zone is not None else None
+            if row is None:
                 try:
                     projected, pending = (_read_list_projection(store, physical / path.name, allowance, zone.key, limit, None)
                                           if zone is not None else (UnindexedListRevision.MISSING, True))
@@ -8459,7 +8484,7 @@ def _folder_sequence_links(rows: tuple[ListProjection | _FolderRow, ...]) -> tup
 class ListProjectionLinks:
     """Give the references and Sequence from the same projected rows."""
 
-    references: Mapping[int, ListSummary]
+    references: Mapping[int, ListItem | ListSummary]
     sequence: SequenceLinkIndex
     sources: Mapping[int, NewItemSource]
     tags: frozenset[str]
@@ -8473,6 +8498,50 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
     sequence, sources = _folder_sequence_links(rows)
     return ListProjectionLinks({row.number: row.summary for row in rows}, sequence, sources,
                                frozenset(tag for row in rows for tag in row.tags))
+
+
+class _FolderReferences(Mapping[int, ListItem | ListSummary]):
+    """Read an item of the folder only when a link shows it."""
+
+    def __init__(self, keeper: staff.StaffId, numbers: Iterable[int]) -> None:
+        self._store: record_store.NumberedRecords = item_store(keeper)
+        self._numbers: dict[int, None] = dict.fromkeys(numbers)
+
+    @override
+    def __getitem__(self, number: int) -> ListItem | ListSummary:
+        if number not in self._numbers:
+            raise KeyError(number)
+        path = record_store.folder_identity(self._store.folder()) / f"{self._store.prefix}{number}.md"
+        zone = kept_zone()
+        try:
+            if zone is not None:
+                row, _ = _read_list_projection(self._store, path, _projection_allowance_stamp(), zone.key,
+                                               _projection_cache_limit(), None)
+                if isinstance(row, ListProjection):
+                    return row.summary
+            return _load(self._store, path.stem, zone, retain=False)
+        except (OSError, ListError, UnicodeError) as error:
+            raise KeyError(number) from error
+
+    @override
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._numbers)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._numbers)
+
+
+def folder_projection_links(keeper: staff.StaffId) -> tuple[ListProjectionLinks, ListLinkVersion | None]:
+    """Read the links of one List folder, and the version that they agree with. The items are read when a link shows them."""
+    folder = list_folder_identity(keeper)
+    version = list_link_version(folder)
+    # The Studio page orders the links by file name, so the two Sequence versions agree.
+    rows = tuple(sorted(_folder_rows(keeper), key=lambda row: f"{row.number}."))
+    sequence, sources = _folder_sequence_links(rows)
+    links = ListProjectionLinks(_FolderReferences(keeper, (row.number for row in rows)), sequence, sources,
+                                frozenset(tag for row in rows for tag in row.tags))
+    return links, version if rows and version == list_link_version(folder) else None
 
 
 def list_folder_projections(keeper: staff.StaffId) -> ListProjectionScan:
@@ -13018,12 +13087,12 @@ def previous_page_request(
             if target != request.parked_until:
                 raise ListError("this request already has a different parking time")
             if not picture_links.same_request_words((key.form_words, request.form_words)):
-                raise ListError("this request already has a different action or words")
+                raise ListError(list_records.REQUEST_USED_REFUSAL)
         elif key.action == request.action and request.action in ("unpark", "unpause"):
             if not picture_links.same_request_words((key.form_words, request.form_words)):
-                raise ListError("this request already has a different action or words")
+                raise ListError(list_records.REQUEST_USED_REFUSAL)
         elif not key.matches(request):
-            raise ListError("this request already has a different action or words")
+            raise ListError(list_records.REQUEST_USED_REFUSAL)
     return previous
 
 

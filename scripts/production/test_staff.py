@@ -1879,7 +1879,7 @@ class StaffDutyTests(StaffCommandTestCase):
         refusal = "cleaner holds duties unknown to this copy: 'future-duty'. Run retirement from a current copy."
 
         with self.assertRaises(staff.StaffRefused) as handover_error:
-            _ = staff.hand_over_retirement_duties(record, row, recipient.id)
+            _ = staff.hand_over_retirement_duties(record, row, (recipient.id,))
         self.assertEqual(str(handover_error.exception), refusal)
         with (mock.patch.object(staff, "require_stopped"),
               self.assertRaises(staff.StaffRefused) as retire_error):
@@ -1928,7 +1928,7 @@ class StaffDutyTests(StaffCommandTestCase):
                 self.assertIn("choose an active unit, showrunner, or producer", result.stderr)
                 self.assertEqual(self.staff_file.read_bytes(), before)
         with self.assertRaises(staff.StaffRefused) as handover:
-            _ = staff.hand_over_retirement_duties(record, replace(unit, duties=(duty,)), None)
+            _ = staff.hand_over_retirement_duties(record, replace(unit, duties=(duty,)))
         self.assertIn(f"--duty-to {runner.id}", str(handover.exception))
         for test_member in (test_runner, test_unit, test_producer):
             self.assertNotIn(test_member.name, str(handover.exception))
