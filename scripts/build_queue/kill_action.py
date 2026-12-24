@@ -36,7 +36,7 @@ from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import store
 from scripts.buildlog.parse import CARGO_BUILD_VERBS
-from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_start, process_stop
+from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_start, process_stop, waits
 from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, OtherCommand, StepNames, command_program,
                                      live_process_arguments, parse_command_program, read_step_names)
 from scripts.lib.user_zone import user_zone
@@ -363,11 +363,15 @@ def live(pid: int, started: str) -> bool:
 
 
 def program(pid: int, processes: dict[int, memory_admit.ProcessIdentity]) -> str:
+    """Name the program of the process. A process that waits in wait.sh is the program that it becomes again."""
     process = processes.get(pid)
     if process is None:
         return ""
     args = live_process_arguments(PROC / str(pid), process.start)
-    return command_program(args) if isinstance(args, list) else ""
+    if not isinstance(args, list):
+        return ""
+    name = command_program(args)
+    return command_program(waits.finish_command(args)) if name == waits.WAIT_SHELL.name else name
 
 
 def process_allows_kill(pid: int) -> bool:
@@ -897,7 +901,12 @@ def detached_watcher(pid: int, processes: dict[int, memory_admit.ProcessIdentity
 
 def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.ProcessIdentity],
                      child: str = "gate.py") -> GateChild | NoStopRoute:
-    """Find the only command child of the recorded run or its gate step supervisor."""
+    """Find the only command child of the recorded run or its gate step supervisor.
+
+    The supervisor names the command in its own arguments and starts only that command. So its child is the
+    command by process number and start time, whatever program the child runs now: a gate replaces itself
+    with wait.sh during an AWS run.
+    """
     if not process_stop.supported() or not live(run.row_pid, run.row_start):
         return NoStopRoute()
     if program(run.row_pid, processes) != "copies.py":
@@ -915,7 +924,7 @@ def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.Pr
         return NoStopRoute()
     command = [member for member, process in processes.items()
                if process.parent == pid and int(process.start) >= int(processes[pid].start)]
-    if len(command) != 1 or program(command[0], processes) != child:
+    if len(command) != 1:
         return NoStopRoute()
     return GateChild(command[0], processes[command[0]].start, child)
 
@@ -961,7 +970,8 @@ def copies_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
                          processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
     """A Verify call that copies.py runs stops through that copies.py run (List 1010 row d).
 
-    The nearest verify.sh above the step holder must be the one checked child of a live copies.py run.
+    The nearest verify.sh above the step holder must be the one checked child of a live copies.py run. A verify.sh
+    that starts itself again in the nix shell stays the parent of that run and passes TERM on, so it is the one.
     """
     if not live(run.holder_pid, run.holder_start):
         return NoStopRoute()
@@ -970,7 +980,7 @@ def copies_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
         parent = processes.get(process.parent)
         if parent is None or int(parent.start) > int(process.start):
             return NoStopRoute()
-        if program(pid, processes) == "verify.sh":
+        if program(pid, processes) == "verify.sh" and program(process.parent, processes) != "verify.sh":
             owner = process.parent
             if program(owner, processes) == "verify_wait_child.sh":
                 owner, parent = parent.parent, processes.get(parent.parent)
