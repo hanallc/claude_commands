@@ -381,6 +381,10 @@ release_token
 class LintInputIdentityTests(VerifyLintCacheFixture):
     def test_helper_replacement_keeps_size_and_mtime_but_runs_new_code(self) -> None:
         helper = self.root / "fixture_answer.py"
+        cache = self.root.parent / "bytecode"
+        # This test needs a child that writes compiled files.
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        self.environment["PYTHONPYCACHEPREFIX"] = str(cache)
 
         def answer() -> str:
             result = subprocess.run(
@@ -393,7 +397,6 @@ class LintInputIdentityTests(VerifyLintCacheFixture):
         self.write_executable(helper, "value = 1\n")
         original = helper.stat()
         self.assertEqual(answer(), "1\n")
-        cache = self.root.parent / "bytecode"
         self.assertTrue(any(cache.rglob("fixture_answer.*.pyc")))
         self.write_executable(helper, "value = 2\n")
         os.utime(helper, ns=(original.st_atime_ns, original.st_mtime_ns))

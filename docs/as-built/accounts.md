@@ -667,7 +667,9 @@ The command uses `--group` when the legacy report names a group.
 `retry` starts a new move for each saved request that still needs a move.
 It uses the current selection for a saved group.
 A workers swap also selects active local Codex showrunners, unit directors and producers without a pause request.
-The selector uses the recorded family and host. For legacy rows, it uses the launch settings and local document and worktree locations.
+The selector uses the recorded family and host.
+For a legacy showrunner or unit, it uses the account home, then the launch settings. For a legacy producer, it uses the producer profile.
+It also checks the local document and worktree locations of legacy rows.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
@@ -701,6 +703,7 @@ If a job takes a row lock after discovery, the automatic batch moves the free ro
 It retries each busy row in the same batch when the job releases the lock.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
+It also keeps a member on the account of its current pin. If it cannot read the pin, the next pass reads it again.
 Each new move request records a `scope` of `group` or `session`.
 Worker group requests and requests for their worker panes use `group`.
 The watcher treats legacy requests without `scope` as individual moves.
@@ -1501,7 +1504,7 @@ The flat fields `group`, `selection` and `label` show the last pin or the remain
 An older reader uses those fields. If an entry has no `families`, the reader uses the label to identify the family.
 A write updates only that member. A clear removes the entry when no pins remain.
 A configured launch uses the family pin while its group selection matches. A change to that selection ends the pin.
-A live resume ignores the pin. A live worker uses its unit account on resume.
+A resume of a live producer, showrunner or unit uses the pin under the same rule. A live worker uses its unit account on resume.
 A clear of the Codex pin also removes an older Codex profile pin for that member.
 Test members use the test account of each family and store pins under `test_member_pins`.
 A separate process expires test pins after a group move releases its lock.
@@ -1804,20 +1807,60 @@ A test member must use the test account for its family.
 An account move keeps the profile. A later group move replaces the account pin.
 A model or effort change saves a named profile.
 A role default change leaves that profile in effect.
-**Remove** deletes the named profile and restores the role default for the current family.
+**Remove** deletes the named profile and restores the role default. A live worker keeps its current family.
 Retirement removes the selected member’s pins and unshared named profile.
 A document job keeps its saved profile and has no member row.
 
+### Role moves
+
+**Move** on a producer, showrunner, unit or worker role changes the default of that role.
+The designer and reviewer rows have no button.
+The window has the model, the effort, the accounts of the selected program and the three times: **Now**, a reset or a percent.
+It names each live session that restarts. A session with its own profile is not named and does not change.
+**Save** does these steps:
+
+1. It saves the role default one time.
+2. If the account changes, it selects that account for the role.
+3. It restarts each live session that uses the role default at that time.
+   Each session stops one time and continues its conversation.
+
+The list in the window is a preview. The sessions of the role can change while the window is open.
+**Save** does not ask for a new preview.
+A new workers account applies to all workers. A named worker with its own profile then moves to that account and keeps its profile.
+**Save** refuses only if the selected model or account is not valid at that time.
+The page, the command and a scheduled move use the same rule.
+A session without work now uses the default at its next start. New sessions of the role also use it.
+An account move of a role with a live session on its own profile pins that session to its current account.
+Group completion leaves the pinned session there until a later group selection.
+If the role account does not change, a session with its own account restarts on its own account.
+All worker roles use one account for each program, so an account change in one worker window applies to all four worker rows.
+Claude workers without their own account use the account of the showrunners.
+**Save** with a Claude model gives the workers their own account, also when both accounts are the same.
+The workers then do not follow a later move of the showrunners.
+The window then says that the account changes for all four rows, and it names every worker in work on that program.
+That list includes workers with their own profile and Codex producers. They keep their profile.
+Without an account change, only the workers of that role restart.
+A worker in work on the other program changes at its next task. The window names it.
+A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
+Units and showrunners accept only Claude models.
+
+If a restart in the same program fails, the role row shows the reason, and the session uses the default at its next start.
+If a change of program fails, the session returns to its old profile and keeps it as its own profile.
+If a session does not confirm its restart, the role row shows **Pending:** with the session and the reason.
+**Save** again, or the same command again, continues the open move. It restarts only the sessions that did not start again.
+Sessions on the Mac and sessions that Accounts cannot read do not restart. They use the default at their next start.
+`agents set-model ROLE MODEL EFFORT --account ACCOUNT` does the same move.
+Without `--account`, the command changes the model in the open sessions and does not restart them.
+
 ### Profile pilot
 
-Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to allow role default changes.
-The listener rejects the installed registry for pilot changes.
+Set `ACCOUNTS_PROFILE_PILOT_REGISTRY` to the absolute path of the active registry to change the defaults of test members.
+With the installed registry, the same window and requests change the live roles.
 
 **Next** in the Accounts table and **Move** on the Role profiles line open the same dialog for a pilot group of test members.
 When the roster has no group members, **Next** opens the account form.
 The Role profiles **Move** control still opens the shared dialog with an empty member list.
 For groups outside the pilot, including groups with live members, **Next** opens the account form immediately.
-**Move** on the Role profiles line sends only test member requests for these groups.
 If Accounts cannot read the pilot data, **Next** opens the account form and shows the read error inside it.
 
 For test members, **Move to** lists the Claude and Codex destinations together.
@@ -1851,7 +1894,7 @@ The preview binds the member IDs, registry revision, and destination.
 Accounts stores the original request and result in `profile-move-requests` beside the move journal.
 A second listener can read the publication record to recover the request.
 The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
-If the result of a schedule is unavailable, **Save** checks the same request.
+If the server does not answer a scheduled save, the row shows **Not saved:** and **Save** sends the choices again.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.

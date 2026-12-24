@@ -315,6 +315,59 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assertFalse(self.python_log.exists())
                 self.assertFalse(self.queue_log.exists())
 
+    def test_worktrees_give_sccache_the_same_cargo_variables(self) -> None:
+        shared = self.wrapper.with_name("shared_keys")
+        _ = shutil.copytree(SCRIPTS / shared.name, shared)
+        self.write_program(self.real_cargo, """import os, sys
+wrapper = os.environ.get('RUSTC_WRAPPER', 'none')
+if not wrapper.endswith('/shared_keys/sccache'):
+    sys.exit(print('wrapper', wrapper))
+os.execv(wrapper, [wrapper, 'rustc', '--crate-name', 'a b'])
+""")
+        self.write_program(self.tools / "sccache", """import os, sys
+print(sys.argv[1:], sorted((name, value) for name, value in os.environ.items()
+                           if name.startswith('CARGO_') and name not in ('CARGO_LOG', 'CARGO_WRAPPER_CGROUP_FILE')))
+""")
+        config = self.home / ".cargo/config.toml"
+        config.parent.mkdir()
+        _ = config.write_text('# rustc-wrapper = "other"\n[build]\nrustc-wrapper = "sccache"\n')
+        plain = self.env.copy()
+        expected = f"{['rustc', '--crate-name', 'a b']} {[('CARGO_PKG_NAME', 'a'), ('CARGO_TEST_VALUE', plain['CARGO_TEST_VALUE'])]}\n"
+        for scope in ("app.slice/session.scope", "builds.slice/run-42.scope"):
+            _ = self.cgroup.write_text(f"0::/user.slice/{scope}\n")
+            for folder in ("one", "two"):
+                with self.subTest(scope=scope, folder=folder):
+                    self.env = plain | {
+                        "CARGO_PKG_NAME": "a", **dict.fromkeys((
+                            "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR",
+                            "CARGO_TERM_PROGRESS_WHEN", "CARGO_TERM_PROGRESS_WIDTH", "CARGO_FOLDER_CHECKED",
+                            "CARGO_OUTPUT_LOCK_FD", "CARGO_BERTH_SESSION_ID", "CARGO_BERTH_RUN", "CARGO_BERTH_BYPASS",
+                        ), folder)}
+                    done = self.invoke("build")
+                    self.assertEqual((done.returncode, done.stdout), (0, expected), done.stderr)
+        nearer = self.cwd / ".cargo/config.toml"
+        nearer.parent.mkdir()
+        for name, chosen, text, args, wrapper in (
+            ("an empty wrapper of the caller", {"RUSTC_WRAPPER": ""}, "", (), ""),
+            ("a build wrapper of the caller", {"CARGO_BUILD_RUSTC_WRAPPER": "x"}, "", (), "none"),
+            ("a config word", {}, "", ("--config", "build.rustc-wrapper='x'"), "none"),
+            ("a nearer config", {}, 'rustc-wrapper = "x"\n', (), "none"),
+            ("a nearer dotted key", {}, 'build.rustc-wrapper = ""\n', (), "none"),
+            ("a nearer inline table", {}, 'build = { jobs = 1, rustc-wrapper = "x" }\n', (), "none"),
+        ):
+            with self.subTest(name=name):
+                _ = nearer.write_text(text)
+                self.env = plain | chosen
+                done = self.invoke("build", *args)
+                self.assertEqual((done.returncode, done.stdout), (0, f"wrapper {wrapper}\n"), done.stderr)
+        with self.subTest(name="no sccache on PATH"):
+            (self.tools / "sccache").unlink()
+            self.write_program(self.tools / "rustc", "import sys\nprint('plain', sys.argv[1:])\n")
+            nearer.unlink()
+            self.env = plain.copy()
+            done = self.invoke("build")
+            self.assertEqual((done.returncode, done.stdout), (0, "plain ['--crate-name', 'a b']\n"), done.stderr)
+
     def test_a_build_starts_sccache_service_when_it_is_loaded_and_not_active(self) -> None:
         self.write_program(self.tools / "systemctl", SYSTEMCTL_STUB)
         log = self.root / "systemctl.log"

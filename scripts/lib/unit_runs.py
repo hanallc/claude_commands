@@ -240,6 +240,12 @@ def named_runs(run_id: str, override: str | Path | None = None) -> tuple[Path, .
             *(folder for folder in unit_folders(override) if _saved_run_id(folder) == run_id))
 
 
+def present_runs(saved: Path, run_id: str) -> tuple[Path, ...]:
+    """The folders that hold the record of this run now. The history keeps the folder from before a unit move."""
+    folders = (saved, *(named_runs(run_id) if run_id else ()))
+    return tuple(dict.fromkeys(folder for folder in folders if (folder / STATE_FILE).is_file()))
+
+
 def _saved_run_id(folder: Path) -> object:
     try:
         return read_run_fields(folder).get("run_id")

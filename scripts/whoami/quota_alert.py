@@ -1597,7 +1597,7 @@ def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept
     return None
 
 
-def _claude_workers_route(label: str) -> role_map.WorkersClaudeAccount:
+def claude_workers_route(label: str) -> role_map.WorkersClaudeAccount:
     if label == "claude":
         return role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
     return role_map.NamedWorkersClaudeAccount(label, OPERATOR_CLAUDE_ROUTE_END)
@@ -1609,7 +1609,7 @@ def _prepare_claude_workers_move(pending: PendingClaudeWorkersMove) -> WorkerFam
     if (kept := _worker_default_kept("claude")) is not None:
         return kept
     request = pending["request"]
-    route = _claude_workers_route(str(request["to"]))
+    route = claude_workers_route(str(request["to"]))
     previous: role_map.WorkersClaudeAccount = role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT
     if "previous_route" in pending:
         saved = pending["previous_route"]

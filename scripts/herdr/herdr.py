@@ -57,6 +57,7 @@ from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix
 from scripts.lib import legacy_identity
 from scripts.lib import process_start, process_stop
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.relaunch_command import RELAUNCH_SCRIPT, WAIT_SCRIPT, is_relaunch_wait, relaunch_command
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
 from scripts.message import sessions as runtime_sessions
@@ -4389,13 +4390,16 @@ def _relaunch_leads_opening_group(leader: int, claude_pid: int) -> bool:
     try:
         identities = _claude_parent_identities(leader, claude_pid)
         command = _read_relaunch_parent_command(leader)
-        if len(command.argv) < 3 or command.argv[2] != "run":
+        argv = relaunch_command(command.argv)
+        if len(argv) < 3 or argv[2] != "run":
             return False
-        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", command.executable.name, re.IGNORECASE) is None:
+        waits = is_relaunch_wait(command.argv)
+        program = r"bash" if waits else r"python(?:3(?:\.\d+)?)?"
+        if re.fullmatch(program, command.executable.name, re.IGNORECASE) is None:
             return False
-        script = Path(command.argv[1])
-        approved_script = Path(__file__).resolve().parents[1] / "lib/relaunch.py"
-        if not script.is_absolute() or script.resolve(strict=True) != approved_script.resolve(strict=True):
+        approved = [(argv[1], RELAUNCH_SCRIPT), *([(command.argv[2], WAIT_SCRIPT)] if waits else [])]
+        if any(not Path(script).is_absolute() or Path(script).resolve() != expected
+               for script, expected in approved):
             return False
         if identities != _claude_parent_identities(leader, claude_pid):
             return False
@@ -6451,8 +6455,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     session_id = ("" if isinstance(destination, ForkTab) else
                   next((agent_arguments[index + 1] for index, argument in enumerate(agent_arguments[:-1])
                         if argument in {"--resume", "--session-id", "resume"}), ""))
-    resuming_with_prompt = isinstance(opening, OpeningPrompt) and (
-        "--resume" in agent_arguments or kind == "codex" and "resume" in agent_arguments)
+    resuming = "--resume" in agent_arguments or kind == "codex" and "resume" in agent_arguments
+    resuming_with_prompt = isinstance(opening, OpeningPrompt) and resuming
     reuse_client = not isinstance(client, LaunchClientSource)
     client = Herdr(name) if isinstance(client, LaunchClientSource) else client
     member = ""
@@ -6477,7 +6481,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                                        unset_environment=prepared.unset_environment - {dialog})
                 if (owner.kind != "session" and kind in ("claude", "codex")
                         and isinstance(configured, member_launch.LaunchWithoutStaff)):
-                    configured = member_launch.configured_launch(owner.id, worker_family=kind)
+                    configured = member_launch.configured_launch(owner.id, worker_family=kind,
+                                                                 resume_family=kind if resuming else "assigned")
             observed = (read_conversation(session_id, kind,
                         **({"codex": codex} if isinstance(codex, CodexConversations) else {}))
                         if session_id else StoppedConversation())

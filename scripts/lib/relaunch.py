@@ -9,27 +9,33 @@ except FileNotFoundError:
 
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from queue import SimpleQueue
-from threading import Lock, Thread
-from typing import NotRequired, TypedDict, cast
+from typing import Never, NotRequired, TypedDict, cast
 
 from scripts.production.development_roles import base_kind
 from scripts.production import staff
-from scripts.agents import pane_record
+from scripts.agents import code_mode, pane_record
 from scripts.agents.launch_names import LaunchNames
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
+from scripts.lib.relaunch_command import RELAUNCH_SCRIPT, WAIT_OPTION, WAIT_SCRIPT
 from scripts.lib.resume_message import NO_WORKERS, ResumeWorkers, WorkersHeld, resume_message, worker_mode
 from scripts.whoami.account import NAMED_ACCOUNT_VARIABLES
 
 HOLD_SECONDS = 300
 POLL_SECONDS = 0.5
+# The waiting shell gives these marks to Python. No child of the terminal gets one.
+SHELL_ENDED = "RELAUNCH_ENDED"
+SHELL_ENVIRONMENT = "RELAUNCH_SHELL_ENVIRONMENT"
+SHELL_STDERR = "RELAUNCH_STDERR"
+SHELL_FILES = "RELAUNCH_FILES"
+# Bash changes these names of its environment.
+SHELL_NAMES = ("SHLVL", "_", "PWD", "OLDPWD", "SHELLOPTS", "BASHOPTS", "IFS")
 
 
 def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str], dict[str, str]]:
@@ -47,7 +53,9 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
     entry = pane_record.matching_launch(place, identity)
     if entry is None:
         return argv, environment
-    restored = {**environment, **LaunchNames.read().environment(entry)}
+    saved = LaunchNames.read().environment(entry)
+    mode = code_mode.live_mode(None, {**saved, **environment})
+    restored = code_mode.launch_environment(mode, {**environment, **saved})
     restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
     if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
         workers: ResumeWorkers | WorkersHeld = NO_WORKERS
@@ -167,8 +175,31 @@ def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str
     return argv, environment
 
 
-def run(argv: list[str]) -> int:
-    """Run a child on this terminal, then consume a restart or wait under a hold."""
+def _restore_environment() -> None:
+    """Give this process the environment from before the waiting shell."""
+    _ = os.environ.pop(SHELL_FILES, None)
+    saved = os.environ.pop(SHELL_ENVIRONMENT, "")
+    if not saved:
+        return
+    for name in SHELL_NAMES:
+        _ = os.environ.pop(name, None)
+    os.environ.update(cast(dict[str, str], json.loads(saved)))
+
+
+def _wait_in_shell(argv: list[str]) -> Never:
+    """Replace this process with a small shell that starts the child and waits for it."""
+    errors = os.dup(2)
+    os.set_inheritable(errors, True)
+    saved = {name: os.environ[name] for name in SHELL_NAMES if name in os.environ}
+    os.execvpe("bash", ["bash", WAIT_OPTION, str(WAIT_SCRIPT), sys.executable, str(RELAUNCH_SCRIPT), "run", "--", *argv],
+               {**os.environ, SHELL_ENVIRONMENT: json.dumps(saved), SHELL_STDERR: str(errors),
+                SHELL_FILES: str(request_path(os.getpid()).with_suffix(""))})
+
+
+def start(argv: list[str]) -> Never:
+    """Replace this process with the child of the waiting shell."""
+    _restore_environment()
+    _ = os.environ.pop(SHELL_STDERR, None)
     family = os.environ.get("RELAUNCH_AGENT_TOOL", Path(argv[0]).name if argv else "")
     argv, environment = child_launch(argv, dict(os.environ))
     environment = agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"})
@@ -176,41 +207,25 @@ def run(argv: list[str]) -> int:
     if family in ("claude", "codex"):
         gate = Path(__file__).resolve().parents[1] / "accounts/accounts.py"
         argv = [sys.executable, str(gate), "exec-prepared", family, *argv]
-    launch: SimpleQueue[bool] = SimpleQueue()
-    finished = Lock()
-    _ = finished.acquire()
-    result: list[int | BaseException] = []
+    for descriptor in map(int, os.listdir("/dev/fd")):
+        if descriptor > 2:
+            with suppress(OSError):  # The list names its own descriptor, which is closed now.
+                os.set_inheritable(descriptor, False)
+    os.execvpe(argv[0], argv, environment)
 
-    def launch_and_wait() -> None:
-        try:
-            if launch.get():
-                child = subprocess.Popen(argv, env=environment, restore_signals=False)
-                result.append(child.wait())
-        except BaseException as error:
-            result.append(error)
-        finally:
-            finished.release()
 
-    # Python raises KeyboardInterrupt in the main thread. The other thread owns the child.
-    try:
-        Thread(target=launch_and_wait, daemon=True).start()
-    except BaseException:
-        launch.put(False)
-        raise
-    published = False
-    # SIGINT can interrupt the retry jump, and the worker takes only one token even if publication repeats.
-    while not result:
-        try:
-            if not published:
-                launch.put(True)
-                published = True
-            _ = finished.acquire()
-        except KeyboardInterrupt:
-            continue
-    status, = result
-    if isinstance(status, BaseException):
-        raise status
-    code = status if status >= 0 else 128 - status
+def run(argv: list[str]) -> int:
+    """Run a child on this terminal, then consume a restart or wait under a hold."""
+    pid, _, status = os.environ.pop(SHELL_ENDED, "").partition(":")
+    if pid != str(os.getpid()):
+        _wait_in_shell(argv)
+    _restore_environment()
+    os.close(int(os.environ.pop(SHELL_STDERR)))
+    return _after_child(int(status))
+
+
+def _after_child(code: int) -> int:
+    """Consume a restart request, wait under a hold, or give the exit code of the child."""
     request = request_path(os.getpid())
     hold = hold_path(os.getpid())
     announced = False
@@ -239,10 +254,13 @@ def run(argv: list[str]) -> int:
 
 
 def main(arguments: list[str]) -> int:
-    if len(arguments) < 3 or arguments[:2] != ["run", "--"]:
+    # Only the waiting shell uses "start".
+    if len(arguments) < 3 or arguments[0] not in ("run", "start") or arguments[1] != "--":
         print("usage: relaunch.py run -- <argv...>", file=sys.stderr)
         return 2
     try:
+        if arguments[0] == "start":
+            start(arguments[2:])
         return run(arguments[2:])
     except OSError as error:
         print(f"could not start child: {error}", file=sys.stderr)

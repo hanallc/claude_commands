@@ -12,6 +12,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 
 import io
 import json
+import shlex
 import math
 import os
 import subprocess
@@ -257,6 +258,18 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertEqual(code, 0, output + error)
         restore.assert_called_once_with(unit.id)
         self.assertEqual(staff.by_id(retained.id), retained)
+
+    def test_parent_without_a_timer_refuses_before_the_unit_stops(self) -> None:
+        unit = self.staff_unit()
+        parent = read_production("parent")
+        _ = (self.root / "notifier" / f"showrunner-{parent.owner.id}").rename(self.root / "removed-timer")
+        before = staff.snapshot().rows
+        code, output, errors = self.run_main()
+        self.assertEqual(code, 2, output + errors)
+        self.assertIn("parent has no update timer, so it has no showrunner to attach", errors)
+        self.assert_nothing_stopped()
+        self.assertEqual(staff.snapshot().rows, before)
+        self.assertFalse(promote_showrunner.promotion_record(parent, unit.name).exists())
 
     def test_remote_director_location_refuses_before_the_unit_stops(self) -> None:
         row = self.staff_unit()
@@ -1021,14 +1034,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_unready_showrunner_names_the_owed_prompt(self) -> None:
         """cbc14765, 2026-10-20: the session opened, its prompt was refused, and the row stayed a live unit."""
         self.started = add_showrunner.SESSION_NOT_READY
-        with mock.patch.object(promote_showrunner, "restore_line") as restore:
-            code, out, err = self.run_main()
+        code, out, err = self.run_main()
         self.assertEqual((code, err), (1, ""))
-        restore.assert_not_called()
         self.assertIn("demo is open as the session child, but its showrunner prompt is not proven to have run.", out)
         self.assertIn("herdr session attach agents, workspace child, tab child", out)
         self.assertIn(f"/showrunner:produce {self.child_doc} resume", out)
-        self.assertNotIn("add_unit.py", out)
+        self.assertNotIn("agents promote", out)
 
     def test_promoted_unit_staff_retires_while_its_opening_prompt_is_still_owed(self) -> None:
         unit = self.staff_unit()
@@ -1045,12 +1056,14 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertEqual((code, err), (1, ""), out)
         self.assert_native_promotion(unit)
 
-    def test_prompted_showrunner_not_yet_attached_reports_the_promotion(self) -> None:
+    def test_prompted_showrunner_not_yet_attached_names_the_owed_attachment(self) -> None:
         self.started = 1
-        code, out, err = self.run_main()
-        self.assertEqual((code, err), (1, ""))
-        self.assertIn("demo is now the showrunner of child", out)
-        self.assertNotIn("add_unit.py", out)
+        code, out, err = self.agents("promote", "demo", "child", "--doc", str(self.child_doc))
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("demo runs as showrunner child, but it is not attached to parent.", out)
+        self.assertEqual(shlex.split(out.rpartition("run ")[2]),
+                         ["agents", "promote", "demo", "child", "--doc", str(self.child_doc)])
+        self.assertNotIn("is now the showrunner", out)
 
     def test_promotion_refuses_unconfigured_showrunners_before_stopping_unit(self) -> None:
         """F004: promotion does not inherit the unit's previous account."""
@@ -1123,7 +1136,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn("--config-dir " + str(selected.dir), self.events[start_at])
 
     def test_failed_promotion_recovery_defers_account_to_units_configuration(self) -> None:
-        """F004: returning to unit work also obeys units configuration."""
+        """F004: the recovery command names no account."""
         selected = self.ready_showrunner_account()
         self.started = 2
         def checked(_child: ProductionDocument, _caller: str, ending: add_showrunner.EndingTab = add_showrunner.NO_ENDING_TAB, start_in: Path | None = None,
@@ -1139,8 +1152,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertEqual((code, error), (1, ""))
         start = next(event for event in self.events if event.startswith("start"))
         self.assertIn("--config-dir " + str(selected.dir), start)
-        self.assertIn("add_unit.py", output)
-        self.assertIn("--resume " + SESSION, output)
+        self.assertIn("agents promote demo child", output)
         self.assertNotIn("--config-dir", output)
         self.assertNotIn("--account", output)
 
@@ -1151,16 +1163,14 @@ class PromoteShowrunnerTests(unittest.TestCase):
         next(row for row in rows if row["id"] == unit.id)["unit_type"] = "merge"
         _ = self.staff.staff_file.write_text(json.dumps(fields))
         self.started = 2
-        code, output, errors = self.run_main()
+        code, _, errors = self.run_main()
         self.assertEqual((code, errors), (1, ""))
-        self.assertIn("--unit-type merge", output)
         promoted = staff.by_id(unit.id)
         assert promoted is not None
         self.assertNotIn("unit_type", promoted.to_json())
         parent = read_production("parent")
         promotion = promote_showrunner.checked("demo", "child", self.child_doc, parent_name="parent")
         self.assertEqual(promotion.unit_type, "merge")
-        self.assertIn("--unit-type merge", promote_showrunner.restore_line(promotion))
         saved = cast(dict[str, object], json.loads(promote_showrunner.promotion_record(parent, "demo").read_text()))
         self.assertEqual(saved["unit_type"], "merge")
 
@@ -1244,13 +1254,23 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn("Unit demo, showrunner child, parent parent\n", out)
         self.assert_nothing_stopped()
 
-    def test_a_failed_restart_prints_the_way_back_and_leaves_the_row(self) -> None:
+    def test_a_failed_start_prints_the_command_that_finishes_the_promotion(self) -> None:
+        unit = self.staff_unit()
         self.started = 2
         code, out, _err = self.run_main()
         self.assertEqual(code, 1)
         self.assertIn("demo is stopped and did not start as a showrunner.", out)
-        self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py --production "
-                      + f"parent demo --unit-type direct --resume {SESSION} --cwd {self.worktree}", out)
+        self.assert_native_promotion(unit)
+        stops = [event for event in self.events if event.startswith("stop member ")]
+        self.started = 0
+        self.assertIn("To bring it back as a unit, run agents demote child\n", out)
+        program, *words = shlex.split(out.rpartition("then run ")[2].splitlines()[0])
+        self.assertEqual(program, "agents")
+        code, out, err = self.agents(*words)
+        self.assertEqual(code, 0, (out, err))
+        self.assertIn("demo is now the showrunner of child", out)
+        self.assertEqual([event for event in self.events if event.startswith("stop member ")], stops)
+        self.assert_native_promotion(unit)
 
     def child_with_open_tabs(self, panes: list[pane_reader.PaneIdentity]) -> ProductionDocument:
         child_doc = self.worktree / "builds-production.md"

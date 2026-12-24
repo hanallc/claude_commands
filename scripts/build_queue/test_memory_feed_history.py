@@ -58,6 +58,7 @@ from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
 from scripts.build_queue.test_target_availability import MAC, NATEDEV, snapshot
 from scripts.build_targets import build_targets, target_config, targets
+from scripts.lib.free_memory import release_free_memory
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view, wait_reply,
 )
@@ -219,7 +220,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         with (mock.patch.object(queue_snapshot, "read_view_snapshot",
                                 return_value=fixture_published_view(captured_reading())),
               mock.patch.object(memory_feed, "report_reading", new=report),
-              mock.patch.object(memory_feed, "release_refresh_memory", wraps=memory_feed.release_refresh_memory) as trim,
+              mock.patch.object(memory_feed, "release_free_memory", wraps=release_free_memory) as trim,
               mock.patch.object(time, "sleep", side_effect=first_sleep),
               self.assertRaises(FeedStopped)):
             _ = memory_feed.main([])
@@ -232,7 +233,7 @@ class MemoryFeedTests(MemoryFeedFixture):
     def test_refresh_without_malloc_trim_still_collects_cycles(self) -> None:
         with (mock.patch.object(ctypes, "CDLL", return_value=object()),
               mock.patch.object(gc, "collect") as collect):
-            memory_feed.release_refresh_memory()
+            release_free_memory()
         collect.assert_called_once()
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
@@ -2205,6 +2206,14 @@ class MemoryFeedTests(MemoryFeedFixture):
                 rows = self.macroute_page(mac_state=mac_state, claim_matches=claim_matches, mac_only=mac_only,
                                           placement_reason=placement_reason, hold_owner=hold_owner)["waiters"]
                 self.assertEqual([row.get("mac_text") for row in rows], [mac_note, "", ""])
+                if mac_state == "outage":
+                    self.assertEqual([row.get("runs_on") for row in rows], ["natedev", "natedev", "natedev"])
+                    self.assertEqual(rows[0]["machine_waits"], [
+                        memory_feed.MachineWait(machine="natedev", place=1, reason="memory")])
+                    if placement_reason:
+                        self.assertEqual(rows[0].get("candidate_reasons"),
+                                         "natedev: memory · mac: the target does not answer")
+                    continue
                 route = "mac" if mac_only else "natedev or mac"
                 self.assertEqual([row.get("runs_on") for row in rows], [route, "natedev", "natedev"])
                 waits = [] if mac_only else [memory_feed.MachineWait(machine="natedev", place=1, reason="memory")]
@@ -2608,9 +2617,22 @@ class MemoryFeedTests(MemoryFeedFixture):
                     + f"; room {room:.1f} GiB{shortfall}")
 
     def test_build_limits_feed_maps_cells_to_existing_settings(self) -> None:
-        page = self.lane_limits_page()
+        read_settings = memory_feed.read_lane_table_settings
+        saved_at = 0.0
+
+        def save_after_read() -> limits_view.LaneTableSettings:
+            nonlocal saved_at
+            settings = read_settings()
+            with conf.path("build_targets").open("a") as stream:
+                _ = stream.write("enabled.mac=off\n")
+            saved_at = time.time()
+            return settings
+
+        with mock.patch.object(memory_feed, "read_lane_table_settings", save_after_read):
+            page = self.lane_limits_page()
         limits = page.get("build_limits")
         assert limits is not None
+        self.assertLess(limits.lane_read_at, saved_at)
         self.assertEqual({machine: {name: (setting.key, setting.value, setting.minimum, setting.maximum)
                                     for name, setting in rows.items()}
                           for machine, rows in limits.lane_settings.items()}, {
@@ -3993,6 +4015,13 @@ class MemoryFeedTests(MemoryFeedFixture):
         write_scope(builds, anonymous=20 * 1024)
         write_scope(builds / "verify.scope", members=(101, 102), anonymous=20 * 1024)
         self.assertEqual(self.tool_split(102), memory_feed.BuildToolRam(0, 0, 0, waiting_runs=20 * 1024))
+
+    def test_the_wait_of_a_session_is_no_verify_shell(self) -> None:
+        relaunch = "/fixture/relaunch.py run -- claude /fixture/verify.sh"
+        _ = self.tool_process(101, f"bash -p /fixture/relaunch_wait.sh /bin/python3 {relaunch}", 10, children=(102,))
+        _ = self.tool_process(102, "python3 local_release_wait.py", 10, parent=101)
+        with mock.patch.object(memory_feed, "PROC", self.root / "proc"):
+            self.assertEqual(memory_feed.ToolProcessReader().verify_chain(102), [])
 
     def test_waiting_tools_skip_unrelated_processes_and_cgroup_subtrees(self) -> None:
         builds = self.root / "builds.slice"

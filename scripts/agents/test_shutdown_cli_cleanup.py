@@ -604,7 +604,7 @@ class RetireUnitTests(RetireUnitFixture):
                     message = (f"The {side} branch changed after the merge check. The checkout is {checkout}. " +
                                f"This attempt removed no branch refs. Run agents retire {row.id} again.")
                     self.assertEqual(code, 1, output)
-                    self.assertEqual(output.splitlines(), [message])
+                    self.assertEqual(output.splitlines(), [*(case.saved_branch_lines(old) if removed else []), message])
                     self.assertIsNone(staff.by_id(row.id))
                     self.assertEqual(git(case.checkout, "rev-parse", branch), new if where == "local" else old)
                     self.assertEqual(git(origin, "rev-parse", branch), old if where == "local" else new)
@@ -729,6 +729,7 @@ class RetireUnitTests(RetireUnitFixture):
                     if failure == "unrelated push error":
                         self.assertEqual(code, 0, output)
                         self.assertEqual(output.splitlines(), [
+                            *case.saved_branch_lines(old),
                             f"Checkout cleanup is incomplete: Kept origin ref {ref}: stderr: permission denied to push. " +
                             f"Cleanup journal retained. Run agents retire {row.id} again.",
                         ])
@@ -737,6 +738,7 @@ class RetireUnitTests(RetireUnitFixture):
                         facts = ("The checkout was already absent. The local ref was already absent" if local_absent
                                  else "This attempt removed the checkout. This attempt removed the local ref")
                         self.assertEqual(output.splitlines(), [
+                            *case.saved_branch_lines(old),
                             f"The origin branch changed after the merge check. {facts}. " +
                             f"Git rejected the origin lease. Run agents retire {row.id} again.",
                         ])
@@ -1231,6 +1233,7 @@ class RetireUnitTests(RetireUnitFixture):
                 if case == "screen":
                     _ = changes.enter_context(mock.patch.object(world, "read", side_effect=herdr_types.HerdrFailure("offline")))
                 _ = changes.enter_context(mock.patch.object(unit_move, "processes_inside", return_value=inside))
+                _ = changes.enter_context(mock.patch.object(shutdown, "retirement_process_ended", return_value=False))
                 code, output = self.retire()
                 _ = world.foreground.pop("w1:p3", None)
                 self.assertEqual(code, 1, output)
@@ -1393,6 +1396,7 @@ class RetireUnitTests(RetireUnitFixture):
                     with (mock.patch.object(unit_move, "processes_inside", side_effect=inside),
                           mock.patch.object(shutdown, "retirement_process_session", return_value=""),
                           mock.patch.object(shutdown, "retirement_proc_start", return_value="TEST-start"),
+                          mock.patch.object(shutdown, "retirement_process_ended", return_value=False),
                           mock.patch.object(shutdown, "retirement_remove", side_effect=remove_worktree),
                           mock.patch.object(case.pane_world, "close_retained_pane", side_effect=close_last),
                           mock.patch.object(process_group, "send_process_group") as send):
@@ -1513,6 +1517,41 @@ class RetireUnitTests(RetireUnitFixture):
                     case.assertIsNone(staff.by_id(row.id))
                 finally:
                     case.doCleanups()
+
+    def test_a_process_that_ended_after_the_list_gives_no_line(self) -> None:
+        self.claude = []
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        settings = conf.read("production")
+        child = self.orphan_child(DIRECTOR)
+        child.kill()
+        _ = child.wait()
+        self.assertEqual(shutdown.retirement_stop_orphan(unit, child.pid, DIRECTOR, settings=settings), [])
+        live = self.orphan_child(SEAT)
+        for observed, lines in ((process_start.Zombie("TEST-start"), 0), (process_start.Unreadable("TEST-unreadable"), 1)):
+            with (self.subTest(observed=observed),
+                  mock.patch.object(process_start, "process_start", return_value=observed)):
+                left = shutdown.retirement_stop_orphan(unit, live.pid, DIRECTOR, settings=settings)
+                self.assertEqual(len(left), lines, left)
+
+    def test_a_process_that_ended_after_the_list_does_not_refuse_the_retire(self) -> None:
+        self.claude = []
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        settings = conf.read("production")
+        ended = self.orphan_child(DIRECTOR)
+        ended.kill()
+        _ = ended.wait()
+        live = self.orphan_child(SEAT)
+
+        def check(pid: int) -> None:
+            with mock.patch.object(unit_move, "processes_inside", return_value=[pid]):
+                shutdown.check_retirement_processes(unit, staff.snapshot(), pane_reader.NoPane("TEST-pane"), settings=settings)
+
+        check(ended.pid)
+        with self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, f"unowned process {live.pid}"):
+            check(live.pid)
+        with (mock.patch.object(process_start, "process_start", return_value=process_start.Unreadable("TEST-unreadable")),
+              self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, f"unowned process {ended.pid}")):
+            check(ended.pid)
 
     def test_orphan_start_time_change_before_signal_refuses_without_sending(self) -> None:
         child = self.orphan_child(DIRECTOR)

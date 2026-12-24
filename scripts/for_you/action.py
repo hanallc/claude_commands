@@ -431,13 +431,20 @@ def _check_word_card(args: Arguments, requester: ActionRequester, folder: Path,
         raise ActionStoreError("Put the tab in --tab, not in the command.")
 
     errors: list[str] = []
-    keys: list[review.QuestionKey] = []
+    card = console_text.draft_key("for-you", str(folder.resolve()), requester.key, args.dedupe_key)
+    # The three sentences are one text: after one refusal, no sentence gets a model review.
+    keys = console_text.draft_field_refusals(card)
+    refused_before = bool(keys)
     for option, sentence in (("--you-approve", args.approves), ("--after-go", args.after_go),
                              ("--if-nothing", args.if_nothing)):
         if not sentence.strip():
             errors.append(f"{option}: provide a sentence.")
             continue
-        key = console_text.draft_key("for-you", str(folder.resolve()), requester.key, args.dedupe_key, option)
+        if refused_before:
+            if reason := console_text.fast_refusal(sentence, "reply"):
+                errors.append(f"{option}: {reason}")
+            continue
+        key = console_text.draft_field_key(card, option)
         keys.append(key)
         result = console_text.check(sentence, "reply", key=key, runner=runner)
         match result:

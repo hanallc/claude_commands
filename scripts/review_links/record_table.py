@@ -312,7 +312,7 @@ min-height:44px;width:100%;text-align:left;border-radius:0}
 .list-table .record-id{white-space:nowrap;overflow-wrap:normal;width:1%}
 .list-toggle{white-space:nowrap}
 .list-table tbody:last-child td{border-bottom:0}.list-row{cursor:pointer}.list-row:hover,.list-row.open{background:var(--hover)}
-.list-table td:nth-child(2),.list-table td:nth-child(5),.list-table td:nth-child(6){color:var(--ink-2)}
+.list-table td:nth-child(2),.list-table td:nth-child(5 of :where(:not([data-list-rank]))),.list-table td:nth-child(6 of :where(:not([data-list-rank]))){color:var(--ink-2)}
 .list-table small{display:block;color:var(--ink-3);font-size:12px;margin-top:4px}
 .list-toggle{display:flex;gap:4px;align-items:center;padding:0!important;background:none;border:0;color:var(--ink-2);
 font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
@@ -374,8 +374,8 @@ border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var
 .list-row{display:grid;grid-template-columns:72px minmax(0,1fr)}.list-table .list-row td{border:0;padding:5px 14px}
 .list-table .list-row td:first-child{grid-column:1;grid-row:1;padding-top:14px}
 .list-table .list-row td:nth-child(2){grid-column:2;grid-row:1;padding-top:14px;text-align:right}
-.list-table .list-row td:nth-child(n+3){grid-column:1/-1}.list-table .list-row td:nth-child(3){font-size:17px}
-.list-table .list-row td:nth-child(5)::before,.list-table .list-row td:nth-child(6)::before{content:attr(data-label) ': ';color:var(--ink-3)}
+.list-table .list-row td:nth-child(n+3){grid-column:1/-1}.list-table .list-row td:nth-child(3 of :where(:not([data-list-rank]))){font-size:17px}
+.list-table .list-row td:nth-child(5 of :where(:not([data-list-rank])))::before,.list-table .list-row td:nth-child(6 of :where(:not([data-list-rank])))::before{content:attr(data-label) ': ';color:var(--ink-3)}
 .list-table .list-row td:last-child{text-align:left;padding-bottom:14px}.list-table .list-row td:last-child::before{content:'Update: ';color:var(--ink-3)}
 [data-detail]{display:block}[data-detail]>td{display:block}.list-panel{grid-template-columns:1fr;padding:0 14px 16px;gap:4px}
 .list-log-panel{contain:none}.list-log-scroll{max-height:var(--list-log-max-height)}
@@ -1393,11 +1393,12 @@ function canRevealLinked(item,selection){
  return item.dataset.key===revealedLinkedItem || options.revealLinked?.(item.dataset,selection);
 }
 function matches(item,selection,counts){
- if(selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
+ const keep=options.keepVisible?.(item) ?? false;
+ if(!keep && selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
  const data=item.dataset;
- if(options.visible) return options.visible(data,selection);
+ if(options.visible) return keep || options.visible(data,selection);
  const chip=options.eligibleChip(data,selection.query,selection);
- if(!chip) return false;
+ if(!chip) return keep;
  let excluded=0;
  const fieldValue=field=>field==='chip' ? chip : data[field];
  for(const [name,field,bit] of options.filterFacets){
@@ -1414,7 +1415,7 @@ function matches(item,selection,counts){
   const value=filterChipValue(name,fieldValue(field));
   if(value!=='all') values[value]=(values[value] ?? 0)+1;
  }
- return !excluded;
+ return keep || !excluded;
 }
 const normalizeWords=value=>options.normalizeWords?.(value) ?? value.trim().toLowerCase();
 function currentSelection(overrides={}){
@@ -1473,8 +1474,18 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  };
  const compareOrder=(a,b)=>compare(Number(a.dataset.order),Number(b.dataset.order));
  const priority=options.rowPriority?.(active,rows);
- const items=[...rows,...departingRows].sort((a,b)=>priority?.(a,b) || (column<0 ? compareOrder(a,b) :
-  (compare(sortValue(a),sortValue(b)) || compareOrder(a,b))*(direction==='desc' ? -1 : 1)));
+ const sign=direction==='desc' ? -1 : 1;
+ function compareRows(a,b){
+  const first=priority?.(a,b);
+  if(first || column<0) return first || compareOrder(a,b);
+  const left=sortValue(a),right=sortValue(b);
+  // Empty values stay last. A secondary value keeps its own order.
+  if(left===null || right===null) return Number(left===null)-Number(right===null) || compareOrder(a,b);
+  if(left?.secondary!==undefined) return compare(left.value,right.value)*sign ||
+   compare(left.secondary,right.secondary) || compareOrder(a,b);
+  return (compare(left,right) || compareOrder(a,b))*sign;
+ }
+ const items=[...rows,...departingRows].sort(compareRows);
  const table=content.querySelector('table');let count=0,closedHiddenItem=false;
  if(options.mount){
   const visibleKeys=new Set(rows.filter(item=>matches(item,active,counts)).map(item=>item.dataset.key));
@@ -1579,7 +1590,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
- const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key) || options.keepVisible?.(item));
  // A page can count rows that it has not read yet; they show when they arrive.
  if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);

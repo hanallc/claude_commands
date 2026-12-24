@@ -34,8 +34,11 @@ It tries to change its shared lock to an exclusive lock without a wait.
 Only the last holder can do this. It removes its own base folder and then its lock file.
 A new run waits until removal ends. A failed copy removes its own unfinished base before another run can start.
 
+A stop signal ends the run through its normal exit. The run removes its copy and releases its base.
+A stop that comes during the removal takes effect after the removal ends.
+A stop through the run record gives the run `stop_grace_seconds` from `shutdown.conf`.
+A longer removal is killed. It leaves a part of the base or of the copy.
 A killed program can leave a base without a holder.
-A run that you stop through its run record also leaves its base if no other run holds it.
 The tool reports the path and size of each such base. It never uses or removes that base.
 A person decides whether to remove it.
 The tool reports the path of an unreadable record and skips that base.
@@ -45,7 +48,7 @@ Each base uses about 2.2 GB. Allow space for these bases.
 - One base for new runs.
 - One for each older base that a run still holds.
 - One for each run with `--new-base`.
-- Each base that a killed or stopped program left.
+- Each base, or part of a base, that a killed or slow stopped program left.
 
 ### Staff and checkouts
 

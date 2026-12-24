@@ -27,7 +27,8 @@ from scripts.buildlog.store import host_name
 from scripts.agents import remote
 from scripts.build_queue import mac_run
 from scripts.herdr import pane_reader, herdr, pane_launch
-from scripts.lib import build_folders, conf, git_exclude, git_files, scratch
+from scripts.lib import build_folders, conf, git_exclude, git_files, peer_reach, scratch
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes
 from scripts.message import sessions
 from scripts.lint import sweep, tmp_sweep
 from scripts.lint.memory_test_support import require_prefix_before_legacy, write_config_fixture
@@ -539,6 +540,37 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse((main / "target").is_symlink())
         self.assertIn(f"main output {other} -> {self.root}/build/other/main", result.stdout)
         self.assertEqual((other / "target").readlink(), self.root / "build/other/main")
+
+    def test_a_saved_branch_read_that_fails_on_the_mac_raises_its_reason(self) -> None:
+        """An unread branch must never look like a worktree with no branch."""
+        for reply, reason in ((answer(0, '["one"]\n'), ""), (answer(1, '["one"]\n', "cannot read\n"), "cannot read"),
+                              (subprocess.CompletedProcess(["ssh"], 0, '["one"]\n', ""), peer_reach.NO_EXIT_CODE)):
+            with (self.subTest(reason=reason), hidden_exit_codes(), patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(subprocess, "run", return_value=reply) as run):
+                if reason:
+                    with self.assertRaisesRegex(OSError, reason):
+                        _ = worktrees.remote_saved_branches("mac", [Path("/fixture/one")])
+                else:
+                    self.assertEqual(worktrees.remote_saved_branches("mac", [Path("/fixture/one")]), ["one"])
+                self.assertEqual(cast(str, run.call_args.kwargs["input"]), '["/fixture/one"]')
+
+    def test_a_mac_migration_gives_the_exit_code_of_the_mac_and_prints_its_lines(self) -> None:
+        """SSH ends with 0 for each command, as on the Mac."""
+        binaries = self.root / "mac-bin"
+        binaries.mkdir()
+        ssh = binaries / "ssh"
+        for ending, work, expected, printed, reason in (
+                ('sh -c "$work"', "echo one; echo; echo two; exit 3", 3, "one\n\ntwo\n", ""),
+                ('sh -c "$work"', "printf last", 0, "last", ""),
+                ("echo one", "exit 0", 1, "one\n", "migrate on ")):
+            with (self.subTest(ending=ending, work=work), redirect_stdout(StringIO()) as output,
+                  redirect_stderr(StringIO()) as errors,
+                  patch.dict(os.environ, {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"})):
+                _ = ssh.write_text(f'#!/bin/sh\nfor work; do :; done\n{ending}\nexit 0\n', encoding="utf-8")
+                ssh.chmod(0o755)
+                self.assertEqual(worktrees._run_on_mac(work), expected)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(output.getvalue().rstrip("\n"), printed.rstrip("\n"))
+                self.assertTrue(errors.getvalue().startswith(reason), errors.getvalue())
 
     def test_run_ssh_waits_for_ssh_to_end_on_sigterm(self) -> None:
         marker = self.root / "ended"

@@ -15,7 +15,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from scripts.alerts import active, switch
@@ -30,7 +30,9 @@ from scripts.lib.display_text import display_field
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import session_send_argv
-from scripts.production import duty_alert
+
+if TYPE_CHECKING:
+    from scripts.production import duty_alert
 
 ALERT = 70
 CAPACITY_CODES = frozenset(("daily_limit", "Spot capacity unavailable"))
@@ -406,6 +408,9 @@ def _send_pending(directory: Path, send: Callable[[str, str, str], bool] | None)
                        if (token := cause.get('pending_notice'))]
         if not pending:
             return
+        # Each AWS run imports this module and waits with it. Only a notice needs the staff code.
+        from scripts.production import duty_alert
+
         try:
             configuration = conf.read('aws_target')
             recipient = duty_alert.configured(configuration, 'notification_recipient')
