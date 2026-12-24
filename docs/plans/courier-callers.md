@@ -71,7 +71,7 @@ Keep `session:<id>` where the exact conversation matters: `direct/claude_worker.
 
 ## Order of the moves
 
-1. `session_send.py`: one function selects the program for a recipient. The Rust route is off, so nothing changes.
+1. `session_send.py`: one function selects the program for a recipient. The Rust route is off, so nothing changes. The function needs a record that names each transferred recipient. No plan has one. Proposal to cliff on December 24: the transfer command writes `~/.local/state/cargo-courier/transferred.json` on each machine.
 2. Change the places that send to `session:<current session>` for a staff member to `staff:<id>`. This ends before the first staff transfer.
 3. Group 1. Move the callers that also have a “Saved” or “Report” class in part 1. Then move the others.
 4. The broadcast.

@@ -35,7 +35,7 @@ Changes in `production/staff.py`:
 1. Add `CLAUDE_DELIVERY` and `CODEX_DELIVERY` to `Duty` (66-101).
 2. Add one map, `DELIVERY_FAMILY`, from each delivery duty to its family. Each check below reads this map.
 3. `can_take_duty` (7075) accepts only a unit of the correct family for a delivery duty. It reads the family with `member_family` (`lib/models_registry.py:1090`). The answer `assigned` is not a proof and is refused.
-4. `move_duty` (7081) refuses one staff member that would hold both delivery duties.
+4. `move_duty` (7081) needs no check for one member with both duties. The family check covers it. Phase 1 has such a check, and phase 2 removes it.
 5. Add `delivery_generation` to the row. Only the staff authority writes it, in the same transaction as the change.
 
 The generation grows by one when one of these changes: the holder, the current session, the family, the account home, the machine, or the exited state. A rename, a new parent and a pause do not change it. On a duty move, the new holder gets the generation of the old holder plus one. So a generation is never used two times.
@@ -72,7 +72,7 @@ An account pin is not a lock. It ends when the group moves.
 | **New parent** | `production/staff_move.py:48` changes only the parent. | No code change. One test. |
 | **Pause of one unit** | `agents pause` sets the pause and stops the workers of the unit. The session stays. | The pause stops the unit work. It does not stop the delivery duty, because urgent mail must arrive during a pause. The listener keeps running and starts no model turn. |
 | **Pause of a production** | `agents/shutdown.py:904` handles each row. | The same rule. |
-| **Exit** | `agents/shutdown.py:1017-1057` stops the session. The row keeps its duty, and `duty_holder` (1647) still returns it. | Refuse the exit of a holder while its route is on. Name the two ways out: move the duty first, or turn the route off. |
+| **Exit** | `agents/shutdown.py:1017-1057` stops the session. The row keeps its duty, and `duty_holder` (1647) still returns it. | Refuse nothing (iris, December 24). The command prints one line: urgent mail for the family waits until the unit runs again or the duty moves. The case “Lost session” applies. |
 | **Restart of one member** | `agents/restart.py:3072` can keep or change the session ID. | New generation when the process changes. Old endpoint files lose their value. Make the proof after the start. |
 | **Restart of all, reboot** | `agents/restart.py:3097`, `agents/reboot.py:317` | Start the two Couriers first. Make the proof before other sessions start. Mail that arrives earlier stays in the mailbox. |
 | **Retirement** | `hand_over_retirement_duties` (7123) asks for one recipient and gives it every duty. The authority refuses the loss of a duty (3390-3399). | The recipient must pass `can_take_duty`. The command must also offer only units of the correct family. A holder with another duty needs two recipients, so `--duty-to` accepts `DUTY=STAFF` too. |
@@ -88,7 +88,7 @@ A duty move uses this order:
 
 If step 3 or 4 fails, the route stays off and the mail stays in the mailbox.
 
-The refusals in this section and in “The family lock” are new. nate approves them before phase 2. The table for him is `courier-refusals.md`.
+The refusals in this section and in “The family lock” are new. iris decided them on December 24. The table is `courier-refusals.md`.
 
 ## Activation check
 
