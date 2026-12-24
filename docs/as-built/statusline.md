@@ -8,6 +8,11 @@
 - the open review count, which the shell reads from `~/.local/state/adhoc_review/<staff id>`, or `<session id>` with no staff row,
 - the folder, the branch, the model, the usage and the account of a Claude session.
 
+A Fable session shows the percent left of the Fable week after the model and the effort, for example `Fable 5.2 high 87.0%` (List 1250).
+`statusline.jq` takes it from `weekly_fable` in `by-label.json`, the last saved reading of the account. It has the color of the weekly percent left at that value.
+The number stays until the Fable week resets. With no reading, the line shows only the model and the effort.
+Between two readings, the Accounts page shows an estimate, so its number can be a little lower.
+
 Nothing draws an idle tab again. Its line stays as the last draw made it, until the next event of that session.
 A change by the session itself comes before the draw at the end of its turn, so the line is then correct.
 A session with no row in `staff.json` shows `unassigned`.

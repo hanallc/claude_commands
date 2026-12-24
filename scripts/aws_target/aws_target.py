@@ -96,6 +96,7 @@ class ReadFailureCause(StrEnum):
     PERMISSION = 'missing permission'
     CREDENTIALS = 'no credentials'
     TIMEOUT = 'timeout'
+    KEY_NOT_OPENED = 'natedev could not open the key for AWS'
     OTHER = 'other'
 
 
