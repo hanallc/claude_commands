@@ -81,10 +81,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)
         self.assertEqual(the_list.answerable_asks(saved, staff.snapshot()), ())
-        note = self.post_kept(go_ledger.GO_PATH, body, "Go", "")
-        self.assertEqual((note.keeper, note.identity, note.producer), (morty.id, item.id, saved.producer))
+        # A second press of the same Go gets the reply of the first Go.
+        with patch.object(staff, "snapshot", return_value=members):
+            code, again, delivery = self.post_go(body)
+        self.assertEqual((code, cast(dict[str, str], json.loads(again))["state"]), (200, "sent"), again)
+        delivery.assert_not_called()
         self.assertEqual(list_records.load(morty.id, item.id).asks, saved.asks)
-        self.assertEqual(len(self.go_ledger_records()), 1)
+        self.assertEqual(self.go_ledger_records(), [entry])
 
     def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
         morty, unit, _, _, body = self.go_fixture()
@@ -687,7 +690,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         wire = Mock(side_effect=[stopped, sent, stopped, stopped, stopped, sent])
         with (patch.object(staff, "snapshot", return_value=members),
               patch("scripts.message.send.review_copies", return_value=0),
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+              patch("scripts.message.session_send.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
             for count in range(1, 5):
                 self.server.resend_list_words()
@@ -741,7 +744,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(staff, "authority_snapshot", return_value=members),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+              patch("scripts.message.session_send.subprocess", Mock(run=wire))):
             for step in range(5):
                 self.server.resend_list_words()
                 notice = the_list.feedback_requests(list_records.load(morty.id, item.id))[request]
@@ -903,7 +906,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             send.write_key_states(keys)
             held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting", "")
             wire = Mock(return_value=held)
-            with (patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire)),
+            with (patch("scripts.message.session_send.subprocess", Mock(run=wire)),
                   patch.object(worker_admission, "transcript_record", wraps=worker_admission.transcript_record) as decode):
                 # The first round learns the keys. Each later start replaces the key file.
                 self.server.resend_list_words()
@@ -960,7 +963,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 return scan(source, receipts, previous, matches, checkpoint)
 
             with (patch.object(waiting_notice, "scan", side_effect=hold), ThreadPoolExecutor(1) as pool,
-                  patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+                  patch("scripts.message.session_send.subprocess", Mock(run=wire))):
                 timer = pool.submit(self.server.resend_list_words)
                 try:
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))

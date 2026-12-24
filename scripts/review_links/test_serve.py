@@ -1142,6 +1142,72 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.request(card, headers={"Sec-Fetch-Dest": "iframe"}).status, 404)
             self.assertEqual(self.request(review_page.card_url(key + ".missing")).status, 404)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_clear_records_each_command_and_rebuild_from_needs_me_once(self) -> None:
+        from scripts.for_you.action import ActionStore, action_id
+        from scripts.rebuild import need
+        from scripts.review_links import for_you, for_you_page, save_receipts
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        store = ActionStore()
+        action = store.add(title="Check the release", command="./check-release", machine="natedev", cwd="/work/release",
+                           requested_by="release", reason="Check the release before publication.", waits="Release",
+                           concerns="tools", dedupe_key="release-check")
+        need.add_need("mac", "a" * 40, "Install the new tools.", "tools", "release")
+        writes: list[Path] = []
+        write = atomic_file.write_text_atomic
+
+        def record_write(path: Path, text: str, *, new_file_mode: int | None = None,
+                         before_replace: Callable[[], None] | None = None) -> None:
+            write(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
+            writes.append(path)
+
+        _ = self.enterContext(patch.object(atomic_file, "write_text_atomic", record_write))
+        evaluate = self.open_for_you_browser()
+        for row, count, detail in ((for_you.action_row(action, "release"), 1, "Asked at"),
+                                   (next(row for row in for_you.read().open_rows if row.kind == "rebuild"),
+                                    0, "Rebuild details")):
+            with self.subTest(kind=row.kind):
+                body = urlencode({"card": row.clear_id}).encode()
+                path = for_you_page.CLEAR_PATH
+                self.assertIsInstance(save_receipts.check(path, {}, body, ""), save_receipts.NotDone)
+                evaluate(f"""
+(async()=>{{
+ const selector='[data-clear-id="{row.clear_id}"]';
+ await until(()=>stops().querySelector(selector));
+ const card=stops().querySelector(selector);
+ check(card.innerText.includes('{detail}'),'The row shows the action details before Clear.');
+ check(!card.innerText.includes('Completion'),'Only Then explains how the card closes.');
+ const saved=[];
+ const record=event=>{{
+  if(event.key?.startsWith('console-save:') && event.oldValue===null && event.newValue){{
+   const entry=JSON.parse(event.newValue);
+   if(entry.path==='{path}') saved.push(new URLSearchParams(entry.body).get('card'));
+  }}
+ }};
+ // The top page stores each save, so its frame receives the storage event.
+ const view=page().defaultView;
+ view.addEventListener('storage',record);
+ try{{
+  const clear=card.querySelector('[data-for-you-clear]');
+  clear.click();
+  clear.click();
+  await until(()=>stops().querySelector('[data-for-you-cards][data-count="{count}"]'));
+  await until(()=>saved.length);
+  check(saved.length===1 && saved[0]===card.dataset.clearId,'Expected one stored Clear request. Got '+saved);
+ }}finally{{view.removeEventListener('storage',record);}}
+ check(!stops().querySelector(selector),'The fresh read removes the cleared card.');
+}})();
+""")
+                self.assertEqual(save_receipts.check(path, {}, body, ""), save_receipts.Done({}))
+                completed = (store.folder / f"{action_id(action.key)}.json" if row.kind == "action"
+                             else for_you.rebuild_clear_path(row.clear_id))
+                assert completed is not None
+                self.assertEqual(writes.count(completed), 1)
+        self.assertEqual(store.get(action.key).evidence, "Cleared in For you.")
+        self.assertEqual(len(need.read_needs()), 1)
+        self.assertEqual(for_you.read().open_rows, ())
+
     def test_quota_clear_changes_the_nav_until_an_escalation_or_reset(self) -> None:
         from scripts.accounts import accounts
 
@@ -3189,11 +3255,11 @@ const choose=async(group,target,when)=>{
             self.assertEqual((status, json.loads(reply)), (400, {"reason": "The move is invalid."}))
             self.assertEqual(self.server.send_holds.active_bodies(serve.QUEUE_MOVE_PATH), ())
 
-    def test_build_kill_requires_origin_operator_token_and_bounded_body(self) -> None:
+    def test_build_kill_requires_origin_operator_token_and_valid_words(self) -> None:
         settings = self.root.parent / "kill-config"
         settings.mkdir()
         _ = write_config_fixture(settings / "review_links.conf",
-                                 "page_refresh_seconds=17\n# whole: 1024..65536\nkill.request_bytes=4096")
+                                 "page_refresh_seconds=17\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(settings)})))
         origin = f"http://127.0.0.1:{self.port}"
         token = self.server.new_item_token
@@ -3244,7 +3310,7 @@ const choose=async(group,target,when)=>{
                 ("", form, 403),
                 ("http://wrong.invalid", form, 403),
                 (origin, {**form, "token": "wrong"}, 403),
-                (origin, {**form, "words": "x" * 4097}, 400),
+                (origin, {**form, "words": "\0"}, 400),
             ):
                 with self.subTest(origin=sent_origin, status=expected):
                     self.assertEqual(self.post(kill_action.PATH, urlencode(values), origin=sent_origin)[0], expected)
@@ -3285,7 +3351,7 @@ const choose=async(group,target,when)=>{
     def test_build_kill_waits_for_undo_and_undo_keeps_the_run(self) -> None:
         """List 281: a confirmed Kill waits for the Undo time. Undo stops it; undo_seconds 0 sends it at once."""
         _ = write_config_fixture(conf.path("review_links"),
-                                 "undo_seconds=1\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                 "undo_seconds=1\n")
         reference, handle = "a" * 64, "b" * 64
         form = urlencode({"token": self.server.new_item_token, "reference": reference, "handle": handle,
                           "words": "Use the next slot.", "kill_number": "0"}).encode()
@@ -3318,7 +3384,7 @@ const choose=async(group,target,when)=>{
             stop.assert_called_once()
             operator.return_value = True
             _ = write_config_fixture(conf.path("review_links"),
-                                     "undo_seconds=0\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                     "undo_seconds=0\n")
             self.assertEqual(self.held_http("POST", kill_action.PATH, form, headers=marked),
                              (200, "", {"result": result}))
             self.assertEqual(stop.call_count, 2)
