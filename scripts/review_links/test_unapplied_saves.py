@@ -124,7 +124,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                 self.assertEqual(code, 200, reply)
                 self.assertIs(cast(dict[str, object], json.loads(reply))["applied"], False)
             send.assert_called_once()
-            self.assertEqual(send.call_args.args[0], f"session:{keeper.current_session}")
+            self.assertEqual(send.call_args.args[0], f"staff:{keeper.id}")
             self.assertIn("The action was not applied. The server lost the record of this Go. The ask stays closed. "
                           + "Open a new ask if the work still needs a Go.\n" + words, str(cast(object, send.call_args.args[2])))
         current = list_records.load(keeper.id, item.id)
@@ -189,7 +189,7 @@ class UnappliedTests(ReviewLinksServerFixture):
                     self.assertEqual(code, 200, reply)
                     self.assertIs(cast(dict[str, object], json.loads(reply))["applied"], False)
                 send.assert_called_once()
-                self.assertEqual(send.call_args.args[0], f"session:{keeper.current_session}")
+                self.assertEqual(send.call_args.args[0], f"staff:{keeper.id}")
                 self.assertIn(f"{text}\n{words}", str(cast(object, send.call_args.args[2])))
                 self.assertEqual(list_page.go_words_states(self.root, self.root, [signed]), ["delivered"])
                 self.assertIsInstance(save_receipts.check(go_ledger.GO_PATH, {}, (signed + unsent).encode(), ""), save_receipts.Done)
