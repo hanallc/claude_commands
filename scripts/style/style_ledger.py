@@ -7186,14 +7186,8 @@ class Ledger:
             self._flush_refill_writes()
         return report
 
-    def _reports_coverage(self, rule_id: str | None) -> bool:
-        """The report reads outside a transaction. It refuses the name of an unclassified rule."""
-        return (not self._connection.in_transaction
-                and (rule_id is None or not any(rule.rule_id == rule_id and rule.tier == "unclassified"
-                                                for rule in self._load_rules())))
-
     def cells(self, rule: str | None = None, crate: str | None = None) -> Iterator[Cell]:
-        if self._reports_coverage(rule):
+        if not self._connection.in_transaction:
             report = self._coverage_report(rule, crate, cells=True)
             for data in cast(list[dict[str, object]], report["cells"]):
                 yield Cell(style_reader.json_text(data["rule"]), style_reader.json_text(data["path"]),
@@ -7208,9 +7202,7 @@ class Ledger:
 
     def _rule_counts(self, scope: CoverageScope, rule_id: str | None) -> tuple[RuleCounts, ...]:
         crate = _crate_filter(scope)
-        # The report counts the whole rule when a caller names one part of it.
-        whole_rule = rule_id is None or not rule_id.endswith(UNCOVERED_SUFFIX)
-        if whole_rule and self._reports_coverage(rule_id):
+        if not self._connection.in_transaction:
             report = self._coverage_report(rule_id, crate, cells=False)
             return tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                     style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
