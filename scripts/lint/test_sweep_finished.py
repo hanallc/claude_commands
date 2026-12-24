@@ -2237,6 +2237,25 @@ part_kind = target_leftovers.part_kind
 with patch.object(target_leftovers, "locked_leftover", side_effect=changed):
     raise SystemExit(sweep.main(["--unused-folders"]))
 """
+# A wrong record says that an output with three parts to remove has none. Then the daily form of the sweep runs.
+WRONG_RECORD_PROOF = """
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import judged_outputs, target_leftovers
+from scripts.lint import sweep
+
+output = Path(sys.argv[2])
+records = judged_outputs.JudgedOutputs()
+records.save(output, target_leftovers.folder_times(output), None)
+records.publish(None)
+before = sorted(output.rglob("*"))
+assert sweep.main(["--unused-folders"]) == 0
+assert sorted(output.rglob("*")) == before, "the two-hour sweep changed the output"
+print("the two-hour sweep removed nothing", flush=True)
+raise SystemExit(sweep.main(["--unused-folders", "--judge-all"]))
+"""
 # A stop signal arrives while the first part is removed; the sweep finishes that part and stops.
 SIGNAL_PROOF = """
 import os
@@ -2863,6 +2882,17 @@ class OldUnitProofTests(unittest.TestCase):
         self.assertEqual(len(removed), 1, printed)
         self.assertIn(removed[0], rows)
         self.assertEqual(len(self.intact(live)), 2, printed)
+
+    def test_a_saved_record_can_only_delay_a_removal(self) -> None:
+        """List 2901: a wrong record removes nothing, and the daily sweep then removes the parts that it hid."""
+        sandbox, live, rows, printed = self.run_one_output(WRONG_RECORD_PROOF, str(PRIVATE / "live"))
+        skipped, _, daily = printed.partition("the two-hour sweep removed nothing\n")
+        self.assertIn("sweep parts: 1 of 1 outputs have no change since their last judgment\n", skipped)
+        self.assertNotIn("have no change since", daily)
+        self.assertEqual(self.intact(live), [], printed)
+        self.assertEqual(sorted(self.removed_parts(sandbox)), sorted(rows), printed)
+        for key in ("newest_crate", "newest_unit"):
+            self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
 
     def test_a_part_that_changes_after_the_check_and_before_the_lock_stays(self) -> None:
         """List 2901: the rule reads before the Cargo lock, so a change until the lock keeps the part for the next run."""
