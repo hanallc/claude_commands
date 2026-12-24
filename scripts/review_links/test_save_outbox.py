@@ -76,7 +76,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.without_storage = False
         self.pending_reads = 0
         self.refuse_pictures = False
-        self.refused = threading.Event()
+        self.refusals = threading.Semaphore(0)
         self.page_copies: list[dict[str, object]] = []
         self.copy_sent = threading.Event()
         self.image_reads = 0
@@ -197,7 +197,7 @@ class SaveOutboxTests(unittest.TestCase):
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if case.refuse_pictures and len(case.posts) < 2:
                         self.reply('{"result":"refused"}', 403)
-                        case.refused.set()
+                        case.refusals.release()
                         return
                     if name == "screen & view.png" and not case.without_storage and not case.refuse_pictures:
                         if len(attempts) == 1:
@@ -481,7 +481,7 @@ window.fetch=(url,options)=>{
         self.refuse_pictures = True
         self.open_picture_sender()
         self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
-        self.assertTrue(self.refused.wait(10))
+        self.assertTrue(self.refusals.acquire(timeout=10))
         _ = self.browser.script("""
 void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'Later words.'}),
  headers:{'X-Action':'answer'},itemName:'L7',buttonName:'Answer'},null);
@@ -492,6 +492,29 @@ void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'
         sent = self.uploads["screen & view.png"]
         self.assertGreater(len(sent), 1)
         self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
+
+    def test_a_picture_that_the_server_always_refuses_stays_until_it_is_stored(self) -> None:
+        self.refuse_pictures = True
+        # Shorten each wait between two tries. The tries have no limit.
+        self.open_picture_sender("""
+const later=window.setTimeout;
+window.setTimeout=(callback,ms,...args)=>later(callback,Math.min(ms,20),...args);
+window.failures=0;
+addEventListener('console-save-failed',()=>failures++);
+""")
+        sent = self.uploads.setdefault("screen & view.png", [])
+        while len(sent) < 10:
+            self.assertTrue(self.refusals.acquire(timeout=10), self.uploads)
+        kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
+        self.until("!document.querySelector('textarea').value && " + kept)
+        self.assertEqual(self.browser.script("return failures;", []), 0)
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.until("!document.querySelector('textarea') && " + kept)
+        self.refuse_pictures = False
+        self.until("!saveOutbox.active.size && !localStorage.length")
+        self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
+        self.check_result()
+        self.assertEqual(len(self.posts), 1)
 
     def test_second_choice_survives_reload(self) -> None:
         self.block_first = True

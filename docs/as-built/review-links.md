@@ -5972,6 +5972,7 @@ The sweep keeps each file that the server cannot read.
 
 The browser sends the picture count in `X-Save-Pictures` with the words.
 A picture that the server refuses stays in the browser. The outbox sends it again. A later save does not wait for it.
+These tries use the same waits as the words and have no limit. The page shows no notice, and the server sends no alert.
 The server files the words and starts delivery before any picture arrives.
 The hold keeps the count, destination and results by picture number after the browser confirms the words.
 The same sweep removes missing picture entries and completed receipts with the hold.
