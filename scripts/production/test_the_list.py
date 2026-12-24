@@ -3969,6 +3969,43 @@ the_list.fire_scheduled(timedelta(minutes=2))
             code, _, errors = self.command(*same, "--item-type", "Task", "--title", "Make the page fast")
             self.assertEqual((code, errors), (0, ""))
 
+    def test_an_edit_with_a_new_title_and_type_uses_the_whole_refusal(self) -> None:
+        """List 2237: after the edit is saved, a different item with the first settings gets its own review."""
+        add = ("add", "--source", "nate", "--owner", RUNNER.id, "--item-type")
+        status = ("--latest-status", "The page opens after 9 seconds.")
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            self.assertEqual(self.command(*add, "Bug", "--title", "Fast page", *status)[0], 1)
+            code, _, errors = self.command(*add, "Task", "--title", "Make the page fast", *status)
+            self.assertEqual((code, errors), (0, ""))
+            code, _, errors = self.command(*add, "Bug", "--title", "Show the date", "--latest-status", "The row has no date.")
+            self.assertEqual(code, 1)
+            self.assertIn("title: Revise the list field draft. Name the check.", errors)
+
+    def test_a_refused_add_keeps_its_draft_when_a_parallel_save_removes_the_earlier_draft(self) -> None:
+        """List 2237: the corrected call gets no second model refusal."""
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
+        second = (*add, "--title", "Remove the token row", "--latest-status", "The row shows a token.", "--done-when")
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        find_refusals = console_text.draft_field_refusals
+
+        def find_then_remove(draft: review.QuestionKey) -> list[review.QuestionKey]:
+            found = find_refusals(draft)
+            if found:
+                shutil.rmtree(self.root / "notify" / "console-refusals")
+            return found
+
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            self.assertEqual(self.command(*add, "--title", "Make the page fast")[0], 1)
+            with patch.object(console_text, "draft_field_refusals", side_effect=find_then_remove):
+                code, _, errors = self.command(*second, "The row is gone. The alert is gone. The token stays. The page is fast.")
+            self.assertEqual(code, 1)
+            self.assertIn("point-at-most-three-sentences", errors)
+            code, _, errors = self.command(*second, "The row is gone.")
+            self.assertEqual((code, errors), (0, ""))
+
     def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
         """List 2474: a new item of another unit gets its own review and keeps the refusal of the first item."""
         refused = review.QuestionReviewFailed("", ("Name the check.",))
