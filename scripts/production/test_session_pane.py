@@ -140,7 +140,7 @@ class SessionPaneTests(unittest.TestCase):
             labeled_host("native", "w1:p1", "herdr", production_name="show", screen="native screen\n"),
             fake_unit_host.HostedUnit("native", "w1:p2", {}, "native screen\n")])
         owner = unit_membership("show", "herdr")
-        fake_unit_host.process(self.environment, 998042, 991001, ["claude"], {
+        fake_unit_host.process(self.environment, 998042, fake_unit_host.FIRST_SHELL, ["claude"], {
             "HERDR_SESSION": "native", "HERDR_PANE_ID": "w1:p1",
             ('' + 'SHOWRUNNER_' + 'UNIT'): "show", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "herdr"})
         _ = (self.records / "998042.json").write_text(json.dumps({
@@ -149,7 +149,7 @@ class SessionPaneTests(unittest.TestCase):
         responses = cast(dict[str, CommandResponse], json.loads((self.root / "responses.json").read_text()))
         responses["--session native pane process-info --pane w1:p1"] = {
             "code": 0, "stdout": json.dumps({"result": {"process_info": {
-                "shell_pid": 991001, "foreground_process_group_id": 998042,
+                "shell_pid": fake_unit_host.FIRST_SHELL, "foreground_process_group_id": 998042,
                 "foreground_processes": [{"pid": 998042, "name": "claude", "argv": ["claude"]}]}}})}
         _ = (self.root / "responses.json").write_text(json.dumps(responses))
         if failed:
@@ -235,7 +235,7 @@ class SessionPaneTests(unittest.TestCase):
         self.assertIn(["--session", "native", "pane", "send-keys", "w1:p1", "C-c", "Enter"], self.log("herdr"))
 
     def test_session_target_resolves_the_live_process_for_each_verb(self) -> None:
-        record = self.record({"HERDR_PANE_ID": "w1:p1"}, 991000)
+        record = self.record({"HERDR_PANE_ID": "w1:p1"}, fake_unit_host.FIRST_SERVER)
         for verb, args in (("where", ()), ("read", ()), ("type", ("hello",)), ("keys", ("Enter",))):
             result = self.run_cli(verb, "session", record["sessionId"], *args)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -247,7 +247,7 @@ class SessionPaneTests(unittest.TestCase):
     def test_nested_tmux_session_cannot_receive_input_through_the_outer_herdr_pane(self) -> None:
         inherited = {"HERDR_PANE_ID": "w1:p1", ('' + 'SHOWRUNNER_' + 'UNIT'): "show",
                      ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "herdr"}
-        self.process(991020, 991001, ["tmux: server"], inherited)
+        self.process(991020, fake_unit_host.FIRST_SHELL, ["tmux: server"], inherited)
         nested = {**inherited, "TMUX_PANE": "%7"}
         self.process(991021, 991020, ["zsh"], nested)
         record = self.record(nested, 991021)
@@ -268,9 +268,9 @@ class SessionPaneTests(unittest.TestCase):
             procStart="fixture-start", messagingSocketPath="", tmux="", formerNames=[])
         newer = SessionRecord(pid=991011, sessionId=identity, name="newer", updatedAt=2,
             procStart="fixture-start", messagingSocketPath="", tmux="", formerNames=[])
-        self.process(991010, 991000, ["claude"], {"HERDR_PANE_ID": "w1:p1"})
-        self.process(991011, 991000, ["claude"], {"HERDR_PANE_ID": "w1:p2"})
-        fake_unit_host.pane_foreground(self.environment, "native", "w1:p1", 991001, 991010, "claude")
+        self.process(991010, fake_unit_host.FIRST_SERVER, ["claude"], {"HERDR_PANE_ID": "w1:p1"})
+        self.process(991011, fake_unit_host.FIRST_SERVER, ["claude"], {"HERDR_PANE_ID": "w1:p2"})
+        fake_unit_host.pane_foreground(self.environment, "native", "w1:p1", fake_unit_host.FIRST_SHELL, 991010, "claude")
         fake_unit_host.pane_foreground(self.environment, "native", "w1:p2", 991002, 991011, "claude")
         for saved in (older, newer):
             _ = (self.records / f"{saved['pid']}.json").write_text(json.dumps(saved))
@@ -301,7 +301,7 @@ class SessionPaneTests(unittest.TestCase):
         self.assertNotIsInstance(unit.identity, session_staff.NoSession)
 
     def test_registered_claude_child_cannot_select_the_codex_pane(self) -> None:
-        record = self.record({"HERDR_PANE_ID": "w1:p1"}, 991000)
+        record = self.record({"HERDR_PANE_ID": "w1:p1"}, fake_unit_host.FIRST_SERVER)
         place = HerdrPlace("native", "w1:p1")
         owner = pane_reader.ProvedCodexForeground(991012, ["codex"], str(self.root), ())
         with (mock.patch.object(pane_reader, "process_placement", return_value=place),
@@ -315,7 +315,7 @@ class SessionPaneTests(unittest.TestCase):
         read.assert_not_called()
 
     def test_replaced_conversation_cannot_read_the_same_claude_process(self) -> None:
-        record = self.record({"HERDR_PANE_ID": "w1:p1"}, 991000)
+        record = self.record({"HERDR_PANE_ID": "w1:p1"}, fake_unit_host.FIRST_SERVER)
         owner = pane_reader.ProvedClaudeForeground(record["pid"], ["claude"], str(self.root))
         replacement = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(fixture_runtime_id("replacement")), "1", {})
         with (mock.patch.object(pane_reader, "foreground_pane_owner", return_value=owner),

@@ -59,7 +59,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import rebuild_row
 from scripts.review_links.review_links_test_support import (
-    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerFixture,
+    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, set_at_end, ReviewLinksServerFixture,
 )
 
 
@@ -5410,6 +5410,8 @@ const until=async(test,message)=>{
                     before = list_records.load(morty.id, item.id)
                     self.assertEqual(self.post(list_page.PAGE_PATH, urlencode({**fields, "token": "bad"}))[0], 400)
                     self.assertEqual(list_records.load(morty.id, item.id), before)
+                    # A refused save can end after its reply. The next save of the item then goes through a hold.
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     sent.clear()
                     completed.clear()
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
@@ -5442,20 +5444,10 @@ const until=async(test,message)=>{
             _ = list_page.submit(self.root, urlencode(fields))
             sent.clear()
             recovered = threading.Event()
-            recover = list_page.recover_pending
-            def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                                   stopping: Callable[[], bool]) -> None:
-                try:
-                    recover(ledger, send_notice=send_notice, stopping=stopping)
-                finally:
-                    recovered.set()
-            with patch.object(list_page, "recover_pending", side_effect=recover_and_finish):
-                restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-                try:
-                    self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-                    self.assertTrue(sent.is_set())
-                finally:
-                    restarted.server_close()
+            with (patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+                  self.restarted_server()):
+                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(sent.is_set())
 
     def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
         _ = self.enterContext(patch.object(self.server, "service_actions"))
