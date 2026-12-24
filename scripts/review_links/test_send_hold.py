@@ -102,7 +102,7 @@ class HoldsTests(unittest.TestCase):
         holds.confirm(key)
         self.assertEqual(holds.picture_waits(), applied)
         holds.record_picture(key, "1", {"result": "stored"})
-        alert: send_hold.PictureAlert = {"since": 5.0, "route": {"key": "alert", "recipient": "owner"}}
+        alert: send_hold.StoredAlert = {"since": 5.0, "route": {"key": "alert", "recipient": "owner"}}
         self.assertTrue(holds.update_picture_alert(key, alert))
         self.assertEqual(holds.picture_waits(), {key: 5.0})
         holds.record_picture(key, "2", {"result": "stored"})
@@ -359,6 +359,43 @@ class HoldsTests(unittest.TestCase):
             self.assertTrue(failed.send_now(key))
         self.assertEqual(failed.result(key, wait=TEST_HANG_GUARD_SECS), OK)
         self.assertEqual([body for _, _, body in replays.sent], [b"words", b"early", b"send anyway"])
+
+    def test_an_early_release_marks_an_absent_file_and_keeps_a_damaged_file(self) -> None:
+        holds = Holds(self.folder, Replays())
+        absent = "0" * 24
+        self.assertTrue(holds.send_now(absent, expect_post=True))
+        self.assertEqual(cast(dict[str, object], json.loads((self.folder / f"{absent}.json").read_text()))["state"], "closing")
+        self.assertEqual(holds.damaged_files(), {})
+        for key, content in (("1" * 24, b'{"state": "pending", "body": "d29y'), ("2" * 24, b'{"state": "other"}')):
+            with self.subTest(content=content), contextlib.redirect_stderr(io.StringIO()):
+                path = self.folder / f"{key}.json"
+                _ = path.write_bytes(content)
+                self.assertFalse(holds.send_now(key, expect_post=True))
+                self.assertEqual(path.read_bytes(), content)
+                self.assertEqual(list(holds.damaged_files()), [path])
+                # The POST has the complete press, so it replaces the damaged copy.
+                _ = holds.hold("/review", {}, b"words", 0, request_id=key)
+                self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+                self.assertEqual(holds.damaged_files(), {})
+
+    def test_the_sweep_of_an_old_refusal_keeps_the_damaged_words(self) -> None:
+        holds = Holds(self.folder, Replays())
+        refusals = self.folder.with_name(f"{self.folder.name}-refusals")
+        self.folder.mkdir(parents=True)
+        refusals.mkdir()
+        readable, damaged = "1" * 24, "2" * 24
+        undone: send_hold.UndoneFile = {"state": "undone", "undone_at": time.time()}
+        _ = (self.folder / f"{readable}.json").write_text(json.dumps(undone))
+        _ = (self.folder / f"{damaged}.json").write_text("not json")
+        for key in (readable, damaged):
+            refused = send_hold.released_file(HeldResponse(400, "application/json", b"{}"))
+            refused["released_at"] -= 3 * send_hold.result_keep_seconds()
+            _ = (refusals / f"{key}.json").write_text(json.dumps(refused))
+        with contextlib.redirect_stderr(io.StringIO()):
+            holds.expire()
+        self.assertEqual(self.held_files(), [f"{damaged}.json"])
+        self.assertEqual((self.folder / f"{damaged}.json").read_text(), "not json")
+        self.assertEqual([path.name for path in refusals.iterdir()], [f"{damaged}.json"])
 
     def test_a_stop_waits_for_a_running_replay_and_no_replay_starts_after_it(self) -> None:
         started, finish, calls = threading.Event(), threading.Event(), list[str]()
@@ -737,6 +774,8 @@ holds.result("f"*24, wait=10)
 
         with patch.object(Path, "read_text", interrupted), contextlib.redirect_stderr(io.StringIO()):
             after.recover()
+            # A temporary read fault is not a damaged file.
+            self.assertEqual(after.damaged_files(), {})
             with self.assertRaises(send_hold.StoreError):
                 _ = after.request_key(key, "/review", b"changed")
             with self.assertRaises(send_hold.StoreError):

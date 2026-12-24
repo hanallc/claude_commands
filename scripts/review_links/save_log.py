@@ -91,6 +91,34 @@ def sends(folder: Path, items: frozenset[str]) -> list[str]:
     return list(reversed(requests))
 
 
+@dataclass(frozen=True)
+class LastRecord:
+    """What the log says about one request."""
+
+    target: Target
+    state: State | Literal["none"]
+
+
+def last_record(folder: Path, request: str) -> LastRecord:
+    """Return the item and the action of a request with its last state. The first line names the stored press."""
+    found = LastRecord(Target("", ""), "none")
+    try:
+        lines = (folder / FILE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return found
+    for line in lines:
+        if request not in line:
+            continue
+        try:
+            entry = cast(dict[str, str], json.loads(line))
+            if entry["request_id"] == request:
+                target = Target(entry["item"], entry["action"]) if found.state == "none" else found.target
+                found = LastRecord(target, cast(State, entry["state"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return found
+
+
 def end(folder: Path) -> int:
     try:
         return (folder / FILE).stat().st_size

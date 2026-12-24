@@ -6179,7 +6179,10 @@ After confirmation of an applied result, a read returns 404 and a repeated POST 
 Another tab uses the stored reply or reports success without details. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
-The sweep keeps each file that the server cannot read.
+The sweep keeps each file that the server cannot read, and a refusal beside such a file.
+The file can be the only copy of a press, so only a POST with the same request ID replaces it. That POST has the complete press.
+If a page closes before its POST arrives, its early release writes a `closing` mark only when no file is there.
+The producer gets one alert for a damaged file. See “Receipts for held saves”.
 
 ### Pictures after the words
 
@@ -6629,6 +6632,13 @@ An applied save with a missing picture also uses `save.receipt_alert_minutes`. T
 That alert names the item and gives the count of the pictures that arrived.
 It goes to the producer of the item, the recorded recipient of a Kill or the owner of a Mockups image.
 With no known owner, it goes to the holder of `unrouted_alert_recipient`.
+A damaged press file also uses `save.receipt_alert_minutes`. The limit starts at the last write of the file.
+The server finds the item, the action and the last state of the request in `.review-link-save-log.jsonl`.
+That alert gives these three values, the time of the file and its full path. It asks the producer to apply the press for nate.
+It goes to the producer of the item. With no known item, it goes to the holder of `unrouted_alert_recipient`.
+A file with incomplete fields is also damaged. A temporary read fault is not.
+`.review-link-holds-damaged.json` beside the hold folder keeps the state of these alerts, so a restart and the sweep do not remove it.
+The server removes the state of a file that is gone or readable. It never writes to the damaged file for an alert.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.

@@ -8161,7 +8161,7 @@ class StudioSendHolds(send_hold.Holds):
             if not send_hold.valid_hold_id(path.stem):
                 continue
             saved = self._saved(path)
-            if (saved is not send_hold.BadFile.UNREADABLE and saved["state"] == "released"
+            if (not isinstance(saved, send_hold.NoHold) and saved["state"] == "released"
                     and saved["status"] == LEGACY_INTERRUPTED_RESULT.status
                     and self.result(path.stem, wait=0) == LEGACY_INTERRUPTED_RESULT):
                 _ = self._record_outcome(path.stem, LEGACY_INTERRUPTED_RESULT)
@@ -8973,7 +8973,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     self._pending_action_words.add(path)
 
     def check_review_words(self) -> None:
-        """A List stop starts the time limit of each open save and each missing picture again."""
+        """A List stop starts the time limit of each open save, missing picture and damaged file again."""
         with self.list_operation(wait=False) as entered:
             if entered is list_admission.Admission.STOPPED:
                 receipt_alert.check_saves(self.send_holds, stopped=True)
@@ -9625,7 +9625,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 review_words_pending = bool(self._unapplied_retries or self._pending_action_words)
             if ((review_words_pending or self.delivery_status.has_first_messages()
                  or receipt_alert.has_pending(self.delivery_status) or self.send_holds.open_saves()
-                 or self.send_holds.picture_waits())
+                 or self.send_holds.picture_waits() or self.send_holds.damaged_files())
                     and (self.review_words_recovery is None or not self.review_words_recovery.is_alive())):
                 self.review_words_recovery = self.start_recovery_thread("Review words recovery", self.check_review_words)
 
