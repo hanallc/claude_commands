@@ -3433,13 +3433,14 @@ class SendTests(SendFixture):
                 return cast(Callable[..., object], popen)(command, **options)
             stdout, stderr = cast(IO[bytes], options["stdout"]), cast(IO[bytes], options["stderr"])
             pass_fds = cast(tuple[int, ...], options["pass_fds"])
+            words = cast(IO[bytes], options["stdin"]).read().decode()
             to_owner = command[command.index("--key") + 1].endswith(":owner_start")
             if to_owner:
                 sends.owner_starts += 1
             else:
-                sends.producer_texts.append(command[command.index("--text") + 1])
+                sends.producer_texts.append(words)
             output, errors = io.StringIO(), io.StringIO()
-            with redirect_stdout(output), redirect_stderr(errors):
+            with redirect_stdout(output), redirect_stderr(errors), mock.patch.object(sys, "stdin", io.StringIO(words)):
                 status = 1 if to_owner and sends.owner_send_fails else send.main(["--here", *command[command.index(script) + 1:]])
             sizes = [stream.write(text.getvalue().encode()) for stream, text in ((stdout, output), (stderr, errors))]
             _ = os.write(pass_fds[0], f"{status} {sizes[0]} {sizes[1]}\n".encode())

@@ -254,6 +254,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/direct/phase_reservation.py", "CHECK_REQUEST_BYTES",
         "cargo-berth refuses a request above 16 KiB; the scopes of one check stay below that.",
     ),
+    ExternalLiteral(
+        "scripts/herdr/herdr.py", "_ARGUMENT_BYTES",
+        "Linux refuses one command argument of 128 KiB.",
+    ),
+    ExternalLiteral(
+        "scripts/herdr/herdr.py", "_SOCKET_TEXT_BYTES",
+        "Herdr refuses a socket request of 1 MiB; the text leaves 4 KiB for the other fields.",
+    ),
     InternalLiteral(
         "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
         "Limit the search for the nearest Claude process to six processes.",
