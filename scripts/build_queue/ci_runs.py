@@ -20,7 +20,8 @@ from scripts.buildlog import ci
 from scripts.lib import background_read
 from scripts.lib.atomic_file import write_text_atomic
 
-type CiMachine = Literal["natedev", "mac"]
+# A plain alias, because the saved Kill record cannot read a `type` alias.
+CiMachine = Literal["natedev", "mac"]
 HOSTED_RUNNERS = "GitHub Actions"
 
 
