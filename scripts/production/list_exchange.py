@@ -425,6 +425,12 @@ class Conversation:
         return {message.reply_to: message for message in self.messages
                 if message.action in (ConversationAction.ANSWER, ConversationAction.REPLY)}
 
+    def waiting(self) -> tuple[Message, ...]:
+        """Return each question that names a recipient and has no reply and no cancel."""
+        ended = self.replies().keys() | self.cancelled
+        return tuple(message for message in self.messages if message.action is ConversationAction.ASK
+                     and message.recipient is not None and message.id not in ended)
+
     def next_turn(self, *, end: bool = False, reopen: bool = False) -> StaffId | ConversationTurn:
         """The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it."""
         if end:
