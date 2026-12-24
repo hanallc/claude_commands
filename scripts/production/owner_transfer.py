@@ -21,10 +21,10 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.list_stop import admission, list_stop
 from scripts.production import item_refs, list_records, owner_mapping, owner_work, plan_document, queue_order, staff
 from scripts.production import the_list, unit_queue, unit_queue_list, unit_queue_map
-from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, PlanApproved
 from scripts.production.owner_mapping import (
-    AddOnKeep, AddToPlan, Entry, FoundQuestion, MakePlan, NewItem, NewProposal, NotMoved, NotReviewed, OwnerMapping,
-    RemovalQuestion, Result, Source, StyleTeamItem, UseItem,
+    AddOnKeep, AddToPlan, Entry, FoundQuestion, MakePlan, NateApproval, NewItem, NewProposal, NotMoved, NotReviewed,
+    OwnerMapping, RemovalQuestion, Result, Source, StyleTeamItem, UseItem,
 )
 from scripts.style import style_item, style_ledger
 
@@ -74,6 +74,21 @@ def report_path(owner: staff.StaffId) -> Path:
 
 def _document(entry: Entry) -> Path:
     return entry.path.with_name(entry.path.stem + "-list.md")
+
+
+def _takes_lines(path: Path) -> bool:
+    """Tell if the move can add lines to this document of a Plan."""
+    if not path.is_file():
+        return False
+    text = path.read_text()
+    sequence = plan_sequence.read(text)
+    return not (sequence.unread_lines or plan_sequence.order_problems(sequence) or plan_history.pending_phase_sections(text))
+
+
+def _approval_source(approval: NateApproval) -> str:
+    """Keep the exact words in one log line. A log source cannot contain a spaced em dash."""
+    words = json.dumps(approval.words, ensure_ascii=" — " in approval.words)
+    return f"nate, {approval.said.isoformat()}: {words}"
 
 
 _LABEL: dict[type[Result], str] = {
@@ -156,7 +171,16 @@ class Transfer:
                 else:
                     self.plans[result.plan] += (key,)
                     self.lines[key] = result.plan
-        self.documents: tuple[Path, ...] = tuple(_document(self.entries[key]) for key in self.plans)
+        self.paths: dict[str, Path] = {key: _document(self.entries[key]) for key in self.plans}
+        sources = {self.entries[key].path for key in self.plans}
+        shared: dict[int, Path] = {}
+        for key, result in self.results.items():
+            if isinstance(result, MakePlan) and result.container is not None:
+                saved = plan_document.document(self.item(result.container))
+                if isinstance(saved, Path) and saved.resolve() not in sources:
+                    self.paths[key] = saved.resolve()
+                self.paths[key] = shared.setdefault(result.container, self.paths[key])
+        self.documents: tuple[Path, ...] = tuple(dict.fromkeys(self.paths.values()))
         self.bodies: dict[str, str] = {}
         self.heads: dict[str, str] = {}
         self.unmarked: set[str] = {row.entry.key for row in mapping.reviewed if row.entry.source is Source.QUEUE
@@ -194,12 +218,18 @@ class Transfer:
 
     def review(self) -> NeedsReview | None:
         missing: list[tuple[Entry, str]] = []
+        new: set[Path] = set()
         for key, result in self.results.items():
             entry = self.entries[key]
             if isinstance(result, MakePlan):
                 if result.container is not None and self.item(result.container).state in ENDED:
                     missing.append((entry, "Choose an open item for this plan."))
-                path = _document(entry)
+                path = self.paths[key]
+                if path != _document(entry):
+                    if path not in new and not _takes_lines(path):
+                        missing.append((entry, f"Correct the document of L{result.container}. {path} cannot take more lines."))
+                    continue
+                new.add(path)
                 if path.exists() or path.is_symlink():
                     missing.append((entry, f"Choose another plan path. {path} already exists."))
             if key in self.unmarked or isinstance(result, NotReviewed):
@@ -320,7 +350,7 @@ class Transfer:
             plan = self.item(key)
             if list_records.item_type(plan) is not ItemType.PLAN:
                 active = tuple(line.number for line in lines if line.state not in ENDED)
-                plan = the_list.make_plan(self.keeper, plan.id, active, f"owner-move-{key}")
+                plan = the_list.make_plan(self.keeper, plan.id, active, f"owner-move-{key}", made_by=SOURCE)
                 if plan.state is not ItemState.QUEUED:
                     plan = the_list.update(self.keeper, plan.id, {"state": ItemState.QUEUED}, source=SOURCE)
             elif plan.state is ItemState.NEW:
@@ -329,11 +359,28 @@ class Transfer:
             item = self.item(line)
             if item.state not in ENDED and item.part_of != plan.number:
                 _ = the_list.update(self.keeper, item.id, {"part_of": plan.number}, source=SOURCE)
-        self._document(key, plan)
+        before, revision = self._document(key, plan)
+        if result.approved is not None:
+            if before is None or before == self._approved_revision(key):
+                _ = the_list.record_plan_approval(self.keeper, plan.id, PlanApproved(revision, "Add to queue"),
+                                                  _approval_source(result.approved))
+            else:
+                report = replace(report, note="No approval saved. The earlier lines have no approval of nate.")
         self.reports[key] = report
 
-    def _document(self, key: str, plan: ListItem) -> None:
+    def _approved_revision(self, key: str) -> str | None:
+        return next((change.what.revision for change in reversed(self.item(key).log)
+                     if isinstance(change.what, PlanApproved)), None)
+
+    def _document(self, key: str, plan: ListItem) -> tuple[str | None, str]:
+        """Write the lines. Return the new revision, after the revision that they join or None."""
+        path = self.paths[key]
+        earlier = plan_sequence.read(path.read_text()) if path.exists() else None
         parts = [self.heads[key]]
+        if earlier is not None:
+            if not re.match(r" {0,3}#{1,3}[ \t]", self.heads[key]):
+                parts.insert(0, f"# {self.entries[key].words}")
+            parts.insert(0, earlier.text.rstrip())
         for line in self.plans[key]:
             item = self.item(line)
             owner = self.members.page_name(item.owner, str(item.owner))
@@ -342,14 +389,17 @@ class Transfer:
             parts.extend((self.bodies[line], self._extra(line)))
         text = "\n\n".join(filter(None, parts)) + "\n"
         sequence = plan_sequence.read(text)
-        numbers = tuple(self.numbers[line] for line in self.plans[key])
+        numbers = (*(earlier.numbers if earlier else ()), *(self.numbers[line] for line in self.plans[key]))
         problems = plan_sequence.order_problems(sequence)
-        path = _document(self.entries[key])
         if sequence.numbers != numbers or sequence.unread_lines or problems:
             raise ValueError(f"Check the lines of {path}. Expected {numbers}. {sequence.unread_lines} {problems}")
+        if earlier is not None:
+            atomic_file.write_text_atomic(path, text)
+            return earlier.revision, sequence.revision
         if not atomic_file.create_text_atomic(path, text):
             raise FileExistsError(path)
         _ = plan_document.save_document(self.keeper, plan.id, path, "")
+        return None, sequence.revision
 
     def _question(self, key: str) -> None:
         entry, result = self.entries[key], self.results[key]

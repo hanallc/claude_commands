@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import cast, override
@@ -29,8 +30,8 @@ from scripts.production import (
     list_records, list_settings, owner_mapping, owner_transfer, owner_work, plan_document, queue_order, staff,
     the_list, unit_queue, unit_queue_map,
 )
-from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem
-from scripts.production.owner_mapping import Action, AddOnKeep, Answer, Drop, Keep, Review, Source
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, PlanApproved
+from scripts.production.owner_mapping import Action, AddOnKeep, Answer, Drop, Keep, NateApproval, Review, Source
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 from scripts.production.unit_queue_map import MadeItem, NamedItem, NotMoved, QueueRow
 from scripts.style import style_item
@@ -296,6 +297,77 @@ class OwnerTransferTests(unittest.TestCase):
         removal, = converted.agent_questions
         self.assertEqual(removal.question_id, rows["Remove the draft"].question)
         self.assertIsInstance(removal.subject, list_records.ContinuingWork)
+
+    def join(self, name: str, container: int, approved: NateApproval | None) -> owner_transfer.MoveReport:
+        """Move a unit with one plan to the container. The caller ends the stop."""
+        self.unit = fixture_member("unit", name=name, parent=self.parent.id)
+        plan = self.plans / f"{name}.md"
+        _ = plan.write_text(f"# {name}\n\n### Phase 1 — Write {name}  · status: todo\n**Goal:** Write {name}.\n")
+        _ = self.review(plans=(plan,), marks={name: Keep(item=container, approved=approved)})
+        return self.move()
+
+    def test_units_share_one_plan(self) -> None:
+        project = the_list.add(self.keeper, "Mail project", owner=self.parent.id, source="nate",
+                               changes={"item_type": ItemType.ENHANCEMENT, "state": ItemState.WORKING,
+                                        "eta": list_records.EtaStatus.NO_ETA_YET})
+        yes = NateApproval('Yes.\n"Go" — both', datetime(2026, 12, 25, 10, 12, tzinfo=UTC))
+
+        def approvals() -> list[list_records.ItemChange]:
+            return [change for change in self.item(project.number).log if isinstance(change.what, PlanApproved)]
+
+        def lines() -> tuple[int, ...]:
+            sequence = plan_sequence.read(document.read_text())
+            self.assertEqual((sequence.unread_lines, plan_sequence.order_problems(sequence)), ((), ()))
+            parts = {item.number for item in the_list.records(self.keeper) if item.part_of == project.number}
+            self.assertEqual(set(sequence.numbers), parts)
+            return sequence.numbers
+
+        document = self.plans / "letters-list.md"
+        first = self.join("letters", project.number, yes)
+        self.end("release")
+        plan = self.item(project.number)
+        self.assertEqual((first.documents, plan_document.document(plan), len(lines())), ((document,), document, 1))
+        approval, = approvals()
+        self.assertEqual(approval.what, PlanApproved(plan_sequence.read(document.read_text()).revision, "Add to queue"))
+        said, _, words = approval.source.removeprefix("nate, ").partition(": ")
+        self.assertEqual((datetime.fromisoformat(said), json.loads(words)), (yes.said, yes.words))
+        # The move is not an action of nate.
+        moved = plan.log[len(project.log):]
+        notice, = the_list.feedback_requests(plan).values()
+        self.assertEqual(notice.recipient, self.parent.id)
+        self.assertEqual(notice.words, f"The owner move changed {plan.id} to a Plan. You no longer own this item.")
+        self.assertEqual([change.what for change in moved if list_records.is_page_source(change.source)], [notice])
+
+        before = self.snapshot()
+        second = self.join("labels", project.number, yes)
+        self.assertEqual((second.documents, len(lines())), ((document,), 2))
+        self.assertFalse((self.plans / "labels-list.md").exists())
+        self.end("restore")
+        after = self.snapshot()
+        self.assertEqual(after, before | {path: after[path] for path in after.keys() - before.keys()})
+        self.assertEqual(plan_document.document(self.item(project.number)), document)
+
+        _ = self.join("stamps", project.number, yes)
+        self.end("release")
+        self.assertEqual(len(approvals()), 2)
+        unapproved = self.join("covers", project.number, None)
+        self.end("release")
+        self.assertEqual([row.note for row in unapproved.entries], ["", ""])
+        late = self.join("cards", project.number, yes)
+        self.end("release")
+        self.assertIn("No approval saved. The earlier lines have no approval of nate.", [row.note for row in late.entries])
+        self.assertEqual((len(approvals()), len(lines())), (2, 4))
+        self.assertEqual(plan_document.document(self.item(project.number)), document)
+
+        _ = document.write_text("# Letters\n\n### Phase 1 — Old draft  · status: todo\n")
+        self.unit = fixture_member("unit", name="maps", parent=self.parent.id)
+        plan_file = self.plans / "maps.md"
+        _ = plan_file.write_text("# maps\n\n### Phase 1 — Draw maps  · status: todo\n")
+        _ = self.review(plans=(plan_file,), marks={"maps": Keep(item=project.number)})
+        refused = owner_transfer.run(self.unit)
+        assert isinstance(refused, owner_transfer.NeedsReview)
+        self.assertIn(f"Correct the document of {plan.id}.", refused.entries[0][1])
+        self.assertFalse(admission.is_stopped())
 
     def transfer_sources(self, phase: Keep | None = None) -> None:
         plan = self.plans / "mail.md"

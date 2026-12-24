@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,7 +19,7 @@ from scripts.production import list_records, owner_mapping, staff, the_list, uni
 from scripts.production.list_records import ItemState
 from scripts.production.owner_mapping import (
     Action, AddOnKeep, AddToPlan, Answer, Drop, Entry, FoundQuestion, Keep, ListFacts, MakePlan,
-    NewItem, NewProposal, NotMoved, NotReviewed, RemovalQuestion, Result, Review, Reviewed, Source,
+    NateApproval, NewItem, NewProposal, NotMoved, NotReviewed, RemovalQuestion, Result, Review, Reviewed, Source,
     StyleTeamItem, UseItem, Wait, classify,
 )
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
@@ -288,6 +289,28 @@ class OwnerMappingTests(unittest.TestCase):
         saved = owner_mapping.load(unit.id)
         self.assertEqual([row.review for row in saved.reviewed if row.entry.key in keys], [Keep(), Keep()])
         self.assertEqual(saved.results[entries[0].key], second.results[entries[0].key])
+
+    def test_only_a_plan_keeps_the_words_of_nate(self) -> None:
+        root, _, unit = self.owner_files()
+        plan = root / "mail.md"
+        _ = plan.write_text("# Mail\n\n### Phase 1 — Send mail  · status: todo\n")
+        keys = {row.entry.source: row.entry.key for row in owner_mapping.make(unit, plans=(plan,)).reviewed}
+        words, time = 'Yes, "go".\nBoth plans.', "2026-12-25T10:12:00+07:00"
+
+        def mark(key: str, *options: str) -> int:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return owner_mapping.main(["mark", unit.id, key, "keep", *options])
+
+        said = ("--approved", words, "--approved-at", time)
+        self.assertEqual(mark(keys[Source.PLAN], "--item", "9", *said), 0)
+        saved = owner_mapping.load(unit.id)
+        approved = NateApproval(words, datetime.fromisoformat(time))
+        self.assertEqual(saved.results[keys[Source.PLAN]], MakePlan(9, (keys[Source.PHASE],), approved))
+        for key, options in ((keys[Source.PHASE], said), (keys[Source.PLAN], said[:2]), (keys[Source.PLAN], said[2:]),
+                             (keys[Source.PLAN], (*said[:3], "2026-12-25T10:12:00"))):
+            with self.subTest(key=key, options=options):
+                self.assertEqual(mark(key, *options), 1)
+                self.assertEqual(owner_mapping.load(unit.id), saved)
 
     def test_read_changes_no_source(self) -> None:
         root, keeper, unit = self.owner_files()

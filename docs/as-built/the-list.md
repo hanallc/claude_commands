@@ -1200,6 +1200,8 @@ The report lists missing files and open List items whose Unit names this owner w
 - Use `--item <number>` for existing work or the item that holds a plan.
 - Use `--proof` for unfinished proof or `--approval "<sentence>"` for work that needs approval from nate.
 - Use `--working` for a phase in the merge line.
+- Use `--approved "<exact words>" --approved-at <ISO time with zone>` on a plan entry only after nate approves that plan.
+  Copy his words without a change. Omit both options if he gave no approval.
 - For an add-on, give the action, answer and target with `--action`, `--answer` and `--target`.
   Use `--target L17` with `--answer current` to select the phase that uses L17.
   A missing entry or an unavailable phase needs a new review.
@@ -1226,7 +1228,13 @@ Each queue entry needs a mark, even when a removal names it.
 Choose an open container for each Plan and an item with an owner for each question.
 If an entry needs review, the command releases the stop without a move.
 Otherwise, the command saves a backup before it changes the List.
-Each Plan gets a new `<plan stem>-list.md` document beside the old plan.
+Each Plan without a document gets a new `<plan stem>-list.md` document beside the old plan.
+If the container has a document, the move adds the lines of the owner to it and makes no second file. The backup includes it.
+A document that has unfinished phases or unread lines needs a correction before the move.
+The move saves the words of nate from the mapping as the approval of the new revision, with their time.
+It saves no approval without his words, or if the earlier lines of the document have none.
+A move without his words into an approved document makes a revision that he did not approve.
+The log and the message to the former owner name the move as the source of a conversion.
 The command preserves existing files and reports a name conflict for review.
 It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
 The List calculates the displayed state from the lines.
@@ -1242,7 +1250,7 @@ The tool checks the items, queue map and work of the owner.
 It prints the report and saves Markdown and JSON copies.
 The List stays stopped until release or restore.
 Neither command takes the queue lock. A queue command can hold that lock while it waits for the List.
-A restore returns the old records and removes new documents and the new map.
+A restore returns the old records and the old text of a shared document. It removes new documents and the new map.
 If the tool stops unexpectedly, use `scripts/list_stop/list_stop.py recover` before you try again.
 
 Use `owner_transfer.py answer <owner> <entry> --text "<answer>"` for a late answer.
