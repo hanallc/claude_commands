@@ -622,7 +622,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 #kill-name .staff-name { filter: brightness(.55); }
 #kill-dialog p { margin: 0 0 12px; }
 #kill-message { padding: 9px 11px; background: #dedcd5; border-radius: 8px; overflow-wrap: anywhere; }
-#kill-dialog textarea { display: block; width: 100%; box-sizing: border-box; min-height: 4em;
+#kill-dialog textarea:not([hidden]) { display: block; width: 100%; box-sizing: border-box; min-height: 4em;
   margin: 5px 0 14px; padding: 8px 10px; resize: vertical; border: 1px solid #9c9a92;
   border-radius: 8px; font: inherit; color: #1b1b1a; background: #fff; }
 .kill-buttons { display: flex; gap: 10px; justify-content: flex-end; }
@@ -777,7 +777,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .outside-queue-table th { font-weight: 600; }
 .outside-queue-table tbody tr { border-top: 1px solid var(--line); }
 .outside-queue-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.outside-queue-table .outside-pid:not(:has(.kill-run)) { padding-right: 42px; }
+.outside-queue-table .kill { width: 30px; min-width: 30px; text-align: right; }
 .report-window { color: var(--ink-2); font-size: 0.85rem; }
 .report-top-row { margin: 0; padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .report-top-row:last-child { border-bottom: 0; }
@@ -1169,7 +1169,7 @@ __BUILDS_PAGE_DIALOGS__
       <dt id="kill-progress-label">Progress</dt><dd id="kill-progress"></dd>
       <dt>Started by</dt><dd id="kill-starter"></dd>
     </dl>
-    <p id="kill-warning">The run stops at once and its work is lost. This message goes to <span id="kill-recipient"></span>:</p>
+    <p id="kill-warning">The run stops at once and its work is lost. <span id="kill-notice">This message goes to <span id="kill-recipient"></span>:</span></p>
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
     <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
@@ -2038,9 +2038,20 @@ function awsUnitNote(day, unitStart) {
   return `<p class="aws-note aws-unit-note">Runs${before} have no unit record.</p>`;
 }
 
-function awsRunTime(seconds) {
-  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
-  return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(" ");
+// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
+function durationMinutes(minutes) {
+  const seconds = Math.max(0, Math.round(minutes * 60));
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.round(seconds / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
+  return part ? `${whole} ${part}` : whole;
+}
+
+// Completed runs keep the whole minutes shown before the seconds were removed.
+function completedDuration(seconds) {
+  return durationMinutes(seconds < 60 ? seconds / 60 : Math.floor(seconds / 60));
 }
 
 function awsTable(headers, rows, numeric) {
@@ -2139,7 +2150,7 @@ function awsRunTable(runs, estimated, extraRows, units, group = "") {
       `<span class="aws-dim aws-hint">Transfer estimate ${awsMoney(awsCents(transfer.usd))}</span>` : "");
     return {values:[awsDateTime(new Date(run.start * 1000)), esc(awsJob(job)), unit == null ? esc(awsUnit(unit)) : staffName(unit),
       ...[region, zone, machine, mode].map(value => value ? esc(value) : "—"),
-      awsRunTime(run.seconds), cost]};
+      completedDuration(run.seconds), cost]};
   });
   const tableRows = [...rows, ...extraRows].map(row => ({...row, values:columns(row.values)}));
   const headers = awsRunHeaders().map((label, index) => index === AWS_UNIT_COLUMN ? roleLabel("unit", label) : esc(label));
@@ -2178,7 +2189,7 @@ function awsDayRuns(day, view, bill) {
   const {groupBy, openGroups} = view;
   const units = awsDayHasUnits(day);
   const idleSeconds = day.hana?.idle_seconds;
-  const idleCharge = {name:AWS_HANA_IDLE, cents:hanaIdle, time:idleSeconds == null ? "—" : awsRunTime(idleSeconds)};
+  const idleCharge = {name:AWS_HANA_IDLE, cents:hanaIdle, time:idleSeconds == null ? "—" : completedDuration(idleSeconds)};
   const charges = [
     ...(groupBy === "job" ? [] : [idleCharge]),
     {name:"Compute with no run record", cents:awsCents(day.unrecorded_compute_usd ?? "0.00"), time:"no record"},
@@ -2198,7 +2209,7 @@ function awsDayRuns(day, view, bill) {
     const name = awsGroupToggle(group.key, group.name, open);
     const note = group.unitUnknown ?
       '<span class="aws-dim aws-hint">Run records before this release have no unit.</span>' : "";
-    const time = count ? awsRunTime(group.seconds) : "—";
+    const time = count ? completedDuration(group.seconds) : "—";
     const idleRows = group.idle ? [runCharge(idleCharge)] : [];
     return {group:group.key, detail:open ? awsRunTable(group.runs, estimated, idleRows, units, group.key) : "",
       values:[name + note, count ? awsCount(count) : "—", time,
@@ -2208,7 +2219,7 @@ function awsDayRuns(day, view, bill) {
   rows.push(...charges.map(({name, cents, time}) => ({values:[name, "—", time, awsMoney(cents, estimated), "—"]})));
   const seconds = day.runs_list.reduce((total, run) => total + run.seconds, 0);
   rows.push({total:true, values:["Total", day.runs ? awsCount(day.runs) : "—",
-    day.runs_list.length ? awsRunTime(seconds) : "—", amount(day.amount_usd), ""]});
+    day.runs_list.length ? completedDuration(seconds) : "—", amount(day.amount_usd), ""]});
   const groupLabel = roleLabel(groupBy, AWS_RUN_GROUPS[groupBy]);
   return `<div class="aws-scroll aws-group-scroll" tabindex="0" aria-label="Run groups" data-aws-focus="groups">
     ${awsTable([groupLabel, "Runs", "Run time", "Cost", "For one run"], rows, [1,2,3,4])}</div>`;
@@ -3022,16 +3033,6 @@ function reserveDescription(description, reserve) {
 }
 function ago(then, now) {
   return durationMinutes((now - then) / 60);
-}
-// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
-function durationMinutes(minutes) {
-  const seconds = Math.max(0, Math.round(minutes * 60));
-  if (seconds < 60) return `${seconds}s`;
-  const m = Math.round(seconds / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
-  return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
 function placeTipAt(tip, x, y, fit, anchor, rows) {
@@ -3957,16 +3958,17 @@ function renderOutsideQueue(d) {
     const names = row.unit && row.unit !== owner
       ? `${staffName(row.unit)} · ${staffName(owner)}` : staffName(owner);
     const kill = row.kill_ref ? ` data-kill-ref="${esc(row.kill_ref)}"` : "";
+    const pid = validOutsideQueuePid(row.pid) ? ` data-pid="${row.pid}"` : "";
     return `<tr class="outside-queue-row" data-tip="${esc(outsideQueueKey(row))}">` +
       `<th scope="row" class="outside-command">${esc(row.command)}</th><td>${names}</td>` +
-      `<td class="num outside-pid"${kill} title="Kill is not available for this run yet">${validOutsideQueuePid(row.pid) ? row.pid : "—"}</td>` +
       `<td class="num">${outsideQueueAge(row)}</td><td class="num">${outsideQueueCpu(row)}</td>` +
-      `<td class="num">${outsideQueueTotal(row)}</td><td class="row-action">${rowAdd(row.command)}</td></tr>`;
+      `<td class="num">${outsideQueueTotal(row)}</td><td class="row-action">${rowAdd(row.command)}</td>` +
+      `<td class="kill"${kill}${pid} title="Kill is not available for this run yet"></td></tr>`;
   }).join("");
   target.innerHTML = `<table aria-labelledby="outside-queue-heading"><thead><tr>` +
-    `<th scope="col">Command</th><th scope="col">Owner</th><th scope="col" class="num">Pid</th>` +
+    `<th scope="col">Command</th><th scope="col">Owner</th>` +
     `<th scope="col" class="num">Age</th><th scope="col" class="num">Current CPU</th>` +
-    `<th scope="col" class="num">CPU total</th><th scope="col" class="row-action"></th></tr></thead><tbody>${body}</tbody></table>`;
+    `<th scope="col" class="num">CPU total</th><th scope="col" class="row-action"></th><th scope="col" class="kill"></th></tr></thead><tbody>${body}</tbody></table>`;
   showKillResults();
 }
 
@@ -4260,12 +4262,6 @@ function scheduledStamp(seconds, zone = false) {
   return scheduledDate(seconds, { weekday: "short", month: "short", day: "numeric" }) + " " + scheduledTime(seconds, zone);
 }
 
-function scheduledDuration(seconds) {
-  const whole = Math.max(0, Math.round(seconds));
-  const parts = [Math.floor(whole / 3600), Math.floor(whole / 60) % 60, whole % 60];
-  return parts.map((amount, index) => amount ? amount + ["h", "m", "s"][index] : "").filter(Boolean).join(" ") || "0s";
-}
-
 function renderScheduledRows() {
   const until = scheduledTimeline.read_at;
   const span = scheduledDays * scheduledDay;
@@ -4335,12 +4331,12 @@ function scheduledLogEntry(selection, run) {
   const assigned = (run.assigned_unit ? `<span class="scheduled-assignee">${esc(run.assigned_unit)}</span>` : missing)
     + (run.assigned_at == null ? "" : ` at ${esc(scheduledStamp(run.assigned_at))}`);
   const fixed = run.fixed_at == null ? missing : esc(scheduledStamp(run.fixed_at));
-  const timeToFix = run.fixed_at == null ? "—" : scheduledDuration(run.fixed_at - run.end);
+  const timeToFix = run.fixed_at == null ? "—" : completedDuration(run.fixed_at - run.end);
   const fix = failed && selection.timer === "claude-nightly.timer"
     ? `<span>Assigned to ${assigned}</span><span>Fixed: ${fixed}</span><span>Time to fix: ${esc(timeToFix)}</span>` : "";
   return `<article class="scheduled-run-log"><header class="scheduled-run-head"><strong>${esc(scheduledStamp(run.start))}</strong>
     <span class="scheduled-${failed ? "failed" : "passed"}">● ${failed ? "Failed" : "Passed"}</span>
-    <span>${esc(scheduledDuration(run.end - run.start))}</span>${fix}</header>
+    <span>${esc(completedDuration(run.end - run.start))}</span>${fix}</header>
     <pre>${esc(run.lines.length ? run.lines.join("\n") : "Log unavailable.")}</pre></article>`;
 }
 
@@ -5125,7 +5121,7 @@ killTip.setAttribute("role", "tooltip");
 let killTipHide = 0;
 function killTipPid(control) {
   const cell = control.closest("td");
-  return cell?.dataset.pid || String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? "");
+  return String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? cell?.dataset.pid ?? "");
 }
 function showKillTip(control) {
   clearTimeout(killTipHide);
@@ -5214,9 +5210,10 @@ function killView(row, item, outside) {
   if (status.stop === "Stop unconfirmed") {
     const reason = status.reason || status.stop;
     if (offer && reason === unavailable) return {text: "Last Kill refused", button: true, title: ""};
-    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(outside && offer), title: ""};
+    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(offer), title: ""};
   }
   if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};
+  if (!status.recipient_name) return {text: `Killed by you at ${status.time}`, button: false, title: ""};
   const delivery = status.delivery === "Message sent" ? `${status.recipient_role} ${status.recipient_name} informed`
     : status.delivery === "Message queued" ? `Message queued for ${status.recipient_role} ${status.recipient_name}`
     : status.delivery === "Message failed" ? `Message failed for ${status.recipient_role} ${status.recipient_name}`
@@ -5309,8 +5306,8 @@ function placeOutsideKillDialog() {
   if (!dialog.open || !killConfirmation?.outside) return;
   const wrapper = $("outside-queue-rows");
   const bounds = wrapper.getBoundingClientRect();
-  const pid = wrapper.querySelector(".outside-pid")?.getBoundingClientRect();
-  const right = Math.min(pid?.right ?? bounds.right, bounds.right);
+  const kill = wrapper.querySelector("td.kill")?.getBoundingClientRect();
+  const right = Math.min(kill?.right ?? bounds.right, bounds.right);
   const left = Math.max(12, right - dialog.offsetWidth);
   dialog.style.left = `${left + window.scrollX}px`;
   dialog.style.top = `${bounds.bottom + window.scrollY + 8}px`;
@@ -5328,7 +5325,11 @@ document.addEventListener("click", event => {
   const unit = running ? queueRowLabels(running).unit : outside.unit;
   const unitLabel = unit ? `<strong>${unitName(unit)}</strong>` : "";
   $("kill-name").innerHTML = [unitLabel, offer.step ? esc(offer.step) : ""].filter(Boolean).join(" · ");
-  $("kill-pid").textContent = `${offer.pid} and its child processes`;
+  const notify = Boolean(offer.recipient_name);
+  $("kill-pid").textContent = notify ? `${offer.pid} and its child processes` : String(offer.pid);
+  for (const element of [$("kill-notice"), $("kill-message"), $("kill-words"), document.querySelector('label[for="kill-words"]')]) {
+    element.hidden = !notify;
+  }
   $("kill-progress-label").textContent = running ? "Progress" : "Age";
   if (running) {
     const duration = running.started_at ? ago(running.started_at, latest.read_at) : "";
@@ -5555,7 +5556,7 @@ function renderWalk(d) {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
-      (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
+      (!waiting ? ' title="Kill is not available for this run yet"' : "");
     const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +

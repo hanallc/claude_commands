@@ -3382,7 +3382,7 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                  placed_step: admission_records.RunningStep | None = None, source_folder: str = "",
                  verify_source_missing: bool = False, tooltip_owner: TooltipOwnerOverride | None = None) -> MacBuildRow:
     """Keep Mac memory and its stage separate from natedev admission values."""
-    label = ci_step_label(build.ci_runner, build.ci_job) if build.origin is queue_view.MacBuildOrigin.CI else ""
+    label = ci_step_label(build.ci_runner, build.ci_job) if kill_action.mac_ci(build) else ""
     gate = queue_view.gate_label_text(build)
     # A placed run is the normal case, so its name leaves out the placement id; the other labels mark an exception.
     shown_gate = "" if build.gate_label == queue_view.MacGateLabel.PLACEMENT else gate
@@ -3391,7 +3391,7 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
     title_step = build_row_step(verb, package, build.repository, build.folder, RECORDED_STEP_NAMES,
                                 kind=QueueKind.MAC, what=what)
     shown_step = title_step if what else recorded_step(verb, names)
-    ci = build.origin is queue_view.MacBuildOrigin.CI
+    ci = kill_action.mac_ci(build)
     observed_name = build.source_name if placed_step is None and not source_folder else ""
     if observed_name:
         identity = unit_labels.UnitLabels("")
@@ -3439,6 +3439,10 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                           "unit": "tests" if build.counter.phase.startswith("test:") else "units"}
                          if isinstance(build.counter, progress.ProgressCounter) else
                          {"kind": "NoProgress", "reason": build.counter.reason})}
+    if ((placed_step is None or (not placed_step.ci_runner
+            and not isinstance(placed_step.verify, admission_records.VerifyCall)))
+            and (process := kill_action.mac_target(build))):
+        row["kill_ref"] = process.candidate.reference
     if tooltip_owner is not None and not ci:
         title = row["title"]
         step = title["step"] if title["unit"] else row_step or title["step"]
@@ -4938,9 +4942,10 @@ class OutsideQueueScan:
         for index, command in enumerate(rows):
             row = command.row
             pid = row["pid"]
-            if not command.over_limit or (caller := self.agent_owner(pid)) is None:
+            if not command.over_limit:
                 continue
-            if (owner := self.staff_members.fixed_owner_labels(caller.id)) is not None:
+            caller = self.agent_owner(pid)
+            if caller is not None and (owner := self.staff_members.fixed_owner_labels(caller.id)) is not None:
                 row["unit"] = staff_unit(owner)
                 row["owner"] = public_queue_text(owner.session)
             if self.for_table and pid > 1:
@@ -5190,19 +5195,25 @@ def outside_queue_processes(inputs: admission_records.QueueInputs, staff_members
     return sorted(rows, key=lambda row: (-row["cpu_seconds"], row["pid"]))
 
 
-def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
+def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget | kill_action.ProcessTarget]:
     """Read the current outside rows and their registered owners."""
     limit = direct_test_time_limit_seconds()
-    if limit is None or host_name() != "natedev":
+    if limit is None or host_name() != LOCAL_TARGET:
+        return {}
+    local = gate_targets.local_gate_name()
+    if local != LOCAL_TARGET:
         return {}
     members = reads.members
     commands = outside_commands(outside_queue_inputs(reads.view), FeedStaff(members), limit, for_table=True)
-    targets: dict[str, kill_action.OutsideKillTarget] = {}
+    targets: dict[str, kill_action.OutsideKillTarget | kill_action.ProcessTarget] = {}
     for command in commands:
         row, caller = command.row, command.caller
-        if "kill_ref" not in row or caller is None:
+        if "kill_ref" not in row:
             continue
         candidate = kill_action.OutsideKillCandidate(row["pid"], row["start_time"], row["command"])
+        if caller is None:
+            targets[candidate.reference] = kill_action.ProcessTarget(candidate, kill_action.RowProcess(local), "Unknown")
+            continue
         route = kill_action.outside_stop_route(candidate, caller.id)
         if not isinstance(route, kill_action.NoStopRoute):
             targets[candidate.reference] = kill_action.OutsideKillTarget(
@@ -6308,7 +6319,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             mac_units = mac_build_units(mac_reading.builds, target_availability.mac_claims(snapshots))
         mac_steps = {step.mac_placement: step for step in parsed.view.running if step.mac_placement}
         call_ids = {build.pid: call_id for build in mac_reading.builds
-                    if build.origin is not queue_view.MacBuildOrigin.CI and build.gate_placement not in mac_steps
+                    if not kill_action.mac_ci(build) and build.gate_placement not in mac_steps
                     and (call_id := mac_verify_call_id(build))}
         verify_sources = mac_verify_sources(set(call_ids.values()))
         for build in mac_reading.builds:
@@ -6330,7 +6341,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
-            if (placed is not None and build.origin is not queue_view.MacBuildOrigin.CI
+            if (placed is not None and not kill_action.mac_ci(build)
                     and (reference := remote_verify_kill_reference(placed))):
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
@@ -6438,9 +6449,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 if cloud_targets.off:
                     cloud_waiters[cloud.owner]["off_targets"] = list(cloud_targets.off)
             else:
-                work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
+                cloud_row: CloudRunRow = {**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported(),
-                                  **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())})
+                                  **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())}
+                work_rows.append(cloud_row)
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
                                               {owner: row["name"] for owner, row in cloud_waiters.items()})
