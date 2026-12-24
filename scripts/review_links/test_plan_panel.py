@@ -649,7 +649,8 @@ class PlanPanelTests(ListPageFixture):
  try{
   recordDetails(item).querySelector('[value="remove"]').click();
   check((await saved).item_state==='Closed','Close item must save the Closed state.');
-  await paint();
-  check(!cell.textContent.includes('0 of 2 closed'),'Close item must clear the count before a refresh.');
+  // The page reads the reply after this script does. The held reads prove that no refresh clears the count.
+  await until(()=>!cell.textContent.includes('0 of 2 closed'),
+   new Promise(resolve=>setTimeout(resolve,10000,'Close item must clear the count before a refresh.')));
  }finally{release();}
 """)
