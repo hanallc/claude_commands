@@ -618,6 +618,13 @@ Active hooks, `production/worker_admission.py`, and worker lifecycle readers ret
 Recent worker transcripts stay plain through the age rule.
 `message/sessions.py` and `message/rca.py` locate active sessions and do not parse historical transcripts.
 `shot_report/transcripts.py` retains `rg` only for plain-file candidate selection; its archive selection and parsing use the shared reader.
+It keeps one state file and one SQLite `.events` file for each conversation.
+The `scripts` table in the `.events` file has the text of each script that the conversation wrote or edited.
+The state file has the path and the classification of each script, but not its text.
+A scan reads a text only when a command runs or edits the script, and writes a text only when it changes.
+A scan writes the `.events` file, then the state file, then the index. The index has the size and change time of both files.
+If they do not match the index, the next scan reads that transcript again from its start.
+An older state file has the texts. The first scan that finds new lines in its transcript moves them to the table.
 The remaining `rg` subprocesses in `production/waiting.py` and `style/candidate_generators.py` inspect checkout files rather than transcripts.
 
 Claude Code 2.1.319's `nt` cleanup keeps subagent folders while the parent transcript remains in the project's file set.
