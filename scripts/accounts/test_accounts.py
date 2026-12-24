@@ -1706,7 +1706,8 @@ class AccountsTests(unittest.TestCase):
         model, unknown, total = board.rows
         self.assertEqual(model.get("session_names"), {
             "producers": (producer.name,), "showrunners": (showrunner.name,), "units": ("A registry name", unit.name),
-            "workers": (worker.name,), "total": ("A registry name", producer.name, showrunner.name, unit.name, worker.name),
+            "workers": ("suite-unit/suite-worker",),
+            "total": ("A registry name", producer.name, showrunner.name, unit.name, "suite-unit/suite-worker"),
         })
         self.assertEqual(unknown.get("session_names"), {"units": (short_id,), "total": (short_id,)})
         self.assertEqual(total.get("session_names", {}).get("units"),

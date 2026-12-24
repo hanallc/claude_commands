@@ -1492,6 +1492,11 @@ class StaffSnapshot:
             return member.name
         return unavailable if _valid_id(identity) else identity
 
+    def name_with_runner(self, row: StaffRow) -> str:
+        """Name a member for a list. A worker name repeats in many units, so it follows the unit or showrunner that runs it."""
+        runner = self.parent_of(row) if base_kind(row.kind) == "worker" else None
+        return row.name if runner is None else f"{runner.name}/{row.name}"
+
     def qualified_name(self, row: StaffRow) -> str:
         names = [row.name]
         while (parent := self.parent_of(row)) is not None:
