@@ -1260,7 +1260,9 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
     cached = {} if force else _cached_image_reads(path, signature, now)
     missing = [scope for scope in scopes if scope.region not in cached]
     if missing:
-        with ThreadPoolExecutor(max_workers=8) as workers:
+        # Each worker runs one AWS program of about 100 MB, and the hourly job itself uses about 200 MB at this point.
+        # Two workers keep the job under 500 MB (List 3008).
+        with ThreadPoolExecutor(max_workers=2) as workers:
             for read in workers.map(partial(_read_image_region, api, tag=tag, now=now), missing):
                 cached[read['region']] = read
                 if observed_reads is not None:

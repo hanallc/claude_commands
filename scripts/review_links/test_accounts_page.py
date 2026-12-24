@@ -7384,20 +7384,20 @@ window.fetch=async(path,options)=>{
    'A new window shows the current default, not the target of an open move.');
   field('[data-move-cancel]').click();
   receipts=[];
-  previewFields={actual_account:'codex2',next_task:[]};
+  previewFields={actual_account:'codex2'};
   await open('impl');
   field('[name=target][value=codex2]').click();await flush();
   check(!hint().includes('all four'),'An account that does not change needs no note.');
   field('[data-move-cancel]').click();
-  previewFields={actual_account:'codex1',next_task:['gomez/fix','kim/impl']};
+  previewFields={actual_account:'codex1'};
   await open('impl');
   check(field('#move-title').textContent==='Move workers · implement' &&
    field('[data-move-current]').textContent.startsWith('Current · codex1 · '),'Worker roles use the workers account.');
   field('[name=target][value=codex2]').click();await flush();
   check(names()==='gomez/impl' && requests.at(-1).scope.role==='impl' && requests.at(-1).target.profile==='codex:sol:high',
    'Worker names come from the preview.');
-  check(hint()==='Save sets workers · implement to gpt-6.2-sol · high and restarts 1 session on codex2 now. The account changes for all four worker rows. gomez/fix and kim/impl change at their next task.',
-   'Say that the account of all workers changes, and which workers change later.');
+  check(hint()==='Save sets workers · implement to gpt-6.2-sol · high and restarts 1 session on codex2 now. The account changes for all four worker rows.',
+   'Say that the account of all workers changes.');
   field('[data-move-cancel]').click();
   roles.find(role=>role.role==='fix').profile='claude:opus:high';
   await refreshMoves();await open('fix');

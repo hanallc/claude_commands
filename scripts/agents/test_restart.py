@@ -58,7 +58,7 @@ from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_test_support import (
-    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, isolated_unread_requests, write_staff_launch_accounts,
+    LIVE_DIRECTOR_KINDS, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, isolated_unread_requests, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.worktree import worktree_links
@@ -151,7 +151,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
         client = herdr.Herdr("fixture")
         pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
         sent = herdr.PromptSubmitted(datetime.now(timezone.utc))
-        kinds: tuple[staff.Kind, ...] = staff.LIVE_SWITCH_KINDS
+        kinds: tuple[staff.Kind, ...] = LIVE_DIRECTOR_KINDS
         for kind in kinds:
             source = staff.StaffRow(staff.StaffId(fixture_runtime_id("paused-" + kind)), kind, "dwight", staff.STAFF_ROOT,
                                     current_session=staff.native_id(fixture_runtime_id("paused-source-" + kind)), paused=pause)
