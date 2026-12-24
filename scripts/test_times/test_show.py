@@ -332,7 +332,7 @@ class TestTimesTests(unittest.TestCase):
 import socket
 import sys
 from scripts.buildlog import index
-with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
+with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock_in(index.store.root()):
     connection = index.open_for_update(index.index_path())
     try:
         connection.execute("BEGIN IMMEDIATE").close()
@@ -389,7 +389,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
 import socket
 import sys
 from scripts.buildlog import index
-with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
+with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock_in(index.store.root()):
     connection = index.open_for_update(index.index_path())
     try:
         connection.execute("PRAGMA locking_mode = EXCLUSIVE").close()

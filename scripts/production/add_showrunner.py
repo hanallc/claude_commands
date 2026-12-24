@@ -213,7 +213,10 @@ def checked(child: ProductionDocument, caller: str | staff.StaffRow, ending: End
 
 
 def herdr_tab_open(name: str, ending: EndingTab) -> bool:
-    """Find the showrunner's native pane or retained shell after the ending pane closes."""
+    """Find the showrunner's native pane or retained shell after the ending pane closes.
+
+    The unit in the ending pane becomes this showrunner, so its other retained shells count too.
+    """
     shared = herdr.shared_session()
     if not any(session["name"] == shared for session in herdr.live_sessions()):
         return False
@@ -221,11 +224,16 @@ def herdr_tab_open(name: str, ending: EndingTab) -> bool:
     record = staff.initial_snapshot()
     entries = pane_launch.read(pane_launch.record_directory() / f"{shared}.json")
     references = pane_launch.named_references(name, record, entries)
-    return any(not isinstance(ending, EndingUnitTab) or pane["pane_id"] != ending.pane_id
-               for reference in references
-               if isinstance(reference, pane_launch.NativeLaunchReference)
-               or (owner := record.by_id(reference.id)) is not None and development_roles.base_kind(owner.kind) == "showrunner"
-               for pane in pane_launch.reference_panes(reference, record, client, entries))
+    showrunner = {reference for reference in references
+                  if isinstance(reference, pane_launch.NativeLaunchReference)
+                  or (owner := record.by_id(reference.id)) is not None and development_roles.base_kind(owner.kind) == "showrunner"}
+    panes: list[dict[str, object]] = [dict(pane) for pane in client.panes()]
+    if isinstance(ending, EndingUnitTab):
+        ends = [pane for pane in panes if pane["pane_id"] == ending.pane_id]
+        showrunner.update(pane_launch.StaffLaunchReference(owner) for owner in client.scan_row_panes(record, ends).found)
+        panes = [pane for pane in panes if pane["pane_id"] != ending.pane_id]
+    evidence = pane_launch.NativePaneEvidence(panes, client.scan_row_panes(record, panes))
+    return any(pane_launch.reference_panes(reference, record, client, entries, evidence=evidence) for reference in showrunner)
 
 
 def account_directory(selected: ClaudeLaunchAccount) -> Path:
@@ -357,7 +365,8 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     configured = (member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
                     member_launch.ModelId(profile.settings.model), member_launch.Effort(profile.settings.effort), selected.dir)
                   if profile is not None else
-                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "showrunner"
+                  member_launch.configured_launch(owner.id, resume_family="claude" if resuming else "assigned")
+                  if owner is not None and development_roles.base_kind(owner.kind) == "showrunner"
                   else member_launch.director_launch("showrunner", test_role=test_role))
     if (model and model != configured.model) or (effort and effort != configured.effort):
         print(f"{child.name}: configured {configured.account.label}, {configured.model}, {configured.effort}. "

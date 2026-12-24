@@ -24,9 +24,28 @@ scripts/lib/py -m scripts.for_you.action add \
 ```
 
 The add refuses tab directions in the command and sentences that fail the text check.
+The three sentences get one refusal by the model in total. After it, only the fixed text rules refuse a sentence.
 The Needs me row shows the three sentences above Clear.
 When the action names a tab, the row shows its name above the command.
 Older actions without the three sentences show their reason.
+
+### Command and rebuild details
+
+`for_you_page.action_details` makes the facts and the rebuild history.
+The row shows the request time with its zone.
+A time that has no local date shows “Not recorded”.
+The reason shows its links and commands.
+**Then** explains how the row closes.
+When a tab instruction replaces the location, the facts show the machine and working directory.
+Command rows show the requester roles. **Stops** names the waiting work.
+
+**Why** lists each rebuild request with its reason, requester and local time.
+The row also shows the comparison and a notice if the running revision is unknown.
+**Rebuild details** opens the Rebuilds page.
+
+Clear uses the same saved request and receipt as before.
+The action store records “Cleared in For you.” as completion evidence.
+Clear records the rebuild occurrence and leaves the rebuild requests in place.
 
 ### Who requested the action
 

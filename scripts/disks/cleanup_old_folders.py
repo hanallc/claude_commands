@@ -217,6 +217,7 @@ class Arguments(argparse.Namespace):
 
 SshRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 REMOTE_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/disks/cleanup_old_folders.py --host-list"
+MAC_SSH = ("ssh", "-o", "BatchMode=yes", "mac")
 MAC_UNREACHABLE = "mac unreachable"
 PROC_ROOT = "/proc"
 # Keep PWD evidence distinct from the working directory in the sort order.
@@ -3077,13 +3078,15 @@ def parse_mac_list(output: str) -> HostList:
 
 
 def remote_list(run_ssh: SshRunner) -> HostList | MacListUnavailable:
+    from scripts.mac_test import mac_transport
+
     detail = ""
     try:
-        answer = run_ssh(("ssh", "-o", "BatchMode=yes", "mac", REMOTE_COMMAND + " --json"))
-        detail = answer.stderr
-        if answer.returncode == 0:
-            return parse_mac_list(answer.stdout)
-        detail = detail or f"SSH exited with status {answer.returncode}"
+        answer = mac_transport.run_mac_command(MAC_SSH, REMOTE_COMMAND + " --json", lambda argv: run_ssh(tuple(argv)))
+        if isinstance(answer, mac_transport.MacCommandExited) and answer.status == 0:
+            detail = answer.stderr
+            return parse_mac_list(answer.output)
+        detail = answer.stderr or mac_transport.failure_line(answer)
     except subprocess.TimeoutExpired as error:
         detail = ssh_timeout_detail(error)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
@@ -3095,18 +3098,23 @@ def remote_list(run_ssh: SshRunner) -> HostList | MacListUnavailable:
 def remove_remote(review: HostList, run_ssh: SshRunner) -> int:
     if not any(isinstance(row.outcome, WouldRemove) for row in review.rows):
         return 0
+    from scripts.mac_test import mac_transport
+
     try:
-        answer = run_ssh(("ssh", "-o", "BatchMode=yes", "mac", REMOTE_COMMAND + " --go " + review.record()["digest"]))
+        answer = mac_transport.run_mac_command(MAC_SSH, REMOTE_COMMAND + " --go " + review.record()["digest"],
+                                               lambda argv: run_ssh(tuple(argv)))
     except (OSError, subprocess.SubprocessError, ValueError):
-        print("mac unreachable", file=sys.stderr)
+        print(MAC_UNREACHABLE, file=sys.stderr)
         return 1
-    if answer.stdout:
-        print(answer.stdout, end="")
-    if answer.stderr:
-        print(answer.stderr, end="", file=sys.stderr)
-    if answer.returncode == 255:
-        print("mac unreachable", file=sys.stderr)
-    return answer.returncode
+    exited = isinstance(answer, mac_transport.MacCommandExited)
+    print(answer.output.removesuffix("\n") if exited else answer.stdout, end="")
+    print(answer.stderr, end="", file=sys.stderr)
+    status = answer.status if exited else answer.ssh_status or 1
+    if not exited and status == 255:
+        print(MAC_UNREACHABLE, file=sys.stderr)
+    elif status:
+        print(f"mac removal failed: {mac_transport.failure_line(answer)}", file=sys.stderr)
+    return status
 
 
 ListSizeUnit = Literal["MiB", "GiB"]

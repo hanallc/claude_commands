@@ -2326,6 +2326,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
     if fault := removal_approval.approval_fault(kind):
         return removal_guard.Kept(fault)
+    if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
+        return removal_guard.Kept("old build output waits for the build-output proof record")
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
         if row.path != row.anchor:
@@ -5901,7 +5903,8 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
     from scripts.lint import session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
+    return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+            kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
@@ -5926,6 +5929,9 @@ BUILD_OUTPUT_REASONS = frozenset({
     finished_output.FINISHED_REASON, IDLE_REASON,
     target_leftovers.Kind.OLD_LAYOUT.value, target_leftovers.Kind.OLDER_SESSION.value,
 })
+BUILD_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.BUILD_OUTPUT.value,
+    f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json", BUILD_OUTPUT_REASONS)
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:

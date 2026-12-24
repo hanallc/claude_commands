@@ -69,6 +69,7 @@ The root is `$NOTIFIER_STATE_DIR`, default `~/.local/state/notifier`. Each insta
   - A skip logs `<stamp> | skip <reason>`. Reasons include `check timeout`, `check exit <rc>`, `session not running`, `session lookup exit <rc>`, and `hold`.
   - A hold release logs `<stamp> | hold released: socket changed|two intervals`.
   - A run logs `<stamp> | run result exit <rc>` or `<stamp> | run result timeout`. Exit `0` records success.
+  - A line that a run prints with the mark `fire-log: ` logs `<stamp> | <line without the mark>` before its result. `run.log` holds the latest run only.
 
 At the root: `.tick.lock`, `.last_tick` (epoch of the latest tick) and `notifier.log` (instance removals and lock or tick failures). `tick` creates the root only when it is absent.
 
@@ -382,3 +383,12 @@ Entries outside Claude projects do not affect the refusal count or the exit stat
 A session with no working folder in any transcript has no destination.
 Both modes keep its folder and report it, but it does not affect the refusal count or the exit status.
 The command refuses an existing destination unless the journal identifies it as the result of the pending move.
+
+## Console watch
+
+After the tick releases its lock, it checks `for_you.host` in `console.conf`.
+Only that machine starts `console-watch` through `launch_job`.
+The tick returns without waiting for the health check.
+The fixed unit name prevents two checks from running at the same time.
+A connected read can span several ticks. The watch allows `console_down.no_answer_seconds` (60 seconds) for the answer.
+A tick with `NOTIFIER_STATE_DIR` set to a test folder skips the watch.

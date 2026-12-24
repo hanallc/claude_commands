@@ -1002,7 +1002,15 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         self.assertFalse(tree.exists())
         self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
 
+    def saved_branch_lines(self, tip: str) -> list[str]:
+        """The fixture merges alpha-branch into the local main only, so retirement saves its tip and prints these lines."""
+        ref = f"refs/rescue/discarded/alpha-branch/{tip[:12]}"
+        self.assertEqual(git(self.checkout, "rev-parse", ref), tip)
+        return ["Saved the commits of alpha-branch that origin main does not contain.",
+                f"{ref}: git push origin {tip}:refs/heads/alpha-branch"]
+
     def check_remote_cleanup_retry(self, failure: str) -> None:
+        tip = git(self.checkout, "rev-parse", "refs/heads/alpha-branch")
         row = self.move_to_other_machine()
         journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
         self.pane_world.add(row, "w1:p1", live=False)
@@ -1026,6 +1034,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         self.assertIsNone(staff.by_id(row.id))
         self.assertEqual(self.worktree.exists(), failure == "pane session read")
         self.assertEqual(output.splitlines(), [
+            *([] if failure == "pane session read" else self.saved_branch_lines(tip)),
             f"{reason} Cleanup journal retained. Run agents retire {row.id} again.",
         ])
         self.assertTrue(journal.exists())

@@ -228,7 +228,7 @@ cmd_state() {
 # claim the same scheduled slot twice.
 instance_tick() {
   local name=$1 forced=$2 show_next=$3 dir lock_fd fired result rc socket prompt sender
-  local target marker scheduled_route='' notice_id='' previous_notice='' owner
+  local target marker line scheduled_route='' notice_id='' previous_notice='' owner
   local check_pid watchdog_pid timeout_marker
   local -a check_words run_words send_args
   typeset -A conf state
@@ -269,6 +269,10 @@ instance_tick() {
       rm -f -- "$timeout_marker"
       result=timeout
     fi
+    # run.log holds the latest run only. A line that the job marks stays in fire.log.
+    for line in ${(M)${(f)"$(<"$dir/run.log")"}:#fire-log: *}; do
+      print -r -- "$fired | ${line#fire-log: }" >> "$dir/fire.log"
+    done
     print -r -- "$fired | run result $result" >> "$dir/fire.log"
     return 0
   fi
@@ -632,6 +636,11 @@ cmd_tick() {
     run_due "$name"
   done
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
+    local console_host
+    if console_host=$(source "${SCRIPT:h:h}/lib/conf.sh" && conf_value console for_you.host) &&
+       [[ -n $console_host && $(hostname -s) == "$console_host" ]]; then
+      launch_job "console-watch" "$PY" "${SCRIPT:h:h}/review_links/console_watch.py"
+    fi
     local -a queues=("${XDG_STATE_HOME:-$HOME/.local/state}/message/queue"/*.jsonl(N))
     if (( ${#queues} )) && grep -Fq -e '"result_context"' -e 'Detached run result.' -e 'kept-handoff:kept' -- "${queues[@]}" >/dev/null; then
       launch_job "message-reply-timers" "$PY" "$SEND" check-reply-timers --results-only || log_error "message timer check failed"

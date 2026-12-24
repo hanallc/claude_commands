@@ -889,10 +889,7 @@ Failure reports that bwrap or unprivileged user namespaces do not work for `gate
 The boot log and the boot error record include this reason.
 A failed check prevents the gate box from running tests.
 A new disk loads each block from its snapshot at the first read, and the first Chromium start of a run can be slow.
-In the run of 2026-12-23 01:30 UTC, the box log shows `io_some_avg10` values of 15 to 29 for about 45 seconds, and the first Chromium test of four modules took 39 to 43 seconds.
-When the tools are ready, the boot script reads the Chromium files in parallel in the background.
-It then writes `browser files read` and their size to the boot log. This line is not a stage.
-The boot continues when Chromium or its files are absent.
+The boot script does not read the Chromium files early, because that read delays the tests of each run by about 3.5 seconds.
 The production EXIT handler attempts to send any boot error before it requests poweroff.
 The handler requests poweroff and keeps the boot session exit status even if it cannot write the boot error record.
 Cloud gates and paired trials use this boot script.
@@ -1914,6 +1911,9 @@ The index selects recent rows by time and matches outcomes to launches by attemp
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
 A run keeps no row in memory for each past start. It keeps only the journal rows after the indexed end.
+After the launch, the run drops its ledger and journal reads and returns free memory to the system.
+The server that starts the runs imports no gate runner and no staff code. An alert imports the staff code when it needs it.
+Its close reads only the ended boxes that affect spending, not the full history.
 An index with the old layout fails the read, and the next ranking read rebuilds it from the journal.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.

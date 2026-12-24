@@ -458,6 +458,20 @@ class RelaunchTests(ShutdownTestCase):
         self.assertEqual(restored["CLAUDE_CODE_REMOTE_MEMORY_DIR"], environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"])
         self.assertEqual(restored["ENABLE_TOOL_SEARCH"], "true")
 
+    def test_the_start_selects_the_mode_and_a_saved_normal_mode_adds_no_variable(self) -> None:
+        from scripts.agents import code_mode, pane_record
+        from scripts.production import session_staff
+
+        for saved, start, expected in (("0", "", ""), ("0", "1", "1"), ("1", "", "1")):
+            with self.subTest(saved=saved, start=start):
+                entry = pane_record.launch("w1:p2", "session", str(self.root), {code_mode.CODE_MODE_ENV: saved}, ["claude"])
+                environment = {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p2", "RELAUNCH_PROMPT_DELIVERY": "pane",
+                               **({code_mode.CODE_MODE_ENV: start} if start else {})}
+                with (patch.object(pane_record, "matching_launch", return_value=entry),
+                      patch.object(session_staff, "record_membership", return_value=entry)):
+                    _, restored = relaunch.restored_launch(["claude", "--resume", "session"], environment)
+                self.assertEqual(restored.get(code_mode.CODE_MODE_ENV, ""), expected)
+
     def test_pane_delivery_does_not_add_a_second_prompt(self) -> None:
         from scripts.agents import pane_record
         from scripts.production import session_staff

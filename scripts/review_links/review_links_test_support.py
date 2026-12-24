@@ -376,6 +376,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.go_posts: HandlerCalls = HandlerCalls()
         self.held_replies: HandlerCalls = HandlerCalls()
+        self.test_ended: threading.Event = threading.Event()
         self.new_item_deliveries: list[threading.Thread] = []
         self.held_new_items: dict[bytes, str] = {}
 
@@ -447,7 +448,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
                         + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
                         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
                 with (configuration / "review_links.conf").open("a", encoding="utf-8") as settings:
-                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n")
+                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n"
+                                       + "# whole: 1..\nconsole_down.after_seconds=10\n"
+                                       + "# whole: 1..\nconsole_down.no_answer_seconds=60\n"
+                                       + "# whole: 1..\nconsole_down.ask_minutes=15\n")
             if worker_move:
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
@@ -480,6 +484,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
         _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
+        # A browser can post after the test end, also while the server closes. The holds have stopped, so no send comes.
+        # Such a post gets its answer at once, not after half the page limit.
+        result_wait = send_hold.result_wait
+
+        def wait_during_the_test(page_limit_seconds: float | None = None) -> float:
+            return 0 if self.test_ended.is_set() else result_wait(page_limit_seconds)
+
+        _ = self.enterContext(patch.object(send_hold, "result_wait", wait_during_the_test))
         # The startup tests exercise code scans and recovery separately.
         with (patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(change_page, "recover_pending"),
@@ -564,14 +576,13 @@ class ReviewLinksServerFixture(unittest.TestCase):
     @override
     def tearDown(self) -> None:
         # A held send goes through this server, so each one finishes before the server stops, as in the live server.
-        # A browser can still post after the stop. Such a post gets its answer at once, not after half the page limit.
-        with patch.object(send_hold, "result_wait", return_value=0):
-            # A reply that began before the test end waits for its send. A stop first would keep that send unsent.
-            self.assertTrue(self.held_replies.wait_until_none_run(), "A reply to a held send did not finish.")
-            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
-            # Finish writes before test cleanups restore the state folders.
-            self.server.shutdown()
-            self.finish_background_writes()
+        self.test_ended.set()
+        # A reply that began before the test end waits for its send. A stop first would keep that send unsent.
+        self.assertTrue(self.held_replies.wait_until_none_run(), "A reply to a held send did not finish.")
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
+        # Finish writes before test cleanups restore the state folders.
+        self.server.shutdown()
+        self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
                        list_keeper: bool = True, use_git: bool = False) -> ReviewPageFixture:

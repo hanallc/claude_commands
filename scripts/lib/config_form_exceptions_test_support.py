@@ -315,6 +315,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
     ),
     InternalLiteral(
+        "scripts/review_links/form_nonce.py", "NONCE_BYTES",
+        "Each form of a page carries a random value of this fixed size.",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),

@@ -101,6 +101,8 @@ The assignment of the next request of that holder that the rule lets through tak
 Later steps of the same run keep the permission until the run ends.
 A step outside a run (for example `mac_queue_run.py --kind install`) binds the permission to its one runner process (pid and start time). A busy-Mac retry of that process keeps the pin. A new process of the same session finds no permission, and the permission ends when the runner ends.
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
+The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it at its first send. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
+A verify step keeps its pin, because `verify.sh` reads the same permission. A run that already waits with a pin keeps it.
 An unused permission ends at its `--until` time.
 A natedev permission whose words name a reservation (reserve, hold, blocked, claim, busy, showrunner, ruling) is refused. To keep tests off the Mac, use `/build:mac block <why> hours N` (user, 2026-10-18).
 A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.

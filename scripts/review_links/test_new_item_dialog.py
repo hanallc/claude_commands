@@ -895,6 +895,18 @@ SNAPSHOT_READY_HOOK = (
     b" dialog.waitForPageSnapshotForTest = () => pageCapture.status === 'preparing' ? pageCapture.ready : undefined;\n"
     b" return draft;"
 )
+# Give the restored picture to the page only after the window locked its fields.
+PICTURE_READ = b"saveOutbox.pictureFile(row).catch("
+LATE_PICTURE_READ = b"""new Promise(resolve => {
+      const locked = () => {
+       if (!dialog.open || replaceCapture.hidden || !recipientLoading.hidden ||
+           form.getAttribute('aria-busy') === 'true') return;
+       observer.disconnect();
+       resolve(saveOutbox.pictureFile(row));
+      };
+      const observer = new MutationObserver(locked);
+      observer.observe(dialog, {attributes: true, subtree: true});
+     }).catch("""
 
 
 RESTORED_SEND_PROBE = r"""
@@ -1119,6 +1131,10 @@ def fixture_page(width: int, *, photo: bool, script: str = PROBE) -> bytes:
     rendered = page_frame.with_owner(page, "builds", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
     if "waitForPageSnapshotForTest" in script:
         rendered = rendered.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
+    if "scenario = 'renew'" in script:
+        if PICTURE_READ not in rendered:
+            raise AssertionError("The page has no picture read to delay.")
+        rendered = rendered.replace(PICTURE_READ, LATE_PICTURE_READ, 1)
     return rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>")
 
 
@@ -1492,19 +1508,33 @@ LIVE_VIEW_PROBE = CAPTURE_TEXT + r"""
 const failures = [];
 const check = (value, description) => { if (!value) failures.push(description); };
 const fetchHTTP = window.fetch, wire = [], pictures = [];
-let late = false, hold, count;
+let late = false, hold, count, captures = 0, reads = 0;
+// Keep the window in its Send after the outbox is empty.
+const readJson = Response.prototype.json;
+Response.prototype.json = async function() {
+ const data = await readJson.call(this);
+ if (data?.id && !late) await new Promise(resolve => setTimeout(resolve, 300));
+ return data;
+};
 
 window.fetch = async (path, options = {}) => {
  if (path.startsWith('/console/save-picture?')) {
   pictures.push([new URL(path, location.href).searchParams.get('hold'),new TextDecoder().decode(options.body)]);
   return Response.json({result:'stored'});
  }
- if (path.includes('?capture_key=')) return new Response('snapshot', {headers:{'Content-Type':'image/png'}});
+ if (path.includes('?capture_key=')) {
+  // A busy server needs more time, then its first image fails.
+  const status = [202, 404][reads++];
+  return status ? Response.json({}, {status}) : new Response('snapshot', {headers:{'Content-Type':'image/png'}});
+ }
  if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc',proposal:true}]});
  const payload = JSON.parse(options.body);
  if (payload.discard_capture) return Response.json({});
  wire.push(payload);
- if (payload.page_capture) return late ? Response.json({capture_key:payload.capture_key}) : new Promise(() => {});
+ if (payload.page_capture && late) {
+  return ++captures === 1 ? Response.json({error:'Busy.'}, {status:503}) : Response.json({capture_key:payload.capture_key});
+ }
+ if (payload.page_capture) return new Promise(() => {});
  hold = new Headers(options.headers).get('X-Undo-Request');
  count = new Headers(options.headers).get('X-Save-Pictures');
  return Response.json({id:'I1',key:'bug/owner/I1'});
@@ -1568,9 +1598,11 @@ const open = async () => {
   words.value = 'Send the page data.';
   words.dispatchEvent(new Event('input', {bubbles:true}));
   check(!send.disabled, 'Send is available after a snapshot exceeds the limit.');
+  const settled = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
   send.click();
   for (let step = 0; step < 120 && wire.length < 2; step++) await new Promise(requestAnimationFrame);
   check(wire[1]?.evidence.kind === 'page-data' && !wire[1]?.capture_key, 'Send uses the page data.');
+  await settled;
   while (saveOutbox.active.size) await new Promise(requestAnimationFrame);
   large.remove();
   late = true;
@@ -1596,6 +1628,7 @@ const open = async () => {
   while (saveOutbox.active.size) await new Promise(requestAnimationFrame);
   check(pictures.length === 1 && pictures[0][0] === hold && pictures[0][1] === 'snapshot',
         'The late screenshot joins the original send once.');
+  check(captures === 3 && reads === 3, 'The page copy goes again until the server gives its image.');
  } catch (error) { failures.push(String(error)); }
  await fetchHTTP('/results', {method:'POST',body:JSON.stringify(failures)});
  parent.postMessage('finished',location.origin);

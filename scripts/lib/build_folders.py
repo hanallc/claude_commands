@@ -2302,8 +2302,11 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
         output = target
     elif target.is_symlink():
         with suppress(OSError, RuntimeError):
-            linked_output = target.resolve(strict=True)
-            if linked_output.is_dir() and isinstance(parse_form(linked_output), (WorktreeOutput, MainOutput)):
+            linked_output = target.resolve()
+            form = parse_form(linked_output)
+            # A main checkout keeps its assignment after a cleanup removes its output. The run makes the folder again.
+            if (isinstance(form, (WorktreeOutput, MainOutput)) and linked_output.is_dir()
+                    or isinstance(form, MainOutput) and not linked_output.exists()):
                 output = linked_output
     if output is not None:
         if placement is TestRunPlacement.GATE:
@@ -2370,20 +2373,20 @@ def checkout_gate_test_runs_parent(checkout: Path, root: Path, *, machine: str) 
 
 
 def make_test_runs_parent(parent: Path) -> None:
-    """Retry if pruning removes an ancestor during mkdir."""
+    """Retry if pruning removes an ancestor, or another run makes the parent, during mkdir."""
     for attempt in range(3):
         try:
             if not parent.is_dir():
                 gate = gate_module_boundary(parent)
                 names = path_change_names((parent,), gate=gate)
                 publication = host_publications() if any(name.root == gate for name in names) else nullcontext()
-                with publication, hold_publication_names(names, extend=True):
+                with publication, hold_publication_names(names, extend=True, wait=True):
                     if gate is None:
                         parent.mkdir(parents=True, exist_ok=True)
                     else:
                         with authorized_removal_parent(parent / ".gate-parent", root=gate, create=True):
                             pass
-        except FileNotFoundError:
+        except (FileNotFoundError, PublicationNameHeld):
             if attempt == 2:
                 raise
         else:

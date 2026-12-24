@@ -78,6 +78,22 @@ class CastTests(unittest.TestCase):
             self.assertEqual(status, 2, text)
             self.assertIn(f"agents cast {first} unit NAME --showrunner studio", text)
 
+    def test_unknown_tab_name_lists_the_live_plain_conversations(self) -> None:
+        with producer_first_fixture("claude") as world:
+            staffed = fixture_runtime_id("staffed")
+            row = staff.StaffRow(staff.native_id(staffed), "unit", "alpha", staff.STAFF_ROOT,
+                                 current_session=staff.native_id(staffed))
+            world.case.tab_titles["w1:t8"] = "Test session"
+            world.case.client.rows.extend([
+                {"pane_id": world.pane, "workspace_id": "w1", "tab_id": "w1:t8", "label": "", "session_id": world.identity},
+                {"pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t9", "label": "", "session_id": staffed}])
+            with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))):
+                status, text = self.invoke("dwight", "producer")
+            self.assertEqual(status, 2, text)
+            self.assertIn("dwight: no live conversation. Give the current tab name, or the session ID and NAME.\n", text)
+            self.assertIn(f"tab Test session, session {world.identity}: agents cast {world.identity} producer NAME", text)
+            self.assertNotIn(staffed, text)
+
     def test_name_and_role_conflicts(self) -> None:
         with producer_first_fixture("claude") as world:
             for role in ("producer", "unit"):

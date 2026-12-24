@@ -1881,7 +1881,7 @@ async function showImmediateReceipt(response,filedReceipt,isCurrent){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel,undo}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? (saved ? 'Saved.' : 'Sending.') : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1889,7 +1889,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
  if(undoLabel) button.setAttribute('aria-label',undoLabel);
- const canUndo=!saved || Boolean(hold);
+ const canUndo=!saved || Boolean(hold || undo);
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
@@ -1955,6 +1955,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    if(done || !button.parentNode) return;
    countdown.cancel();shrink.cancel();
    button.remove();bar.remove();
+   if(undo){finish(true);undo();return;}
    const rollback=onUndo?.();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
@@ -1998,8 +1999,23 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
+let clicked;
+document.addEventListener('click',event=>{
+ clicked=event.target.closest?.('button');
+ queueMicrotask(()=>{clicked=undefined;});
+},true);
+function includesTypedWords(body,control){
+ const scope=control?.closest('form,[data-item],[data-list-item],dialog') || document;
+ const boxes=scope.querySelectorAll('textarea[name],input[type=text][name],input[name]:not([type])');
+ if(!boxes.length) return false;
+ let submitted=body;
+ if(!(body instanceof URLSearchParams)){
+  try{submitted=new URLSearchParams(JSON.parse(body));}catch{return false;}
+ }
+ return [...boxes].some(box=>box.value.trim() && submitted.getAll(box.name).includes(box.value));
+}
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -2012,13 +2028,14 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
- const control=document.activeElement;
+ const control=clicked || document.activeElement;
  const row=control?.closest('[data-item],[data-list-item]');
  const item=itemName ?? row?.dataset.key ?? row?.dataset.item ?? document.title;
- const button=buttonName ?? undoLabel ?? (control?.closest('button')?.textContent.trim() ||
-  headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || '');
- const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button || document.title,
-  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body));
+ const pressed=control?.closest('button');
+ const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
+  undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
+ const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),hasWords ?? includesTypedWords(init.body,control));
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});
@@ -2082,9 +2099,9 @@ heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
  if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
  return response;
 };
-heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo,undo})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo,undo});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){
