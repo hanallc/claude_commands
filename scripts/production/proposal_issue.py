@@ -1582,7 +1582,7 @@ def area_style(folder: Path, today: date, *, dry_run: bool) -> Iterator[Path]:
         yield path
 
 
-def _generated_span(text: str, path: Path) -> tuple[int, int]:
+def generated_span(text: str, path: Path) -> tuple[int, int]:
     start, end = text.find(GENERATED_START), text.find(GENERATED_END)
     if start < 0 or end < start:
         raise Refusal(f"{path}: missing generated decision body")
@@ -1591,7 +1591,7 @@ def _generated_span(text: str, path: Path) -> tuple[int, int]:
 
 def require_generated_body(path: Path) -> None:
     """Refuse a decision that a refresh cannot write."""
-    _ = _generated_span(read_proposal(path).value("body") if new_records.list_path(path) else read_issue(path), path)
+    _ = generated_span(read_proposal(path).value("body") if new_records.list_path(path) else read_issue(path), path)
 
 
 @admitted
@@ -1604,7 +1604,7 @@ def refresh_decision(path: Path, count: int, body: str, ranking: str, today: dat
         raise Refusal("refresh requires a nonnegative count")
     with issue_lock(path):
         text = read_issue(path)
-        start, end = _generated_span(text, path)
+        start, end = generated_span(text, path)
         head = text[:start]
         if isinstance(decision_answer(read_proposal(path)), UnansweredDecision):
             head = PROPOSED_RANKING.sub(lambda _: f"Proposed ranking: {ranking}", head, count=1)

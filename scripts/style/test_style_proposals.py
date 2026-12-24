@@ -1009,6 +1009,56 @@ cat "$ANSWER"
                 with self.assertRaisesRegex(OSError, "natedev does not answer .natedev unavailable."):
                     _ = style_proposals.run_withdrawal(writer, dry_run=False)
 
+    def test_each_proposal_read_on_the_mac_asks_natedev_one_time(self) -> None:
+        keeper = self.configure_list_keeper().id
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        source = {list_settings.Family.PROPOSALS: list_settings.Route.SOURCE}
+        asked: list[str] = []
+
+        def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+            asked.append(arguments[0])
+            use_moved_route(keeper)
+            try:
+                with redirect_stdout(io.StringIO()) as output, mock.patch.object(staff, "is_owner", return_value=True):
+                    code = live_proposals.main(arguments)
+            finally:
+                list_settings.write_routes(list_records.folder(keeper), source)
+            return subprocess.CompletedProcess(arguments, code, output.getvalue(), "")
+
+        with self.ledger() as ledger:
+            finding = self.hold(ledger)
+            with redirect_stdout(io.StringIO()):
+                path, item = self.moved_decision(ledger, finding, keeper, owner)
+                _ = proposal_issue.approve(path, {"unit": "names"}, "user", owner, date(2026, 12, 24))
+            # The Mac has a closed note and no route file.
+            _ = path.write_text(path.read_text().replace("status: open", "status: closed"))
+            list_settings.write_routes(list_records.folder(keeper), source)
+            key = style_proposals.DecisionKey(finding.rule, "alpha", finding.rule_blob)
+            absent = path.with_name("absent.md")
+            context = style_plan.RefillContext(ledger)
+            context.observe()
+            with mock.patch.object(staff, "is_owner", return_value=False), mock.patch.object(staff, "natedev_read", new=natedev):
+                self.assertEqual(live_proposals.read_proposal(path).value("status"), "open")
+                reader = live_proposals.ProposalReader((path, item, absent))
+                self.assertEqual([reader.exists(issue) for issue in (path, item, absent)], [True, True, False])
+                self.assertEqual(style_proposals.ledger_path(reader.read(item)), path)
+                with self.assertRaises(FileNotFoundError):
+                    _ = reader.read(absent)
+                self.assertEqual(asked, ["records"] * 2)
+                listed, = live_proposals.proposal_store_issues(path.parent, owner=owner)
+                self.assertEqual((listed.path, listed.value("status"), "body" in listed.fields), (path, "open", False))
+                missing = replace(key, crate="beta")
+                found = style_proposals.find_decisions(path.parent, (key, missing), owner=owner)
+                self.assertEqual(found[key], path)
+                self.assertIsInstance(found[missing], proposal_issue.DecisionNotFiled)
+                self.assertEqual(asked, ["records"] * 2 + ["store", "find"])
+                approved = style_proposals.approval_check((path, absent))
+                self.assertEqual([approved(path), approved(absent), approved(path)], [True, False, True])
+                self.assertEqual([context.proposal_is_open(path) for _ in range(2)], [True, True])
+                self.assertEqual(asked, ["records"] * 2 + ["store", "find"] + ["records"] * 2)
+                self.assertFalse(live_proposals.ProposalReader(()).exists(path))
+                self.assertEqual(len(asked), 6)
+
     def test_long_actions_load_the_modules_of_the_moved_route_before_the_ledger(self) -> None:
         keeper = self.configure_list_keeper().id
         owner = proposal_issue.staff_reference("sample-style", "showrunner").id
@@ -1313,7 +1363,7 @@ cat "$ANSWER"
             finding = self.hold(ledger)
             path, item = self.moved_decision(ledger, finding, keeper, owner)
             original = path.read_bytes()
-            self.assertEqual(style_proposals.decision_parent(item), "original")
+            self.assertEqual(style_proposals.decision_parent(proposal_issue.read_proposal(item)), "original")
             saved, = style_proposals.issue_findings(ledger, item)
             self.assertEqual(saved.finding_id, finding.finding_id)
             context = style_plan.RefillContext(ledger)
