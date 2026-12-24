@@ -1877,7 +1877,9 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
     try:
         with session_folder.helper_launch(os.environ) as environment:
             probe = subprocess.run([str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py"),
-                "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"), env=environment,
+                "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"),
+                # Claude Code on the Mac does not use TMPDIR for its own files.
+                env={**environment, "CLAUDE_CODE_TMPDIR": environment["TMPDIR"]},
                 stdin=subprocess.DEVNULL, timeout=timeout_seconds, capture_output=True)
     except subprocess.TimeoutExpired:
         return LoginRenewalFailed(f"timed out after {timeout_seconds:g} s")
@@ -5156,13 +5158,13 @@ def restart_workers(restart: Mapping[staff.StaffId, str], target: str, *, why: s
     workers = [row for row in rows if row.kind == "worker"]
     sessions = [row for row in rows if row.kind != "worker"]
     with _worker_moves_run():
-        outcomes = _move_in_parallel(workers, move)
+        outcomes = move_in_parallel(workers, move)
         # Session moves use the caller's lock and reporting context.
         outcomes += [move(row) for row in sessions]
     return dict(zip((row.id for row in (*workers, *sessions)), outcomes, strict=True))
 
 
-def _move_in_parallel[Outcome](workers: list[staff.StaffRow], move: Callable[[staff.StaffRow], Outcome]) -> list[Outcome]:
+def move_in_parallel[Outcome](workers: list[staff.StaffRow], move: Callable[[staff.StaffRow], Outcome]) -> list[Outcome]:
     if len(workers) < 2:
         return [move(row) for row in workers]
     with ThreadPoolExecutor(max_workers=conf.read("shutdown").whole("restart.start_parallel")) as pool:
@@ -5373,7 +5375,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
             # Session moves and test roles use the caller's lock and reporting context.
             workers = [row for row in pending_rows if row.kind == "worker"]
             if len(workers) > 1:
-                for row, (destination_label, outcome) in zip(workers, _move_in_parallel(workers, move), strict=True):
+                for row, (destination_label, outcome) in zip(workers, move_in_parallel(workers, move), strict=True):
                     attempted[row.id], results[row.id] = destination_label, outcome
                 pending_rows = [row for row in pending_rows if row.kind != "worker"]
             for row in pending_rows:

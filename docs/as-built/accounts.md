@@ -463,6 +463,10 @@ It ends when the group selection succeeds or the session move accepts its member
 Each member checks its own process and saves the recovery receipt before SIGTERM.
 A shared signal fence permits concurrent member signals.
 Stop Move closes the fence while it saves the stop request.
+An admitted move holds a claim file for its member.
+While the move runs, `moves.keep_member_move_claim_fresh` updates the file time at one third of `move.admitted_claim_lease_seconds` (600 seconds).
+The claim is fresh until its file time plus that lease. A move that ends without a release leaves a claim that expires.
+Recovery waits for a fresh claim and can continue after the claim expires.
 A member that has received SIGTERM resumes on the admitted destination.
 For an active Claude unit, the thread proves the destination process and account, then releases the row before it sends the resume message.
 Claude moves with a resume message allow up to 90 seconds for submission.
@@ -1840,7 +1844,9 @@ The workers then do not follow a later move of the showrunners.
 The window then says that the account changes for all four rows, and it names every worker in work on that program.
 That list includes workers with their own profile and Codex producers. They keep their profile.
 Without an account change, only the workers of that role restart.
-A worker in work on the other program changes at its next task. The window names it.
+A worker of the role with an open task on the other program changes its program now and keeps that task.
+It uses the [program change of a worker](shutdown-and-restart.md#program-change-of-a-worker). The window names it.
+A worker with no open task changes at its next task.
 A Codex producer uses the workers account. A different Codex account in the producer window applies only to the sessions that restart.
 Units and showrunners accept only Claude models.
 

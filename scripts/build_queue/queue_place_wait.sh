@@ -4,7 +4,7 @@
 # Bash reads this file at its start and never reads standard input: each path ends with exec.
 #
 # QUEUE_PLACE_WAIT names the place folder. Its shell-wait.state gives command, record, sidecar, peak_file,
-# wave_file, sample_seconds and wave_seconds. QUEUE_PLACE_PYTHON is the Python that ends the place.
+# wave_file, sample_seconds, stop_seconds and wave_seconds. QUEUE_PLACE_PYTHON is the Python that ends the place.
 # The holder starts the program, waits for its ownership record, and waits for its end. A second Bash
 # process samples anon plus shmem of the scope into the peak file and the near-peak wave file, as
 # QueuePlace.observe does. Both use Bash builtins between samples, so each keeps to
@@ -83,8 +83,13 @@ child=$!
 exec {pause_fd}<> <(:)
 exec {sampler_fd}> >(sample_scope)
 sampler_pid=$!
-# As in QueuePlace.popen, a stop waits until the program publishes its ownership.
+# As in QueuePlace.popen, a stop waits stop_seconds for the program to publish its ownership.
+stop_at=""
 until [[ -e "$record" ]]; do
+    if [[ -n "$stop" ]]; then
+        [[ -n "$stop_at" ]] || stop_at=$(( EPOCHSECONDS + stop_seconds ))
+        (( EPOCHSECONDS <= stop_at )) || finish stopped "$stop"
+    fi
     if ! kill -0 "$child" 2>/dev/null; then
         [[ -e "$record" ]] && break
         wait "$child"

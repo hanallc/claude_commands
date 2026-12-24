@@ -1,6 +1,6 @@
 """Check whether a Queued List item can start."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from typing import ClassVar
@@ -10,6 +10,12 @@ from scripts.production.list_records import (
 )
 
 HOLDING_MARKS = (ItemMark.NEEDS_ME, ItemMark.WAITING_ON_QUESTION, ItemMark.BLOCKED, ItemMark.PAUSED)
+
+
+def item_names(numbers: Sequence[int]) -> str:
+    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
+    return (f"item {numbers[0]}" if len(numbers) == 1
+            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
 
 
 @dataclass(frozen=True)

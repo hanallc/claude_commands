@@ -62,8 +62,7 @@ from scripts.agents.launch_names import LaunchNames
 from scripts.production import showrunners, staff, staff_sources, stall_watch, unrouted_alert, worker_admission
 from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
-    duty_holder_fixture,
-    fixture_list_producer,
+    LIVE_DIRECTOR_KINDS, duty_holder_fixture, fixture_list_producer,
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
     isolated_staff_file, write_staff_launch_accounts,
 )
@@ -72,7 +71,7 @@ from scripts.usage import agents_log
 from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_launch
 from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
-from scripts.agents import pane_record, shutdown
+from scripts.agents import pane_record, shutdown, unit_retirement
 from scripts.message import codex_daemon, failed_lookup, review_hold, roster, send, session_records, sessions
 from scripts.message import sessions as runtime_sessions
 from scripts.notify import pushover
@@ -335,8 +334,8 @@ class ProfileSwitchRevision:
             self.case.assertEqual((destination, family), (observed, observed_family))
             return str(home)
 
-        def reserve(launch: restart.ProfileSwitchLaunch, _client: herdr.Herdr) -> str:
-            return f"pane-{launch.member.id}"
+        def reserve(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr, _source: str) -> restart.ProfileSwitchPane:
+            return restart.ProfileSwitchPane(client.session, f"pane-{launch.member.id}", "fixture-terminal")
 
         def resume(launch: restart.ProfileSwitchLaunch, published: staff.StaffRow, pane: str, _source: staff.StaffRow,
                    _family: staff.NativeFamily, operation: str, since: datetime, _client: herdr.Herdr) -> herdr.PromptSubmitted:
@@ -349,7 +348,7 @@ class ProfileSwitchRevision:
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(stop_resume, "stop", side_effect=stop),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(restart, "profile_switch_pane", side_effect=reserve),
+              patch.object(restart, "open_profile_switch_pane", side_effect=reserve),
               patch.object(herdr.Herdr(herdr.shared_session()), "command_terminal", return_value="fixture-terminal"),
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(restart, "resume_profile_work", side_effect=resume),
@@ -1025,7 +1024,9 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(limit["kind"], "while link alive")
             reply = io.StringIO()
             with (patch.object(shutdown, "local_machine", return_value="mac"),
+                  patch.object(unit_retirement, "local_machine", return_value="mac"),
                   patch.object(shutdown, "other_machine", return_value="natedev"),
+                  patch.object(unit_retirement, "other_machine", return_value="natedev"),
                   patch.object(remote, "local_machine", return_value="mac"),
                   patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(mac_state)}),
                   patch.object(sys, "stdin", io.StringIO(stdin)), redirect_stdout(reply)):
@@ -1042,7 +1043,9 @@ class StopResumeTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"USER_ZONE": "UTC"}),
               patch.object(shutdown, "local_machine", return_value="natedev"),
+              patch.object(unit_retirement, "local_machine", return_value="natedev"),
               patch.object(shutdown, "other_machine", return_value="mac"),
+              patch.object(unit_retirement, "other_machine", return_value="mac"),
               patch.object(shutdown, "run_remote", side_effect=remote_stop) as run,
               patch.object(stop_resume, "_stop", side_effect=stop_on_mac) as stop,
               redirect_stdout(io.StringIO()) as output):
@@ -5801,7 +5804,7 @@ class StopResumeTests(unittest.TestCase):
             yield
 
     def test_live_members_change_program_in_both_directions(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with self.subTest(kind=kind):
                 world = LiveSwitchWorld(self, kind, "claude", name=f"l2400-both-{kind}")
                 first = world.member.current_session
@@ -5862,7 +5865,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_a_live_way_back_ends_without_a_confirmed_first_prompt(self) -> None:
         sources: tuple[staff.NativeFamily, ...] = ("codex", "claude")
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             for source in sources:
                 with self.subTest(kind=kind, source=source):
                     self.check_unconfirmed_way_back(
@@ -6028,7 +6031,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(result.member.code_mode, world.member.code_mode)
 
     def test_a_live_codex_account_is_a_profile_pin(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with self.subTest(kind=kind):
                 world = LiveSwitchWorld(self, kind, "claude", name=f"l2400-pin-{kind}")
                 with (world.connected(), patch.object(moves, "member_move_revision", return_value="fixture selection"),
@@ -6073,7 +6076,7 @@ class StopResumeTests(unittest.TestCase):
     def test_a_resume_finishes_the_set_model_move_of_a_paused_live_member(self) -> None:
         profiles: dict[staff.NativeFamily, tuple[str, str]] = {"claude": ("opus", "high"), "codex": ("gpt-test", "high")}
         ready = accounts.PickReason("fixture", accounts.NoWindow(), accounts.NoWindow(), "ready")
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             for source, target in (("claude", "codex"), ("codex", "claude")):
                 with self.subTest(kind=kind, source=source):
                     family: staff.NativeFamily = "claude" if source == "claude" else "codex"
@@ -6163,7 +6166,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_a_resume_finishes_an_open_switch_of_a_member_that_pauses(self) -> None:
         ready = accounts.PickReason("codex1", accounts.NoWindow(), accounts.NoWindow(), "ready")
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with self.subTest(kind=kind):
                 world = LiveSwitchWorld(self, kind, "claude", name=f"l2400-pause-open-{kind}")
                 self.write_live_profiles(**{kind: "claude:opus:high"})
@@ -6194,7 +6197,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(len(world.launches), 1)
 
     def test_a_refused_admission_keeps_the_old_form_of_a_live_row(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with self.subTest(kind=kind):
                 world = LiveSwitchWorld(self, kind, "claude", name=f"l2400-refused-{kind}")
                 with world.connected():
@@ -6538,7 +6541,7 @@ class StopResumeTests(unittest.TestCase):
         peer = ProfileSwitchRevision(self)
         interrupted = False
 
-        def open_pane(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr) -> str:
+        def open_pane(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr, _source: object) -> restart.ProfileSwitchPane:
             self.assertIs(client, self.client)
             saved = stop_resume.ProfileSwitchJournal.read(path, member)
             self.assertIs(saved.step, stop_resume.ProfileSwitchStep.PANE_RESERVED)
@@ -6547,7 +6550,7 @@ class StopResumeTests(unittest.TestCase):
             self.assertTrue(launch.title.endswith(saved.launch_marker))
             self.client.rows.append({"pane_id": pane, "label": launch.title, "workspace_id": "w1",
                                      "terminal_id": "fixture-terminal"})
-            return pane
+            return restart.ProfileSwitchPane(client.session, pane, "fixture-terminal")
 
         def interrupt(journal: stop_resume.ProfileSwitchJournal, target_path: Path) -> None:
             nonlocal interrupted
@@ -6565,7 +6568,7 @@ class StopResumeTests(unittest.TestCase):
 
         with (self.profile_pane_sessions(), peer.connected((member,)),
               patch.object(accounts, "check_profile_switch_account", return_value=account),
-              patch.object(restart, "profile_switch_pane", side_effect=open_pane) as opened,
+              patch.object(restart, "open_profile_switch_pane", side_effect=open_pane) as opened,
               patch.object(stop_resume.ProfileSwitchJournal, "save", new=interrupt),
               patch.object(self.client, "close_tab_confirmed") as closed):
             with self.assertRaisesRegex(SystemExit, "before the open pane was saved"):

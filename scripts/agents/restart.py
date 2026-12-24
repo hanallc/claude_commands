@@ -54,6 +54,7 @@ from scripts.whoami.account import UnknownAccountName, UnreadableAccount, named_
 UNKNOWN_ERROR_STEP = "Nate sends this error to the top-level showrunner."
 
 if TYPE_CHECKING:
+    from scripts.agents.profile_switch_journal import NoSourcePane
     from scripts.herdr.worker_panes import AllWorkers, SelectedWorkerRows as WorkerRowSelection
     from scripts.production.worker import RestoreReport
 
@@ -198,6 +199,8 @@ class ProfileSwitchLaunch:
     arguments: tuple[str, ...]
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission
     start: ProfileStart = UnreservedProfileStart.UNRESERVED
+    removed: frozenset[str] = herdr.NO_ENVIRONMENT_REMOVALS
+    agent_name: str = ""
 
     @property
     def home(self) -> staff.SessionHome:
@@ -350,8 +353,8 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     from scripts.herdr import worker_panes
 
     role = base_kind(row.kind)
-    if role == "session" or row.kind == "worker":
-        raise ValueError("a profile switch needs a producer, a showrunner, a unit director or a test worker")
+    if role == "session":
+        raise ValueError("a profile switch needs a producer, a showrunner, a unit director or a worker")
     if isinstance(row.job_binding, staff.DocumentJobBinding):
         raise ValueError(f"{row.name}: a document job keeps its launch profile. To change future jobs, run "
                          + f"`agents set-model {row.job_binding.role} <model> <effort>`.")
@@ -370,18 +373,19 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
     identity = str(row.current_session) if resume_source else ""
+    removed, agent_name = herdr.NO_ENVIRONMENT_REMOVALS, ""
     if role == "worker":
         admission = worker_admission.admit_switch_worker(row, worker_panes.worker_run(row, record=record))
         checked = worker_panes.checked_role_policy(
             worker_panes.dispatch_role(row), settings.kind, configuration=configuration, member=row)
         if isinstance(checked, worker_panes.StartRefused):
             raise ValueError(checked.detail)
-        policy = replace(checked.launch, settings=settings)
+        policy = worker_panes.owner_policy(record.parent_of(row), replace(checked.launch, settings=settings))
         prepared = worker_panes.launch_environment(policy, account, resume_source)
         if isinstance(prepared, worker_panes.StartRefused):
             raise ValueError(prepared.detail)
-        environment = prepared
-        environment.update(worker_panes.profile_worker_berth_environment(row, record, admission.run))
+        variables = worker_panes.switch_variables(row, record, admission.run)
+        environment, removed, agent_name = {**prepared, **variables.values}, variables.removed, variables.agent_name
         arguments = worker_panes.launch_arguments(policy, identity, directory)
     else:
         home = account.dir if isinstance(account, accounts.NamedAccount) else account.home
@@ -399,17 +403,37 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
         arguments = ["--session-id", str(operation_member), *arguments]
     environment = configuration.environment(environment)
     return ProfileSwitchLaunch(row, settings, account, directory, herdr.row_workspace(row, record, row.name),
-                               f"{row.name} profile {operation_member.hex[:12]}", environment, tuple(arguments), admission)
+                               f"{row.name} profile {operation_member.hex[:12]}", environment, tuple(arguments), admission,
+                               removed=removed, agent_name=agent_name)
 
 
 def retain_profile_berth(launch: ProfileSwitchLaunch, handoff: phase_reservation.PhaseHandoff) -> ProfileSwitchLaunch:
     """Keep the native launch identity separate from its saved Berth key."""
-    return replace(launch, environment={**launch.environment, **phase_reservation.berth_handoff_environment(handoff)})
+    berth = phase_reservation.berth_handoff_environment(handoff)
+    return replace(launch, environment={**launch.environment, **berth}, removed=launch.removed - berth.keys())
 
 
 def profile_switch_pane(launch: ProfileSwitchLaunch, client: herdr.Herdr) -> str:
     """Open a pane for this operation."""
     return herdr.open_tab(client.session, launch.workspace, launch.title, str(launch.directory), launch.environment)
+
+
+def open_profile_switch_pane(launch: ProfileSwitchLaunch, client: herdr.Herdr,
+                             source: ProfileSwitchPane | NoSourcePane) -> ProfileSwitchPane:
+    """Open the destination pane. A worker keeps its place beside its director."""
+    if base_kind(launch.member.kind) == "worker":
+        from scripts.agents import worker_switch
+        from scripts.herdr import worker_panes
+
+        if isinstance(source, ProfileSwitchPane) and source.session == client.session:
+            split = worker_switch.source_split(client, source.pane, source.terminal)
+            if isinstance(split, herdr.ExistingPane):
+                return source
+        opened = worker_panes.open_switch_split(launch.member, client, launch.directory, launch.environment, launch.title)
+        if isinstance(opened, herdr.ExistingPane):
+            return ProfileSwitchPane(client.session, opened.pane, opened.terminal)
+    pane = profile_switch_pane(launch, client)
+    return ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
 
 
 def find_open_profile_switch_pane(client: herdr.Herdr, title: str) -> ProfileSwitchPane | None:
@@ -507,7 +531,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         arguments = ("-c", marker, *arguments)
     if isinstance(client.pane_activity(pane), herdr.PaneAtShell):
         environment = herdr.prepare_session_environment("", str(launch.directory), launch.environment,
-                                                          herdr.NO_ENVIRONMENT_REMOVALS)
+                                                          launch.removed)
         if isinstance(environment, nix_env.Refused):
             raise ValueError(str(environment))
         if isinstance(start, SavedProfileDestination):
@@ -523,7 +547,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         started = herdr.launch_prepared_agent(client.session, herdr.ProfileSwitchPaneLaunch(pane, start.pane.terminal), environment,
             launch.settings.kind, list(arguments), herdr.NoOpeningPrompt(),
             int(conf.read("shutdown").number("start_seconds") * 1000), agent=launch.member.id, client=client,
-            configured=configured)
+            agent_name=launch.agent_name or herdr.AgentNameSource.MEMBER_REFERENCE, configured=configured)
         if isinstance(started.outcome, herdr.AgentNotStarted) and isinstance(client.pane_activity(pane), herdr.PaneAtShell):
             raise ProfileDestinationNotStarted(started.outcome.reason)
         if isinstance(started.outcome, herdr.PromptNotSubmitted):
@@ -625,6 +649,8 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
                         source_family: staff.NativeFamily, operation: str, since: datetime,
                         client: herdr.Herdr) -> herdr.PromptSubmitOutcome:
     """Give the destination the source reference and seek a work receipt."""
+    from scripts.agents import worker_switch
+
     history = timers = ""
     if published.current_session != source.current_session:
         root = Path(__file__).resolve().parents[2]
@@ -651,13 +677,23 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
     elif base_kind(published.kind) == "producer":
         produce = command_for_family("/producer:produce", launch.settings.kind)
         command = f"Resume the producer with {produce}."
-    elif work["dispatch_id"]:
-        command = f"Continue the saved dispatch {work['dispatch_id']}."
+    ending = "Use the saved dispatch and message IDs. Continue the last unfinished authorized work."
+    task: worker_switch.OpenWorkerTask | worker_switch.NoOpenWorkerTask = worker_switch.NoOpenWorkerTask.CURRENT
+    if base_kind(published.kind) == "worker":
+        task = worker_switch.open_task(published, Path(work["run"]), staff.authority_snapshot())
+        if isinstance(task, worker_switch.OpenWorkerTask):
+            worker_switch.bind_task(published, task, launch.settings, source_family)
+        prompt = worker_switch.task_prompt(published, task, source)
+        if isinstance(prompt, worker_switch.TaskPrompt):
+            command, ending = prompt.command, prompt.ending
+        elif not isinstance(published.paused, staff.Paused):
+            worker_switch.confirm_task(published, task)
+            return herdr.PromptSubmitted(datetime.now(timezone.utc))
     run = f"Use the saved run at {work['run']}.\n" if work["run"] else ""
     text = (
         f"Profile move {operation}.\n{history}{timers}" +
         f"{command}\n{run}Check build, push and acceptance receipts before issuing work.\n" +
-        "Use the saved dispatch and message IDs. Continue the last unfinished authorized work.")
+        ending)
     if isinstance(published.paused, staff.Paused):
         text = f"Profile move {operation}.\n{history}{resume_message.paused_message(published.paused, launch.settings.kind)}"
     timeout = conf.read("shutdown").number("start_seconds")
@@ -665,10 +701,14 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         raise ValueError("the continuation pane does not match the saved switch")
     saved_pane = launch.start.pane
     if launch.settings.kind == "codex":
-        return _codex_profile_prompt(client, saved_pane, published, launch.home.path, text, timeout)
-    opening = herdr.OpeningPrompt(text, herdr.SessionTranscript(launch.home.path, published.current_session))
-    saved_pane.verify(client)
-    return client.submit_opening_prompt(pane, opening, since, int(timeout * 1000))
+        outcome = _codex_profile_prompt(client, saved_pane, published, launch.home.path, text, timeout)
+    else:
+        opening = herdr.OpeningPrompt(text, herdr.SessionTranscript(launch.home.path, published.current_session))
+        saved_pane.verify(client)
+        outcome = client.submit_opening_prompt(pane, opening, since, int(timeout * 1000))
+    if not isinstance(outcome, herdr.PromptNotSubmitted) and not isinstance(published.paused, staff.Paused):
+        worker_switch.confirm_task(published, task)
+    return outcome
 
 
 class AllRestartRows(Enum):
