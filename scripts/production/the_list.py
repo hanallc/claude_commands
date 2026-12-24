@@ -18,6 +18,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import zlib
 from bisect import bisect_right
@@ -6907,7 +6908,8 @@ def _held_copies() -> Callable[[str], bool]:
     return lambda key: waiting_keys()(key)
 
 
-def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> list[str]:
+def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> tuple[list[str], str]:
+    """Return the sender command and the message for its stdin."""
     due = schedule_time_text(delivery.run.start)
     number = identity[1:]
     key = _scheduled_notice_key(identity, delivery, notice)
@@ -6922,9 +6924,8 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
         message = f"Scheduled List item {number} {problem}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
     # The owner acts at the start time, so the instruction does not wait for a message group.
-    return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message,
-                                  urgent=notice is RunNotice.OWNER_START)
+    return session_send.send_argv("--from", "the List", "--key", key, *repeat, "--to", f"staff:{recipient}",
+                                  urgent=notice is RunNotice.OWNER_START), message
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.
@@ -6973,7 +6974,7 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
     # Keep the sender output available even if a child keeps its descriptors open.
     report, output, errors = capture.report, capture.output, capture.errors
     try:
-        sender = _scheduled_notice_command(identity, delivery, notice)
+        sender, message = _scheduled_notice_command(identity, delivery, notice)
         report_fd = report.fileno()
         command = [sys.executable, "-I", "-c", _WAIT_FOR_SENDER_GROUP,
                    str(Path(__file__).resolve().parents[2]), str(report_fd), *sender]
@@ -6986,9 +6987,13 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
             return NoticeState.READY
         budget = min(time_left, send_seconds)
         deadline = min(inherited_deadline, launch_time + send_seconds)
-        child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
-                                 stdout=output, stderr=errors, start_new_session=True,
-                                 pass_fds=(report_fd,), env=environment)
+        # A file as stdin holds a message of any length before the sender starts.
+        with tempfile.TemporaryFile() as words:
+            _ = words.write(message.encode(errors="replace"))
+            _ = words.seek(0)
+            child = subprocess.Popen(["timeout", "--signal=KILL", "--kill-after=1", str(budget), *command],
+                                     stdin=words, stdout=output, stderr=errors, start_new_session=True,
+                                     pass_fds=(report_fd,), env=environment)
     except TimeoutError:
         return NoticeState.READY
     timed_out = False
@@ -14126,11 +14131,10 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
         delivery = review_send_options(once_key, recipient.id)
     else:
         delivery = ("--key", once_key, "--once-per-key") if once_key else ()
-    command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
     remaining = operation_deadline.remaining()
-    result = subprocess.run(command, capture_output=True, text=True, check=False,
-                            timeout=None if math.isinf(remaining) else remaining)
+    result = session_send.send_words(text, "--to", recipient.id, "--recipient-kind", recipient.kind,
+                                     "--from", list_sender_name(staff.snapshot()), *delivery, urgent=urgent,
+                                     timeout=None if math.isinf(remaining) else remaining)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
             and (outcome.header.outcome in ("sent", "kept", "skipped")

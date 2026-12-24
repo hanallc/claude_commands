@@ -6059,6 +6059,13 @@ A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
+The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
+Cancel, Escape and "Close without saving" do nothing during the wait.
+After a refusal, the box is open again with the same words.
+After a lost connection, the outbox sends the same request again with the same request ID.
+The box stays closed until the server replies, and the outage page names the press.
+The wanted vCPU amounts do not use the outbox. After a lost connection, their fields open at once with the same amounts.
+A refused Kill keeps its words. The next Kill dialog of that run shows them.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
 Confirmation ends on success or a 404 with a hold outcome.
@@ -6696,7 +6703,8 @@ A slow server or a short restart can thus finish without an outage page.
 
 The page shows the outage time and tells the user that builds repairs the console.
 It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
-If the browser has a stored press, the page shows its button, item, time and whether it includes words.
+The page shows the button, item and time of the last press without a final reply, and whether it includes words.
+The last press comes from the browser store. A press that the browser cannot store comes from the open page, and a reload loses it.
 The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.
 After HTTP 200, it sends the stored entries and restores the page with its boxes and scroll position.
 

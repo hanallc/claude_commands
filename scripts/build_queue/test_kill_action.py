@@ -3337,7 +3337,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         target = self.detached_target()
         reference = target.candidate.reference
         actions = kill_action.KillActions(self.root)
-        attempts: list[list[str]] = []
+        attempts: list[tuple[list[str], str]] = []
 
         def stop(action: kill_action.SavedKillAction) -> bool:
             self.assertEqual(action, self.saved_action(target))
@@ -3346,8 +3346,8 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.expire_run(target)
             return False
 
-        def send(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            attempts.append(argv)
+        def send(argv: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+            attempts.append((argv, input))
             if len(attempts) == 1:
                 return subprocess.CompletedProcess(argv, -signal.SIGTERM, "", "")
             path = target.route.record
@@ -3374,8 +3374,9 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                          (kill_action.StopState.STOPPED, kill_action.DeliveryState.QUEUED))
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
-        self.assertEqual(attempts[0][attempts[0].index("--key") + 1], f"builds-kill:{saved.id}")
-        self.assertEqual(attempts[0][attempts[0].index("--text") + 1], saved.message)
+        command, message = attempts[0]
+        self.assertEqual(command[command.index("--key") + 1], f"builds-kill:{saved.id}")
+        self.assertEqual(message, saved.message)
         self.assertTrue(saved.message.endswith("\nUse the next slot."))
 
     def press_kill(self, actions: kill_action.KillActions, reference: str) -> kill_action.KillResult:
