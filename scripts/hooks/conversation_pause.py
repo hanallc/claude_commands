@@ -704,7 +704,7 @@ def _send_question(delivery: QuestionDelivery) -> bool:
         print(f"conversation-pause: send for {delivery.session_id}: {error}", file=sys.stderr)
         return False
     first_output = first_error_line(result.stdout)
-    if send_result.delivered_or_kept(result.returncode, result.stdout):
+    if send_result.received(result.returncode, result.stdout):
         return True
     message = first_error_line(result.stderr) or first_output or str(result.returncode)
     print(f"conversation-pause: send for {delivery.session_id}: {message}", file=sys.stderr)
