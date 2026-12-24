@@ -26,6 +26,7 @@ from typing import NamedTuple, TypedDict, cast
 from scripts.agents import pane_record  # noqa: E402
 from scripts.lib import autocompact, conf, models_registry  # noqa: E402
 from scripts.lib.agent_program import is_claude_process  # noqa: E402
+from scripts.usage import rollouts  # noqa: E402
 
 # Auto-compaction does NOT wait for the window. Reconstructed from the 2.1.220
 # binary (`Hds`/`Sfo`/`CSe`, still `W9`/`Bye`/`SQo` in 2.1.233), the trigger is
@@ -138,6 +139,8 @@ TAIL_BYTES_RETRY = 4 * 1024 * 1024
 # marks the point where the previous context stopped existing, and the backward
 # scan below must not cross it -- see `latest_reading`.
 COMPACT_MARKERS = ('"compactMetadata"', '"isCompactSummary"')
+# A Codex rollout records its usage and its compactions in these rows.
+CODEX_MARKERS = ('"token_count"', '"compacted"', '"contextCompaction"')
 
 
 class Usage(TypedDict, total=False):
@@ -208,11 +211,14 @@ class Reading(TypedDict):
     # own model, which is how a haiku subagent gets a 200k clamp while the main
     # thread keeps 1M.
     model: str | None
+    # A Codex rollout records the context window and not the model of each request.
+    window: int | None
 
 
 class Measurement(TypedDict):
     tokens: int
     model: str | None
+    window: int | None
 
 
 def parse_window(text: str) -> int | None:
@@ -318,16 +324,18 @@ def model_context_window(model: str | None) -> int:
     return rule["window"] if version >= rule["floor"] else default
 
 
-def auto_compact_window(model: str | None = None, *, pid: int | None = None) -> int | None:
+def auto_compact_window(model: str | None = None, *, pid: int | None = None,
+                        recorded: int | None = None) -> int | None:
     """Effective auto-compact window for `model`.
 
     The session's `--autocompact` wins over the env override, which wins over settings.json.
     The result is clamped to the model's own context window exactly as the CLI clamps it.
+    `recorded` is the context window from a Codex rollout. It replaces the model lookup.
     """
     configured = configured_window(pid=pid)
     if configured is None:
         return None
-    return min(configured, model_context_window(model))
+    return min(configured, recorded or model_context_window(model))
 
 
 def read_settings() -> Settings:
@@ -502,6 +510,20 @@ def pending_line_bytes(text: str) -> int:
     return len(stripped) + 1 + images * IMAGE_TOKENS * int(PENDING_BYTES_PER_TOKEN)
 
 
+def codex_reading(record: rollouts.RolloutRecordJson) -> Reading | None:
+    """Read the context size from a Codex `token_count` row.
+
+    Codex writes the row after the reply, so the count includes the output tokens.
+    At Stop, no later row adds to the count.
+    """
+    usage = rollouts.token_usage(record)
+    tokens = usage.uncached_input + usage.cached_input + usage.output if usage is not None else 0
+    if tokens <= 0:
+        return None
+    window = rollouts.payload_of(record).get("info", {}).get("model_context_window")
+    return {"tokens": tokens, "pending_bytes": 0, "is_sidechain": False, "model": None, "window": window}
+
+
 def latest_reading(path: Path, configuration: conf.ConfigRead) -> Reading | None:
     """Tokens in the context window as of the most recent assistant turn.
 
@@ -534,6 +556,11 @@ def latest_reading(path: Path, configuration: conf.ConfigRead) -> Reading | None
         for offset, line in enumerate(reversed(lines)):
             if any(marker in line for marker in COMPACT_MARKERS):
                 return None
+            if any(marker in line for marker in CODEX_MARKERS) and (record := rollouts.decode_rollout(line)):
+                if rollouts.is_compaction(record):
+                    return None
+                if (reading := codex_reading(record)) is not None:
+                    return reading
             if '"usage"' not in line or '"assistant"' not in line:
                 continue
             try:
@@ -561,6 +588,7 @@ def latest_reading(path: Path, configuration: conf.ConfigRead) -> Reading | None
                 "pending_bytes": sum(pending_line_bytes(text) for text in after),
                 "is_sidechain": entry.get("isSidechain", False),
                 "model": message.get("model"),
+                "window": None,
             }
     return None
 
@@ -610,4 +638,5 @@ def measure(payload: HookInput) -> Measurement | None:
     return {
         "tokens": estimate_tokens(reading, response_bytes(payload)),
         "model": reading["model"],
+        "window": reading["window"],
     }
