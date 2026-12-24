@@ -368,7 +368,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         # The conversation is in the folder of another account.
         transcript = home.with_name(".claude3") / "projects/fixture" / f"{opening['session_id']}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
-        _ = transcript.write_text("{}\n")
+        _ = transcript.write_text('{"type":"user"}\n')
         saved = pending.read_bytes()
         # The role changes to Codex before the repeat.
         self.write_agent_config(family="codex", claude_set=False)
@@ -405,7 +405,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertNotEqual(first.current_session, self.env.get("FAKE_CLAUDE_SESSION_ID"))
         transcript = Path(self.env["HOME"]) / ".claude3/projects/fixture" / f"{first.current_session}.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
-        _ = transcript.write_text("{}\n")
+        _ = transcript.write_text('{"type":"user"}\n')
         kept = self.cli("alpha", "docs/plans/given.md")
         self.assertNotEqual(kept.returncode, 0, kept.stdout)
         with patch.dict(os.environ, self.env):

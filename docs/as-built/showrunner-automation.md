@@ -50,6 +50,10 @@ Commits that neither branch contains can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
 Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
 It releases build holds, berth reservations, and Mac claims.
+For each reservation that stays open, it prints the ID, the reason of cargo-berth, and the machine and command that end it after the merge.
+The command is `cargo-berth resolve` in the main checkout. With an unknown target branch, retire prints no command.
+An unreadable board gives one line. A rerun prints the lines again. Neither case stops the retire.
+A repository without cargo-berth prints nothing.
 It reports cleanup failures and preserved work after staff removal.
 Conversation files stay on disk for search.
 
@@ -753,9 +757,10 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
   Without local destinations, the command pushes `<tip>:refs/heads/main`.
   It ignores the Mac destination.
 
-- `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` prints `retire: skipped — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
-  Unit retirement requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
-  An unavailable board or a release error stops retirement before checkout removal. An unconfigured repository needs no release.
+- `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` stops the wrap with `retire: failed — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
+  Before it removes a unit checkout, wrap requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
+  An unavailable board or a reservation that stays open stops the wrap before checkout removal. The line names the reservation and the reason.
+  An unconfigured repository needs no release.
 
 - Before `wrap` promotes, it checks the local tip and the tip at each origin URL against the integration tip.
   After promotion, it checks these tips against main on origin before retiring the unit worktree.

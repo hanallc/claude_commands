@@ -71,7 +71,8 @@ def repository_claim(repo: Path, target: str, what: str,
     acquired = False
     try:
         try:
-            with cancellation.defer_cleanup_signals(), claim_state.locked(paths.lock):
+            # A cancellation signal can end the lock wait, and it waits while the claim is made.
+            with claim_state.locked(paths.lock), cancellation.defer_cleanup_signals():
                 attempt = mac_test.claim_once(args, paths, scope, session=session,
                                               mac_kind=kind, mac_repository=repository)
                 acquired = isinstance(attempt, mac_test.ClaimFinished) and attempt.status == 0

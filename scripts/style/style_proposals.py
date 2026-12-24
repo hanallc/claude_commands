@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from collections import Counter, defaultdict
@@ -37,6 +38,7 @@ from scripts.style.style_reader import json_integer, json_list, json_object, jso
 from scripts.style import style_footprint
 from scripts.style import style_ledger
 from scripts.style import style_rules
+from scripts.style.live_proposals import ProposalFiles, live_proposals
 from scripts.style.approved_renames import (ApprovedRename, BindingRename, BindingScope, NoAppliedCheck, RenameNotApplied,
                               approved_rename, binding_rename, BindingScopeReader)
 from scripts.style.declarations import Declaration, declaration_line
@@ -2140,7 +2142,13 @@ def superseded_line(finding: style_ledger.HeldFinding, verdict: style_ledger.Sup
 
 def _withdrawal_plan(ledger: style_ledger.Ledger, pending: Mapping[str, object]) -> WithdrawalPlan:
     try:
-        plan = _proposal_request(pending, "proposal-withdrawal", "--ledger", str(ledger.database))
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as supplied:
+            arguments = ["--ledger", str(ledger.database)]
+            if (proposals := live_proposals()) is not ProposalFiles.LIVE:
+                json.dump(proposals, supplied)
+                supplied.flush()
+                arguments += ["--proposals", supplied.name]
+            plan = _proposal_request(pending, "proposal-withdrawal", *arguments)
         if plan["schema"] != 1:
             raise style_reader.ReaderError("unknown withdrawal plan schema")
         return WithdrawalPlan(

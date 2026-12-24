@@ -31,7 +31,7 @@ from scripts.herdr import test_worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import folder_publication
 from scripts.lib import (
-    atomic_file, build_folder_lock, build_folders, build_copies_test_support, conf, conf_fixture,
+    atomic_file, berth_board, build_folder_lock, build_folders, build_copies_test_support, conf, conf_fixture,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -799,7 +799,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         def nothing_inside(_worktree: Path) -> list[int]:
             return []
 
-        def no_reservations(_worktree: Path) -> tuple[str, ...]:
+        def no_reservations(_unit: unit_retirement.RetiringUnit) -> tuple[berth_board.Reservation, ...]:
             return ()
 
         def session_processes(session_id: str) -> sessions.SessionProcesses:

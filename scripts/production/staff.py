@@ -3317,14 +3317,14 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
 _NO_KEYS: frozenset[str] = frozenset()
 
 
-def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
+def _request_unread(identity: StaffId, previous: StaffId, host: str, restarted: str = "") -> None:
     try:
         from scripts.agents import remote
 
         if not host:
             print(f"The previous host is unknown for {identity}. Check local transcripts.", file=sys.stderr)
         if not host or same_worktree_host(host, remote.local_machine()):
-            _pause_storage().request_unread_delivery(identity, previous)
+            _pause_storage().request_unread_delivery(identity, previous, restarted=restarted)
         else:
             # The authority must keep a request if SSH loses the reply.
             _pause_storage().request_unread_delivery(identity, previous, worktree_host(host))
@@ -3338,6 +3338,13 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
         except (Exception, SystemExit) as failure:
             print(f"Cannot request unread messages for {identity} from {previous}: {error}. "
                   + f"Cannot complete the notice: {failure}", file=sys.stderr)
+
+
+def recover_after_restart(row: StaffRow) -> None:
+    """The stopped process lost the messages that waited in its queue. The session stays the same."""
+    from scripts.agents import remote
+
+    _request_unread(row.id, row.current_session, remote.local_machine(), datetime.now(timezone.utc).isoformat())
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
@@ -6590,7 +6597,8 @@ class _PauseFiles(Protocol):
 
 
 class _PauseStorage(Protocol):
-    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "") -> None: ...
+    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "",
+                                restarted: str = "") -> None: ...
     PauseFiles: Callable[[StaffId, str], _PauseFiles]
     def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
     def message_state_directory(self) -> Path: ...

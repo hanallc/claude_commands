@@ -63,7 +63,7 @@ from scripts.lint.memory_test_support import (
 from scripts.buildlog import store
 from scripts.buildlog import record as buildlog_record
 from scripts.buildlog import index as file_marks
-from scripts.lib import test_hang_guard
+from scripts.lib import build_folders, test_hang_guard
 
 READY_FOR_ADMISSION = admission_records.ReadyForAdmission()
 
@@ -3708,7 +3708,12 @@ class ProgramProfileTests(MemoryQueueFixture):
                                  admission_records.MeasuredProgramPeak(expected, len(peaks)))
 
     def test_gpu_trial_build_reads_only_the_build_history_of_gpu_trials(self) -> None:
-        trials = self.root / "gpu-size-trial"
+        self._assert_trial_build_reads_only_trial_history(aws_config.gpu_trial_root())
+
+    def test_gpu_trial_build_in_the_build_folder_reads_only_its_own_history(self) -> None:
+        self._assert_trial_build_reads_only_trial_history(build_folders.unit_folder("claude", ".aws"))
+
+    def _assert_trial_build_reads_only_trial_history(self, trials: Path) -> None:
         history = gate.admission_dir(self.root) / "anon_peaks.jsonl"
         ended = store.utc_iso((NOW - timedelta(hours=1)).timestamp())
         cargo = {"step": "build", "host": "host", "repo": "hana", "worktree": str(self.root / "rust/hana"),
@@ -3724,8 +3729,7 @@ class ProgramProfileTests(MemoryQueueFixture):
         for rows, expected in cases:
             with self.subTest(rows=len(rows)):
                 _ = history.write_text("".join(json.dumps(row) + "\n" for row in rows))
-                with (patch.object(aws_config, "gpu_trial_root", return_value=trials),
-                      patch.object(store, "host_name", return_value="host"),
+                with (patch.object(store, "host_name", return_value="host"),
                       patch.object(step_estimator, "git_identity", side_effect=AssertionError("the trial inferred a cargo identity"))):
                     result = step_estimator.step_estimate(["build"], str(trials / "new/source"), profile, NOW, self.root,
                         admission_policy_fixture(), first_peak_bytes=admission_configuration_fixture().program_first_peaks["cargo"])
