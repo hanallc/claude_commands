@@ -510,6 +510,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
 | `scripts/production/plan_write.py` | read | `snapshot`, `rows_by_id` and `active` check that a producer started the job, and find the recipient of a message. |
 | `scripts/production/plan_approval.py` | read | `snapshot` and `resolve_member_reference` find the owner that a plan line names. |
+| `scripts/production/plan_press.py` | read | StaffId identifies the List keeper for the approved text and the latest Plan press. |
+| `scripts/production/plan_results.py` | read | StaffId identifies the List keeper. StaffSnapshot supplies the staff rows for the queue ranks in Plan results. |
 | `scripts/production/plan_document.py` | read | Only the `StaffId` type is used, for the producer of the Plan. |
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_mapping.py` | read | local_snapshot, resolve_member_reference and by_path identify the owner. The staff row supplies the document and open run. |
@@ -631,6 +633,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/old_addresses.py` | read | StaffSnapshot and StaffRow (types) change an owner or producer name in an old address to a staff ID. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
+| `scripts/review_links/plan_panel.py` | read | StaffId identifies the List keeper. |
 | `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a saved yes record |
 | `scripts/review_links/question_answers.py` | read | StaffId (type) identifies the keeper of the question. |
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
@@ -682,6 +685,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/status_entry.py` | read | The owner sends staff and roles to the peer. The peer validates the staff record with `decode_authority_snapshot`. |
 | `scripts/agents/set_model.py` | read | `initial_snapshot` and `active` select members by role. `by_id` checks the conversation on the peer. Live changes apply during a turn or while idle. |
 | `scripts/agents/profile_switch_journal.py` | read | StaffRow.from_json reads the saved source and rollback owner of a profile switch journal. |
+| `scripts/agents/profile_switch_pane.py` | read | NativeFamily types the agent family of a saved pane. |
 | `scripts/agents/member_launch.py` | read | local_snapshot finds the staff row for the requested session, staff ID or exact unit worktree. |
 | `scripts/agents/shutdown.py` | write | begin_resume, confirm_retired_copy_cleanup, exit, finish_resume, finish_retired_copy_cleanup, finish_unit_retirement, pause, remove_retired_unit, remove_showrunner_for_retirement, remove_unit_for_retirement, rename, resume, set_hold |
 | `scripts/agents/shutdown_record.py` | read | snapshot, read and write staff rows in a profile switch journal |

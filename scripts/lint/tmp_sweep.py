@@ -99,7 +99,9 @@ A change review verdict ends the scratch task and keeps its folder for vetted ma
 The sweep does not follow links.
 If neither /proc nor lsof can show which processes use an entry, the sweep keeps it.
 
-Each timed run prints the entries for review and a summary.
+Each run saves its summary in LOG_NAME in the lint sweep state folder: the start and end time, the rows for each reason,
+the total size and each error in full. A run that stopped early shows NOT_ENDED. A summary stays LOG_KEEP_SECONDS.
+A run prints counts and errors; the removal list holds the paths. A dry run prints each path and saves no summary.
 This sweep replaced the 24-hour session scratch step (2026-10-21) and covers the same folders.
 """
 
@@ -120,6 +122,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
@@ -132,7 +135,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
-from scripts.lib import build_folders, checkout_safety, conf, copy_record, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
+from scripts.lib import build_folders, checkout_safety, conf, copy_record, file_lock, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
 from scripts.lib.scratch import delete_sweep_tree
@@ -228,7 +231,9 @@ EMPTY_TREE_FOLDERS = 1000
 DARWIN_TEMP_NAME = "CS_DARWIN_USER_TEMP_DIR"
 DELETED_SUFFIX = " (deleted)"
 STATE_ENV = SWEEP_STATE_ENV
-LOG_NAME = "tmp-sweep.jsonl"
+# The old tmp-sweep.jsonl holds the only record of the removals until 2026-11-19. No run writes it.
+LOG_NAME = "tmp-sweep-summary.jsonl"
+NOT_ENDED = "not ended"
 STAMP_NAME = "tmp-sweep.stamp"
 TARGET_DELETES_NAME = "target-deletes.json"
 DRY_RUN_FLAG = "--dry-run"
@@ -278,13 +283,23 @@ class FailedEntry(TypedDict):
 
 
 class RunRecord(TypedDict):
-    at: str
-    dry_run: bool
-    review_gib: float
-    review: list[ReviewEntry]
+    """The summary of one run. `ended` is NOT_ENDED until the run ends. `faults` names what the run could not judge and kept."""
+    started: str
+    ended: str
+    pid: int
+    removal_list: str
+    rows: int
+    rows_by_reason: dict[str, int]
+    total_bytes: int
+    total_gib: float
     failed: list[FailedEntry]
+    faults: list[str]
     kept: dict[str, int]
     kept_paths: dict[str, list[str]]
+
+
+# The report_fault lines of the current run.
+_faults: list[str] = []
 
 
 @dataclass(frozen=True)
@@ -297,7 +312,7 @@ class Limit:
 
 
 def report_unreadable_copy_folder(path: Path, error: OSError) -> None:
-    print(f"tmp sweep: cannot read {path}: {error}", file=sys.stderr)
+    report_fault(f"cannot read {path}: {error}")
 
 
 @dataclass(frozen=True)
@@ -1402,7 +1417,7 @@ def pane_run_use() -> PaneRunUse:
                     identities.add(worker.row.current_session)
                 if isinstance(worker, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                     state = "unknown" if isinstance(worker, worker_panes.ProcessUnknownWorker) else "incomplete"
-                    print(f"tmp sweep: {worker.row.name}: {state}: {worker.reason}", file=sys.stderr)
+                    report_fault(f"{worker.row.name}: {state}: {worker.reason}")
             threads[parent] = frozenset(identities)
     return PaneRunUse(record, frozenset(row.id for row in parents), frozenset(active), threads, frozenset(ended))
 
@@ -1471,7 +1486,7 @@ def run_folder_guards(roots: Roots, live: frozenset[str] | None,
                 if not isinstance(event, dict):
                     raise ValueError("run history unreadable")
         except (staff.StaffUnreadable, OSError, UnicodeError, ValueError) as error:
-            print(f"tmp sweep: {folder}: {error}", file=sys.stderr)
+            report_fault(f"{folder}: {error}")
             kept[folder] = RunKeepReason.UNREADABLE_RECORD
     return kept, retired
 
@@ -1498,7 +1513,7 @@ def worker_use(guarded: dict[str, RunKeepReason], use: PaneRunUse) -> WorkerUse:
             if isinstance(owner, staff.StaffRow):
                 threads.update(use.threads.get(owner.id, ()))
         except (staff.StaffUnreadable, OSError, UnicodeError, ValueError) as error:
-            print(f"tmp sweep: {state_path}: {error}", file=sys.stderr)
+            report_fault(f"{state_path}: {error}")
             unreadable.append(str(state_path))
         runs_path = Path(folder) / "detached_runs"
         try:
@@ -1948,7 +1963,7 @@ def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
             continue
         entry = ended_work_folder(work, items, kept_for, use, now, paths)
         if isinstance(entry, KeptEntry) and entry.reason in faults:
-            print(f"tmp sweep: {entry.path}: {entry.reason}", file=sys.stderr)
+            report_fault(f"{entry.path}: {entry.reason}")
         yield entry
 
 
@@ -2046,14 +2061,14 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         pane_use = read_pane_runs() if isinstance(pane_use, ReadPaneRuns) else pane_use
         use = read_run_use(roots, live, pane_use)
     except (staff.StaffUnreadable, OSError, UnicodeError, ValueError) as error:
-        print(f"tmp sweep: {error}", file=sys.stderr)
+        report_fault(str(error))
         pane_use = PaneRunsUnreadable(str(error))
         folders = [entry.path for root in roots.runs for entry in listing(root)]
         use = RunUse(dict.fromkeys((*folders, *roots.units), RunKeepReason.UNREADABLE_RECORD), {},
                      WorkerUse(frozenset(), frozenset(), (str(staff.record_path()),)))
     guarded, retired, workers = use.guarded, use.retired, use.workers
     for path in workers.unreadable_records:
-        print(f"tmp sweep: {path}: {UNREADABLE}; keeping scratch and top-level /tmp/claude entries", file=sys.stderr)
+        report_fault(f"{path}: {UNREADABLE}; keeping scratch and top-level /tmp/claude entries")
     # The work record decides for the whole folder, so no other rule judges a folder that has one.
     recorded: set[str] = set()
     candidates = () if isinstance(scope, EndedScratch) else tuple(work_folders(roots))
@@ -2659,71 +2674,93 @@ def state_dir() -> Path:
     return sweep_state_dir()
 
 
-def record(result: Sweep, dry_run: bool, now: float, *,
+def report_fault(text: str) -> None:
+    """Print a fault that keeps entries in place. The summary of the current run holds the same text."""
+    print(f"tmp sweep: {text}", file=sys.stderr)
+    _faults.append(text)
+
+
+def log_path() -> Path:
+    return state_dir() / LOG_NAME
+
+
+def log_time(moment: float) -> str:
+    return datetime.fromtimestamp(moment, user_zone()).isoformat(timespec="seconds")
+
+
+def record(result: Sweep, started: float, ended: str, rows: Collection[removal_guard.ListedEntry] = (),
+           removal_list: str = "", *,
            lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> RunRecord:
-    """Record each keep count and up to tmp_sweep.log_sample paths for each listed reason."""
+    """Record the listed rows and the kept entries by reason, each error, and tmp_sweep.log_sample paths for each keep reason."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     sample = lint_settings.whole("tmp_sweep.log_sample")
+    total = sum(row.size for row in rows)
     return RunRecord(
-        at=datetime.fromtimestamp(now, user_zone()).isoformat(timespec="seconds"),
-        dry_run=dry_run,
-        review_gib=round(result.review_bytes / GIB, 3),
-        review=result.review,
+        started=log_time(started),
+        ended=ended,
+        pid=os.getpid(),
+        removal_list=removal_list,
+        rows=len(rows),
+        rows_by_reason=dict(sorted(Counter(row.reason for row in rows).items())),
+        total_bytes=total,
+        total_gib=round(total / GIB, 3),
         failed=result.failed,
+        faults=list(_faults),
         kept={reason: len(paths) for reason, paths in sorted(result.kept.items())},
         kept_paths={reason: sorted(paths)[:sample] for reason, paths in sorted(result.kept.items())
                     if reason not in UNLISTED_REASONS},
     )
 
 
-def append_log(path: Path, entry: RunRecord, now: float, *,
-               lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
-    """Add an entry to the log. Drop expired lines, then the oldest lines beyond tmp_sweep.log_max_mib."""
+def save_record(path: Path, entry: RunRecord, now: float, *,
+                lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
+    """Save the record of a run in place of its earlier record. Drop expired lines, then the oldest lines beyond tmp_sweep.log_max_mib."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     limit = lint_settings.whole("tmp_sweep.log_max_mib") << 20
     added = (json.dumps(entry, sort_keys=True) + "\n").encode()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # The first pass measures the lines that stay by age; the second writes the newest that fit.
-    sizes: list[int] = []
-    try:
-        with path.open("rb") as source:
-            sizes = [len(line.rstrip(b"\n")) + 1 if logged_at(line.decode(errors="replace")) >= now - LOG_KEEP_SECONDS else 0
-                     for line in source]
-    except FileNotFoundError:
-        pass
-    total, first = len(added), len(sizes)
-    while first > 0 and total + sizes[first - 1] <= limit:
-        first -= 1
-        total += sizes[first]
-    staged = path.with_name(f".{path.name}.{os.getpid()}")
-    try:
-        with staged.open("wb") as output:
-            if first < len(sizes):
-                with path.open("rb") as source:
-                    for number, line in enumerate(source):
-                        if number >= first and sizes[number]:
-                            _ = output.write(line.rstrip(b"\n") + b"\n")
-            _ = output.write(added)
-        _ = staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
+    with file_lock.exclusive(path.with_name(f"{path.name}.lock")):
+        # The first pass measures the lines that stay by age; the second writes the newest that fit.
+        sizes: list[int] = []
+        try:
+            with path.open("rb") as source:
+                sizes = [len(line.rstrip(b"\n")) + 1 if line_stays(line, entry, now - LOG_KEEP_SECONDS) else 0
+                         for line in source]
+        except FileNotFoundError:
+            pass
+        total, first = len(added), len(sizes)
+        while first > 0 and total + sizes[first - 1] <= limit:
+            first -= 1
+            total += sizes[first]
+        staged = path.with_name(f".{path.name}.{os.getpid()}")
+        try:
+            with staged.open("wb") as output:
+                if first < len(sizes):
+                    with path.open("rb") as source:
+                        for number, line in enumerate(source):
+                            if number >= first and sizes[number]:
+                                _ = output.write(line.rstrip(b"\n") + b"\n")
+                _ = output.write(added)
+            _ = staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
-def logged_at(line: str) -> float:
-    """A log line's time, or 0 for a line that is not a run record."""
+def line_stays(line: bytes, entry: RunRecord, cutoff: float) -> bool:
+    """Tell if a log line is the record of another run that started at or after the cutoff."""
     try:
         parsed = cast(object, json.loads(line))
-    except json.JSONDecodeError:
-        return 0.0
-    if not isinstance(parsed, dict):
-        return 0.0
-    at = cast(dict[str, object], parsed).get("at")
-    try:
-        return datetime.fromisoformat(at).timestamp() if isinstance(at, str) else 0.0
+        if not isinstance(parsed, dict):
+            return False
+        saved = cast(dict[str, object], parsed)
+        started = saved.get("started")
+        if not isinstance(started, str) or datetime.fromisoformat(started).timestamp() < cutoff:
+            return False
     except ValueError:
-        return 0.0
+        return False
+    return (started, saved.get("pid")) != (entry["started"], entry["pid"])
 
 
 def summary(result: Sweep) -> str:
@@ -2811,28 +2848,70 @@ def run(dry_run: bool, now: float | None = None, roots: Roots | None = None, pro
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
     moment = time.time() if now is None else now
+    if dry_run:
+        result = assess(True, moment, roots, proc, removal_guard.ListMode.PRINT_ONLY,
+                        lint_settings=lint_settings, scratch_settings=scratch_settings)
+        for entry in result.review:
+            print(f"tmp sweep: review {entry['path']} ({entry['gib']:.1f} GiB), last changed {entry['last_change']}")
+        return print_result(result)
+    _faults.clear()
+    plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+    removal_list = ""
+    unsaved = save_summary(Sweep(), moment, NOT_ENDED, lint_settings=lint_settings)
+    try:
+        result = assess(False, moment, roots, proc, plan, lint_settings=lint_settings, scratch_settings=scratch_settings)
+        result.failed.extend(unsaved)
+        try:
+            removal_list = str(plan.publish())
+            print(f"removal list: {removal_list}")
+        except OSError as error:
+            result.failed.append(FailedEntry(path="removal list", error=str(error)))
+    except BaseException as error:
+        stopped = Sweep(failed=[FailedEntry(path="temporary sweep", error=f"{type(error).__name__}: {error}")])
+        _ = save_summary(stopped, moment, NOT_ENDED, plan.rows.values(), lint_settings=lint_settings)
+        raise
+    result.failed.extend(save_summary(result, moment, log_time(time.time()), plan.rows.values(), removal_list,
+                                      lint_settings=lint_settings))
+    # The journal drops lines when a run prints each listed path. The removal list holds the paths.
+    for reason, count in sorted(Counter(row.reason for row in plan.rows.values()).items()):
+        print(f"tmp sweep: listed {count}: {reason}")
+    print(f"tmp sweep: summary file {log_path()}")
+    return print_result(result)
+
+
+def assess(dry_run: bool, now: float, roots: Roots | None, proc: str,
+           plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+           lint_settings: conf.ConfigRead, scratch_settings: conf.ConfigRead | UseConfiguredValue) -> Sweep:
+    """Assess each root and add the entries for review to the plan."""
     roots = roots or default_roots()
-    plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
     result = Sweep()
     try:
-        result = sweep(dry_run, roots, moment, proc, lint_settings=lint_settings,
+        result = sweep(dry_run, roots, now, proc, lint_settings=lint_settings,
                        scratch_settings=scratch_settings, plan=plan)
         for root in roots.dataclass_code:
-            count = prune_dataclass_code(root, moment, lint_settings.whole("dataclass_code_days"), result, plan=plan)
+            count = prune_dataclass_code(root, now, lint_settings.whole("dataclass_code_days"), result, plan=plan)
             if count:
                 print(f"tmp sweep: {count} expired dataclass code entries")
         if sys.platform == "darwin":
-            remove_expired_nextest_logs(Path.home() / nextest_log.DIRECTORY, moment, dry_run, result, plan=plan)
+            remove_expired_nextest_logs(Path.home() / nextest_log.DIRECTORY, now, dry_run, result, plan=plan)
     except (OSError, conf.Unusable, removal_guard.Refused) as error:
         result.failed.append(FailedEntry(path="temporary sweep", error=str(error)))
-    if isinstance(plan, removal_guard.RemovalList):
-        try:
-            listing = plan.publish()
-            print(f"removal list: {listing}")
-        except OSError as error:
-            result.failed.append(FailedEntry(path="removal list", error=str(error)))
-    for entry in result.review:
-        print(f"tmp sweep: review {entry['path']} ({entry['gib']:.1f} GiB), last changed {entry['last_change']}")
+    return result
+
+
+def save_summary(result: Sweep, started: float, ended: str, rows: Collection[removal_guard.ListedEntry] = (),
+                 removal_list: str = "", *, lint_settings: conf.ConfigRead) -> list[FailedEntry]:
+    """Save the summary of a run, and return the failure when the file takes no record."""
+    try:
+        save_record(log_path(), record(result, started, ended, rows, removal_list, lint_settings=lint_settings),
+                    started, lint_settings=lint_settings)
+    except (OSError, conf.Unusable) as error:
+        return [FailedEntry(path=str(log_path()), error=str(error))]
+    return []
+
+
+def print_result(result: Sweep) -> int:
+    """Print each failure and the summary, and return the exit status."""
     for failure in result.failed:
         print(f"tmp sweep: could not assess {failure['path']}: {failure['error']}", file=sys.stderr)
     print(summary(result))

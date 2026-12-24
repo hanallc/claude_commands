@@ -570,25 +570,30 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         saved = completion_receipt.read_launch_receipt(
             self.root / "showrunner" / owner.id / "add_showrunner.json", staff.snapshot())
         assert isinstance(saved, completion_receipt.OwnedReceipt)
-        registry = write_registry(self.root / "changed-role.conf", {"roles": {"showrunner": "codex:gpt-test:high"}})
+        registry = write_registry(self.root / "changed-role.conf", {"roles": {"showrunner": "codex:gpt-test:high"}},
+                                  replace_sections=("code_mode",))
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         _ = self.named_account()
         # The conversation is in the folder of another account.
         transcript = home / ".claude3" / "projects/fixture" / f"{native}.jsonl"
-        for conversation, complete, resume in ((True, False, ()), (True, False, ("--resume", native, "--cwd", str(self.root))),
-                                               (True, True, ()), (False, False, ())):
-            with self.subTest(conversation=conversation, complete=complete, resume=resume):
+        for conversation, complete, resume, mode in (
+                (True, False, (), staff.NoCodeMode()), (True, False, (), staff.CodeMode()),
+                (True, False, ("--resume", native, "--cwd", str(self.root)), staff.CodeMode()),
+                (True, True, (), staff.NoCodeMode()), (False, False, (), staff.NoCodeMode())):
+            with self.subTest(conversation=conversation, complete=complete, resume=resume, mode=mode):
                 fields = {key: value for key, value in saved.fields.items() if key != "unfinished" or not complete}
                 completion_receipt.write_receipt(self.root / "showrunner" / owner.id / "add_showrunner.json", owner.id, fields)
                 if conversation:
                     transcript.parent.mkdir(parents=True, exist_ok=True)
-                    write_text_atomic(transcript, '{"type":"user"}\n')
+                    write_text_atomic(transcript, '{"type":"user"}\n' + json.dumps(
+                        {"type": "repl-mode", "replMode": isinstance(mode, staff.CodeMode)}) + "\n")
                 else:
                     transcript.unlink()
                 with patch.object(add_showrunner, "launch", side_effect=OSError("fixture launch")) as launch:
                     repeat = self.run_command("kid", *resume)
                 self.assertIn("fixture launch", repeat.stderr)
                 self.assertEqual(launch.call_args.kwargs["kept"], conversation)
+                self.assertEqual(launch.call_args.kwargs["mode"], mode)
                 selected = cast(accounts.NamedAccount | accounts.CodexWorkersAccount, launch.call_args.args[5])
                 profile = cast(models_registry.ResolvedProfile, launch.call_args.kwargs["profile"])
                 if conversation:
@@ -936,10 +941,10 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual([row for row in calls if row[2:4] == ["agent", "prompt"]], [[
             "--session", "agents", "agent", "prompt", "w1:p1", f"/showrunner:produce {self.doc('kid')}"]])
 
-    def test_the_showrunner_setting_starts_a_new_session_in_code_mode(self) -> None:
+    def test_a_missing_showrunner_setting_starts_a_new_session_in_code_mode(self) -> None:
         registry = write_registry(self.root / "director-models.conf", {
-            "roles": {"showrunner": "claude:opus:high, codex:gpt-test:medium"}, "code_mode": {"showrunner": "true"},
-        })
+            "roles": {"showrunner": "claude:opus:high, codex:gpt-test:medium"},
+        }, replace_sections=("code_mode",))
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
         result = self.run_command("kid", subprocess_cli=True)

@@ -535,13 +535,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
         original = path.read_bytes()
         self.move_change(case, row, keys)
         with (patch.object(self.server, "root", case.root),
-              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as earlier,
               patch.object(change_page, "feature_review_id", return_value=""),
               patch.object(change_review, "end_row_scratch", return_value=[])):
             for index, (key, outcome, text) in enumerate(((verdict, "works", ""), (feedback, "feedback", "Keep the title.")), 10):
                 headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
                 status, body = self.post("/console/changes.html", case.body(key, outcome, text), headers=headers)
                 self.assertEqual(status, 200, body)
+            self.assertEqual(sum("Keep the title." in cast(str, call.args[2]) for call in earlier.call_args_list), 1)
         keeper = staff.snapshot().by_id(row.keeper)
         assert keeper is not None
         item_changes.edit_change(path, "C1", lambda item, key: item_changes.route_change(item, key, keeper.id))

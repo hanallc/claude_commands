@@ -9251,7 +9251,9 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         usage_store.save([agent_accounts.Report("Claude", email=login,
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], 1, b"Login expired. Please run /login.\n", b"private detail")) as probe:
+                [], 1, b"Failed to authenticate: this login reached its time limit and cannot be renewed. "
+                + b"Run `claude auth login` to sign in again, or use `claude setup-token` and set "
+                + b"CLAUDE_CODE_OAUTH_TOKEN for unattended jobs\n", b"private detail")) as probe:
             lines = refusal_watch.renew_expired_logins(now, False)
         probe.assert_called_once()
         self.assertEqual(lines, ["claude2 login renewal failed: login expired"])
