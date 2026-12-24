@@ -59,9 +59,10 @@ from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_s
 
 from scripts.agents.stop_results import SourceReleased, SourceReleaseUnknown
 from scripts.agents.launch_names import LaunchNames
-from scripts.production import showrunners, staff, staff_sources, stall_watch, worker_admission
+from scripts.production import showrunners, staff, staff_sources, stall_watch, unrouted_alert, worker_admission
 from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
+    duty_holder_fixture,
     fixture_list_producer,
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
     isolated_staff_file, write_staff_launch_accounts,
@@ -8514,6 +8515,53 @@ class StopResumeTests(unittest.TestCase):
             self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "account": "claude4"}))
         self.assertEqual(len(keys), 2)
         self.assertEqual(len(set(keys)), 2)
+
+    def test_only_a_test_session_tells_the_producer_and_sends_no_phone_push(self) -> None:
+        identity = self.entry["session_id"]
+        holder = duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS)
+        empty = accounts.ExhaustedAccount("claude3", datetime.now(timezone.utc) + timedelta(days=2))
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+        cases: tuple[tuple[staff.Kind, accounts.ExhaustedAccount | accounts.AccountHasQuota], ...] = (
+            ("test_producer", empty), ("test_unit", accounts.AccountHasQuota()), ("producer", empty))
+        for kind, quota in cases:
+            row = staff.StaffRow(staff.StaffId("fixture-row"), kind, "alpha", staff.STAFF_ROOT,
+                                 current_session=staff.StaffId(identity))
+            with (self.subTest(kind=kind),
+                  patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / f"shutdown-{kind}")}),
+                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row, holder))),
+                  patch.object(accounts, "exhausted_account", return_value=quota),
+                  patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+                  patch.object(unrouted_alert, "send_message") as message):
+                for generation in ("first", "second"):
+                    self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": generation}))
+                if kind == "producer":
+                    push.assert_called_once()
+                    message.assert_not_called()
+                    continue
+                push.assert_not_called()
+                message.assert_called_once()
+                address, _sender, text = cast(tuple[str, str, str], message.call_args.args)
+                self.assertEqual(address, f"staff:{holder.id}")
+                self.assertIn("alpha did not start on claude3.", text)
+                self.assertEqual(empty.until in text, quota is empty)
+
+    def test_a_refused_test_notice_stays_open_and_sends_no_phone_push(self) -> None:
+        identity = self.entry["session_id"]
+        row = staff.StaffRow(staff.StaffId("fixture-row"), "test_unit", "alpha", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(identity))
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+        snapshot = staff.StaffSnapshot((row, duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS)))
+        with (patch.object(staff, "snapshot", return_value=snapshot),
+              patch.object(stop_resume, "_send_move_push") as push,
+              patch.object(unrouted_alert, "send_message", side_effect=(RuntimeError("refused"), None)) as message,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertFalse(stop_resume.send_restart_failure(identity, notice))
+            self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+        self.assertIn("alpha: could not send the test restart notice: refused", errors.getvalue())
+        self.assertEqual(message.call_count, 2)
+        push.assert_not_called()
 
     def test_failed_restart_can_send_again_after_a_confirmed_stay(self) -> None:
         from scripts.accounts import unit_watchdog

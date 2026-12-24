@@ -604,6 +604,8 @@ The producer upkeep, the unit watchdog and the start of a parked worker for a ru
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
 A standalone resume failure uses a keyed `accounts.restart_failed` push.
 If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+A session of a test kind sends no phone push. One message goes to the holder of the `account-faults` duty.
+It names the session, the account and the reset time if the account has 0% left.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session, on each account.
 The removal of the session deletes its entry in `restart-failures.json`.
 One outage of a session sends one phone message, whatever the number of starts.
