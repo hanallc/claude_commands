@@ -1612,17 +1612,18 @@ def _move_form_document_jobs(reading: accounts.StatusReading, record: staff.Staf
             test_worker = member.kind == "test_worker"
             if not test_worker and identity not in live_states:
                 continue
-            names[folder, identity] = member.name
+            name = record.name_with_runner(member)
+            names[folder, identity] = name
             if not test_worker:
                 _ = models.pop((folder, identity), None)
             if (folder, identity) not in models:
                 for model, model_sessions in row.model_names_by_role.get("workers", {}).items():
-                    if isinstance(model, accounts.ObservedSessionModel) and member.name in model_sessions.names:
+                    if isinstance(model, accounts.ObservedSessionModel) and name in model_sessions.names:
                         models[folder, identity] = model
             if identity not in jobs and isinstance(member.role, staff.KnownWorkerRole):
                 role = member.role.value.removeprefix("astra-")
                 if role == "designer" or role == "reviewer":
-                    jobs[identity] = accounts.DocumentJobSession(role, member.name)
+                    jobs[identity] = accounts.DocumentJobSession(role, name)
             if test_worker:
                 test_states[identity] = state
                 _ = worker_states.pop(identity, None)
@@ -2678,6 +2679,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
               for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
     workers = next((row.label for row in reading.rows if accounts.CODEX_ROLE in row.selected_roles), "")
     body += (f'<div hidden data-profile-resets="{html.escape(json.dumps(resets), quote=True)}"'
+             + f' data-role-accounts="{html.escape(json.dumps(reading.role_accounts), quote=True)}"'
              + f' data-workers-account="{html.escape(workers, quote=True)}"></div>')
     if pilot_record is not None:
         body += _pilot_live_members(pilot_record)
@@ -2982,7 +2984,7 @@ font:inherit;font-weight:600;cursor:pointer}
 .move-dialog[data-profile-mode]{inset:8px;margin:auto;width:var(--move-next-width)}
 .move-dialog[data-profile-mode] [data-move-submit]{border-color:var(--ink-2)}
 .move-dialog[data-profile-mode] .move-current{margin-bottom:14px}
-.move-dialog[data-profile-mode] .move-preview-rows{max-height:188px}
+.move-dialog[data-profile-mode] .move-preview-rows{max-height:188px;scrollbar-gutter:auto}
 .move-dialog[data-profile-mode] [data-move-accounts]{max-height:26dvh;min-height:0;overflow:auto}
 .move-dialog[data-profile-mode] .move-hint{text-wrap:balance}
 .move-dialog[data-profile-mode] .move-choice:has([data-move-reset]){column-gap:5px;white-space:normal}
@@ -3049,6 +3051,7 @@ white-space:normal;overflow-wrap:anywhere;cursor:pointer}
 .move-preview-rows{min-height:0;max-height:20rem;overflow:auto;scrollbar-gutter:stable;
 margin:0 0 12px;padding:0;list-style:none}
 .move-preview-rows li,[data-move-result-rows] li{padding:7px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.move-dialog[data-profile-mode] .move-preview-rows li{padding:4px 0}
 .move-preview-rows p,[data-move-result-rows] p{margin:2px 0;color:var(--ink-2)}
 .move-row-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15em),1fr));gap:0 12px}
 .role-profiles ul,[data-move-result-rows],[data-move-result-rows] ul{list-style:none;padding:0;margin:0}
@@ -3894,7 +3897,7 @@ popup.querySelector('[data-color-save]').addEventListener('click',()=>{
 });
 addEventListener('resize',position);addEventListener('scroll',position,{passive:true});
 function closeMoveDialog(){
- if(!moveButton || moveSaving || moveDraft?.unknownSubmission) return;
+ if(!moveButton || moveSaving) return;
  const button=moveButton;
  moveButton=null;moveAccountButton=null;moveDraft=null;movePreviewRequest++;
  moveDialog.close();button.setAttribute('aria-expanded','false');
@@ -4005,7 +4008,7 @@ function profileModelLabel(family,model,compact){
  }
  return name;
 }
-function profileDisplay(profile,compact=pilotEntry?.member?.live){
+function profileDisplay(profile,compact=pilotEntry?.live){
  if(!profile) return [];
  const [family,model]=profile.split(':');
  const values=profileParts(profile);
@@ -4050,7 +4053,7 @@ function renderPilotProfiles(card,history){
   return row;
  }
  for(const role of moveEndpoint.roles){
-  const row=addRow(role.name,role.profile,!role.editable);
+  const row=addRow(role.name,role.profile,role.live || !role.editable);
   row.dataset.pilotRole=role.role;
   const actions=row.insertCell(), move=memberMove({role:role.role});
   if(role.editable && move?.state!=='moving') actions.append(profileEntry('Move',role.role,'role'));
@@ -4161,7 +4164,7 @@ function memberMoves(){
  for(const [key,move] of pressedMoves) moves.set(key,move);
  return [...moves.values()];
 }
-// The running or failed move of a row. A saved failure keeps its row state after the server starts again.
+// The running, pending or failed move of a row. A saved failure keeps its row state after the server starts again.
 function memberMove(scope,receipts=[]){
  const key=moveScopeKey(scope), move=memberMoves().find(move=>moveScopeKey(move.scope)===key);
  if(move && move.state!=='ended') return move;
@@ -4170,16 +4173,16 @@ function memberMove(scope,receipts=[]){
 }
 function memberMoveState(id,move,again){
  if(move.state==='moving'){
-  const mark=memberMoveMark(id,move.target.remove_override ? 'removing' : 'moving');
+  const mark=memberMoveMark(id,move.when ? 'saving' : move.target.remove_override ? 'removing' : 'moving');
   mark.tabIndex=-1;mark.dataset.moveRunning=moveScopeKey(move.scope);mark.moveEntry={...again.dataset};
   return mark;
  }
- again.dataset.moveMemberMark=id;again.className='move-failed error';
+ again.dataset.moveMemberMark=id;again.className='move-failed '+moveStateTone(move.state);
  again.textContent=moveFailureText(move);
  return again;
 }
 function moveFailureText(move){
- return (move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
+ return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? 'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');
 }
 function moveRowValues({role,member,profile_key}){
  const row=role ? moveEndpoint.roles.find(row=>row.role===role) :
@@ -4215,6 +4218,16 @@ function memberMoveMark(id,state){
 function pilotAccountFamily(account){
  return account?.match(/^(claude|codex)[1-9][0-9]*$/)?.[1];
 }
+// The account that a group uses for a program. The server reads the same one for a timed move.
+function roleAccount(group,family){
+ return JSON.parse(view.querySelector('[data-role-accounts]').dataset.roleAccounts)[group]?.[family];
+}
+// The families that the window offers. An empty value offers all families.
+function pilotOnlyFamily(){
+ const {member,liveRole,role,family}=pilotEntry;
+ if(member?.live) return family;
+ return liveRole && ['unit','showrunner'].includes(role.role) ? 'claude' : '';
+}
 function configurePilotMove(button,accountRole){
  const {moveProfileEntry,moveGroup:group,moveSelectedMember:id,moveProfileKey:key}=button.dataset;
  const entry=accountRole ? 'role' : moveProfileEntry;
@@ -4222,11 +4235,13 @@ function configurePilotMove(button,accountRole){
  const role=accountRole ?? moveEndpoint.roles.find(role=>role.role===(member?.role ?? group));
  const profile=member?.profile ?? role.profile;
  const family=member?.live ? member.family : profile.split(':')[0];
- const profileMembers=member ? [member] : moveEndpoint.members.filter(member=>
+ // A role on the installed registry. Save sends its profile and its account.
+ const liveRole=!member && Boolean(role.live);
+ const profileMembers=member ? [member] : liveRole ? [] : moveEndpoint.members.filter(member=>
   !member.live && (role.role==='worker' ? member.group==='workers' : member.role===role.role && !member.override));
  const scope=key ? {profile_key:key} : member ? {group:member.group,member:member.id} : {role:role.role};
  const failed=memberMove(scope,member && moveHistoryByMember().get(member.id));
- const again=failed?.state==='failed' && ([...moveRequests.values()].find(({request_id})=>request_id===failed.request_id) ??
+ const again=['failed','pending'].includes(failed?.state) && ([...moveRequests.values()].find(({request_id})=>request_id===failed.request_id) ??
   {key:JSON.stringify([scope,failed.target]),scope,target:failed.target});
  const pending=[again,...[...moveRequests.values()].reverse()].find(request=>
   request && JSON.stringify(request.scope)===JSON.stringify(scope) &&
@@ -4236,13 +4251,13 @@ function configurePilotMove(button,accountRole){
  const card=view.querySelector('[data-move-targets]');
  const nextAccount=savedTarget==='claude' && role.group==='workers' ?
   JSON.parse(card.dataset.nextSettings)?.workers?.[4] : savedTarget;
- const account=member?.account || moveAccountButton?.dataset.moveAccount;
+ const account=member?.account || (liveRole ? roleAccount(role.group,family) : moveAccountButton?.dataset.moveAccount);
  const nextAccountFamily=pilotAccountFamily(nextAccount);
  const queuedAccount=nextAccountFamily && (nextAccountFamily===family || role.group==='workers') ?
   nextAccount : undefined;
  const target=pending?.target.account ?? queuedAccount;
- pilotEntry={entry,member,role,profile,family,profileMembers,scope,targetFamily:nextFamily,
-  account:target,profileEdited:Boolean(pending?.target.profile),
+ pilotEntry={entry,member,liveRole,live:liveRole || Boolean(member?.live),currentAccount:account,role,profile,family,profileMembers,scope,targetFamily:nextFamily,
+  account:target ?? (liveRole ? account : undefined),profileEdited:Boolean(pending?.target.profile),
   groupTiming:false,groupDraft:null,retry:pending,timing:'now'};
  moveDialog.setAttribute('data-profile-mode','');
  moveForm.querySelector('#move-title').textContent=key ? 'Next '+(member?.name ?? key)+' job' :
@@ -4258,6 +4273,11 @@ function configurePilotMove(button,accountRole){
  moveWhenChoice('now').checked=true;
  movePercent.value=view.querySelector('[data-move-targets]').dataset.movePercent;
  moveForm.elements.namedItem('measure').value='all-models';
+ if(failed?.when){
+  const {reset,percent,measure}=failed.when;
+  moveWhenChoice(reset ? 'reset' : 'percent').checked=true;
+  if(!reset){movePercent.value=percent;moveForm.elements.namedItem('measure').value=measure;}
+ }
 }
 function modelMatch(name,search){
  const letters=[...name.toLowerCase().matchAll(/[a-z0-9]/g)];
@@ -4267,12 +4287,12 @@ function modelMatch(name,search){
  for(const letter of letters) if(letter[0]===search[marks.length]) marks.push(letter.index);
  return {score:marks.length===search.length ? 2 : Infinity,marks};
 }
-function pilotModels(query='',onlyFamily=pilotEntry.member?.live ? pilotEntry.family : ''){
+function pilotModels(query='',onlyFamily=pilotOnlyFamily()){
  const models=new Map();
  for(const value of moveEndpoint.profiles){
   const [family,wire,effort]=value.split(':');
   if(onlyFamily && family!==onlyFamily) continue;
-  const label=profileModelLabel(family,wire,pilotEntry.member?.live);
+  const label=profileModelLabel(family,wire,pilotEntry.live);
   const key=family+':'+label;
   if(!models.has(key)) models.set(key,{family,label,words:new Map()});
   const model=models.get(key);
@@ -4360,8 +4380,9 @@ function selectedPilotProfile(){
 function keepsPilotProfile(profile){
  return Boolean(profile) && profileDisplay(profile).join(':')===profileDisplay(pilotEntry.profile).join(':');
 }
-function editedPilotProfile(){
+function pilotTargetProfile(){
  const profile=selectedPilotProfile();
+ if(pilotEntry.liveRole) return profile;
  return pilotEntry.profileEdited && !keepsPilotProfile(profile) ? profile : '';
 }
 function roleAccountMove({scope,target}){
@@ -4379,7 +4400,7 @@ function pilotSelection(){
  else{
   const selected=moveChoices.querySelector(':checked:not(:disabled)')?.value;
   const account=selected==='' ? member?.account : selected;
-  const profile=editedPilotProfile();
+  const profile=pilotTargetProfile();
   if(profile) target.profile=profile;
   // The controller selects the account-only role members from their live profiles.
   const roleAccountOnly=scope.role && role.group && !target.profile;
@@ -4391,7 +4412,8 @@ function pilotSelection(){
  const timing=pilotEntry.timing;
  return {scope,target,key:JSON.stringify(timing==='now' ? [scope,target] : [scope,target,timing]),
   ready:entry==='remove' || (validProfile && (!needAccount || Boolean(target.account))),
-  unchanged:!Object.keys(target).length && validProfile};
+  unchanged:pilotEntry.liveRole ? keepsPilotProfile(target.profile) && (!target.account || target.account===pilotEntry.currentAccount) :
+   !Object.keys(target).length && validProfile};
 }
 function renderPilotMembers(rows,label){
  movePreview.querySelector('[data-move-preview-count]').textContent=label;
@@ -4429,9 +4451,9 @@ function showPilotReset(){
 }
 function refreshPilotMove(){
  if(!pilotEntry || moveSaving) return;
- const {entry,scope,account,member,role,family,targetFamily}=pilotEntry;
+ const {entry,scope,account,member,live,role,family,targetFamily}=pilotEntry;
  if(keepsPilotProfile(selectedPilotProfile())) pilotEntry.profileEdited=false;
- const profile=editedPilotProfile();
+ const profile=pilotTargetProfile();
  const groupTiming=Boolean(moveAccountButton && (family==='claude' && targetFamily==='claude' || role.role==='worker') &&
   !profile && !pilotEntry.retry);
  if(groupTiming){
@@ -4454,7 +4476,7 @@ function refreshPilotMove(){
   pilotEntry.groupTiming=false;
   moveWhenChoice('now').checked=true;
  }
- moveTargets=pilotMoveTargets().filter(([label])=>!member?.live || pilotAccountFamily(label)===family);
+ moveTargets=pilotMoveTargets().filter(([label])=>!live || pilotAccountFamily(label)===targetFamily);
  moveForm.querySelector('[data-move-unavailable]').hidden=true;
  moveForm.querySelector('[data-move-instructions]').hidden=false;
  moveWhen.hidden=Boolean(scope.profile_key);
@@ -4466,8 +4488,7 @@ function refreshPilotMove(){
  moveWhen.querySelector('[data-move-reset-reason]').hidden=true;
  moveWhenChoice('percent').disabled=!showTiming;
  moveWhenChoice('percent').closest('.move-percent').hidden=!showTiming;
- const sourceAccount=member ? member.account : moveAccountButton?.dataset.moveAccount ??
-  [...view.querySelectorAll('[data-next-button]')].find(button=>button.dataset.moveGroup===role.group)?.dataset.moveAccount;
+ const sourceAccount=member ? member.account : moveAccountButton?.dataset.moveAccount ?? roleAccount(role.group,family);
  const fableMeasure=moveWhen.querySelector('input[name=measure][value=fable]');
  fableMeasure.closest('label').hidden=fableMeasure.disabled=!sourceAccount?.startsWith('claude');
  if(fableMeasure.disabled) moveForm.elements.namedItem('measure').value='all-models';
@@ -4512,6 +4533,13 @@ function profileWhen(){
  return null;
 }
 
+function sessionCount(count){return count+(count===1 ? ' session' : ' sessions');}
+// A worker in work on the other program keeps that program until its next task.
+function nextTaskText(names){
+ if(!names.length) return '';
+ const all=names.length===1 ? names[0] : names.slice(0,-1).join(', ')+' and '+names.at(-1);
+ return ' '+all+(names.length===1 ? ' changes at its next task.' : ' change at their next task.');
+}
 function describePilotMove(preview){
  const {members,target}=preview, destination=members[0];
  const eligible=members.filter(member=>member.eligible).length;
@@ -4522,6 +4550,10 @@ function describePilotMove(preview){
  const profile=profileDisplay(destination?.desired_profile ?? '').join(' · ');
  const noChange=unchangedRoleAccount(preview);
  const when=profileWhen();
+ const measure=when?.measure==='fable' ? 'Fable' : 'all models';
+ const timing=when?.reset ? ' when '+account+' resets' :
+  when?.source ? ' when '+when.source+' has '+when.percent+'% left of '+measure :
+  target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
  let invalid='';
  if(when?.reset==='') invalid='The account has no known reset time.';
  if(when?.source && (!movePercent.validity.valid || !/^(claude|codex)[1-9][0-9]*$/.test(when.source)))
@@ -4529,14 +4561,14 @@ function describePilotMove(preview){
  if(noChange) moveHint.textContent='There are no changes to save.';
  else if(!eligible) moveHint.textContent=destination?.reason || 'No member can move.';
  else if(invalid) moveHint.textContent=invalid;
+ else if(pilotEntry.liveRole) moveHint.textContent='Save sets '+name+' to '+profileDisplay(target.profile).slice(1).join(' · ')+
+  (rows.length ? ' and restarts '+sessionCount(rows.length) : '')+' on '+account+timing+'.'+
+  (pilotEntry.role.group==='workers' && preview.actual_account!==undefined && account!==preview.actual_account ?
+   ' The account changes for all four worker rows.' : '')+nextTaskText(preview.next_task ?? []);
  else if(account && !target.profile) moveHint.textContent='Save moves '+subject+' to '+account+' now.';
  else{
   const action=target.remove_override ? 'Save removes the override for '+name+' and uses ' :
    rows.length ? 'Save moves '+subject+' to ' : 'Save sets '+name+' to ';
-  const measure=when?.measure==='fable' ? 'Fable' : 'all models';
-  const timing=when?.reset ? ' when '+account+' resets' :
-   when?.source ? ' when '+when.source+' has '+when.percent+'% left of '+measure :
-   target.profile && !pilotEntry.scope.profile_key ? ' now' : '';
   moveHint.textContent=action+[profile,account].filter(Boolean).join(' · ')+timing+'.';
  }
  moveSubmit.disabled=!noChange && (!eligible || eligible!==members.length || Boolean(invalid));
@@ -4596,10 +4628,12 @@ async function previewMove(){
  if(!pilotEntry || moveSaving) return;
  moveHint.classList.remove('error');
  const sequence=++movePreviewRequest;
- moveDraft=null;movePreview.hidden=true;moveError.hidden=true;
  const selection=pilotSelection();
- const {profileMembers,scope}=pilotEntry;
- if(!scope.profile_key && !roleAccountMove(selection)){
+ const {profileMembers,scope,liveRole}=pilotEntry;
+ moveDraft=null;moveError.hidden=true;
+ // The names of a live role stay until the next preview replaces them.
+ if(!liveRole || selection.unchanged || !selection.ready) movePreview.hidden=true;
+ if(!liveRole && !scope.profile_key && !roleAccountMove(selection)){
   const count=profileMembers.length;
   renderPilotMembers(profileMembers,count+' '+(count===1 ? 'member moves' : 'members move'));
  }
@@ -4619,7 +4653,8 @@ async function previewMove(){
    const request_id=prefix+Array.from(crypto.getRandomValues(new Uint8Array(16)),
     byte=>byte.toString(16).padStart(2,'0')).join('');
    const result=await moveEndpoint.preview_move({scope,target,request_id});
-   preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members};
+   preview={key,scope,target,request_id,preview_id:result.preview_id,members:result.members,
+    actual_account:result.actual_account,next_task:result.next_task ?? []};
   }
   if(sequence!==movePreviewRequest) return;
   moveDraft=preview;
@@ -4628,7 +4663,8 @@ async function previewMove(){
   const count=movePreview.querySelector('[data-move-preview-count]');
   const rows=members.filter(member=>!member.member_id.startsWith('role:') && !member.next_job);
   const accountChange=target.account && !target.profile;
-  count.textContent=eligible===members.length ? rows.length+' '+(rows.length===1 ? 'member moves' : 'members move') :
+  count.textContent=eligible===members.length ? liveRole ? sessionCount(rows.length)+(rows.length===1 ? ' restarts' : ' restart') :
+    rows.length+' '+(rows.length===1 ? 'member moves' : 'members move') :
    eligible+' of '+members.length+' eligible';
   movePreviewRows.replaceChildren(...rows.map(member=>{
    if(!member.eligible) return moveMemberRow(member);
@@ -4646,10 +4682,11 @@ async function previewMove(){
    count.textContent='Next job';
    movePreviewRows.replaceChildren(...members.map(member=>moveMemberRow(member)));
   }
-  movePreview.hidden=false;
+  movePreview.hidden=liveRole && !rows.length;
   movePreviewRows.scrollTop=0;
  }catch(error){
   if(sequence!==movePreviewRequest) return;
+  movePreview.hidden=movePreview.hidden || liveRole;
   moveError.textContent=error.message || 'The preview could not be read.';
   moveError.hidden=false;
  }
@@ -4669,7 +4706,7 @@ function outstandingReceipt(member){
  return state==='pending' || state==='failed';
 }
 function moveStateTone(state){
- return state==='failed' ? 'error' : ['pending','moving','removing'].includes(state) ? 'warning' : '';
+ return state==='failed' ? 'error' : ['pending','moving','removing','saving'].includes(state) ? 'warning' : '';
 }
 function moveStateSummary(states){
  return ['pending','failed','proved','saved'].filter(state=>states.includes(state))
@@ -4727,7 +4764,7 @@ function renderQueuedProfiles(){
   const role=moveEndpoint.roles.find(role=>role.role===entry.role);
   const member=moveEndpoint.members.find(member=>member.id===entry.member);
   const name=member?.name ?? role?.name ?? 'workers';
-  const profile=profileDisplay([entry.family,entry.model,entry.effort].join(':')).join(' · ');
+  const profile=profileDisplay([entry.family,entry.model,entry.effort].join(':'),role?.live).join(' · ');
   const {source,percent,measure}=entry.when;
   const timing=entry.when.reset ? ' when '+entry.to+' resets' :
    ' when '+source+' has '+percent+'% left of '+(measure==='fable' ? 'Fable' : 'all models');
@@ -4768,15 +4805,17 @@ async function refreshMoveReceipts(version){
   const response=await fetch(location.pathname+'?view=move-data',{cache:'no-store',signal:pageRequestSignal()});
   if(!response.ok) throw new Error(moveReadFailure);
   const {members,accounts,profiles,receipts,roles,model_labels,capacity,capacity_error,
-   queued_profiles=[],moves=[]}=await response.json();
+   queued_profiles,moves=[]}=await response.json();
   if(version!==moveDataVersion || moveButton || moveSaving) return;
   const period=movePeriod();
   Object.assign(moveEndpoint,{members,accounts,profiles,roles,model_labels,capacity,capacity_error,
-   queued_profiles,moves,ready:true,readFailed:false});
+   queued_profiles:queued_profiles ?? [],moves,ready:true,readFailed:false});
   moveReceipts.clear();
   for(const receipt of receipts){
    moveReceipts.set(moveReceiptKey(receipt),receipt);
-   if(receipt.state==='pending' && receipt.scope && receipt.target){
+   // A live role reads a new preview each time. The server continues the open move, or starts a move if the default changed.
+   if(receipt.state==='pending' && receipt.scope && receipt.target &&
+      !roles.some(role=>role.live && role.role===receipt.scope.role)){
     const key=JSON.stringify([receipt.scope,receipt.target]);
     const previous=moveRequests.get(key);
     const same=previous?.request_id===receipt.request_id && previous.preview_id===receipt.preview_id;
@@ -4787,7 +4826,10 @@ async function refreshMoveReceipts(version){
   }
   for(const [key,move] of pressedMoves){
    if(!move.answered) continue;
-   const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id);
+   // An unreadable queue does not show if the server saved a timed move.
+   if(move.when && move.lost && !queued_profiles) continue;
+   const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id) ||
+    move.when && moveEndpoint.queued_profiles.some(({id})=>id===move.request_id);
    if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
    else if(move.lost){
     const error=move.lost;
@@ -5153,7 +5195,7 @@ modelOptions.addEventListener('click',event=>{
 });
 for(const kind of ['input','change','click']){
  moveWhen.addEventListener(kind,event=>{
-  if(moveSaving || moveDraft?.unknownSubmission) return;
+  if(moveSaving) return;
   if(event.target.closest('[data-move-percent-body]')) moveWhenChoice('percent').checked=true;
   if(!pilotEntry || pilotEntry.groupTiming) updateMoveHint();
   else if(moveWhen.querySelector('[name=when]:checked')?.value!==pilotEntry.timing) refreshPilotMove();
@@ -5184,22 +5226,17 @@ function showMoveFailure(now,busy,focus,reason){
   : reason || (now ? 'The move did not start. Try again.' : 'The settings were not saved. Try again.');
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
-function showMemberSubmission(state){
- if(!pilotEntry.scope.member) return;
- const actions=moveButton.closest('td');
- actions.querySelector('[data-move-member-mark]')?.remove();
- actions.append(memberMoveMark(pilotEntry.member.id,state));
-}
 // The row changes at the press. The server does the move after its reply, and the page refresh reads the result.
-async function startMove(draft){
+async function startMove(draft,when){
  const {scope,target,preview_id,request_id}=draft;
- const move={scope,target,request_id,state:'moving',reason:''};
+ const move={scope,target,when,request_id,state:'moving',reason:''};
  pressedMoves.set(moveScopeKey(scope),move);
  moveDataReading=null;moveDataVersion++;
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
  try{
-  await moveEndpoint.apply_move({scope,target,preview_id,request_id});
+  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
+  if(when && result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
  }catch(error){
   if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
   // The server can have this request. The next read of the moves shows if it does.
@@ -5210,60 +5247,14 @@ async function startMove(draft){
  renderMemberProfiles();updates.restart();
  if(!hold()) void updates.refresh(true);
 }
-async function submitSharedMove(){
- const draft=moveDraft;
- if(!draft) return;
- const {key,scope,target,preview_id,request_id}=draft;
- const when=draft.unknownSubmission ? draft.unknownSubmission.when : profileWhen();
- if(!when){await startMove(draft);return;}
- moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
- const controls=draft.unknownControls ?? [...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
- for(const control of controls) control.disabled=true;
- hideMoveDialog();
- showMemberSubmission('pending');
- let accepted=false, reason='', refused=false, fault=null;
- try{
-  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,when});
-  if(result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
-  delete draft.unknownSubmission;accepted=true;
- }catch(error){
-  reason=error?.reason || 'The move result is unavailable. Try again.';
-  if(!(error instanceof PageSaveRefusal)) fault=error;
-  if(error?.refused){
-   delete draft.unknownSubmission;
-   moveRequests.delete(key);moveDraft=null;movePreview.hidden=true;refused=true;
-   if(pilotEntry) pilotEntry.retry=null;
-  }else{
-   draft.unknownSubmission={when};
-   draft.unknownControls=controls;
-   reason='The schedule result is unavailable. Select Save to check the same request.';
-  }
- }finally{
-  for(const control of controls) control.disabled=Boolean(draft.unknownSubmission) && control!==moveSubmit;
-  if(refused) moveSubmit.disabled=true;
-  moveSaving=false;moveForm.removeAttribute('aria-busy');
-  if(accepted){
-   closeMoveDialog();
-   void updates.refresh(true);
-  }
-  else{
-   showMemberSubmission(refused ? 'failed' : 'pending');
-   showMoveDialogAgain();
-   moveError.textContent=reason;moveError.hidden=!reason;
-   if(fault) showSaveFailure(moveError,'Accounts',fault,reason);
-   positionMoveDialog();moveSubmit.focus({preventScroll:true});
-  }
- }
-}
 async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
- if(moveDraft?.unknownSubmission){await submitSharedMove();return;}
  if(pilotEntry && !pilotEntry.groupTiming){
   const selection=pilotSelection();
   if(selection.unchanged || selection.key===moveDraft?.key && unchangedRoleAccount(moveDraft)){
    closeMoveDialog();return;
   }
-  if(selection.key===moveDraft?.key) await submitSharedMove();
+  if(selection.key===moveDraft?.key) await startMove(moveDraft,profileWhen());
   else void previewMove();
   return;
  }

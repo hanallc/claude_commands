@@ -142,7 +142,7 @@ if [[ "$MERGED_HEAD" != "$BRANCH_TIP" ]]; then
   echo "ERROR: PR #${PR_NUMBER} merged a different commit. The origin ref stays." >&2
   exit 1
 fi
-if ! "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/origin_deletion.py" \
+if ! "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../worktree/delete_origin_branch.py" \
     "$PWD" origin "$BRANCH_REF" "$BRANCH_TIP"; then
   echo "Origin ref cleanup failed for $BRANCH_REF." >&2
 fi

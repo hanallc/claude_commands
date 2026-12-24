@@ -5366,7 +5366,10 @@ class CostLedger:
         state.gate_reservations = [booking.reservation]
         if not update(state):
             return
-        numbered = sorted((*record.bookings, *history.read(record)), key=lambda row: row.number)
+        priced_at = max(now, record.as_of)
+        spending = history.for_spending(record, read_settings(settings_path), priced_at, self.read_bills(),
+                                        set(_gate_trials(row.reservation for row in record.bookings)), state.reconciliations)
+        numbered = sorted((*record.bookings, *spending), key=lambda row: row.number)
         _read_hana_exclusions(state, self.directory)
         ended = history.closed_booking(record.epoch, booking)
         if ended is None:
@@ -5388,7 +5391,7 @@ class CostLedger:
                                    for row in numbered]
         del numbered
         updated = replace(record, revision=record.revision + 1, spending_inputs=inputs.spending_revision,
-                          as_of=max(now, record.as_of),
+                          as_of=priced_at,
                           bookings=tuple(row for row in record.bookings if row.number != booking.number),
                           quota_refusals=tuple(state.gate_quota_refusals))
         if version is None:
@@ -8978,6 +8981,12 @@ class _GateSpendingCache(local):
 
 
 _gate_spending_cache = _GateSpendingCache()
+
+
+def forget_spending_reads() -> None:
+    """Drop the kept ledger and journal reads. The next spending check reads them again."""
+    global _gate_spending_cache
+    _gate_spending_cache = _GateSpendingCache()
 
 
 @dataclass(frozen=True)

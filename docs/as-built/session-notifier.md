@@ -69,6 +69,7 @@ The root is `$NOTIFIER_STATE_DIR`, default `~/.local/state/notifier`. Each insta
   - A skip logs `<stamp> | skip <reason>`. Reasons include `check timeout`, `check exit <rc>`, `session not running`, `session lookup exit <rc>`, and `hold`.
   - A hold release logs `<stamp> | hold released: socket changed|two intervals`.
   - A run logs `<stamp> | run result exit <rc>` or `<stamp> | run result timeout`. Exit `0` records success.
+  - A line that a run prints with the mark `fire-log: ` logs `<stamp> | <line without the mark>` before its result. `run.log` holds the latest run only.
 
 At the root: `.tick.lock`, `.last_tick` (epoch of the latest tick) and `notifier.log` (instance removals and lock or tick failures). `tick` creates the root only when it is absent.
 

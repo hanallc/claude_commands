@@ -24,6 +24,7 @@ from unittest.mock import patch
 from scripts.agents.test_support import ShutdownSendLeaf, ShutdownTestCase
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.agents import shutdown, restart, shutdown_record, stop_resume, inventory, remote, status_entry
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.accounts import role_map
 from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.herdr import herdr, worker_panes
@@ -230,6 +231,7 @@ class ShutdownStatusTests(ShutdownTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.enterContext(real_exit_codes())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.notes = self.root / "agents"
         self.notes.mkdir()

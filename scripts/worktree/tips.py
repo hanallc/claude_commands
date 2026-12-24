@@ -397,8 +397,11 @@ class TipChecks:
         return ("stays" if reason else "can go"), reason
 
 
-def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_unit: str | None) -> Tip:
-    """End a recorded tip if its branch and uses still allow it."""
+def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_unit: str | None, keeper: str) -> Tip:
+    """End a recorded tip if its branch and uses still allow it.
+
+    A tip that the keeper commit does not contain gets a hidden copy in Git before its branch goes.
+    """
     try:
         ref = branch_ref(repository, tip.branch)
         observed = origin_deletion.exact_tip(partial(git, repository), ref, origin.push_url)
@@ -410,11 +413,15 @@ def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_
         if reason:
             step_report.report("branch", "kept", f"{tip.branch}: {WAITS_FOR_USE}: {' '.join(reason.splitlines())}")
             return replace(tip, state=TipState.WAITING)
+        if not (kept := contains(repository, keeper, tip.commit)):
+            worktrees.save_discard_tips(repository, tip.branch, (tip.commit,), origin.push_url)
         result = origin_deletion.delete(repository, "origin", ref, tip.commit, expected_push_url=origin.push_url)
         if isinstance(result, origin_deletion.Kept):
             raise Refused(result.reason)
         if isinstance(result, origin_deletion.Deleted):
             step_report.report("branch", "deleted", f"origin/{tip.branch}")
+            if not kept:
+                step_report.report("branch", "saved", worktrees.restore_line(tip.branch, tip.commit))
         return replace(tip, state=TipState.DELETED, deleted_at=now)
     except (OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused, production_doc.Refusal,
             worktree_records.Refused, checkpoint_gate.Stop) as error:
@@ -422,9 +429,9 @@ def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_
         return tip
 
 
-def on_main(repository: Path, commit: str, main_tip: str) -> bool:
-    """Tell if origin main holds the commit; a missing object reads as not on main."""
-    return not git(repository, "merge-base", "--is-ancestor", commit, main_tip).returncode
+def contains(repository: Path, keeper: str, commit: str) -> bool:
+    """Tell if the history of the keeper holds the commit; a missing object reads as not held."""
+    return not git(repository, "merge-base", "--is-ancestor", commit, keeper).returncode
 
 
 def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
@@ -437,9 +444,9 @@ def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
     if not main_tip:
         raise Refused("origin has no main branch")
     with ledger.locked() as rows:
-        landed = [tip for tip in rows if tip.state is not TipState.DELETED and on_main(repository, tip.commit, main_tip)]
+        landed = [tip for tip in rows if tip.state is not TipState.DELETED and contains(repository, main_tip, tip.commit)]
     now = datetime.now(UTC)
-    ended = {tip: end_tip(repository, origin, tip, now, queue_unit=None) for tip in landed}
+    ended = {tip: end_tip(repository, origin, tip, now, queue_unit=None, keeper=main_tip) for tip in landed}
     with ledger.locked() as rows:
         # A row that changed since the first read keeps its newer state.
         ledger.save([ended.get(row, row) for row in rows], now)
@@ -631,7 +638,7 @@ def push(repository: Path, ledger: TipLedger, owner: staff.StaffRow, origin: Ori
                     or (older.item != item and older.kind is not TipKind.REPLACED
                         and older.state is not TipState.WAITING)):
                 continue
-            rows[index] = end_tip(repository, origin, older, now, queue_unit=owner.name)
+            rows[index] = end_tip(repository, origin, older, now, queue_unit=owner.name, keeper=commit)
         ledger.save([*rows, tip], now)
     print(name)
 
