@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf, tailscale
+from scripts.lib import cancellation, conf, tailscale
 from scripts.list_copy import manifest, validation, validation_result
 from scripts.list_copy.box import CODE, HOME, REAL_CODE, REPORT, SealedCopy, fresh_copy
 from scripts.list_copy.proof import Check, Report, Request
@@ -118,8 +118,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
     if command == "validate":
         validation.clear_report(cast(Path, options.report))
     settings = manifest.read()
-    with fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
-                    new_base=cast(bool, options.new_base)) as copy:
+    # A stop signal ends the block, so the run removes its copy and releases its base.
+    with (cancellation.exit_on_signal(),
+          fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
+                     new_base=cast(bool, options.new_base)) as copy):
         if command == "validate":
             return validation.validate(copy, cast(Path, options.report))
         if command == "run":
