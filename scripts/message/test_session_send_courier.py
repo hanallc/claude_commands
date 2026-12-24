@@ -67,8 +67,9 @@ class CourierSelectionTests(StaffTestCase):
                          [sys.executable, str(override), "--to", address])
 
     def test_an_unknown_owner_stops_the_send_and_names_the_row(self) -> None:
-        row = self.unit("odd")
-        for value in ("other", "", 1, None):
+        row, reader = self.unit("odd"), self.unit("reader")
+        _ = staff.move_duty(staff.Duty.MESSAGE_OWNER_NOTICES, reader.id)
+        for value in ("other", "", 1, None, "other"):
             with self.subTest(value=value):
                 self.set_mailbox(row, value)
                 command = session_send.send_argv("--to", row.name, "--text", "x", urgent=False)
@@ -76,6 +77,21 @@ class CourierSelectionTests(StaffTestCase):
                                         capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (
                     2, f"REFUSED: odd ({row.id}): the staff row names an unknown mailbox owner: {value!r}\n", ""))
+        # Each wrong value gives the holder of the message notices one notice.
+        notices = [text for path in Path(os.environ["XDG_STATE_HOME"]).glob("message/queue/*")
+                   for text in path.read_text().splitlines() if "unknown mailbox owner" in text]
+        self.assertEqual(len(notices), 4)
+        self.assertTrue(all(f"staff:{reader.id}" in text for text in notices), notices)
+
+    def test_a_failed_notice_keeps_the_refusal(self) -> None:
+        row = self.unit("odd")
+        self.set_mailbox(row, "other")
+        command = session_send.send_argv("--to", row.name, "--text", "x", urgent=False)
+        result = subprocess.run(command, cwd=Path(__file__).resolve().parents[2], env=os.environ,
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 2)
+        self.assertTrue(result.stdout.startswith(f"REFUSED: odd ({row.id})"), result.stdout)
+        self.assertIn(f"session_send: no notice about {row.id}: ", result.stderr)
 
     def test_an_unreadable_record_leaves_the_fault_to_send_py(self) -> None:
         row = self.unit("moved")

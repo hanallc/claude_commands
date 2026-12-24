@@ -39,6 +39,8 @@ Use the `agents` program.
 - Use `agents duty list` to show the holder of each duty.
 - Use `agents duty move DUTY --to STAFF` to assign a duty to an active unit, showrunner, or producer. Only a showrunner can hold `sample-alert-message-agent`.
   Only a unit on Claude can hold `claude-delivery`. Only a unit on Codex can hold `codex-delivery`.
+  The holder keeps its family. `set-model` refuses a model of the other family for the holder, and a role change leaves it out.
+  `agents exit` of the holder prints that urgent mail waits.
   Supply a staff ID or unique name. An exited member cannot receive duties.
   Use `--duty-to STAFF` when you retire a holder.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
