@@ -701,7 +701,8 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertTrue(case.renderer.started.wait(10))
             self.assertIs(case.cache.read("show=answered"), kept)
             case.renderer.go.set()
-            renewed = case.cache.refresh("show=answered", time.monotonic(), time.monotonic() + 10)
+            # A later start time asks for one more render when the first render is already done.
+            renewed = case.cache.refresh("show=answered", now, time.monotonic() + 10)
         assert isinstance(renewed, studio_cache.StudioPage)
         self.assertEqual(renewed.previous, studio_cache.PreviousStudioRender(kept.etag, kept.body))
 
