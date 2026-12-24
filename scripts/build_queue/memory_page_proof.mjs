@@ -1285,6 +1285,11 @@ try {
       }
       return;
     }
+    if (req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/confirm')) {
+      // The page confirms each final reply. This request is not a Kill result.
+      res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+      return;
+    }
     if (laneLimitsProof && req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/undo')) {
       const hold = req.url.split('/')[2];
       assert.ok(laneHolds.delete(hold));
@@ -1370,6 +1375,7 @@ try {
         return;
       }
       // The held Kill leaves after the Undo time; the page reads its answer here.
+      res.setHeader('X-Send-Hold-Outcome','result');
       killPostReply = outcome => res.end(JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
       server.emit('kill-post');
       return;
@@ -1395,7 +1401,7 @@ try {
           }
           killPostReply = outcome => {
             if (outcome instanceof Error) {
-              res.end('{');
+              res.writeHead(409).end('{}');
               return;
             }
             if (typeof outcome === 'string') {
@@ -2519,7 +2525,7 @@ try {
                 assert.deepEqual(await display(), pending);
                 await read();
                 const readsBeforeLateReply = killReadCount;
-                firstReply(new Error('Fixture could not return a complete reply.'));
+                firstReply(new Error('The fixture refused the Kill with no reason.'));
                 await evaluate('window.killReplies[0]');
                 assert.deepEqual(await display(), pending);
                 assert.equal(killReadCount, readsBeforeLateReply);
@@ -2542,7 +2548,7 @@ try {
                 await submit();
                 if (column === '3') {
                   if (row === 'D') killResults = [newRecord];
-                  killPostReply(name === 'B3' ? new Error('Fixture could not return a complete reply.') : refusal);
+                  killPostReply(name === 'B3' ? new Error('The fixture refused the Kill with no reason.') : refusal);
                   await evaluate('window.killSubmit');
                   if (row === 'B') await evaluate('renderReading(latest)');
                   if (row === 'A') assert.deepEqual(await display(), failed, 'A3 before the failed GET');
