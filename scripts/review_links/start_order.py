@@ -21,11 +21,12 @@ HARD_END_SECONDS = 15.0
 
 class StartJob(IntEnum):
     """The start jobs in their order. The end of the Review build starts a Studio render, so Review goes first.
-    No page waits for the snapshot sweep, so it goes last."""
+    No page waits for the snapshot sweep or the reply proof check, so they go last."""
     REVIEW = 0
     STUDIO = 1
     INDEX = 2
     SWEEP = 3
+    REPLY_PROOFS = 4
 
 
 @dataclass

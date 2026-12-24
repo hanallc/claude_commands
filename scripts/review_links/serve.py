@@ -8610,6 +8610,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.next_tailscale_check: float = time.monotonic() + settings.number("tailscale_check_seconds")
         self.next_sweep: float = time.monotonic() + settings.number("snapshot_sweep_seconds")
         self.snapshot_sweep: threading.Thread | None = None
+        self.reply_proof_check: threading.Thread | None = None
         self.studio_review_recovery: threading.Thread | None = None
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
@@ -8741,6 +8742,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         START_STEPS.end("List index thread")
         self.start_snapshot_sweep()
         START_STEPS.end("Snapshot sweep thread")
+        if self.review_cache.reply_proof_check_due:
+            self.reply_proof_check = self.start_recovery_thread("Reply proof check", self.check_reply_proofs)
+        START_STEPS.end("Reply proof thread")
 
     def list_request_held(self, request: str) -> bool:
         """Tell if a stored send still repeats this List request."""
@@ -9445,7 +9449,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         for worker in (self.refusal_index_recovery, self.list_projection_repair, *self._startup_workers,
                        self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery, self.verdict_recovery,
                        self.question_resend, self.list_words_resend, self.review_words_recovery, self.snapshot_sweep,
-                       *captures):
+                       self.reply_proof_check, *captures):
             if worker is not None:
                 worker.join(max(0, deadline - time.monotonic()))
                 if worker.is_alive():
@@ -9509,9 +9513,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 _ = sweep_snapshots(self.root, time.time(), stopping=self._stopping.is_set)
             except Exception as error:
                 print(f"review-links sweep: {' '.join(str(error).splitlines())}", file=sys.stderr)
+            finally:
+                self.studio_cache.readers.start_order.finish(StartJob.SWEEP)
 
         if not self._stopping.is_set() and (self.snapshot_sweep is None or not self.snapshot_sweep.is_alive()):
             self.snapshot_sweep = self.start_recovery_thread("Snapshot sweep", sweep)
+
+    def check_reply_proofs(self) -> None:
+        """Move a legacy proof that came back in a note after the last complete move."""
+        if not self.studio_cache.readers.start_order.wait_turn(StartJob.REPLY_PROOFS):
+            return
+        failed = "the look at the notes failed."
+        try:
+            if review_submissions.legacy_reply_proof_returned(stopping=self._stopping.is_set):
+                failed = "the reply proof move failed."
+                # In a List stop, the next start does the move, because the saved fact is gone.
+                with self.list_operation(wait=False) as entered:
+                    if entered is list_admission.Admission.ADMITTED and not self._stopping.is_set():
+                        _ = review_submissions.move_reply_proofs(
+                            review_submissions.LocalProofMove(self.root), dry_run=False)
+        except Exception as error:
+            print(f"review-links reply proof check: {failed}{review_submissions.proof_failure_detail(error)}", file=sys.stderr)
 
     def expire_review_attempts(self, settings: conf.ConfigRead) -> None:
         try:

@@ -1686,7 +1686,36 @@ scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --ro
 Add `--dry-run` to preview the move without writing files or creating folders.
 The move skips source notes that vanish during discovery or a read.
 The move requests remote staff records only to resolve an unknown legacy Question owner.
-The server moves legacy proofs under the record writers' locks before it binds its socket.
+The server moves legacy proofs under the record writers' locks.
+The first start of the live server on natedev does the move before it binds its socket.
+A complete move saves the fact that no legacy proof is left to move in `review-reply-proofs-moved.json` in the showrunner state folder.
+The fact names the version of the move, the scanned vaults and the start time of the scan.
+The saved time is one second before the scan, because the kernel can set the change time of a file some milliseconds late.
+A move that skips a production backup saves no fact. The command above also saves no fact.
+A start with a fact for the same version and vaults reads no note before it binds its socket.
+A missing, damaged or different fact, or a saved time in the future, makes the start do the move first.
+After a start with a fact, the `Reply proof check` thread looks at the notes without the transfer lock (`ReviewLinksServer.check_reply_proofs`).
+It opens only the notes whose change time (`st_ctime`) is not older than the saved time.
+A note that a copy, `rsync` or `git checkout` brings back gets a new change time, also when it keeps its old modification time.
+A complete check that finds no legacy proof saves its own start time, so the next check opens few notes.
+A folder that moves into a store on the same disk keeps the change times of its notes, so the check does not open them.
+The same applies to a folder with old notes that becomes a store, and to a note that changed while the system clock was wrong.
+To move the proofs of such notes, run the command above.
+If the check finds a legacy proof, for example in a note from a backup, it removes the fact and does the move.
+In a List stop, it removes the fact and leaves the move for the next start.
+The move of a moved record family keeps the old note intact, so the proof fields can stay in that note.
+The next check does not open the note again, because its change time is older than the saved time.
+During this move, each other user of the transfer lock waits:
+- a wrap;
+- a save of a Later time;
+- a clear of a Later time when `review-later.json` exists, for example with a verdict;
+- a join of change review lists.
+
+If the check or its move fails, the server prints one `review-links reply proof check:` line and continues without the fact.
+A production backup that Git does not recognize also fails the check.
+The next start then does the move before it binds its socket.
+A server close ends the check at the next note and keeps the fact with its earlier time.
+The close waits for the search for the stores and for a move that started, up to the shutdown time limit.
 Before rewriting a note, the move saves the entire original note under `review-reply-proof-backups` in the showrunner state folder.
 Each run uses a time-stamped folder with mode `0700` outside the vault and Git.
 The backup mirrors the note's absolute path inside that folder.
@@ -1712,7 +1741,7 @@ Before scanning notes, the move discards an incomplete last line from the journa
 The move syncs the journal and its folder before it uses existing entries.
 A restart reuses entries for notes that still need the rewrite.
 The proof store keeps a verifier for each legacy raw token.
-A failed move stops the server before it can serve requests.
+A failed move before the socket stops the server before it can serve requests.
 Run the move before serving notes that still hold proof fields.
 Each server that handles scoped replies needs the proof store for the records it serves.
 
@@ -2513,7 +2542,8 @@ A page load does not wait for a render that only brings news from the files.
   The first render of the new server replaces the page.
   The old server passes on no page if a save runs or if a save is newer than the page.
 - With this start page, the start jobs of the new server let the item reads of the user run first (`start_order.py`, List 5924).
-  - The jobs are the first Review build, the first Studio render, the check of the List index and the first snapshot sweep. They run in this order, one at a time.
+  - The jobs are the first Review build, the first Studio render, the check of the List index, the first snapshot sweep and the reply proof check. They run in this order, one at a time.
+    The reply proof check runs only after a start that used the saved fact of an earlier proof move.
   - They wait until no item read runs and 2 seconds passed without one. They run 15 seconds after the start at the latest.
   - A Review visit starts the Review build at once. A save starts the Review build and the Studio render at once.
     A Studio load that needs a new page starts the Studio render at once.
@@ -6334,7 +6364,7 @@ An undo needs the console host and origin, as other POST requests do.
 
 `sweep_snapshots(root: Path, now: float, *, stopping) -> int` deletes expired snapshot folders and returns the number deleted.
 `ReviewLinksServer.start_snapshot_sweep` runs it in the `Snapshot sweep` thread, so the page answers during a sweep.
-The first sweep starts after the port is open. After a code restart it is the last of the start jobs (`start_order.py`).
+The first sweep starts after the port is open. After a code restart it is the start job after the check of the List index (`start_order.py`).
 It waits at most 15 seconds for its turn. A server close during this wait runs no sweep.
 A later sweep does not wait. The next one starts after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.

@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, staff
-from scripts.review_links import review_page, serve, start_order, studio_page
+from scripts.review_links import review_page, review_submissions, serve, start_order, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.start_order import StartJob, StartOrder
@@ -183,6 +183,8 @@ class RestartedServerTests(ReviewLinksServerFixture):
     def restarted(self, *, passed_page: bool = True) -> Generator[ReviewLinksTestServer]:
         """Start the next server. Only an event starts a job when the last server passed its page."""
         _ = self.server.studio_cache.read("")
+        # The start of a live server saves this fact. With it, the next server checks the reply proofs in a start job.
+        _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
         with limits(NEVER, NEVER), self.server.studio_cache.page_for_restart() as page:
             assert page is not None
             passed = {serve.STUDIO_PAGE_FD: str(os.dup(page))} if passed_page else {}
