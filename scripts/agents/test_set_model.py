@@ -32,7 +32,7 @@ from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
-from scripts.lib.test_models_registry import write_registry
+from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
@@ -3668,6 +3668,8 @@ class AccountProfileRetryTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {"worker.implement": "claude:opus:high"}},
                            base_text=registry.read_text() + conf_fixture.APPROVED_MODEL_PROFILES)
         WorkerGroupAdmissionTests.record_pane_receipts(fixture, worker, "claude2")
+        catalog = claude_catalog_environment(fixture.account_home("claude2"), {"opus": "claude-opus-4-8"})
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": catalog["PATH"]})))
         source = fixture.account_home("claude1")
         _ = staff.set_home(worker.id, staff.SessionHome(source))
         _ = staff.set_home(fixture.owner.id, staff.SessionHome(source))

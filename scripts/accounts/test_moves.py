@@ -3106,6 +3106,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
 
         from scripts.herdr.test_worker_panes import PaneWorld
+        from scripts.lib.test_models_registry import claude_catalog_environment
 
         for condition in ("lost-progress", "wrong-account", "idle", "live"):
             with self.subTest(condition=condition), ExitStack() as stack:
@@ -3113,6 +3114,8 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 world = cast(object, fixture.world)
                 assert isinstance(world, PaneWorld)
                 _ = stack.enter_context(world.process_starts())
+                catalog = claude_catalog_environment(fixture.account_home("claude2"), {"opus": "claude-opus-4-8"})
+                _ = cast(object, stack.enter_context(patch.dict(os.environ, {"PATH": catalog["PATH"]})))
                 self.exercise_profile_account_move(fixture, condition)
 
     def exercise_profile_account_move(self, fixture: PaneWorkerMoveTests, condition: str) -> None:
@@ -3169,7 +3172,6 @@ class ProfileWorkerGroupTests(unittest.TestCase):
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude2", (choice,))),
               patch.object(unit_lookup, "observed_session_labels", side_effect=observed_pane),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
-              patch.object(restart, "claude_account_model", return_value="claude-opus-4-8"),
               patch.object(accounts, "move_profile_account", side_effect=move)):
             preview = accounts.preview_move(scope, target, request)
             self.assertTrue(preview["eligible"], preview)
