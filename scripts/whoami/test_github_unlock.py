@@ -325,6 +325,7 @@ class GitHubUnlockTests(unittest.TestCase):
     def test_the_mac_saves_its_state_one_time_each_day(self) -> None:
         _ = write_config_fixture(self.config, "github_unlock_remote_read_minutes=1440\ngithub_unlock_days=7\n")
         saved = self.state / "mac.json"
+        natedev_reply = peer_reply()
         with (patch.object(remote, "local_machine", return_value="old-mac-host"),
               patch.object(remote, "other_machine", return_value="natedev"),
               patch.object(github_unlock, "datetime", FixtureClock),
@@ -337,7 +338,7 @@ class GitHubUnlockTests(unittest.TestCase):
                 at = AT + elapsed
                 with (self.subTest(elapsed=elapsed),
                       patch.object(FixtureClock, "now", return_value=FixtureClock.fromtimestamp(at.timestamp(), timezone.utc)),
-                      patch.object(subprocess, "run", side_effect=[cache(), peer_reply()] * reads) as run):
+                      patch.object(subprocess, "run", side_effect=[cache(), natedev_reply] * reads) as run):
                     self.assertEqual(github_unlock.main(), 0)
                     self.assertEqual(run.call_count, 2 * reads)
                     document = cast(dict[str, str], json.loads(saved.read_text()))
