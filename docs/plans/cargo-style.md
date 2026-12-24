@@ -248,7 +248,7 @@ The S5 tests compared each Rust reply with the Python reply for the same state.
 The adapter checks `observed` before it sends ledger changes to the Rust extension.
 Both selection passes use one board read and one call to `next`.
 The style unit chose this on 2026-11-30 to replace the two calls in the 2026-11-29 plan.
-`split` uses the separate `classify_split` command.
+`split` is a separate command and stays in Python. Its function is `classify_split`.
 
 1. `s5-queue` (checkpoint 1084cc16e on `style-s5`, 2026-11-29): `queue` with `observed` and the `--state` input. Ordered candidate tickets with a reason for each exclusion: queued tickets in take order, candidate tickets from cells (family rank, blocked cell counts) and busy files. Empty results and the unavailable board. The state file carries the branch point; the observed main tip is `origin/<branch point>`.
 2. `s5-next` (checkpoint b455bd07c on `style-s5`, 2026-11-29): first, three items from the `s5-queue` review: a missing `origin/<branch point>` refuses with "fetch origin first", as Python `pushed_branch_point_tip` does; the `queue` root holds no observation code; `SCHEMA` moves to `queue/constants.rs`. Then `next` without approved decisions: the outcomes before selection in `_next_phase` (`Resume`, `MergeWait`, `SyncWait`, `Unavailable` and the `changed` field), queued tickets, the capacity loop, disjoint footprints against open tickets, family idle reasons, `StructureWait`, the style branch merge outcomes, the ledger effects, and `Selected` with each ticket's kind, family, crate, files, rules, base and the ledger row fields that the adapter sends to Rust.
