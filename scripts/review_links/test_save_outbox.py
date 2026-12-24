@@ -76,6 +76,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.without_storage = False
         self.pending_reads = 0
         self.refuse_pictures = False
+        self.keep_seconds = send_hold.result_keep_seconds()
         self.refusals = threading.Semaphore(0)
         self.page_copies: list[dict[str, object]] = []
         self.copy_sent = threading.Event()
@@ -120,7 +121,7 @@ class SaveOutboxTests(unittest.TestCase):
                     elif request in case.completed:
                         self.reply("{}", 404, outcome="confirmed")
                     elif request not in case.replies:
-                        self.reply(json.dumps({"keep_seconds": send_hold.result_keep_seconds()}), 404, outcome="missing")
+                        self.reply(json.dumps({"keep_seconds": case.keep_seconds}), 404, outcome="missing")
                     elif case.pending and case.reads == 1:
                         self.reply("{}", 403)
                     elif case.pending and case.reads == 2:
@@ -196,7 +197,7 @@ class SaveOutboxTests(unittest.TestCase):
                     attempts = case.uploads.setdefault(name, [])
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if case.refuse_pictures and len(case.posts) < 2:
-                        self.reply('{"result":"refused"}', 403)
+                        self.reply('{"result":"refused"}', (403, 414, 503)[(len(attempts) - 1) % 3])
                         case.refusals.release()
                         return
                     if name == "screen & view.png" and not case.without_storage and not case.refuse_pictures:
@@ -222,7 +223,8 @@ class SaveOutboxTests(unittest.TestCase):
                         return
                     if case.lose_confirm and len(case.confirmations) == 1:
                         return
-                    self.reply("{}", 404 if case.faults else 200, outcome="missing" if case.faults else "")
+                    self.reply(json.dumps({"keep_seconds": case.keep_seconds}), 404 if case.faults else 200,
+                               outcome="missing" if case.faults else "")
                     case.confirmed.set()
                 elif self.path.endswith("/undo"):
                     self.reply('{"outcome":"undone"}')
@@ -507,7 +509,7 @@ void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'
 
     def test_a_picture_that_the_server_always_refuses_stays_until_it_is_stored(self) -> None:
         self.refuse_pictures = True
-        # Shorten each wait between two tries. The tries have no limit.
+        # Shorten each wait between two tries. The time limit is not near.
         self.open_picture_sender("""
 const later=window.setTimeout;
 window.setTimeout=(callback,ms,...args)=>later(callback,Math.min(ms,20),...args);
@@ -527,6 +529,73 @@ addEventListener('console-save-failed',()=>failures++);
         self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
         self.check_result()
         self.assertEqual(len(self.posts), 1)
+
+    def check_kept_picture(self) -> None:
+        """Wait until the browser database has the file of the first picture."""
+        _ = self.browser.script("""
+const script=document.createElement('script');
+script.textContent=`{
+ const row=JSON.parse(localStorage.getItem(localStorage.key(0))).pictures[0];
+ const look=async()=>{
+  if((await saveOutbox.draftTransaction('readonly',store=>store.get(row.id)))?.file) document.title='kept';
+  else requestAnimationFrame(look);
+ };
+ void look();
+}`;
+document.documentElement.append(script);
+""", [])
+        self.until("document.title==='kept'")
+
+    def test_the_tries_stop_after_the_limit_and_the_picture_stays(self) -> None:
+        self.refuse_pictures = True
+        self.keep_seconds = 120
+        self.open_picture_sender(OUTAGE + """
+const wait=window.setTimeout;
+window.setTimeout=(...args)=>{
+ const timer=wait(...args);
+ if(elapsed>120000) document.body.dataset.ended='1';
+ return timer;
+};
+""")
+        kept = "saveOutbox.active.size===1 && JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===3"
+        self.until(f"!document.querySelector('textarea').value && {kept} && document.body.dataset.ended")
+        self.check_kept_picture()
+        sent = self.uploads["screen & view.png"]
+        tries = len(sent)
+        # The tries go on after 403, 414 and 503.
+        self.assertGreater(tries, 3)
+        self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
+        # A page that loads after the limit starts no try.
+        self.pages["/console"] = "<script>const now=Date.now;Date.now=()=>now()+121000;</script>" + self.pages["/console"]
+        self.refuse_pictures = False
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.until(f"!document.querySelector('textarea') && window.saveOutbox && {kept} && performance.now()>500")
+        self.check_kept_picture()
+        self.assertEqual(len(sent), tries)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_refused_press_keeps_its_picture_after_a_reload(self) -> None:
+        self.block_first = True
+        self.faults = 1
+        self.open_picture_sender()
+        self.check_kept_picture()
+        kept = """!document.querySelector('textarea') && window.saveOutbox && (()=>{
+ const entry=JSON.parse(localStorage.getItem(localStorage.key(0)));
+ return entry?.refused && entry.pictures.length===3;
+})()"""
+        for _ in range(2):
+            _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+            self.until(kept + " && performance.now()>500")
+            self.check_kept_picture()
+            # The second page load sends no request.
+            self.assertEqual((len(self.posts), len(self.confirmations)), (2, 1))
+        self.assertEqual(self.uploads, {})
+
+    def test_a_refused_press_in_its_open_page_leaves_no_entry(self) -> None:
+        self.faults = 1
+        self.open_picture_sender()
+        self.check_result()
+        self.assertEqual(self.uploads, {})
 
     def test_second_choice_survives_reload(self) -> None:
         self.block_first = True

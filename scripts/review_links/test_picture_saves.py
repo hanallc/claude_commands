@@ -17,10 +17,11 @@ from scripts.build_queue import admission_wire, kill_action
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import the_list
+from scripts.production import producer_map, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_page, image_store, images, list_page, new_item_dialog, pasted_image, review_link, review_page, review_submissions, send_hold, serve,
+    change_page, image_store, images, list_page, new_item_dialog, pasted_image, picture_saves, review_link, review_page,
+    review_submissions, send_hold, serve,
 )
 from scripts.review_links.review_links_test_support import (
     ReviewLinksServerFixture, capture_fields, capture_sender, setUpModule as setUpModule,
@@ -57,7 +58,8 @@ class PictureSaveTests(ReviewLinksServerFixture):
             with review_submissions.scoped_submission(scoped) as item:
                 self.assertEqual(item.details.images, ())
                 self.assertIn(request.words, item.saved().words)
-            self.assertEqual(self.held_http("POST", f"/send-hold/{hold}/confirm", b"")[0], 200)
+            status, _, reply = self.held_http("POST", f"/send-hold/{hold}/confirm", b"")
+            self.assertEqual((status, reply), (200, {"keep_seconds": send_hold.result_keep_seconds()}))
         self.server.shutdown()
         self.finish_background_writes()
         attachment_root = review_link.review_root()
@@ -163,6 +165,9 @@ class PictureSaveTests(ReviewLinksServerFixture):
                 ("kill", kill_action.PATH, {"reference": run.reference, "kill_number": "0"}, {"result": result}),
                 ("pending", images.PAGE_PATH, {}, {}),
                 ("delivered", images.PAGE_PATH, {}, {}))
+        alert_labels = {"list": f"{item.id} Move the gate", "question": question, "kill": "Builds Kill " + run.reference}
+        unknown = send_hold.UnknownDestination(kind="unknown", path="/elsewhere")
+        self.assertEqual(picture_saves.alert_owner(self.root, unknown), (producer_map.NO_ROW, "/elsewhere"))
         for kind, path, fields, reply in cases:
             with (self.subTest(destination=kind), capture_sender("send_message") as sent,
                   patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
@@ -185,6 +190,14 @@ class PictureSaveTests(ReviewLinksServerFixture):
                     assert isinstance(save, send_hold.DirectSave)
                     save.result = send_hold.HeldResponse(200, "application/json", json.dumps(reply).encode())
                 holds.confirm(hold)
+                recipient, label = picture_saves.alert_owner(self.root, holds.pictures(hold)["target"])
+                if kind in alert_labels:
+                    self.assertEqual((recipient, label), (keeper.id if kind == "list" else owner.id, alert_labels[kind]))
+                elif kind in ("pending", "delivered"):
+                    self.assertEqual((recipient, label), (owner.id, fields["image"]))
+                else:
+                    self.assertIn(recipient, (owner.id, keeper.id), label)
+                self.assertIn(hold, holds.picture_waits())
                 for number, content, expected in ((1, data, "stored"), (2, b"", "unreadable")):
                     url = pasted_image.PICTURE_PATH + "?" + urlencode(
                         {"hold": hold, "number": number, "name": f"gate{number}.png"})
@@ -194,6 +207,7 @@ class PictureSaveTests(ReviewLinksServerFixture):
                     status, _, response = self.held_http("POST", url, content, headers=headers)
                     self.assertEqual((status, response.get("result")), (200, expected), response)
                     self.assertEqual(self.held_http("POST", url + "x", b"", headers=headers)[2], response)
+                self.assertNotIn(hold, holds.picture_waits())
                 if kind == "pending":
                     assert answer is not None
                     self.assertEqual(sent.call_count, 0)
