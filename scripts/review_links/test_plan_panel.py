@@ -333,9 +333,19 @@ class PlanPanelTests(ListPageFixture):
             path = self.document(plan, text)
             self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
             revision = hashlib.sha256(text.encode()).hexdigest()
-            _ = the_list.record_plan_move(MORTY.id, plan.id, revision, "", source="Owner move")
+            _ = the_list.record_plan_move(MORTY.id, plan.id, revision, the_list.NotRecorded.NO_ANSWER, source="Owner move")
             self.assertNotIn('value="approve-plan"', self.detail(plan))
-        _ = path.write_text("".join(texts) + line(4, "Review", owner=OWNER.name), encoding="utf-8")
+        changed = "".join(texts) + line(4, "Review", owner=OWNER.name)
+        _ = path.write_text(changed, encoding="utf-8")
+        self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
+        press = list_records.PlanApproved(hashlib.sha256(changed.encode()).hexdigest(), "Add to queue")
+        _ = the_list.record_plan_approval(MORTY.id, plan.id, press)
+        self.assertNotIn('value="approve-plan"', self.detail(plan))
+        pressed = list_records.load(MORTY.id, plan.id)
+        self.assertEqual(plan_document.document(pressed), path)
+        self.assertEqual(the_list.record_plan_approval(MORTY.id, plan.id, press), pressed)
+        # The press replaced the moved text, so a return to that text is a new change.
+        _ = path.write_text("".join(texts), encoding="utf-8")
         self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
 
     def test_old_model_omits_plan_controls_styles_and_script(self) -> None:

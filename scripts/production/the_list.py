@@ -3223,7 +3223,7 @@ def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepSt
 
 @admitted
 def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_records.PlanApproved) -> ListItem:
-    """Record the approval once. Keep the Plan state and unread mark."""
+    """Record the approval once. Keep the Plan state and unread mark. The press replaces the revision of an owner move."""
     store = item_store(keeper)
     with store.locked():
         item = list_records.load(keeper, identity)
@@ -3232,22 +3232,33 @@ def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_recor
                 if entry.what == event:
                     return item
                 break
-        changed = replace(item, log=(*item.log, ItemChange(now(), event, PAGE_SOURCE)))
+        details = item.record_details
+        if "moved_revision" in (plan := details.get("plan", {})):
+            details = {**details, "plan": {name: value for name, value in plan.items() if name != "moved_revision"}}
+        changed = replace(item, record_details=details, log=(*item.log, ItemChange(now(), event, PAGE_SOURCE)))
         _save(store, changed)
         return changed
 
 
+class NotRecorded(Enum):
+    """The reason why an owner move leaves a value out of the Plan."""
+
+    STILL_WAITS = "the earlier text still waits for a press"
+    NO_ANSWER = "nate gave no answer"
+
+
 @admitted
-def record_plan_move(keeper: staff.StaffId, identity: str, revision: str, answer: str, *, source: str) -> ListItem:
-    """Save the document revision that an owner move wrote and the answer of nate. An empty value saves nothing."""
+def record_plan_move(keeper: staff.StaffId, identity: str, revision: str | NotRecorded, answer: str | NotRecorded, *,
+                     source: str) -> ListItem:
+    """Save the document revision that an owner move wrote and the answer of nate."""
     store = item_store(keeper)
     with store.locked():
         item = list_records.load(keeper, identity)
         changed = item
-        if revision:
+        if isinstance(revision, str):
             plan = {**item.record_details.get("plan", {}), "moved_revision": revision}
             changed = replace(changed, record_details={**item.record_details, "plan": plan})
-        if answer:
+        if isinstance(answer, str):
             changed = replace(changed, log=(*item.log, ItemChange(now(), answer, source)))
         if changed != item:
             _save(store, changed)

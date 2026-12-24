@@ -687,6 +687,8 @@ def _review(args: Arguments, key: str) -> Review:
     if key.startswith(f"{Source.ADD_ON}-"):
         return AddOnKeep(args.action, args.answer, args.target, args.same_as, args.finished,
                          args.ask_on, args.recommend, args.done_when)
+    if args.approval and key.startswith(f"{Source.PLAN}-"):
+        raise ValueError("Use --approved and --approved-at for the words of nate about a plan. --approval is for other work.")
     approved = None
     if args.approved or args.approved_at is not None:
         if not key.startswith(f"{Source.PLAN}-"):

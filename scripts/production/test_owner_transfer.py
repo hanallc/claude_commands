@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 from scripts.agents import remote
 from scripts.direct import plan_sequence
-from scripts.lib import conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.list_stop import admission, list_stop
@@ -376,6 +376,118 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertIn(f"Correct the document of {plan.id}.", refused.entries[0][1])
         self.assertFalse(admission.is_stopped())
 
+    def add_work(self, title: str, kind: ItemType = ItemType.ENHANCEMENT) -> ListItem:
+        return the_list.add(self.keeper, title, owner=self.parent.id, source="nate",
+                            changes={"item_type": kind, "state": ItemState.QUEUED})
+
+    def test_a_document_that_cannot_take_a_line_needs_review(self) -> None:
+        project = self.add_work("Mail project", ItemType.PLAN)
+        stamps, covers = self.add_work("Buy stamps"), self.add_work("Print covers")
+        _ = self.join("letters", project.number, None)
+        self.end("release")
+        document = self.plans / "letters-list.md"
+        text = document.read_text()
+        line, = plan_sequence.read(text).lines
+        assert line.number is not None
+
+        self.unit = fixture_member("unit", name="labels", parent=self.parent.id)
+        first, second = self.plans / "labels.md", self.plans / "boxes.md"
+        _ = first.write_text("# Labels\n\n### Phase 1 — Draw labels  · status: todo\n")
+        _ = second.write_text("# Boxes\n\n### Phase 1 — Fold boxes  · status: todo\n")
+
+        def refusals(labels: Keep, boxes: Keep) -> dict[str, str]:
+            _ = self.review(plans=(first, second), marks={
+                "Labels": Keep(item=project.number), "Boxes": Keep(item=project.number),
+                "Draw labels": labels, "Fold boxes": boxes})
+            before = self.snapshot()
+            with patch.object(list_stop.ListStop, "back_up", side_effect=AssertionError("The backup started.")):
+                result = owner_transfer.run(self.unit)
+            assert isinstance(result, owner_transfer.NeedsReview), result
+            self.assertFalse(admission.is_stopped())
+            self.assertEqual(self.snapshot(), before)
+            return {entry.words: reason for entry, reason in result.entries}
+
+        repeated = refusals(Keep(item=line.number), Keep())
+        self.assertEqual(repeated.keys(), {"Draw labels"})
+        self.assertIn(f"L{line.number} is already a line of {document}.", repeated["Draw labels"])
+        self.assertEqual(refusals(Keep(item=stamps.number), Keep(item=stamps.number)).keys(), {"Fold boxes"})
+
+        _ = document.write_text(text.replace("**After:** none", f"**After:** item {stamps.number}"))
+        early = refusals(Keep(), Keep(item=stamps.number))
+        self.assertEqual(early.keys(), {"Fold boxes"})
+        self.assertIn(f'The line "{line.title}" waits for this work', early["Fold boxes"])
+        _ = document.write_text(text)
+
+        _ = the_list.wait_after(self.keeper, covers.id, (stamps.number,), "", source="nate")
+        self.assertEqual(refusals(Keep(item=covers.number), Keep(item=stamps.number)).keys(), {"Fold boxes"})
+        _ = self.review(marks={"Labels": Keep(item=project.number), "Boxes": Keep(item=project.number),
+                               "Draw labels": Keep(item=stamps.number), "Fold boxes": Keep(item=covers.number)})
+        _ = self.move()
+        self.end("release")
+        self.assertEqual(plan_sequence.read(document.read_text()).numbers, (line.number, stamps.number, covers.number))
+
+    def test_a_restore_keeps_a_later_edit(self) -> None:
+        project = self.add_work("Mail project", ItemType.PLAN)
+        _ = self.join("letters", project.number, None)
+        self.end("release")
+        document = self.plans / "letters-list.md"
+        before = document.read_bytes()
+        _ = self.join("labels", project.number, None)
+        edited = document.read_bytes() + b"\nSend each letter two times.\n"
+        _ = document.write_bytes(edited)
+
+        with (patch.object(atomic_file, "write_bytes_atomic", side_effect=OSError("The disk is full.")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(owner_transfer.main(["restore", self.unit.id]), 1)
+        self.assertIn("The disk is full.", errors.getvalue())
+        self.assertEqual(document.read_bytes(), edited)
+        record = admission.read()
+        assert record is not None
+        self.assertIs(record.state, admission.StopState.SWITCHED)
+
+        with redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(owner_transfer.main(["restore", self.unit.id]), 0)
+        self.assertEqual(document.read_bytes(), before)
+        copy, = self.kept_documents()
+        self.assertEqual(copy.read_bytes(), edited)
+        self.assertIn(str(copy), printed.getvalue())
+
+        _ = self.join("stamps", project.number, None)
+        self.end("restore")
+        self.assertEqual(self.kept_documents(), (copy,))
+
+    def kept_documents(self) -> tuple[Path, ...]:
+        """Find the copies that a restore made beside the move reports."""
+        return tuple((self.root / "maps").glob("*-list-*.md"))
+
+    def test_a_replaced_document_keeps_its_wait(self) -> None:
+        other = "a" * 64
+
+        def press(plan: ListItem, revision: str) -> None:
+            _ = the_list.record_plan_approval(self.keeper, plan.id, PlanApproved(revision, "Add to queue"))
+
+        def moved(plan: ListItem, revision: str) -> None:
+            _ = the_list.record_plan_move(self.keeper, plan.id, revision, the_list.NotRecorded.NO_ANSWER,
+                                          source=owner_transfer.SOURCE)
+
+        cases = (("letters", None, False, False), ("labels", press, False, False), ("stamps", press, True, True),
+                 ("covers", moved, False, False), ("cards", moved, True, True))
+        for name, settle, changed, waits in cases:
+            with self.subTest(settled=settle and settle.__name__, changed=changed):
+                plan = self.add_work(f"Plan {name}", ItemType.PLAN)
+                source = self.plans / f"{name}.md"
+                _ = plan_document.save_document(self.keeper, plan.id, source, "")
+                if settle is not None:
+                    text = f"# {name}\n\n### Phase 1 — Write {name}  · status: todo\n**Goal:** Write {name}.\n"
+                    settle(plan, other if changed else plan_sequence.read(text).revision)
+                _ = self.join(name, plan.number, None)
+                self.end("release")
+                item = self.item(plan.number)
+                document = self.plans / f"{name}-list.md"
+                self.assertEqual(plan_document.document(item), document)
+                revision = plan_sequence.read(document.read_text()).revision
+                self.assertEqual(plan_document.awaits_press(item, revision), waits)
+
     def transfer_sources(self, phase: Keep | None = None) -> None:
         plan = self.plans / "mail.md"
         _ = plan.write_text("# Mail\n\n### Phase 1 — Send mail  · status: todo\n**Goal:** Send a message.\n")
@@ -437,8 +549,11 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         assert record is not None
         self.assertIs(record.state, admission.StopState.CHANGING)
         self.assertNotEqual(self.snapshot(), before)
+        written = (self.plans / "mail-list.md").read_bytes()
         self.end("restore")
         self.assertEqual(self.snapshot(), before)
+        # The dead tool saved no report, so the restore cannot tell if a person changed the text.
+        self.assertEqual([path.read_bytes() for path in self.kept_documents()], [written])
 
     def test_an_entry_without_review_writes_nothing(self) -> None:
         _ = self.queue.write_text('["Send mail", "Write draft"]\n')

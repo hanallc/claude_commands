@@ -311,6 +311,15 @@ class OwnerMappingTests(unittest.TestCase):
             with self.subTest(key=key, options=options):
                 self.assertEqual(mark(key, *options), 1)
                 self.assertEqual(owner_mapping.load(unit.id), saved)
+        approval = "May we send mail?"
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(owner_mapping.main(["mark", unit.id, keys[Source.PLAN], "keep", "--approval", approval]), 1)
+        self.assertIn("--approved", errors.getvalue())
+        self.assertEqual(owner_mapping.load(unit.id), saved)
+        self.assertEqual(mark(keys[Source.PHASE], "--approval", approval), 0)
+        phase = owner_mapping.load(unit.id).results[keys[Source.PHASE]]
+        assert isinstance(phase, NewItem)
+        self.assertEqual(phase.approval, approval)
 
     def test_read_changes_no_source(self) -> None:
         root, keeper, unit = self.owner_files()
