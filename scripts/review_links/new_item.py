@@ -49,7 +49,8 @@ OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 RESEND_FORM = "new_item.py resend-reply <item-id>"
 MAY_BE_FILED = "The result is not known. You can safely run the same command again: it files the item only one time."
-SAVE_REPEATS = "The console server has the item and repeats the save until the List has it. Do not send the item again."
+SAVE_REPEATS = ("The console server has the item and repeats the save until the List has it. "
+                "Run the same command again later to read the List number: it files the item only one time.")
 
 
 class ItemType(StrEnum):
@@ -401,7 +402,7 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
     origin = f"http://{address.host}:{address.port}"
     sent = False
     try:
-        headers = ({"Content-Type": "application/json"} if method == "POST"
+        headers = ({"Content-Type": "application/json", send_hold.AGENT_HEADER: "1"} if method == "POST"
                    else {"X-New-Item-Route": "producer"})
         connection.request(method, target, body=body if method == "POST" else None, headers=headers)
         sent = method == "POST"

@@ -1075,10 +1075,11 @@ document.addEventListener('DOMContentLoaded',async()=>{
                         else:
                             # The desktop case holds the request for links that the published snapshot lacks.
                             with (patch.object(server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK)
-                                  if size == "1440,1000" else nullcontext(),
-                                  (firefox := self.firefox()).page(url, width, height, dark=True)):
-                                if not complete.wait(35):
-                                    self.fail(firefox.probe_failure("The browser must report the overlay results."))
+                                  if size == "1440,1000" else nullcontext()):
+                                self.settle_studio(server)
+                                with (firefox := self.firefox()).page(url, width, height, dark=True):
+                                    if not complete.wait(35):
+                                        self.fail(firefox.probe_failure("The browser must report the overlay results."))
                     finally:
                         build_allowed.set()
                         complete.set()

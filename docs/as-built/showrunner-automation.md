@@ -901,6 +901,7 @@ An ask whose target has no staff row shows no box.
 When a Go or Mark read clears Needs me, the notice gives the current state and requests the next step.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
+The target runs the check directly before the action. When no part of the action ran, only the target can send `go-result --state not-started`. The same Go is then valid again.
 
 Add or update a Scheduled item with `--state Scheduled --start <time> --do <words>`.
 Use an ISO time with an offset or an IANA zone in brackets.

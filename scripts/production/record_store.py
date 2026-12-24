@@ -260,6 +260,14 @@ class ReviewSourceRevisionChanged(OSError):
     """A prepared source changed before Review could publish it."""
 
 
+def read_again_after_change[T](read: Callable[[], T]) -> T:
+    """Read one more time when a source changes during the read."""
+    try:
+        return read()
+    except ReviewSourceRevisionChanged:
+        return read()
+
+
 def file_stamp(path: Path) -> FileStamp:
     """Stamp a file without its access time."""
     try:

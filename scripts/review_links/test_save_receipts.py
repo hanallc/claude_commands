@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -430,9 +431,9 @@ class ReceiptTests(ListPageFixture):
                     with self.assertRaises(ValueError):
                         _ = list_page.save_go(self.server.root, self.server.root, body + "More", "localhost",
                                               go_id=send_hold.action_id(key))
-                    for mode in ("status", "retry"):
-                        _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
-                                   prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
+                for mode in ("status", "retry") if go else ("status",):
+                    _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
+                               prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
 
     def test_kept_receipt_checks_the_message(self) -> None:
         for mismatch in ("action", "words", "recipient"):
@@ -1089,6 +1090,24 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         item = list_records.load(row.keeper, row.item.id)
         notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
         self.assertEqual((notice.request, notice.state), (request, "sent"))
+
+    def test_expiry_ignores_a_temporary_receipt_that_goes_away_during_the_check(self) -> None:
+        attempts = serve.ReviewSaveAttempts(self.root / "expiry-attempts")
+        old = attempts.folder / "ab" / "old.tmp"
+        gone = attempts.folder / "ab" / "gone.tmp"
+        gone.parent.mkdir(parents=True)
+        for path in (old, gone):
+            _ = path.write_text("part")
+        status = Path.stat
+
+        def remove_then_stat(file: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if file == gone:
+                file.unlink(missing_ok=True)
+            return status(file, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, "stat", remove_then_stat):
+            attempts.expire(time.time() + 60, self.root / "expiry-holds")
+        self.assertEqual(list(attempts.folder.glob("??/*")), [])
 
     def test_review_validate(self) -> None:
         for outcome in ("validate", "feedback", "works", "not works"):

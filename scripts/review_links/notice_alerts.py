@@ -35,8 +35,8 @@ class Group:
     session: str
     stops: int = 0
     accepted: Accepted = Accepted.NONE
-    # This group or an earlier one also marked the alert of the sender.
-    marks_sender: bool = False
+    # The sender can still have the alert mark of an earlier group.
+    clear_mark: bool = False
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +52,7 @@ def read(path: Path) -> Group:
         fields = cast(dict[str, object], json.loads(path.read_text()))
         group, session, stops = fields["group"], fields["session"], fields["stops"]
         if isinstance(group, str) and group and isinstance(session, str) and type(stops) is int and stops >= 0:
-            return Group(group, session, stops, Accepted(fields["accepted"]), fields.get("marks_sender") is True)
+            return Group(group, session, stops, Accepted(fields["accepted"]), fields.get("clear_mark") is True)
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return Group(secrets.token_hex(16), "")
@@ -109,13 +109,26 @@ class StopEvidence:
 NO_STOP = StopEvidence()
 
 
+def notice_slots(person: staff.StaffId, session: str) -> tuple[str, str, str]:
+    return person, f"staff:{person}", f"session:{session}"
+
+
+def sender_alerted(key: str, slots: tuple[str, ...], states: send.KeyStates) -> bool:
+    notices = states.get(key, {"last": {}}).get("review_notices", {})
+    return any(send.accepted_in_state(states, "kept-handoff:" + notices[slot]) for slot in slots if notices.get(slot))
+
+
+def busy_evidence(key: str, person: staff.StaffId, session: str, states: send.KeyStates) -> StopEvidence:
+    """A check that cannot get a lock counts as a stop. The name shows at the stop limit."""
+    return StopEvidence(DeliveryPath.NONE, sender_alerted(key, notice_slots(person, session), states), reserved=True)
+
+
 def stop_evidence(key: str, person: staff.StaffId, session: str, states: send.KeyStates,
                   rows: list[send.QueuedMessage]) -> StopEvidence:
     state = states.get(key, {"last": {}})
-    slots = (person, f"staff:{person}", f"session:{session}")
+    slots = notice_slots(person, session)
     notices = state.get("review_notices", {})
-    alerted = any(send.accepted_in_state(states, "kept-handoff:" + notices[slot])
-                  for slot in slots if notices.get(slot))
+    alerted = sender_alerted(key, slots, states)
     for slot in slots:
         stamp = state["last"].get(slot)
         if stamp and send.accepted_wait(state, slot, stamp) is HandoffWait.RESUME:
@@ -130,8 +143,16 @@ def stop_evidence(key: str, person: staff.StaffId, session: str, states: send.Ke
     return StopEvidence(DeliveryPath.NONE, alerted, reserved)
 
 
-# One change at a time reads and saves a group and the mark of its sender. No send runs under this lock.
-_changes = threading.Lock()
+# One change at a time reads and saves the group of one notice and the mark of its sender. No send runs under this lock.
+_locks: dict[Path, threading.Lock] = {}
+
+
+def group_path(key: str, person: staff.StaffId) -> Path:
+    return review_link.review_root() / FOLDER / filename(key, person)
+
+
+def group_lock(path: Path) -> threading.Lock:
+    return _locks.setdefault(path, threading.Lock())
 
 
 def set_sender_alert(key: str, person: staff.StaffId, *, accepted: bool) -> bool:
@@ -140,62 +161,92 @@ def set_sender_alert(key: str, person: staff.StaffId, *, accepted: bool) -> bool
         with review_hold.limit_message_wait(time.monotonic() + SENDER_LOCK_SECONDS):
             send.set_list_alert(key, person, accepted=accepted)
         return True
+    except review_hold.MessageStateBusy:
+        return False
     except (OSError, ValueError, RuntimeError) as error:
         print(f"List alert for {person} is not in the message state: {error}", file=sys.stderr)
         return False
 
 
+def current_group(path: Path, session: str, *, retry: bool = False) -> Group:
+    """A new group permits one new alert. The caller holds the lock of the group."""
+    current = read(path)
+    if retry or current.session != session:
+        # A damaged or absent file does not prove an earlier group, so the alert mark of the sender stays.
+        return Group(secrets.token_hex(16), session, clear_mark=retry or current.clear_mark or bool(current.session))
+    return current
+
+
+def clear_sender_alert(path: Path, group: Group, key: str, person: staff.StaffId) -> Group:
+    """Each check tries again until the mark of an earlier group is gone."""
+    if group.clear_mark and group.accepted is Accepted.NONE and set_sender_alert(key, person, accepted=False):
+        group = replace(group, clear_mark=False)
+        group.save(path)
+    return group
+
+
+def start_group(key: str, person: staff.StaffId, members: staff.StaffSnapshot) -> None:
+    """Start the group of a retry or a new session before its send, so the send can give the new alert."""
+    path = group_path(key, person)
+    retry = unrouted_alert.retry_requested()
+    if not retry and not path.exists():
+        return
+    row = members.by_id(person)
+    try:
+        with group_lock(path):
+            current = read(path)
+            group = current_group(path, str(row.current_session) if row else current.session, retry=retry)
+            if group.group != current.group:
+                group.save(path)
+                _ = clear_sender_alert(path, group, key, person)
+    except (OSError, ValueError) as error:
+        print(f"List notice {key} for {person}: {error}", file=sys.stderr)
+
+
 def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
           failure: change_page.DeliveryFailure | None,
           alert: Callable[[change_page.DeliveryFailure, int, str], bool], *, evidence: StopEvidence = NO_STOP) -> tuple[bool, int]:
-    """Save the group before the send. A retry and a call at the same time use the same alert key."""
-    path = review_link.review_root() / FOLDER / filename(key, person)
+    """Save the group before its alert. Two calls at the same time use the same alert key."""
+    path = group_path(key, person)
     if failure is None:
-        with _changes:
-            path.unlink(missing_ok=True)
+        if path.exists():
+            with group_lock(path):
+                path.unlink(missing_ok=True)
         return False, 0
     row = members.by_id(person)
     unconfirmed = isinstance(failure, change_page.UnconfirmedDelivery)
     stopped = isinstance(failure, change_page.UnconfirmedDelivery) and failure.stopped
-    with _changes:
-        current = read(path)
-        session = str(row.current_session) if row else current.session
-        group = current
-        if unrouted_alert.retry_requested() or current.session != session:
-            group = Group(secrets.token_hex(16), session, marks_sender=current.marks_sender)
-        stops = group.stops
+    with group_lock(path):
+        saved = read(path)
+        current = current_group(path, str(row.current_session) if row else saved.session)
+        stops = current.stops
         if stopped:
             stops = stops + 1 if evidence.path is DeliveryPath.NONE else 0
         elif not isinstance(failure, change_page.UnconfirmedDelivery) or failure.held or failure.not_arrived:
             stops = 0
-        reported = not unconfirmed and group.accepted is Accepted.FAILURE
+        reported = not unconfirmed and current.accepted is Accepted.FAILURE
         due = not reported and (not unconfirmed or not evidence.sender_alerted and stops > 0
-                                and stops >= send.delivery_copy_limit() and group.accepted is Accepted.NONE)
-        if not reported:
-            group = replace(group, stops=stops)
-        if due or group != current and not reported and (path.exists() or stops):
+                                and stops >= send.delivery_copy_limit() and current.accepted is Accepted.NONE)
+        group = current if reported else replace(current, stops=stops)
+        # The file also records the session, so the next session starts a new group.
+        if group != saved or due or not path.exists():
             group.save(path)
-        if group.marks_sender and group.accepted is Accepted.NONE:
-            # The mark is from an earlier group. The next check tries again until the mark is gone.
-            if set_sender_alert(key, person, accepted=False):
-                group = replace(group, marks_sender=False)
-                group.save(path)
-        elif stopped and group.accepted is Accepted.STOP and not evidence.sender_alerted:
-            replace(group, marks_sender=True).save(path)
+        group = clear_sender_alert(path, group, key, person)
+        if stopped and group.accepted is Accepted.STOP and not evidence.sender_alerted:
             _ = set_sender_alert(key, person, accepted=True)
     if not due:
         return reported, 0 if reported else stops
     fact = Accepted.STOP if unconfirmed else Accepted.FAILURE
     if unconfirmed:
-        failure = change_page.DeliveryFailure(person, "The List timer stopped the send.")
+        failure = change_page.DeliveryFailure(person, "The List stopped the send.")
     if not alert(failure, stops or 1, f"{group.group}:{person}:{fact}"):
         return False, stops
-    with _changes:
+    with group_lock(path):
         latest = read(path)
         if latest.group == group.group:
             stop = fact is Accepted.STOP
             replace(latest, accepted=Accepted.FAILURE if latest.accepted is Accepted.FAILURE else fact,
-                    marks_sender=stop or latest.marks_sender).save(path)
+                    clear_mark=latest.clear_mark and not stop).save(path)
             if stop:
                 _ = set_sender_alert(key, person, accepted=True)
     return True, stops

@@ -985,7 +985,9 @@ def _send_result(delivery: VerifiedQuestionAttempt) -> QuestionAttempt:
     record, saved = delivery.record, delivery.saved
     result = replace(record, owner=NoQuestionSendOwner())
     try:
-        outcome, error = send_question(saved.recipient, record.message, saved.source.message_id(saved.recipient))
+        # A stopped send stays unconfirmed. The question thread sends it again with the same message ID.
+        with unrouted_alert.limited_list_sends():
+            outcome, error = send_question(saved.recipient, record.message, saved.source.message_id(saved.recipient))
     except Exception as failure:
         return replace(result, state=QuestionSendState.FAILED, error=str(failure))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -1046,8 +1048,8 @@ def _legacy_list_question_store(listing: record_store.NumberedRecords,
     return configured
 
 
-def _open_list_question(listing: record_store.NumberedRecords,
-                        record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
+def _saved_list_question(listing: record_store.NumberedRecords,
+                         record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
     source = record.source
     path = listing.path(source.item_id)
     if path.resolve() != Path(source.path):
@@ -1066,7 +1068,12 @@ def _open_list_question(listing: record_store.NumberedRecords,
         raise ClosedQuestionSource("The List question source is Closed.")
     questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")),
                                                 list_exchange.decode_conversation(fields.get("conversation", "")))
-    question = _verify_open_question(record, questions)
+    return fields, _verify_open_question(record, questions)
+
+
+def _open_list_question(listing: record_store.NumberedRecords,
+                        record: QuestionAttempt) -> tuple[dict[str, str], question_record.Question]:
+    fields, question = _saved_list_question(listing, record)
     if question.recipient_id(listing.owner) != record.recipient_id:
         raise StaleQuestionAttempt("The List question has a different recipient.")
     return fields, question
@@ -1100,15 +1107,26 @@ def _lock_open_question_source(status: DeliveryStatus, delivery: VerifiedQuestio
     listing = _list_question_store(record)
     with listing.locked():
         fields, question = _open_list_question(listing, record)
+        moved: staff.StaffId | None = None
         if fields.get("owner") != record.recipient_id and not record.earlier_unconfirmed:
             item = _question_back_item(listing, fields, question.question_id)
             if item is not None:
                 from scripts.production import the_list
 
                 _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
-                owner = the_list.move_question_back(listing, item, question.question_id)
-                delivery = VerifiedQuestionAttempt(replace(record, recipient_id=owner),
-                                                   replace(delivery.saved, recipient=owner, alert_owner=owner))
+                moved = the_list.move_question_back(listing, item, question.question_id)
+        members = staff.snapshot()
+        reader = record.recipient_id if moved is None else moved
+        if members.completeness is staff.StaffCompleteness.COMPLETE and members.by_id(reader) is None:
+            # The reader left the staff, so the item's producer gets the question.
+            from scripts.production import list_records, the_list
+
+            _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
+            item = list_records.load(listing.owner, fields["id"])
+            moved = the_list.move_left_question(listing, item, question.question_id, members) or moved
+        if moved is not None:
+            delivery = VerifiedQuestionAttempt(replace(record, recipient_id=moved),
+                                               replace(delivery.saved, recipient=moved, alert_owner=moved))
         yield delivery
 
 
@@ -1156,16 +1174,18 @@ def _alert_question_failure(status: DeliveryStatus, delivery: MessageDelivery, f
     """Alert the team before the result write can fail."""
     reason = failures[-1].error
     try:
-        if studio:
-            _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner, question=True)
-        else:
-            page = delivery.page
-            if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
-                owner = staff.StaffId(page.saved["owner"])
-            recipients = review_alert_showrunners(owner) if owner is not None else delivery.alert_recipients
-            _ = alert_delivery_failures(failures, 1, source=page.review_list, row=delivery.row,
-                                        message=delivery.message, recipients=recipients, attempt=delivery.attempt,
-                                        question=True)
+        # The alert has the limit of the question, so one slow alert does not hold the other questions.
+        with unrouted_alert.limited_list_sends():
+            if studio:
+                _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner, question=True)
+            else:
+                page = delivery.page
+                if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
+                    owner = staff.StaffId(page.saved["owner"])
+                recipients = review_alert_showrunners(owner) if owner is not None else delivery.alert_recipients
+                _ = alert_delivery_failures(failures, 1, source=page.review_list, row=delivery.row,
+                                            message=delivery.message, recipients=recipients, attempt=delivery.attempt,
+                                            question=True)
     except StudioAlertWriteError as error:
         reason += f" (alert write failed: {error})"
     except Exception as error:
@@ -1249,6 +1269,22 @@ def _read_image_question_source(status: DeliveryStatus, record: QuestionAttempt)
     return image
 
 
+def _follow_moved_question(path: Path, record: QuestionAttempt) -> QuestionAttempt:
+    """Finish a move that stopped after the List save: the first reader left, and the List names the new reader."""
+    if not record.source.row.startswith("List item "):
+        return record
+    members = staff.snapshot()
+    if members.completeness is not staff.StaffCompleteness.COMPLETE or members.by_id(record.recipient_id) is not None:
+        return record
+    listing = _list_question_store(record)
+    with listing.locked():
+        reader = _saved_list_question(listing, record)[1].recipient_id(listing.owner)
+    if reader == record.recipient_id:
+        return record
+    advance_question_attempt(path, record, replace(record, recipient_id=reader))
+    return read_question_attempt(path)
+
+
 def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAttempt) -> None:
     """Send a question until its recipient has it. The saved message ID prevents a second copy."""
     if record.state in (QuestionSendState.SENT, QuestionSendState.QUEUED):
@@ -1265,7 +1301,7 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
             with ExitStack() as locks:
                 if _take_question_recovery_locks(locks, path, record) is LockResult.BUSY:
                     return
-                record = _repair_question_job_id(path, record)
+                record = _follow_moved_question(path, _repair_question_job_id(path, record))
             saved = _unsent_question_source(status, record, source_path)
             if saved is None:
                 _unsent_questions.discard(path)
@@ -1365,9 +1401,6 @@ def _unsent_question_source(status: DeliveryStatus, record: QuestionAttempt,
         listing = _list_question_store(record)
         with status.locked(), listing.locked():
             fields, question = _open_list_question(listing, record)
-            # List recovery claims these questions after the server releases the recovery locks.
-            if _question_back_item(listing, fields, question.question_id) is not None:
-                return None
             number = int(fields["number"])
             alert_owner = staff.StaffId(fields["owner"])
             if isinstance(source.keeper, NoSavedListKeeper):
@@ -1516,6 +1549,8 @@ class DeliveryStatus:
 
     def keep_unsent_question(self, delivery: MessageDelivery) -> None:
         """Keep a Review question for the next resend. Its saved intent keeps it across a restart."""
+        # The resend can start at once, and it skips a question that a claim still owns.
+        self.release_owned_claims((delivery.attempt,))
         with self.deferred_delivery_lock:
             self.unsent_review_questions[self.path(delivery.page, delivery.row)] = delivery
 
@@ -4065,11 +4100,14 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         if isinstance(recipient, MissingRecipient):
             return DeliveryFailure(recipient, "no showrunner to send to")
         try:
-            outcome = outbound.send(recipient, SENDER, key)
+            with unrouted_alert.limited_list_sends():
+                outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
-        if isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt:
-            _ = _watch_message(status, delivery, (recipient,))
+        if (isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt
+                and _watch_message(status, delivery, (recipient,)) and outcome.kept):
+            # The sender keeps the words for this person, and the watch alerts if no receipt arrives.
+            return QuestionSendState.QUEUED
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
 
     try:
@@ -4078,7 +4116,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         page = delivery.page
         recipients: tuple[staff.StaffId | MissingRecipient, ...] = delivery.recipients or (MissingRecipient(),)
         failures: list[DeliveryFailure] = []
-        unknown = False
+        states: set[QuestionSendState] = set()
         error: Exception | None = None
         try:
             with exclusive(question_record.lock_path(page.review_list, question.question_id)):
@@ -4087,8 +4125,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                     outcome = send(recipient)
                     if isinstance(outcome, DeliveryFailure):
                         failures.append(outcome)
-                    elif outcome is QuestionSendState.UNKNOWN:
-                        unknown = True
+                    else:
+                        states.add(outcome)
         except Exception as failure:
             error = failure
         if isinstance(error, StaleQuestionAttempt):
@@ -4123,12 +4161,17 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             slots = status.slots(page, row)
             if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
                 return DeliveryUnconfirmed()
-            if not unknown:
+            if QuestionSendState.UNKNOWN in states:
+                # The person can have the words. The question thread sends the same key again until a receipt arrives.
+                status.keep_unsent_question(delivery)
+                return DeliveryUnconfirmed()
+            queued = QuestionSendState.QUEUED in states
+            if not queued:
                 if intent.kind == "question":
                     status.write_save_receipt(page, row, intent)
                 status.record_result_locked(delivery, NoFailedDelivery(), question_id=question.question_id)
             status.finish_intent_locked(delivery, slots, intent)
-        return DeliveryUnconfirmed() if unknown else DeliveryConfirmed()
+        return DeliveryUnconfirmed() if queued else DeliveryConfirmed()
     except (OSError, ValueError) as failure:
         _question_error(row, failure)
         status.keep_unsent_question(delivery)
