@@ -243,6 +243,7 @@ class PushoverTests(unittest.TestCase):
         _ = write_config_fixture(folder / "notify.conf", "pushover.max_source_chars=80\n")
         _ = write_config_fixture(folder / "user_zone.conf")
         _ = write_config_fixture(folder / "send.conf")
+        _ = write_config_fixture(folder / "models.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
         binary = folder / "bin"
         binary.mkdir()

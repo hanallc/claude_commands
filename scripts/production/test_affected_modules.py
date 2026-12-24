@@ -27,6 +27,7 @@ from weakref import ref
 from scripts.buildlog import index as buildlog_index
 from scripts.lib import conf, conf_reads
 from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -137,6 +138,10 @@ class ModuleInputKeyTests(unittest.TestCase):
         _ = source.write_text("value=live\n")
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"CONF_DIR", conf.RECOVERY_REPOSITORY_FALLBACK_ENV}}
+        # Without CONF_DIR the lookup uses the home folder, so the test gives a private home.
+        home = self.config_dir.parent / "home"
+        _ = write_config_fixture(home / ".claude/config/machines.conf")
+        environment["HOME"] = str(home)
         with mock.patch.dict(os.environ, environment, clear=True):
             default = self.key(configs=self.config_evidence(source))
         with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir)}, clear=True):
