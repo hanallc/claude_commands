@@ -1803,8 +1803,8 @@ A live member moves immediately. The move does not wait for the running step.
 **Model** lists the Claude and Codex models for each producer, showrunner, unit and worker.
 A model of the other program starts the [program change](shutdown-and-restart.md#program-change).
 A live worker with no open task changes its account or its program at its next assignment.
-An account change alone is also saved for a worker that has no open pane.
 Its open pane takes a new model or effort of the same program at once.
+An account change alone is also saved for a worker that has no open pane.
 For a change that waits, the window shows "NAME has no task now. It changes at its next task." below the choices and does not show **When**.
 The window shows only the accounts of the selected program.
 When you select the other program, the window selects the account that the role uses for that program.
