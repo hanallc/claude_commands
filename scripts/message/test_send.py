@@ -7534,6 +7534,16 @@ with open(sys.argv[1], "a") as log:
             self.assertIn("Late", [m.summary for m in self.relayed])
 
     def test_release_recovers_only_unread_peer_messages_for_the_current_session(self) -> None:
+        zone = cast(AbstractContextManager[object], mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}))
+        _ = self.enterContext(zone)
+        at = "2026-12-18T00:41:15.406Z"
+        note = "The previous session did not read this message of Dec 18, 2026, 00:41 UTC. Check that it still applies before you act."
+
+        def recovered(body: str, header_lines: int) -> str:
+            """The note replaces the first line, so that the header comes before the original text."""
+            first_line, *lines = body.splitlines()[1:-1]
+            return "\n".join((note, *lines[:header_lines], first_line, *lines[header_lines:]))
+
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
         previous = str(uuid4())
@@ -7555,7 +7565,7 @@ with open(sys.argv[1], "a") as log:
                                        ("enqueue", absorbed), ("remove", absorbed), ("enqueue", "Timer"),
                                        ("enqueue", popped), ("popAll", popped), ("enqueue", queued),
                                        ("enqueue", copied), ("enqueue", second)):
-                event = {"type": "queue-operation", "operation": operation}
+                event = {"type": "queue-operation", "operation": operation, "timestamp": at}
                 if content:
                     event["content"] = content
                 if operation == "remove":
@@ -7586,7 +7596,7 @@ with open(sys.argv[1], "a") as log:
             for _ in range(2):
                 _ = send.deliver_kept(member.id)
         self.assertEqual([(message.sender, send.agent_text(message, via_relay=True)) for message in self.relayed],
-                         [("Writer", body.split("\n", 1)[1].rsplit("\n", 1)[0]) for body in (first, second)])
+                         [("Writer", recovered(body, 3)) for body in (first, second)])
 
         def group(receipt: str) -> str:
             return ('<cross-session-message from-name="relay/send.py" from-mode="auto">\n1. Writer\n'
@@ -7596,7 +7606,7 @@ with open(sys.argv[1], "a") as log:
                     f'Batch receipt: {receipt}\n</cross-session-message>')
 
         batch, duplicate = group(uuid4().hex), group(uuid4().hex)
-        write_text_atomic(old, "".join(json.dumps({"type": "queue-operation", "operation": "enqueue",
+        write_text_atomic(old, "".join(json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": at,
                                                    "content": body}) + "\n" for body in (batch, duplicate)))
         write_text_atomic(current, json.dumps({"type": "user", "message": {"content": duplicate}}))
         write_text_atomic(request, payload)
@@ -7608,8 +7618,103 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual([line.strip().removeprefix("Sender native id: ") for line in pending.splitlines()
                               if line.strip().startswith("Sender native id: session:")], ["session:one", "session:two"])
             _ = send.deliver_kept(member.id)
-        self.assertEqual([send.agent_text(message, via_relay=True) for message in self.relayed[2:]],
-                         [batch.split("\n", 1)[1].rsplit("\n", 1)[0]])
+        again = send.agent_text(self.relayed[2], via_relay=True)
+        self.assertEqual([again, len(self.relayed)], [recovered(batch, 3), 3])
+        # The next session also gets the time of the first arrival.
+        write_text_atomic(old, json.dumps({
+            "type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-24T06:09:11.000Z",
+            "content": f'<cross-session-message from-name="relay/send.py" from-mode="auto">\n{again}\n</cross-session-message>'}))
+        write_text_atomic(current, "")
+        message, = send.unread_peers(previous, str(member.current_session), "staff:reader", [], self.root / "again.scan")
+        self.assertEqual(send.agent_text(message, via_relay=True), again)
+
+    def test_a_restart_of_the_same_session_recovers_the_messages_that_the_stopped_process_lost(self) -> None:
+        session = str(uuid4())
+        self.session(session, "Recipient")
+        identity = self.staff_rows[session].id
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        at = datetime.now(timezone.utc)
+
+        def peer(name: str) -> str:
+            return (f'<cross-session-message from-name="relay/Writer">\n{name}\nSender native id: unavailable'
+                    f'\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n</cross-session-message>')
+
+        def record(minutes: float, fields: dict[str, object]) -> str:
+            stamp = (at + timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            return json.dumps({"timestamp": stamp, **fields}) + "\n"
+
+        def queued(minutes: float, text: str) -> str:
+            return record(minutes, {"type": "queue-operation", "operation": "enqueue", "content": text})
+
+        read = peer("Read before the stop")
+        damaged = '{"type":"queue-operation","operation":"enqueue","content":"<cross-session-message\n'
+        write_text_atomic(source, "".join((
+            queued(-95, peer("Lost at an earlier restart")), damaged, queued(-90, read),
+            queued(-20, read), record(-19, {"type": "user", "message": {"content": read}}),
+            queued(-10, peer("Lost at this restart")),
+            queued(5, peer("In the queue of the new process")))))
+        # The recovery of the earlier restart saved its message.
+        send.save_recovered_until(send.staff_queue_key(identity), session, at - timedelta(minutes=80))
+        hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+        main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+        folder = review_hold.release_inbox()
+        with (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for start in ("compact", "resume"):
+                with mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": session, "source": start}))):
+                    main()
+                requests = [cast(list[str], json.loads(path.read_text())) for path in folder.glob("*.json")]
+                self.assertEqual(sum("--restarted" in request for request in requests), int(start == "resume"))
+            _ = send.drain_release_requests(folder)
+            _ = send.deliver_kept(identity)
+        delivered, = self.relayed
+        self.assertTrue(delivered.text.startswith(send.UNREAD_NOTE))
+        self.assertIn("Lost at this restart", delivered.text)
+        self.assertFalse(any("--unread" in path.read_text() for path in folder.glob("*.json")))
+        # The next restart searches only the time after this restart.
+        damage: list[str] = []
+        lost, = send.unread_peers(session, session, send.staff_queue_key(identity), damage, self.root / "next.scan",
+                                  live=True, restarted=at + timedelta(minutes=10))
+        self.assertIn("In the queue of the new process", lost.text)
+        self.assertEqual(damage, [])
+
+    def test_received_prints_a_read_message_again_by_sender_and_time(self) -> None:
+        session = str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+
+        def wire(body: str) -> str:
+            return f'<cross-session-message from-name="relay/x">\n{body}\n</cross-session-message>'
+
+        def single(name: str, at: str, text: str) -> str:
+            return wire(f"{text}\nSender native id: unavailable\nShown sender: {name}\nSent: {at} +07\nBody of {text}")
+
+        group = wire("Grouped messages\nSender native id: unavailable\nShown sender: send.py\nSent: 13:21 +07\n\n"
+                     + "1. familyplan · showrunner\n   Sent: 13:06 +07\n   From familyplan\n\n"
+                     + "2. simone\n   Sent: 13:13 +07\n   From simone")
+        first = single("simone", "13:06", "Six points")
+        write_text_atomic(source, "".join(json.dumps(row | {"timestamp": f"2026-12-2{day}T06:06:30.000Z"}) + "\n"
+                                          for day, row in enumerate((
+            {"type": "queue-operation", "operation": "enqueue", "content": single("simone", "13:06", "Not read")},
+            {"type": "attachment", "attachment": {"type": "queued_command", "prompt": first}},
+            {"type": "user", "message": {"content": first}},
+            {"type": "user", "message": {"content": single("simone-style", "13:06", "Other sender")}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": group}]}}))))
+        for name, at, expected, day in (
+                ("Simone", "13:06", "Body of Six points", "Dec 21, 2026, 06:06 UTC"),
+                ("simone", "13:13", "From simone", "Dec 24, 2026, 06:06 UTC"),
+                ("familyplan", "13:06", "From familyplan", "Dec 24, 2026, 06:06 UTC"),
+                ("simone", "13:21", "", "read no message")):
+            with (self.subTest(name=name, at=at),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session, "USER_ZONE": "UTC"}),
+                  redirect_stdout(io.StringIO()) as output):
+                code = send.main(["received", name, at])
+            self.assertEqual(code, 0 if expected else send.EXIT["failed"])
+            text = output.getvalue()
+            self.assertIn(expected, text)
+            self.assertIn(day, text)
+            self.assertEqual(text.count("Sent: "), int(bool(expected)))
 
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
