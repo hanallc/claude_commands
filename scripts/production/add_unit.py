@@ -3664,12 +3664,16 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 _clear_unit_intent(request.production, request.unit_id)
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
-            if isinstance(request.session, NewSession) and isinstance(request.code_mode, staff.NoCodeMode):
+            if isinstance(request.code_mode, staff.NoCodeMode):
                 configuration = ready.director.configuration
                 if isinstance(configuration, models_registry.FreshLaunchConfiguration):
                     configuration = models_registry.optional_launch_snapshot()
                     ready = ready._replace(director=ready.director._replace(configuration=configuration))
-                request = replace(request, code_mode=code_mode.start_mode("unit", configuration))
+                # A kept conversation keeps its mode. It changes at its next restart or account move.
+                conversation = (request.session.session_id if isinstance(request.session, ResumedSession)
+                                else kept.session_id if kept is not None else "")
+                request = replace(request, code_mode=code_mode.resume_mode(None, conversation, {})
+                                  if conversation else code_mode.start_mode("unit", configuration))
                 ready = ready._replace(launch=request)
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):

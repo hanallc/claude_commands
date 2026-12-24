@@ -2360,7 +2360,7 @@ def requested_showrunner(name: str) -> Showrunner:
     return NamedShowrunner(name) if name else NO_SHOWRUNNER
 
 
-def finished_claim(args: CliArguments, record: RunRecord, path: Path, *, adopted: bool = False) -> ClaimFinished:
+def finished_claim(args: CliArguments, record: RunRecord, path: Path) -> ClaimFinished:
     lines: list[str] = []
     if args.identity:
         identity = claim_state.claim_identity(record)
@@ -2369,12 +2369,10 @@ def finished_claim(args: CliArguments, record: RunRecord, path: Path, *, adopted
         lines.append("claim_fence=" + claim_state.claim_fence_scope_key(path, record))
         if "mac_repository" in record:
             lines.append("mac_repository=" + json.dumps(record["mac_repository"]))
-    _, mirror_number = claim_state.legacy_linux_claim_name(path)
-    slot = (f"slot: {mirror_number}",) if mirror_number != 1 else ()
     if "remote_host" in record and record.get("cleanup_pending"):
         leftovers = f"leftovers: {record['remote_host']}"
-        return ClaimFinished(13, (*lines, *slot, leftovers) if adopted else (*lines, leftovers, *slot))
-    return ClaimFinished(0, (*lines, *slot, "claimed") if adopted else (*lines, "claimed", *slot))
+        return ClaimFinished(13, (*lines, leftovers))
+    return ClaimFinished(0, (*lines, "claimed"))
 
 
 def take_over_kept_claim(args: CliArguments, claim: HeldClaim, kept: RemoteJobClaim,
@@ -2722,7 +2720,7 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
     if not cleanup_only:
         record["worktree"] = str(claim_worktree_path(record["worktree"]))
     write_json(claim.path, record)
-    return finished_claim(args, record, claim.path, adopted=True)
+    return finished_claim(args, record, claim.path)
 
 
 def command_claim_wait(args: CliArguments, paths: StatePaths, *, kind: str = "",
@@ -3054,13 +3052,12 @@ def release_exact_claims(
                         fence = (offload.start_fence_relative(identity, paths.target, scope_key=scope_key)
                                  .with_suffix(".lock") if fence_pending else None)
                         command = offload.leftover_check_script(
-                            offload.mac_cleanup_scope(saved), paths.target, 1, fence=fence,
+                            offload.mac_cleanup_scope(saved), paths.target, fence=fence,
                             mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS,
                             mirror_root=MacMirrorRoot(origin["mirror_root"]) if origin is not None else None)
                     else:
-                        _, slot = claim_state.legacy_linux_claim_name(path)
                         command = offload.leftover_check_script(
-                            remote_work.repository, paths.target, slot, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
+                            remote_work.repository, paths.target, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
                     command += "\n"
                 else:
                     command = ""

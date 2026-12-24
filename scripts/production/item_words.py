@@ -34,3 +34,15 @@ class ItemType(StrEnum):
     TASK = "Task"
     PLAN = "Plan"
     SCHEDULED = "Scheduled"
+
+
+class WorkStep(StrEnum):
+    DESIGN = "design"
+    WRITING = "writing"
+    REVIEWING = "reviewing"
+    TESTING = "testing"
+    MERGING = "merging"
+    PROVING = "proving"
+    INVESTIGATING = "investigating"
+    REPORTING = "reporting"
+    TASK_WORKING = "task_working"

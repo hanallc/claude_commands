@@ -165,7 +165,7 @@ class ReturnFixTests(unittest.TestCase):
         controller.claim_identity = claim_state.ClaimIdentity("fix-claim", "fix-episode", "fix-attempt")
         token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(REMOTE_CHECKOUT))
         try:
-            return offload.return_fix(controller, config, request, REPOSITORY, sent)
+            return offload.return_fix(controller, config, request, sent)
         finally:
             offload.offload_fixed_folder.reset(token)
 

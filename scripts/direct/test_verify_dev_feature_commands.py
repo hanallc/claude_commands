@@ -44,6 +44,8 @@ class VerifyDocDevFeatureTests(unittest.TestCase):
         fixture = doc_fixture.VerifyDocTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        # The cleanup of a fixture that runs outside a test hides its failures.
+        fixture.left_out.watch(self)
         isolate_verify_inputs(fixture.environment, fixture.root)
         add_dev_features(fixture.repo)
         _ = fixture.git("add", "Cargo.toml")

@@ -129,8 +129,8 @@ def is_numbered_copy_path(path: Path) -> bool:
     return isinstance(numbered_copy_checkout(path), Path)
 
 
-def is_legacy_copy_slot(path: Path) -> bool:
-    """Check the exact slot for a caller that still writes legacy records."""
+def is_legacy_copy_path(path: Path) -> bool:
+    """Check the exact path for a caller that still writes legacy records."""
     return path.parent.parent == copies_root() and not is_numbered_copy_path(path)
 
 
