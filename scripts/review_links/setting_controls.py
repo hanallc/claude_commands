@@ -46,7 +46,7 @@ def switch(label: str, *, on: bool, binding: SwitchData | SwitchSubmit, disabled
 
 
 def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, step: Decimal,
-           value: Decimal, live: Decimal, decimals: int, unit: str = "", live_note: str = "") -> str:
+           value: Decimal, live: Decimal, decimals: int, unit: str = "") -> str:
     """Render the choice and the current setting on the same scale.
 
     A unit such as "s" or "days" follows each shown value after a space.
@@ -54,7 +54,7 @@ def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, ste
     identity = escape(identity)
     suffix = f" {unit}" if unit else ""
     chosen = f"{value:.{decimals}f}{suffix}"
-    current = f"{live:.{decimals}f}{suffix}" + (f", {live_note}" if live_note else "")
+    current = f"{live:.{decimals}f}{suffix}"
     fill = _position(value, minimum, maximum)
     mark = _position(live, minimum, maximum)
     return (
@@ -198,22 +198,21 @@ const pageSettingControls=(()=>{
    get value(){return input.valueAsNumber;},
    get live(){return live;},
    setValue(value){input.valueAsNumber=value;draw();},
-   setLive(value,note=''){
+   setLive(value){
     live=Number(value);
-    now.textContent='Now '+format(live)+(note ? ', '+note : '');
+    now.textContent='Now '+format(live);
     root.style.setProperty('--setting-live',position(live));
    }
   };
  }
 
- function connectGo(root,slider,amount,describe){
+ function connectGo(root,slider,describe){
   const go=root.querySelector('[data-setting-go]');
   const line=root.querySelector('[data-setting-confirm]');
   const summary=root.querySelector('[data-setting-summary]');
   const confirm=root.querySelector('[data-setting-save]');
   const cancel=root.querySelector('[data-setting-cancel]');
   const error=root.querySelector('[data-setting-error]');
-  const currency=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'});
   let chosen;
   function close(){
    line.hidden=true;
@@ -227,11 +226,8 @@ const pageSettingControls=(()=>{
    }
   }
   go.addEventListener('click',()=>{
-   // A control with no Amount box gives its own summary sentence.
-   const {newValue,monthlyChange,liveNote,summary:sentence}=describe();
-   chosen={value:slider.input.value,live:slider.live,amount:amount?.value,liveNote};
-   summary.textContent=sentence ?? 'Change from '+slider.format(chosen.live)+' to '+newValue+'. The estimate changes by '+
-    currency.format(monthlyChange)+' a month.';
+   chosen={value:slider.input.value,live:slider.live};
+   summary.textContent=describe();
    error.textContent='';
    line.hidden=false;
    go.setAttribute('aria-expanded','true');
@@ -242,12 +238,10 @@ const pageSettingControls=(()=>{
    if(event.key==='Escape'){event.preventDefault();cancelConfirmation();}
   });
   slider.input.addEventListener('input',cancelConfirmation);
-  amount?.addEventListener('input',cancelConfirmation);
   // The Now mark moves at the press of Confirm; a failed save moves it back and shows the failure.
-  let note='';
   const save=pageLatestSave({
    saved:slider.live,
-   show:value=>slider.setLive(value,Number(value)===Number(chosen?.value) ? note : ''),
+   show:value=>slider.setLive(value),
    send:async value=>{
     const {response,result}=await requestSettingSave({page:root.dataset.page,key:root.dataset.key,value:String(value)});
     if(result.replaced) return result;
@@ -269,7 +263,7 @@ const pageSettingControls=(()=>{
   });
   confirm.addEventListener('click',()=>{
    if(line.hidden) return;
-   if(chosen.value!==slider.input.value || chosen.live!==slider.live || chosen.amount!==amount?.value){
+   if(chosen.value!==slider.input.value || chosen.live!==slider.live){
     cancelConfirmation();
     return;
    }
@@ -277,7 +271,6 @@ const pageSettingControls=(()=>{
    close();
    if(moveFocus) go.focus();
    error.textContent='';
-   note=chosen.liveNote;
    save(Number(chosen.value));
   });
   return {setLabel(label){go.textContent=label;},cancelConfirmation};
