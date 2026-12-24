@@ -2228,7 +2228,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         from scripts.agents import stop_resume
         from scripts.review_links.test_accounts_page import sort_reading
 
-        _ = write_config_fixture(conf.path("accounts"))
+        for name in ("accounts", "machines"):
+            _ = write_config_fixture(conf.path(name))
         batch, member = "b" * 32, "c278a59b-8f28-4b73-9e28-32dbfca17648"
         entries = [next_moves.new_next_move("units", percent, "claude2") for percent in (9, 4)]
         first, second = entries
@@ -3132,7 +3133,8 @@ const choose=async(group,target,when)=>{
                 with (self.subTest(clear=result), patch.object(accounts_page, "clear_next_move", return_value=result) as clear,
                       redirect_stderr(StringIO()) as errors):
                     status, content = self.post(accounts_page.PAGE_PATH, "group=showrunners&clear=first")
-                    self.assertEqual((status, json.loads(content)), (expected, body))
+                    # The server runs Clear one time, so its failure is final.
+                    self.assertEqual((status, json.loads(content)), (409 if expected == 503 else expected, body))
                     clear.assert_called_once_with("showrunners")
                     if isinstance(result, (accounts_page.Refused, accounts_page.SaveFailed)):
                         self.assertEqual(errors.getvalue().count(f"review-links accounts POST: {result.reason}\n"), 1)
