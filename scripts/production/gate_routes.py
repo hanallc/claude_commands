@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, override
 
@@ -41,6 +42,10 @@ class GateResultUnknown(GatePlacementIncomplete):
     @override
     def status(self) -> int:
         return GATE_RESULT_UNKNOWN_STATUS
+
+
+def whole_machine_jobs(factor: float, cpus: int) -> int:
+    return max(1, math.floor(factor * cpus))
 
 
 class SuiteMode(Enum):

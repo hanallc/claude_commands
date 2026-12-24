@@ -6,7 +6,7 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 from scripts.herdr import herdr_types
 
-from scripts.lib import names, ssh_text
+from scripts.lib import names, peer_reach, ssh_text
 from scripts.lib.test_names import clear_runtime_names, fixture_names, new_command_errors
 from scripts.agents.test_support import write_machine_config
 
@@ -45,6 +45,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes, real_exit_codes
 from scripts.message import review_hold, unit_labels
 
 SCRIPTS = Path(__file__).parents[1]
@@ -132,6 +133,7 @@ class RosterTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_runtime_names()
         self.addCleanup(clear_runtime_names)
+        _ = self.enterContext(real_exit_codes())
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
         # Fixture processes run as this test's own pid: never read the real account it runs on.
         _ = self.enterContext(mock.patch.object(account, "process_config_dir", return_value=None))
@@ -2770,6 +2772,14 @@ class RosterTests(unittest.TestCase):
         assert isinstance(peer, roster.PeerNotReached)
         self.assertTrue(peer.host)
         self.assertIn("timed out", peer.reason)
+
+    def test_a_peer_snapshot_that_fails_on_the_mac_gives_its_reason(self) -> None:
+        for reply, reason in ((answer(1, "", "cannot read the sessions\n"), "cannot read the sessions"),
+                              (subprocess.CompletedProcess(["ssh"], 0, "", ""), peer_reach.NO_EXIT_CODE)):
+            with self.subTest(reason=reason), hidden_exit_codes(), mock.patch.object(subprocess, "run", return_value=reply):
+                peer = roster.peer_snapshot(os.environ)
+            assert isinstance(peer, roster.PeerNotReached)
+            self.assertEqual(peer.reason, reason)
 
     def test_peer_roster_marks_a_machine_that_is_not_reached(self) -> None:
         with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 20)):

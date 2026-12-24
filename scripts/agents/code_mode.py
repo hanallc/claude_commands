@@ -119,8 +119,9 @@ def _saved_transcript(session: str, homes: Sequence[Path]) -> Path | None:
 
 def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown
                ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
-    """Convert only a marked director with a proved ordinary transcript."""
-    if not isinstance(row.code_mode, staff.CodeMode) or base_kind(row.kind) not in ("unit", "showrunner"):
+    """Convert only a marked director on Claude with a proved ordinary transcript."""
+    if (not isinstance(row.code_mode, staff.CodeMode) or base_kind(row.kind) not in ("unit", "showrunner")
+            or models_registry.member_family(row) == "codex"):
         return ResumeConversation.CURRENT
     try:
         path = _saved_transcript(row.current_session, (home.path,) if isinstance(home, staff.SessionHome) else ())
@@ -170,6 +171,11 @@ def live_mode(row: staff.StaffRow | None, environment: Mapping[str, str]) -> sta
     if row is not None and isinstance(row.code_mode, staff.CodeMode):
         return row.code_mode
     return staff.CodeMode() if environment.get(CODE_MODE_ENV) == "1" else staff.NoCodeMode()
+
+
+def observed_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Save the mode of a live Claude process. A process without the variable runs without Code Mode."""
+    return {CODE_MODE_ENV: "0", **environment}
 
 
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path

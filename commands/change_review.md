@@ -509,6 +509,7 @@ Name that path in the row's How to check cell (`edit`).
 The row's verdict or withdraw sends the try folder to `worktrees.py remove` and keeps its branch.
 That removal lists the checkout and its build output for manual removal.
 The removal by hand of a try folder also deletes its branch `<team>-try-C<n>`.
+Use `worktrees.py finish` for that removal: it proves that the branch is on main. With `--discard` and its approvals, it saves the commits first.
 The hold in `docs/as-built/removal-by-hand.md` keeps script removal off.
 A verdict checks only the worktree records on the machine that runs it.
 A try folder on another machine stays, and its team removes it there.

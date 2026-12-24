@@ -1,7 +1,7 @@
 """Run the memory cleanups of the page server that read many objects.
 
-A cleanup of Python stops each thread while it reads its objects. A read of each object of the page server takes about
-half a second, and it finds almost no garbage. So the usual cleanup here reads only the objects that came after the last
+A cleanup of Python stops each thread while it reads its objects. A read of each object of the page server takes half
+a second or more, and it finds almost no garbage. So the usual cleanup here reads only the objects that came after the last
 one: `gc.freeze` puts each object that stays out of the next cleanup. An object with no reference still goes away at
 once. A loop of old objects stays until a full read. The smallest cleanups stay automatic.
 """
@@ -20,11 +20,12 @@ from enum import Enum
 NO_AUTOMATIC_FULL_CLEANUP = 2**31 - 1
 # A page polls every 15 seconds, so this wait finds several quiet moments each minute.
 QUIET_SECONDS = 2.0
-# With no quiet moment, read the new objects this long after the first new work, so that each read is short.
+# With no quiet moment, read the new objects this long after the first new work, so that few objects wait for a read.
+# After a build of a large page, this read still takes 0.1 to 0.2 seconds.
 BUSY_SECONDS = 5.0
 # With no request for this time, no page is open.
 NO_PAGE_SECONDS = 60.0
-# The size with the first pages is the base of each growth. With no quiet moment, read it this long after the start.
+# The size with the first pages is the base of each growth. Read it at the first cleanup this long after the start.
 FIRST_PAGES_SECONDS = 60.0
 # With no page open, read each object only after this growth: a server that leaves no loops has nothing to remove.
 FULL_GROWTH = 1.1
@@ -143,9 +144,16 @@ class PageCleanup:
             return CleanupKind.QUIET if self._has_new_work else None
         return CleanupKind.BUSY if now - self._clean_since >= BUSY_SECONDS else None
 
+    def _is_new_base(self, kind: CleanupKind, started: float, blocks: int) -> bool:
+        if isinstance(self._size, int):
+            # A full cleanup during a page build counts its temporary objects. The next quiet moment corrects the size.
+            return kind.is_full or kind is CleanupKind.QUIET and blocks < self._size
+        return started - self._started >= FIRST_PAGES_SECONDS
+
     def run_if_due(self) -> CleanupResult | None:
         """Read the new objects after some work, or each object when the memory grew."""
-        # New work waits for the lock, so a cleanup at a quiet moment never starts during a request.
+        # New work waits for the lock, so a cleanup at a quiet moment never starts during a request. Work that comes
+        # during a cleanup waits until it ends.
         with self._lock:
             if self._size is UnknownSize.NOT_STARTED:
                 return None
@@ -162,8 +170,7 @@ class PageCleanup:
             blocks = self.memory_blocks()
             self._clean_since = self.clock()
             self._has_new_work = self._working > 0
-            has_first_pages = kind is CleanupKind.QUIET or started - self._started >= FIRST_PAGES_SECONDS
-            if kind.is_full or self._size is UnknownSize.FIRST_PAGES and has_first_pages:
+            if self._is_new_base(kind, started, blocks):
                 self._size = blocks
             return CleanupResult(kind, self._clean_since - started, removed, blocks)
 
@@ -174,11 +181,18 @@ class PageCleanup:
             lines.append(result.text())
         if not result.kind.is_full:
             self._short.add(result)
-        now = self.clock()
-        if self._short.count and (result.kind.is_full or now - self._short.since >= REPORT_SECONDS):
-            lines.append(self._short.text(now))
-            self._short = ShortCleanups(now)
+        if result.kind.is_full or self.clock() - self._short.since >= REPORT_SECONDS:
+            lines.extend(self.short_lines())
         return lines
+
+    def short_lines(self) -> list[str]:
+        """Return the line for the short cleanups since the last one. A restart writes it before the count goes away."""
+        if not self._short.count:
+            return []
+        now = self.clock()
+        line = self._short.text(now)
+        self._short = ShortCleanups(now)
+        return [line]
 
 
 # Python has one memory cleanup for each process, so all page code uses this one.
