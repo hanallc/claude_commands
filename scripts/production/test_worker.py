@@ -930,6 +930,31 @@ class WorkerCommandTests(unittest.TestCase):
             _ = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
         self.assertEqual((len(pauses), report.skipped), (1, {}))
 
+    def check_no_worker_mode_keeps_an_idle_worker_stopped(self, row: staff.StaffRow) -> None:
+        from scripts.whoami import quota_state
+
+        report = worker.RestoreReport()
+        with patch.object(quota_state, "no_worker_mode", return_value=True), self.stopped_start(row) as pauses:
+            _ = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
+        self.assertEqual((pauses, report.skipped), ([], {row.id: "No-worker mode keeps this worker stopped"}))
+
+    def test_no_worker_mode_keeps_an_idle_worker_of_an_unknown_program_stopped(self) -> None:
+        row = self.idle_restart_worker()
+        with patch.object(worker_panes, "resume_launch_kind", return_value=None):
+            self.check_no_worker_mode_keeps_an_idle_worker_stopped(row)
+
+    def test_no_worker_mode_keeps_an_idle_claude_worker_that_starts_codex_stopped(self) -> None:
+        from scripts.agents import shutdown_record
+
+        row = self.fixture.worker("claude-idle", family="claude")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        shutdown_record.save([str(row.id)])
+        _ = write_registry(self.fixture.root / "conf/models.conf", {"roles": {
+            role: "codex:gpt-test:high, claude:opus:high"
+            for role in ("worker.implement", "worker.test", "worker.fix", "worker.review")}})
+        self.assertEqual(worker_panes.resume_launch_kind("impl", row), "codex")
+        self.check_no_worker_mode_keeps_an_idle_worker_stopped(row)
+
     def test_a_restore_ends_the_pause_of_an_idle_worker_after_the_checks_and_before_the_start(self) -> None:
         from scripts.whoami import quota_state
 

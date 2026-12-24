@@ -3841,7 +3841,7 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
         return state.reason if state is not None else "the pane scan omitted the worker"
     row = state.row
-    if moves.has_open_family_switch(row.id) and not isinstance(_program_switch().worker_change_start(row), Enum):
+    if not isinstance(_program_switch().worker_change_start(row), Enum):
         # The restore of this worker finishes the change, and then the worker gets its queued result.
         return f"the worker has an open program change. Run `agents resume {row.name}`"
     run = worker_panes.worker_run(row, record=record)
@@ -4038,7 +4038,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             return False
         if not isinstance(state, worker_panes.OpenWorker):
             role = worker_panes.dispatch_role(row)
-            if workers_held and worker_panes.resume_launch_kind(role, row) == "codex":
+            if workers_held and worker_panes.resume_launch_kind(role, row) != "claude":
                 keep_stopped(row)
                 return True
             if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, row), launch_account):
@@ -4196,6 +4196,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             continue
                         state = fresh
                     if recovery is not CompletionRecovery.PENDING_CLOSE and parked:
+                        if not isinstance(state, worker_panes.OpenWorker) and finish_change(state.row, hold):
+                            continue
                         delivery = pass_recorder.dispatch_delivery(passed)
                         park = worker_panes.ParkWaitingPass(run, str(passed["instance_id"]), delivery.completion_id)
                         if waiting_result:

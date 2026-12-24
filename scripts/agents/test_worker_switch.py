@@ -27,7 +27,8 @@ from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
-from scripts.message import switch_queue
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import review_hold, send, switch_queue
 from scripts.production import hold_registry, staff, worker, worker_admission
 from scripts.production.worker_codes import ExitCode
 from scripts.whoami import note_file, quota_state
@@ -521,10 +522,51 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 reason = detached_runs.resume_result_worker(self.current(source), hold, run,
                                                             detached_runs.ResultSubmissionPass(instance, instance))
             self.assertEqual(reason, f"the worker has an open program change. Run `agents resume {source.name}`")
-            # The park marker stays, so the next restore still finds the queued result.
+            # The park marker stays, so the next restore still finds the parked pass.
             self.assertTrue(progress_history.parked_worker_pass(self.task(source)))
             self.assertEqual(self.fixture.world.requests, [])
             self.check_resume_changes_the_program(source, "codex")
+        self.assertFalse(progress_history.parked_worker_pass(self.task(source)))
+
+    def queue_result(self, source: staff.StaffRow, instance: str) -> None:
+        """Queue the result of a finished detached run for this pass."""
+        run, identity = self.fixture.run_dir, f"{source.name}-check"
+        # The fixture writes the pass directly. Add the link that begin_dispatch creates.
+        progress_history.link_dispatch_state(source.id, run)
+        path = run / detached_runs.DETACHED_RUNS_DIR / f"{identity}.json"
+        path.parent.mkdir(exist_ok=True)
+        record: detached_runs.RunRecord = {
+            "run_id": identity, "status": "finished", "worker": source.name, "staff_id": source.id,
+            "session_dir": str(run), "director_dir": str(run), "done_message_file": "", "command": [],
+            "log": str(path.with_suffix(".log")), "label": "fixture check", "started_at": time.time(),
+            "pid": 0, "exit_code": 0, "pane_dispatch_id": instance}
+        _ = path.write_text(json.dumps(record))
+        send.queue_run_result(source.id, identity, "Result: PASS", result_pass=send.LinkedResultPass(instance))
+
+    def test_a_resume_does_the_scheduled_change_of_a_parked_worker_before_its_result(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/send.conf")
+        source = self.worker("claude")
+        assert isinstance(source.parent, staff.ReportsTo)
+        run, instance = self.fixture.run_dir, f"dispatch-{source.name}"
+        launch = progress_history.ParkedWorkerLaunch(str(source.current_session), "claude", "opus", "high", "", "", "")
+        with (self.connected(source), patch.object(send, "STATE", self.fixture.root / "message"),
+              patch.object(review_hold, "request_kept_delivery") as delivery):
+            self.schedule_switch(source, "codex")
+            self.assertTrue(progress_history.record_worker_park(run, source.id, instance, instance, launch=launch))
+            self.queue_result(source, instance)
+            self.assertTrue(detached_runs.waiting_worker_result(self.current(source), run, self.task(source)))
+            with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                reason = worker.restore_parked_worker(self.current(source), source.parent.id, hold)
+            self.assertEqual(reason, f"the worker has an open program change. Run `agents resume {source.name}`")
+            self.assertEqual(self.fixture.world.requests, [])
+            delivery.assert_not_called()
+            self.check_resume_changes_the_program(source, "codex")
+            self.assertEqual([family for family, _, _ in self.fixture.world.requests], ["codex"])
+            # The new session gets the result that stayed in the queue.
+            delivery.assert_called_with(source.id)
+            current = self.current(source)
+            self.assertTrue(detached_runs.waiting_worker_result(current, run, self.task(current)))
         self.assertFalse(progress_history.parked_worker_pass(self.task(source)))
 
     def test_no_worker_mode_keeps_a_switch_to_codex_that_did_not_save_its_model(self) -> None:
@@ -542,14 +584,16 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def test_a_start_hold_applies_to_the_account_of_the_switch(self) -> None:
         source = self.worker("claude")
         with self.connected(source):
-            self.stop_switch(source, "codex", "export_profile_work", account="codex2")
-            blocked = self.start_hold("account:codex2")
+            self.stop_switch(source, "codex", "export_profile_work")
+            blocked = self.start_hold("account:codex1")
             with patch.object(hold_registry, "in_force", return_value=[blocked]):
                 self.check_resume_keeps_the_worker_stopped(source, blocked.refusal())
-            with patch.object(hold_registry, "in_force", return_value=[self.start_hold("account:codex1")]):
+            # The worker has the claude1 account until the change ends.
+            self.assertEqual(self.current(source).home, staff.SessionHome(self.fixture.account_home("claude1")))
+            with patch.object(hold_registry, "in_force", return_value=[self.start_hold("account:claude1")]):
                 code, _, errors = self.resume(source.name)
         self.assertEqual(code, 0, errors)
-        self.assertEqual(self.current(source).home, staff.SessionHome(self.fixture.account_home("codex2")))
+        self.assertEqual(self.current(source).home, staff.SessionHome(self.fixture.account_home("codex1")))
 
     def test_a_restore_with_a_report_records_the_finished_switch(self) -> None:
         source = self.worker("claude")

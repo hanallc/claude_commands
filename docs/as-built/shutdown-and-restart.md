@@ -884,10 +884,12 @@ A change that starts and then fails can leave the pause ended.
 If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript.
 It does this for an open pane also, because the new session can wait there for its task.
 The command prints the new session, its program, its account and its pane.
-The result of a detached run does not start the old session of this worker. The result stays in the queue, and the worker gets it after the change.
 The checks use the program and the account that the change starts, because the model row can still name the old program.
 On the way back, this is the old program and its account.
-The same checks apply to a change that is scheduled and has not started. These cases keep the change open:
+The same checks apply to a change that is scheduled and has not started.
+The result of a detached run does not start the old session of a worker with an open or a scheduled change.
+The result stays in the queue, and the worker gets it after the change.
+These cases keep the change open:
 
 - The worker is paused or exited. A restore that is not `agents resume <worker>` refuses and names that command.
 - No-worker mode is on and the change starts Codex.
