@@ -28,7 +28,8 @@ A switch with a new model keeps the old entry for the other family.
 Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
 The resolver checks the named row, then the role default.
 `[code_mode]` has one row for `unit` and one row for `showrunner`, with the value `true` or `false`.
-`code_mode.start_mode()` reads it when `add_unit.py` or `add_showrunner.py` starts a new Claude session.
+Code Mode is the default: a missing row gives Code Mode, and only `false` turns it off.
+`code_mode.role_setting()` reads it at each new start, restart, resume and account move of a unit or showrunner on Claude.
 For a worker, it checks the staff ID, the kind, then the worker default.
 The worker kinds are implement, test, fix, and review.
 With no tier row, Codex uses its native setting.
@@ -66,8 +67,8 @@ showrunner=283800
 unit=283800
 
 [code_mode]
-unit=false
-showrunner=false
+unit=true
+showrunner=true
 
 [service_tiers]
 worker.test=flex

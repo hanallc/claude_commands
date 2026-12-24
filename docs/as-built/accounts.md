@@ -1290,7 +1290,7 @@ The busy, idle, and total columns show counts for each role.
 A warning icon after the total names the paused and exited sessions of the role.
 The code mode column follows total.
 It counts live local sessions in Code Mode for each role and for all roles in the total row.
-`scripts/agents/code_mode.py` uses `resume_mode()` to read the staff setting, launch environment, or transcript.
+`scripts/agents/code_mode.py` uses `live_mode()` to read the staff mark or the launch environment.
 The page gives the reader the live process environment when available.
 Focus or hover on a nonzero count to see the names in the same tooltip style as the warning icon.
 `StatusRow.named_sessions_by_role` gives the name, activity, and code mode status of each local session of a role.

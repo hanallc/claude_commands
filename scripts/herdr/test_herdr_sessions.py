@@ -38,7 +38,7 @@ from scripts.accounts import accounts
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.agents import member_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.test_models_registry import write_registry
+from scripts.lib.test_models_registry import use_default_code_mode, write_registry
 from scripts.production import staff, fake_unit_host
 from scripts.message import sessions as runtime_sessions
 from scripts.production.staff_test_support import (
@@ -1173,7 +1173,9 @@ class StandaloneLaunchTests(unittest.TestCase):
         _ = staff.set_home(row.id, staff.SessionHome(account))
         run = self.root / "director-run"
         _ = staff.set_run(row.id, staff.OpenRun(run))
-        marked = staff.set_code_mode(row.id)
+        use_default_code_mode()
+        marked = staff.initial_snapshot().by_id(row.id)
+        assert marked is not None
         old = marked.current_session
         fresh = staff.native_id(fixture_runtime_id("code-mode-takeover-session"))
         transcript = account / "projects" / "fixture" / f"{old}.jsonl"
@@ -1242,7 +1244,9 @@ class StandaloneLaunchTests(unittest.TestCase):
             self.assertEqual(self.call("resume", "resume-window", "--session-id", unit.current_session,
                                        "--cwd", str(self.root)), (0, ""))
         load.assert_called_once()
-        self.assertEqual([entry.args for entry in registry_read.call_args_list], [(caller_registry,), (target_registry,)])
+        # The last read gives the Code Mode setting of the role.
+        self.assertEqual([entry.args for entry in registry_read.call_args_list],
+                         [(caller_registry,), (target_registry,), (caller_registry,)])
         start, = self.agent_starts()
         self.assertEqual(start,
             ["--model", "sonnet", "--effort", "high", "--autocompact", "300000", "--resume",

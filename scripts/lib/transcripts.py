@@ -1,7 +1,7 @@
 """Find transcript folders and open plain and compressed transcripts."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -349,6 +349,22 @@ def transcript_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
         if offset:
             _ = stream.seek(offset)
         yield from stream
+
+
+def transcript_lines_from_end(path: Path) -> Iterator[bytes]:
+    """Read newest entries first without loading the whole conversation."""
+    with open_transcript(path) as stream:
+        offset = stream.seek(0, os.SEEK_END)
+        pending = b""
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            _ = stream.seek(offset)
+            lines = (stream.read(size) + pending).split(b"\n")
+            pending = lines[0]
+            yield from reversed(lines[1:])
+        if pending:
+            yield pending
 
 
 def compress_transcript(path: Path, output: BinaryIO) -> int:

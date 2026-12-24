@@ -804,7 +804,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
                          mode: staff.CodeMode | staff.NoCodeMode,
                          receipt_caller: str) -> herdr.PromptSubmitted:
             _ = configuration, profile, bind_recipient, before_type
-            self.assertEqual(mode, staff.NoCodeMode())
+            self.assertEqual(mode, staff.CodeMode())
             self.assertIsNone(opening_receipt)
             self.assertEqual(receipt_caller, "parent")
             self.assertEqual((resume, cwd), (SESSION, self.worktree))

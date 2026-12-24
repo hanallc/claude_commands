@@ -17,6 +17,7 @@ from typing import TypedDict, cast, final, override
 from unittest.mock import Mock, patch
 
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_models_registry import write_registry
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.production import add_unit
@@ -91,6 +92,22 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
         self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
         self.assertEqual(self.git("ls-files", ".unit.toml", cwd=worktree), "")
+
+    def test_a_demoted_conversation_starts_with_the_code_mode_setting_of_a_unit(self) -> None:
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        worktree = self.unit_tree("alpha")
+        _ = self.git("worktree", "add", str(worktree), "-b", "alpha-worktree")
+        row = unit_membership("build-followups", "alpha")
+        row = staff.set_worktree(row.id, staff.PresentWorktree("natedev", worktree), expected=row.worktree)
+        source = Path(self.env["HOME"]) / ".claude5/projects/prior" / f"{row.current_session}.jsonl"
+        write_text_atomic(source, json.dumps({"type": "assistant", "message": {"model": "opus"}}) + "\n")
+        _ = self.successful("alpha", "--resume", row.current_session, "--cwd", str(worktree))
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        saved = staff.by_id(row.id)
+        assert saved is not None
+        self.assertEqual(saved.code_mode, staff.CodeMode())
 
     def test_unreadable_staff_refuses_resume_before_closing_its_stopped_pane(self) -> None:
         prior = self.root / "prior-session"
@@ -284,6 +301,21 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertIn("is already unit alpha under build-followups", again.stdout)
         self.assertEqual(self.staff.staff_state(), before)
         self.assertEqual(trace, ["stop", "launch"])
+
+    def test_cast_starts_the_conversation_with_the_code_mode_setting_of_its_new_role(self) -> None:
+        _ = self.prepare_cast()
+        _ = write_registry(self.agent_config, replace_sections=("code_mode",), update=True)
+        folder = self.plan.parent
+        identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        self.prepare_herdr_launch("alpha", "--attach", identity, "--cwd", str(folder))
+        result = self.cast_unit(folder=folder)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], identity)
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        row = staff.initial_snapshot().by_current_session(identity)
+        assert row is not None
+        self.assertEqual(row.code_mode, staff.CodeMode())
 
     def test_cast_closes_the_source_pane_after_the_unit_opens_in_another_pane(self) -> None:
         _ = self.prepare_cast()
@@ -575,8 +607,6 @@ class AddUnitResumeTests(AddUnitTestCase):
         command[command.index("--plan") + 1] = "./docs/plans/given.md"
         other = fixture_member("test_showrunner", name="other")
         _ = fixture_member("test_unit", name="alpha", parent=other.id, runtime_id=fixture_runtime_id("late-alpha"))
-        from scripts.lib.test_models_registry import write_registry
-
         _ = write_registry(self.agent_config, {"roles": {"unit.alpha": "claude:sonnet:high"}})
         self.prepare_herdr_launch("alpha", "docs/plans/given.md", "--unit-type", "style", "--resume", identity, "--cwd", str(folder))
         with patch.object(add_unit, "wait_for_remote_control"):
@@ -663,8 +693,6 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(opening.read_text(), saved)
         self.assertEqual(trace, [])
         opening.unlink()
-        from scripts.lib.test_models_registry import write_registry
-
         _ = write_registry(self.agent_config, {"roles": {"unit.alpha": "claude:sonnet:high"}})
         result = self.cast_unit(folder=self.plan.parent)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

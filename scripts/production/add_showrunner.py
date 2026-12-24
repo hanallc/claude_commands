@@ -495,8 +495,8 @@ def _main(argv: list[str], parent_source: Parent) -> int:
         test_role = role_owner is not None and development_roles.is_test_kind(role_owner.kind)
         profile = showrunner_profile(child.name, owner, record, configuration)
         family = profile.settings.kind
-        mode = (code_mode.start_mode("showrunner", configuration) if family == "claude" and resume is None
-                else NO_CODE_MODE)
+        mode = (NO_CODE_MODE if family != "claude" else code_mode.start_mode("showrunner", configuration)
+                if resume is None else code_mode.role_setting("showrunner", configuration))
         if family == "codex":
             if cast(str, args.config_dir):
                 raise Refusal("a Codex showrunner uses the numbered workers account")

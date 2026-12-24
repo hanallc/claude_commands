@@ -3317,12 +3317,14 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 _clear_unit_intent(request.production, request.unit_id)
                 print(f"{request.unit_id} started: {attach_hint(request)}")
                 return 0
-            if isinstance(request.session, NewSession) and isinstance(request.code_mode, staff.NoCodeMode):
+            if isinstance(request.code_mode, staff.NoCodeMode):
                 configuration = ready.director.configuration
                 if isinstance(configuration, models_registry.FreshLaunchConfiguration):
                     configuration = models_registry.optional_launch_snapshot()
                     ready = ready._replace(director=ready.director._replace(configuration=configuration))
-                request = replace(request, code_mode=code_mode.start_mode("unit", configuration))
+                # A kept conversation gets the setting of the role, and a wrong row never stops its start.
+                request = replace(request, code_mode=code_mode.start_mode("unit", configuration)
+                                  if isinstance(request.session, NewSession) else code_mode.role_setting("unit", configuration))
                 ready = ready._replace(launch=request)
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):

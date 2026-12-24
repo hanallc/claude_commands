@@ -838,10 +838,10 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual([row for row in calls if row[2:4] == ["agent", "prompt"]], [[
             "--session", "agents", "agent", "prompt", "w1:p1", f"/showrunner:produce {self.doc('kid')}"]])
 
-    def test_the_showrunner_setting_starts_a_new_session_in_code_mode(self) -> None:
+    def test_a_missing_showrunner_setting_starts_a_new_session_in_code_mode(self) -> None:
         registry = write_registry(self.root / "director-models.conf", {
-            "roles": {"showrunner": "claude:opus:high, codex:gpt-test:medium"}, "code_mode": {"showrunner": "true"},
-        })
+            "roles": {"showrunner": "claude:opus:high, codex:gpt-test:medium"},
+        }, replace_sections=("code_mode",))
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
         result = self.run_command("kid", subprocess_cli=True)
