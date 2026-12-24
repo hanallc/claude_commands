@@ -23,7 +23,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as clock
@@ -191,6 +191,8 @@ OUTSIDE_TARGET = re.compile(r"(\S+)" + re.escape(OUTSIDE_WARNING))
 LONG_PATH = re.compile(r"(?<![\w.~/])(?:~|\.{1,2})?/[^\s,;:'\"()]*")
 # The first line of a Bash prompt's description is a sentence: "Read lines 5 to the end of a saved output".
 SENTENCE_START = re.compile(r"[A-Z][a-z]+ ")
+# Claude Code describes a command that has no description with this text.
+DEFAULT_DESCRIPTION = re.compile(r"run shell command\.?", re.IGNORECASE)
 # A wrapped description goes on in lowercase words, with none of a command's shell characters.
 SENTENCE_REST = re.compile(r"[a-z0-9][^|;&<>$'\"=/`]*")
 COMMAND_BREAK = re.compile(r"\n|;|&&|\|\||\|")
@@ -1464,6 +1466,30 @@ def described(description: str) -> str:
     return f"run a shell command to {text}"
 
 
+def until_secret(rows: list[str]) -> str:
+    """The rows of a command on one line, up to the first value that redact() hides."""
+    from scripts.aws_target.admin_secrets import redact
+    rows = [" ".join(row.split()) for row in rows]
+    text = " ".join(rows)
+    # A row can end inside a word or between two words, so find the first secret in both texts.
+    befores = [before for joined in (text, "".join(rows))
+               for before, hidden, _ in (redact(joined).partition("[redacted]"),) if hidden]
+    if not befores:
+        return text
+    count = min(len(before.replace(" ", "")) for before in befores)
+    return re.sub(rf"((?: *[^ ]){{{count}}} *).*", r"\1[redacted]", text, count=1)
+
+
+def has_secret(rows: list[str]) -> bool:
+    return until_secret(rows).endswith("[redacted]")
+
+
+def command_request(rows: list[str]) -> str:
+    """The rows of a shell command worded to follow "asks to", up to the first secret and cut at COMMAND_LENGTH."""
+    shown = short_paths(until_secret(rows))
+    return "run " + (shown if len(shown) <= COMMAND_LENGTH else shown[:COMMAND_LENGTH - 1] + "…")
+
+
 def program_words(segment: str) -> list[str]:
     """A command segment's words from its program on, past any leading variable settings."""
     words = segment.split()
@@ -1478,13 +1504,23 @@ def tool_request(pending: PendingTool) -> str | None:
         command = arguments.get("command")
         if not isinstance(command, str) or not command.strip():
             return "run a shell command"
-        shown = short_paths(" ".join(command.split()))
-        return "run " + (shown if len(shown) <= COMMAND_LENGTH else shown[:COMMAND_LENGTH - 1] + "…")
+        return command_request(command.split("\n"))
     if pending.name not in FILE_TOOLS:
         return None
     verb, key = FILE_TOOLS[pending.name]
     path = arguments.get(key)
     return f"{verb} {' '.join(file_name(path).split())}" if isinstance(path, str) else None
+
+
+def script_description(pending: PendingTool) -> str:
+    """The description of a code mode script. A Poll call waits for the newest REPL call before it."""
+    arguments = pending.input
+    if pending.name == "Poll" and pending.transcript is not None:
+        with suppress(OSError):
+            arguments = next((block.get("input", {}) for line in lines_from_end(pending.transcript) if b'"REPL"' in line
+                              for block in reversed(blocks_of(transcript_entry(line))) if block.get("name") == "REPL"), {})
+    description = arguments.get("description")
+    return " ".join(description.split()).rstrip(".") if isinstance(description, str) else ""
 
 
 def bash_paragraphs(above: list[str]) -> list[list[str]] | None:
@@ -1542,25 +1578,53 @@ def outside_request(above: list[str], command: str) -> str | None:
     return f"{verb} {kind}{name}, which is outside its allowed folders"
 
 
+def screen_command(pane: str) -> list[str]:
+    """The command rows of the Bash prompt on screen; none when it shows no command."""
+    lines = herdr.plain_screen(pane).splitlines()[-PROMPT_LINES:]
+    layout = bash_permission_layout([line.strip(FRAME) for line in lines])
+    if layout is None:
+        return []
+    body = lines[layout[0]:layout[1]]
+    if (ruled := ruled_command(body)) is not None:
+        return [] if "\0" in ruled else [row for row in ruled.split("\n") if row.strip()]
+    rows = list(takewhile(bool, "\n".join(line.strip(" \t│┃") for line in body).strip().split("\n")))
+    if rows and DEFAULT_DESCRIPTION.fullmatch(rows[0]):
+        rows = rows[1:]
+    # A row with a part of a secret can look like a description, so all rows stay.
+    if has_secret(rows):
+        return rows
+    if rows and SENTENCE_START.match(rows[0]):
+        rows = rows[1 + len(list(takewhile(SENTENCE_REST.fullmatch, rows[1:]))):] or rows[1:]
+    return list(takewhile(lambda row: not (
+        SENTENCE_START.match(row) or DEFAULT_DESCRIPTION.fullmatch(row) or AUTO_DENY_BANNER.match(row)), rows))
+
+
 def prompt_request(pane: str, pending: PendingTool | None = None) -> str:
     """What the permission prompt asks to do, worded to follow "asks to".
 
     The pending tool call in the transcript names the request best; the prompt at the pane's bottom is
-    read when there is none. A long path shows as its file name, and a Bash command is cut at COMMAND_LENGTH.
+    read when there is none, and for a REPL or Poll call. A long path shows as its file name. A command shows up to
+    its first secret and is cut at COMMAND_LENGTH.
     """
     lines = [line.strip(FRAME) for line in pane.splitlines()[-PROMPT_LINES:]]
     asked = [(index, found) for index, line in enumerate(lines) if (found := PROMPT_QUESTION.search(line))]
     above = lines[:asked[-1][0]] if asked else []
     paragraphs = bash_paragraphs(above)
-    if pending is None and paragraphs is not None:
+    hidden = paragraphs is not None and has_secret([line for paragraph in paragraphs for line in paragraph])
+    if pending is None and paragraphs is not None and not hidden:
         outside = outside_request(above, " ".join(line for paragraph in paragraphs for line in paragraph))
     else:
         outside = None
-    request = outside or (tool_request(pending) if pending is not None else None)
+    request = until_secret([outside]) if outside else (tool_request(pending) if pending is not None else None)
     if request is None:
-        if not asked:
-            return UNKNOWN_REQUEST
-        request = screen_request(above, asked[-1][1]["ask"].strip())
+        ask = asked[-1][1]["ask"].strip() if asked else "proceed"
+        request = "run a shell command" if hidden and ask == "proceed" else screen_request(above, until_secret([ask]))
+        script = pending if pending is not None and pending.name in ("REPL", "Poll") and ask == "proceed" else None
+        unnamed = request in ("run a shell command", UNKNOWN_REQUEST) or DEFAULT_DESCRIPTION.match(request.removeprefix("run a shell command to "))
+        if (script or unnamed) and (command := screen_command(pane)):
+            request = command_request(command)
+        elif script and (description := script_description(script)):
+            request = f"run a script: {until_secret([description])}"
     return short_paths(request)
 
 
@@ -1669,7 +1733,7 @@ def delegate_command(call: PendingTool | None) -> tuple[str, str] | None:
 
 
 def ruled_command(lines: list[str]) -> str | None:
-    """The command that stands between two dotted rules, without its spaces; None for another layout.
+    """The rows of the command that stands between two dotted rules; None for another layout.
 
     Claude Code breaks a long command at the pane's width, so the line breaks and the spaces there prove nothing.
     """
@@ -1677,7 +1741,7 @@ def ruled_command(lines: list[str]) -> str | None:
     if len(rules) < 2:
         return None
     rows = [COMMAND_ROW.fullmatch(line) for line in lines[rules[0] + 1:rules[-1]]]
-    return "".join("".join((row["text"] or "").split()) if row is not None else "\0" for row in rows)
+    return "\n".join(row["text"] or "" if row is not None else "\0" for row in rows)
 
 
 def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bool:
@@ -1692,7 +1756,7 @@ def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bo
         return False
     start, end, anchor = layout
     if (shown := ruled_command(lines[start:end])) is not None:
-        return shown == "".join(command.split())
+        return "".join(shown.split()) == "".join(command.split())
     for i in reversed(range(start, end)):
         if banner := AUTO_DENY_BANNER.match(labels[i]):
             tail = " ".join([labels[i][banner.end():], *labels[i + 1:end]]).strip()
