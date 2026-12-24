@@ -15,6 +15,8 @@ from types import FunctionType
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.build_hold.shared_state_defaults import target_directory
+
 
 HOOK = Path(__file__).with_name("post-tool-use-basedpyright.py")
 SILENT = {"continue": True}
@@ -38,19 +40,24 @@ class HookFixture(unittest.TestCase):
     root: Path = Path()
     edited: Path = Path()
     program: Path = Path()
+    started: Path = Path()
+    environment: dict[str, str] = {}
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.edited = self.root / "project/edited.py"
         self.program = self.root / "bin/basedpyright"
+        self.started = self.root / "started"
+        self.environment = {"PATH": str(self.program.parent), "HOME": str(self.root / "home"),
+                            "BUILD_HOLD_DIR": str(self.root / "build-hold")}
         for folder in (self.edited.parent, self.program.parent):
             folder.mkdir()
         _ = (self.edited.parent / "pyrightconfig.json").write_text("{}")
 
     def install(self, body: str, interpreter: str = sys.executable) -> None:
-        """Write a basedpyright program that runs the Python text."""
-        _ = self.program.write_text(f"#!{interpreter}\n{body}\n")
+        """Write a basedpyright program that records its start and runs the Python text."""
+        _ = self.program.write_text(f"#!{interpreter}\nopen({str(self.started)!r}, 'w').close()\n{body}\n")
         self.program.chmod(0o755)
 
     def install_output(self, stdout: str, exit_code: int = 0) -> None:
@@ -61,9 +68,8 @@ class HookFixture(unittest.TestCase):
         if payload is None:
             payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(self.edited)}})
         main = cast(FunctionType, runpy.run_path(str(HOOK))["main"])
-        environment = {"PATH": str(self.program.parent), "HOME": str(self.root / "home")}
         output = io.StringIO()
-        with (patch.dict(os.environ, environment, clear=True),
+        with (patch.dict(os.environ, self.environment, clear=True),
               patch.dict(main.__globals__, TEMP_ROOTS=(), CHECK_TIME_LIMIT_SECONDS=time_limit),
               patch.object(sys, "stdin", io.StringIO(payload)), redirect_stdout(output)):
             _ = cast(object, main())
@@ -187,6 +193,41 @@ class CheckedTests(HookFixture):
         self.install_output(report(diagnostic("warning", "unused")), 1)
         self.assertEqual(self.run_hook(), {
             "systemMessage": "✅ basedpyright passed (1 unconfigured warning(s) hidden)"})
+
+
+class BuildHoldTests(HookFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.install_output(report())
+
+    def hold(self, holders: Path) -> None:
+        holders.mkdir(parents=True)
+        _ = (holders / "alice").write_text(
+            '{"holder": "alice", "since": "2026-12-24T10:00:00+00:00", "for": "a test", "release_eta": "unknown"}\n')
+
+    def test_hold_starts_no_check(self) -> None:
+        self.hold(self.root / "build-hold")
+        response = self.run_hook()
+        message = "🐍 not checked: build hold"
+        self.assertEqual(response, {
+            "systemMessage": message,
+            "hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                   "additionalContext": f"{message}\nFile: {self.edited}"},
+        })
+        self.assertFalse(self.started.exists())
+
+    def test_mac_hold_starts_the_check(self) -> None:
+        with patch.dict(os.environ, self.environment):
+            mac = target_directory("mac")
+        self.hold(mac / "holders")
+        self.assertEqual(self.run_hook(), {"systemMessage": "✅ basedpyright passed"})
+        self.assertTrue(self.started.exists())
+
+    def test_unreadable_hold_folder_starts_the_check(self) -> None:
+        _ = (self.root / "build-hold").write_text("a file, not a folder")
+        self.assertEqual(self.run_hook(), {"systemMessage": "✅ basedpyright passed"})
+        self.assertTrue(self.started.exists())
 
 
 class SilentTests(HookFixture):

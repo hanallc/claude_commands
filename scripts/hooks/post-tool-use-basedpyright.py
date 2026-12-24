@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """After Claude edits a Python file, type check it with basedpyright and report the result."""
 
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
 import json
 import os
 import signal
@@ -128,6 +133,16 @@ def find_project_root(file_path: Path) -> Path | None:
             return parent
     return None
 
+def build_hold_in_force() -> bool:
+    """True while a holder file exists for this machine, also for the session that owns the hold."""
+    from scripts.build_hold.shared_state_defaults import has_holder_file, holder_directory
+
+    try:
+        return has_holder_file(holder_directory())
+    except OSError:
+        # Start the check. If a hold then stops it, the hook says "not checked".
+        return False
+
 def exit_reason(exit_code: int) -> str:
     """Tell why basedpyright ended without a check result."""
     # A shell wrapper exits with 128 + signal. The installed Python wrapper calls
@@ -176,7 +191,10 @@ def parse_basedpyright_output(output_json: str) -> CheckResult | NotChecked:
     return CheckResult(error_count, warning_count, tuple(error_lines), tuple(warning_lines))
 
 def check_file(target: Path) -> CheckResult | NotChecked:
-    """Run basedpyright for one file."""
+    """Run basedpyright for one file, but not during a build hold."""
+    if build_hold_in_force():
+        return NotChecked("build hold")
+
     basedpyright_path = find_basedpyright()
     if not basedpyright_path:
         return NotChecked("basedpyright is not installed")
