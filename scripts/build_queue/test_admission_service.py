@@ -16415,7 +16415,44 @@ class VerifyRunSlotTests(unittest.TestCase):
 
                 # Another run still waits for the outer run.
                 fixture.allow_next_start()
-                self.assertIsInstance(fixture.connect(self.verify_step(fixture)).replies()[0], wire.PlacementWait)
+                waiting, = fixture.connect(self.verify_step(fixture)).replies()
+                assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+                reason = waiting.wait.reason
+                self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                    records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+
+    def test_a_remote_step_of_an_inner_run_releases_the_slot_of_each_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
+
+        with PlacementFixture(private_child_starts=True) as fixture:
+            self.configure(fixture, 1)
+            verify = self.verify_step(fixture)
+            outer = wire.Owner(verify.owner.pid, verify.owner.start_time)
+            fixture.release(self.grant(fixture, verify).grant)
+            inner, command = fixture.proc.spawn(), fixture.proc.spawn()
+            write_process(fixture.proc.path, inner.pid, parent=outer.pid, start=inner.start_time)
+            write_process(fixture.proc.path, command.pid, parent=inner.pid, start=command.start_time)
+            run = wire.RunIdentity(inner.pid, inner.start_time)
+            remote = replace(self.verify_step(fixture, owner=command, episode="verify-inner-remote"), run=run)
+            # The step can use natedev too, so the wait for the Mac does not free the place (List 5996).
+            remote = replace(remote, constraints=replace(remote.constraints, candidates=(
+                *placement_request(fixture).constraints.candidates, *remote.constraints.candidates)))
+            authorized = authorize_mac(fixture, remote)
+            # The remote step frees the place of the outer run.
+            self.assertFalse(fixture.server.verify_run_slots)
+            fixture.restart()
+
+            # The inner run takes a place of its own. It ends with the local step, because the remote step still runs.
+            local = replace(self.verify_step(fixture, owner=inner, episode="verify-inner-local"), run=run)
+            grant = self.grant(fixture, local)
+            key = admission_state.VerifyRunSlot("fixture", wire.Owner(inner.pid, inner.start_time)).key
+            self.assertEqual(list(fixture.server.verify_run_slots), [key])
+            fixture.release(grant.grant)
+            self.assertIn(remote.episode, fixture.server.current_assignments)
+            attempt = execution_identity.attempt_key(remote.episode, authorized.assignment.attempt)
+            self.assertEqual(fixture.server.remote_verify_slots.get(attempt), key)
+            self.assertFalse(fixture.server.verify_run_slots)
+            _ = self.grant(fixture, self.verify_step(fixture))
 
     def test_a_command_of_the_user_counts_and_does_not_wait(self) -> None:
         with AdmissionFixture() as fixture:
