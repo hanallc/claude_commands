@@ -55,7 +55,24 @@ class EfficiencyDetails(TypedDict):
     review_mark: NotRequired[str]
 
 
+class ChangeVerdict(TypedDict):
+    words: str
+    date: str
+
+
+class ChangeValidation(TypedDict, total=False):
+    attempt: str
+    state: str
+    feedback: str
+    recipients: list[str]
+    waiting_why: str
+    handed_at: str
+    completed_validation: str
+    result: str
+
+
 class ChangeDetails(TypedDict):
+    entry: NotRequired[int]
     merge: str
     live: str
     check: str
@@ -66,6 +83,18 @@ class ChangeDetails(TypedDict):
     request: str
     listing: str
     urgency: str
+    merged: NotRequired[str]
+    mac_build: NotRequired[str]
+    kind: NotRequired[str]
+    verdict: NotRequired[ChangeVerdict]
+    earlier_verdicts: NotRequired[list[ChangeVerdict]]
+    earlier_validations: NotRequired[list[ChangeValidation]]
+    routing_producer: NotRequired[str]
+    saved_blank_fields: NotRequired[str]
+    live_at: NotRequired[str]
+    validation: NotRequired[ChangeValidation]
+    feedback_ids: NotRequired[list[str]]
+    withdrawn: NotRequired[bool]
 
 
 type RecordDetails = dict[str, ChangeDetails | EfficiencyDetails | ProposalDetails | InvestigationDetails | dict[str, object]]
