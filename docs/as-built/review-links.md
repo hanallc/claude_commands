@@ -1448,18 +1448,20 @@ Efficiencies use a lime zap icon.
 The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
 The worker records file timestamps and timestamps for directories it scans before each read.
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
-On Linux, one inotify reader watches directories for both the Review and Studio workers.
+On Linux, one inotify reader watches directories for the Review worker. The Studio worker watches no files.
 Each worker tracks its own readers for `page_reader_minutes` (5 minutes) after the last read.
 Review pages, cards, indexes, versions and links count as Review reads.
 Attachment and image requests use the retained snapshot without recording a reader or waiting for a source check.
 This includes image requests from page captures.
 Studio loads, refreshes, reads and cards count for both workers because Studio shows Review records.
 This includes a Studio Question card on the Review route.
-A browser save marks a reader for both workers when it ends, even if it fails.
+A browser save marks a Review reader when it ends, even if it fails. It marks no Studio reader.
+A POST with `X-Console-Agent: 1` comes from a tool of an agent, such as `new_item.py`. It is not a save and marks no reader.
+A POST without this header is a save.
 News requests count for Review only.
 Startup, menu counts, scheduled log reads, automatic replays and server work count for neither worker.
 
-With no reader, a worker waits until `page_idle_build_minutes` (15 minutes) after its last build started.
+With no reader, the Review worker waits until `page_idle_build_minutes` (15 minutes) after its last build started.
 It keeps source events without checking source stamps or scanning sources during the wait.
 At the deadline it checks for changes and retries failed builds.
 A change can cause one build, including a List handoff update.
@@ -1477,11 +1479,11 @@ The server checks for work every five seconds. A repair runs at once in these ca
 
 A new, replaced or removed file changes its folder. A file changed in place does not, so the full check after `page_idle_build_minutes` finds it.
 
-With a reader, a source event wakes the worker to check stamps. A queue overflow signals both workers.
+With a reader, a source event wakes the Review worker to check stamps. A queue overflow also wakes it.
 The reader watches each symbolic link on a source path, including paths to missing targets.
-The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
-If a directory exceeds the limit, the workers check each source individually.
-Active workers check stamps every 30 seconds when all their directory watches work.
+The worker uses `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
+If a directory exceeds the limit, the worker checks each source individually.
+An active worker checks stamps every 30 seconds when all its directory watches work.
 With a reader and no watch, Review checks stamps every half second.
 With a reader, the Review worker retries a failed build on the half-second timer.
 An explicit request for a full build stays pending until the worker publishes the full snapshot.
@@ -2401,8 +2403,7 @@ A Python audit hook records the file stamps on the render thread.
 Studio starts no source check at or after the refresh deadline.
 A check that starts before the deadline can still accept the page after the deadline.
 Studio can skip the source checks if the render started at or after both the read start and the last completed save.
-If the page also shows the saved inputs, Studio accepts it and signals the file watch.
-Without file watches, the worker checks later writes at the next poll.
+If the page also shows the saved inputs, Studio accepts it.
 In all other cases, Studio accepts the page if its inputs and sources are current.
 A save that leaves them unchanged requires no new render.
 
@@ -2426,10 +2427,10 @@ The browser keeps the rows, draft, focus, scroll position and version until it c
 A real request failure uses the usual error status.
 
 A page load does not wait for a render that only brings news from the files.
-- It gets the kept page at once and wakes the worker, which renders the new version.
+- It gets the kept page at once. A changed Review copy does not make it wait.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
-- After a save, an answer or an Undo from a browser, a load uses the kept page only if it is current.
-  Otherwise, the load waits for a render that includes the save.
+- After a save, an answer or an Undo from a browser, a load waits until a kept page includes it.
+  It takes the first page whose render started after the save, even if a file changed during that render.
   An item that the user answered does not come back in an old page.
 - The first load after a server start has no kept page, so it waits for the render.
 - A link to one item gets the old page only if that page shows the item.
@@ -2441,32 +2442,27 @@ It keeps filter queries for `studio_cache_warm_minutes` after the last read of e
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
 - A pass with no query reads no settings.
 - Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
-- Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
-- The Studio worker reuses the last local staff read while the staff file stamp matches.
 - When the server closes, the cache blocks new renders and waits up to 5 seconds for active renders.
-- With a reader, the worker renders changed queries after a write.
-- With no reader, Studio defers source checks until the idle deadline or the next read.
-- The Studio worker checks stamps as soon as its watch registration changes.
+- The refresh of an open tab renders each new version. The worker renders no page after a write by an agent.
+- After a browser save, the worker renders the start query one time. Saves during this render cause one more render.
+- With no reader, the worker compares the start query with its sources every `page_idle_build_minutes`.
+  It renders the page only if a source or an input changed.
 - Each full or partial Review publication signals the Studio worker.
   After a save, `ConsoleReviewSnapshotCache.linked_records()` tells Studio to read from disk until a Review check that started after the save succeeds.
-  While Review checks the save for an active reader, the Studio worker skips comparisons and clock renders for kept pages.
+  While Review checks the save for an active reader, the Studio worker does not compare the start query.
   This prevents a temporary switch to disk reads from causing an extra worker render.
   Review signals Studio when the check succeeds or fails.
-  Studio resumes comparisons if the Review reader expires or the Review worker stops.
   The first render, browser loads and browser refreshes do not wait for this check.
-  The worker checks the linked copies and inline targets even when the Review version stays the same.
-- With a reader and no watch, Studio checks its sources every second.
-- With a reader, Studio updates time text at `studio_cache_clock_seconds` of page age.
-  With no reader, the clock alone never starts a render.
+- A browser refresh renders a page again after `studio_cache_clock_seconds` of page age, so its time text stays new.
+  The clock alone never makes the worker render.
   A direct read during this render gets the kept page.
   A browser refresh waits for the current render up to its request limit if the kept page predates the request.
   A retry can use a render that started after the original request, even if another render has started.
   At the limit, the server sends HTTP 202 so the browser can continue the refresh.
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
-A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render leaves the last successful page intact.
-The worker retries a failed start render at the clock age with a reader or at the idle deadline without one.
+The worker retries a failed start render at the clock age.
 The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, query, seconds, CPU seconds and cause.

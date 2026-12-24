@@ -380,11 +380,6 @@ class ListPageFixture(unittest.TestCase):
         complete = threading.Event()
         clock_due = threading.Event()
         refresh_trace: list[str] = []
-        warm_once = studio_cache.StudioPageCache._warm_once  # pyright: ignore[reportPrivateUsage]
-
-        def warm_clock(cache: studio_cache.StudioPageCache, *, check_clock: bool) -> None:
-            if clock_due.is_set():
-                warm_once(cache, check_clock=check_clock)
 
         case = self
         probe = r'''<script>
@@ -593,20 +588,11 @@ class ListPageFixture(unittest.TestCase):
                         removed.unlink()
                     case "/fixture/clock":
                         cache = cast(serve.ReviewLinksServer, self.server).studio_cache
-                        rendered = threading.Event()
-
-                        def report(line: str) -> None:
-                            if line.endswith("(clock)"):
-                                clock_due.clear()
-                                rendered.set()
-
-                        cache.report = report
                         with patch.object(time, "time", return_value=NOW.timestamp() + 65):
                             clock_due.set()
-                            cache.wake_worker()
-                            if not rendered.wait(TEST_HANG_GUARD_SECS):
-                                self.send_error(503)
-                                return
+                            started = time.monotonic()
+                            _ = cache.refresh(studio_cache.START_QUERY, started, started + TEST_HANG_GUARD_SECS)
+                            clock_due.clear()
                             cache.close()
                     case "/fixture/results":
                         length = int(self.headers.get("Content-Length", "0"))
@@ -624,8 +610,7 @@ class ListPageFixture(unittest.TestCase):
               patch.object(serve.ReviewLinksServer, "list_review_records",
                            return_value=list_page.LinkedReviewRead.FROM_DISK),
               patch.object(list_page, "recover_pending"),
-              # The fixture controls when the background worker publishes a clock refresh.
-              patch.object(studio_cache.StudioPageCache, "_warm_once", warm_clock),
+              # The fixture controls when Studio renders a page again for its clock text.
               patch.object(studio_cache, "clock_seconds", side_effect=lambda: 0.0 if clock_due.is_set() else 3600.0),
               started_review_server(("127.0.0.1", 0), self.root / "reviews") as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
