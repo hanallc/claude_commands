@@ -277,6 +277,7 @@ The closed list:
   Put the exact command in backticks in an answer that asks Nate to run it.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
+  Put reads for different questions in separate commands.
   Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   It opens the root cause case and sends no push: the user gets nothing while work continues.
   If you have no showrunner and a refusal stops work, file the For you question.
