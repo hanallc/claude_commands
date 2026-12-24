@@ -24,7 +24,7 @@ from typing import TypedDict, cast
 from scripts.accounts import account_colors
 from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
-from scripts.build_queue import scheduled_runs, test_memory_feed
+from scripts.build_queue import queue_snapshot, scheduled_runs, test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
@@ -1038,6 +1038,31 @@ class MemoryHoverTests(unittest.TestCase):
         cells = table.findall(".//td[@class='machine-label']/span")
         self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "mac", "mac-linux"])
 
+    def test_running_regions_show_the_reported_region_or_configured_place(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        registry = fixture.root / "build_targets.conf"
+        _ = write_config_fixture(registry, "place.natedev=Richmond\nplace.mac=Portland\n")
+        published = test_memory_feed.fixture_published_view(test_memory_feed.reservation_reading())
+        with (mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+              mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published)):
+            local = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+            _ = registry.write_text(registry.read_text().replace("place.natedev=Richmond\n", ""))
+            unconfigured = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+        native = next(row for row in fixture.handler_mac_page()["walk"] if row.get("kind") == "mac-build")
+        guest = next(row for row in fixture.guest_gate_page()["walk"] if row.get("guest_run"))
+        aws_page, _with_job = fixture.unitless_gpu_and_scaler_pages()
+        scaler = next(row for row in aws_page["walk"] if row.get("machine") == "claude-aws")
+        gpu = next(row for row in aws_page["walk"] if row.get("machine") == "hana-gpu")
+        reading = {"total": 64, "read_at": 200, "walk": snapshot_codec.snapshot_value(
+            [scaler, gpu, local, native, guest, {**unconfigured, "key": "unconfigured-local"}])}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = table.findall(".//td[@class='machine-region']")
+        self.assertEqual(["".join(cell.itertext()) for cell in cells],
+                         ["eu-south-2", "—", "Richmond", "Portland", "Portland", "—"])
+
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
             ("native Mac", {"kind": "mac-build", "machine": "mac"}),
@@ -1131,7 +1156,7 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"]),
             (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Step", "Machine"]),
         ):
             headers = root.findall(selector)
@@ -2548,7 +2573,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") not in ("row-action", "kill")]
                 self.assertEqual([header_name(cell) for cell in headers],
-                                 ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"])
+                                 ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
@@ -4110,8 +4135,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             period(Array(3).fill("1.004"),0.01), period(Array(7).fill("1.004"),0),
             period(Array(3).fill("0.014"),0), period(Array(7).fill("-1.004"),0)];
         })()""", {}, walk=True)
-        self.assertEqual(result, [[[0], "$0.01"], [[0], "$0.01"], [[301, 1], "$3.01"],
-                                  [[703], "$7.00"], [[4], "$0.03"], [[-703], "$-7.00"]])
+        self.assertEqual(result, [[[0], "$0.00"], [[0], "$0.00"], [[301, 1], "$3.02"],
+                                  [[703], "$7.03"], [[4], "$0.04"], [[-703], "$-7.03"]])
 
     def test_aws_bill_half_cents_match_python_and_expanded_charges(self) -> None:
         from decimal import Decimal
@@ -4137,20 +4162,25 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                 })()""", {"bill": day, "count": count}, walk=True)
                 self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
 
-    def test_aws_bill_shares_use_saved_charges_and_keep_the_history_estimate(self) -> None:
-        day, month = cast(list[str], self.page_expression("""(() => {
+    def test_aws_bill_total_is_the_row_sum_and_the_estimate_has_its_own_line(self) -> None:
+        low, day, month = cast(list[str], self.page_expression("""(() => {
           const bill = {state:"final", amount_usd:"12.00", categories:[{name:"Disks", detail:"charge",
             parts:[{name:"EBS:Disk", location:"us-east-1", amount_usd:"12.00"}]}]};
-          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"4.00"};
-          const days = [day, {...day, day:"2026-11-02", amount_usd:"12.00"}];
-          return [awsDayRuns(day, {groupBy:"bill", openGroups:new Set()}, bill),
+          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"12.18"};
+          const days = [day, {...day, day:"2026-11-02", amount_usd:"4.00"}];
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayRuns({...day, amount_usd:"4.00"}, view, bill), awsDayRuns(day, view, bill),
             awsPeriodDetail(awsPeriods("month", days)[0], {[day.day]:bill}, awsNewPeriodView())];
         })()""", {}, walk=True, history=True))
-        for table, total in ((day, "~$4.00"), (month, "~$16.00")):
+        for table, estimate in ((low, None), (day, "~$0.18"), (month, "~$4.18")):
             self.assertIn('Disks</button></td><td class="num">$12.00</td><td class="num">100.0%</td>', table)
-            self.assertIn(f'Total</td><td class="num">{total}</td>', table)
+            self.assertIn('Total</td><td class="num">$12.00</td><td class="num">100%</td>', table)
+            if estimate is None:
+                self.assertNotIn("Not in the AWS bill yet", table)
+            else:
+                self.assertIn(f'Not in the AWS bill yet, estimate</td><td class="num">{estimate}</td>', table)
 
-    def test_aws_bill_small_charges_keep_the_history_total(self) -> None:
+    def test_aws_bill_small_charges_add_up_to_the_total(self) -> None:
         result = self.page_expression("""(() => {
           const categories = ["Machines","Disks"].map(name => ({name, detail:"charge",
             parts:[{name, location:"here", amount_usd:"0.004"}]}));
@@ -4163,7 +4193,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         cents, html = cast(tuple[list[int], str], result)
         self.assertEqual(cents, [11, 11])
         self.assertEqual(html.count("$0.11"), 4)
-        self.assertIn('Total</td><td class="num">$0.28', html)
+        self.assertIn('Total</td><td class="num">$0.22', html)
+        self.assertNotIn("Not in the AWS bill yet", html)
         self.assertNotIn("adjustment", html)
 
     def test_aws_bill_unknown_charges_expand_separately(self) -> None:
@@ -4208,12 +4239,14 @@ document.querySelector('#result').textContent = JSON.stringify(results);
               awsPeriodDetail(awsPeriods(period, data.days)[0], data.bill_days, awsNewPeriodView()))];
         })()""", aws_cost_fixture(), walk=True, history=True))
         self.assertIn("Billed, not final", day)
-        self.assertIn('Total</td><td class="num">~$2.53', day)
+        self.assertIn('Total</td><td class="num">$2.53', day)
+        self.assertNotIn("Not in the AWS bill yet", day)
         self.assertNotIn("no amount", day)
         for detail, bars in ((week, 7), (month, 30), (year, 12)):
             self.assertEqual(detail.count('class="aws-bill-slot"'), bars)
             self.assertIn("Bill categories", detail)
-            self.assertIn('Total</td><td class="num">~$', detail)
+            self.assertIn('Total</td><td class="num">$5.59', detail)
+            self.assertIn('Not in the AWS bill yet, estimate</td><td class="num">~$', detail)
         self.assertIn("2026-11-17 · $2.53", week)
         self.assertIn("November 2026 · $5.59", year)
 

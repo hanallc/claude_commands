@@ -52,13 +52,19 @@ BILL_CATEGORIES = (
                      "route"),
     BillCategoryRule("AWS API requests", re.compile(r"APIRequests?$", re.I)),
     BillCategoryRule("S3 storage", re.compile(r"^(?:TimedStorage-|S3.*Storage)", re.I)),
+    BillCategoryRule("KMS requests", re.compile(r"^KMS-Requests", re.I)),
 )
 REGIONS_BY_CODE = {code: region for region, codes in ledger.REGION_USAGE_PREFIXES.items() for code in codes}
 REGION_CODE = re.compile(r"[A-Z]{2,4}\d+")
+REGION_NAME_PREFIX = re.compile(r"([a-z]{2}(?:-[a-z]+)+-\d+)-(.+)")
 SERVICE_PREFIX = re.compile(r"((?:Amazon|AWS)[A-Za-z0-9]+)-")
 
 
 def usage_location(usage: str) -> tuple[str, str]:
+    # Some services, such as KMS, start with the full region name.
+    named = REGION_NAME_PREFIX.fullmatch(usage)
+    if named:
+        return named[1], named[2]
     code, dash, name = usage.partition("-")
     if dash and (code in REGIONS_BY_CODE or REGION_CODE.fullmatch(code)):
         return REGIONS_BY_CODE.get(code, code), name

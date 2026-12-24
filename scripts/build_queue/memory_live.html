@@ -562,12 +562,14 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table .step { width: var(--step); min-width: var(--step); }
 /* List 1060: a running row shows one machine icon, so vCPU sits close to Machine. */
 .walk-table .machine:is(th, td) { min-width: calc(var(--machine-icon-width) + var(--machine-badge-outset)); }
-/* The Waiting icon cell spans the Running icon, Machine, Cost, vCPU and CPU columns. */
+/* The Waiting icon cell spans the Running icon, Region, Machine, Cost, vCPU and CPU columns. */
 .walk-table .machine[colspan] {
   min-width: calc(var(--machine-icon-count) * (var(--machine-icon-width) + var(--machine-icon-gap))
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
+.walk-table td.machine-region { color: var(--ink-2); }
+.walk-table td.machine-region .machine { opacity: .82; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
 .walk-table .run-cost { min-width: 4ch; }
@@ -893,6 +895,7 @@ small .aws-point { cursor: help; }
 .aws-group-detail .aws-run-scroll { padding: 0 12px 0 8px; background: var(--hover); }
 .aws-table .aws-hint { display: block; }
 .aws-table .aws-total-row td { font-weight: 700; border-bottom: 0; }
+.aws-table .aws-estimate-row td { border-bottom: 0; }
 .aws-more { margin-top: 8px; font: inherit; font-size: 0.86rem; font-weight: 600; color: var(--ink-2); background: transparent;
   border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
 .aws-kept { margin-top: 14px; }
@@ -2053,8 +2056,8 @@ function completedDuration(seconds) {
 
 function awsTable(headers, rows, numeric) {
   const cell = (tag, value, index) => `<${tag}${tag === "th" ? ' scope="col"' : ""}${numeric.includes(index) ? ' class="num"' : ""}>${value}</${tag}>`;
-  const body = rows.map(({values, total, group, detail}) => {
-    const attrs = total ? ' class="aws-total-row"' : group == null ? "" : ` data-aws-group="${esc(group)}"`;
+  const body = rows.map(({values, total, estimate, group, detail}) => {
+    const attrs = total ? ' class="aws-total-row"' : estimate ? ' class="aws-estimate-row aws-dim"' : group == null ? "" : ` data-aws-group="${esc(group)}"`;
     return `<tr${attrs}>${values.map((value, index) => cell("td", value, index)).join("")}</tr>${detail ?
       `<tr class="aws-group-detail"><td colspan="${headers.length}">${detail}</td></tr>` : ""}`;
   }).join("");
@@ -2112,9 +2115,9 @@ function awsBillGroups(bills) {
 function awsBillCategories(bills, openGroups, periodDays = 0, history = null) {
   if (!bills.length) return `<p class="aws-note">AWS has no amount for this ${periodDays ? "period" : "day"} yet.</p>`;
   const groups = awsBillGroups(bills);
-  const total = history?.cents ?? bills.reduce((sum, bill) => sum + awsBillCents([bill.amount_usd]), 0);
   const amount = cents => awsMoney(cents === 0 ? 0 : cents);
-  const saved = awsBillSum(groups.flatMap(group => group.amounts));
+  const charges = groups.flatMap(group => group.amounts);
+  const saved = awsBillSum(charges), total = awsBillCents(charges);
   const share = amounts => {
     if (!saved.sum) return "—";
     const {sum, unit} = awsBillSum(amounts);
@@ -2129,8 +2132,9 @@ function awsBillCategories(bills, openGroups, periodDays = 0, history = null) {
         ({values:[esc(part.name), esc(part.location), amount(part.cents)]})), [2]) : "";
     return {group:key, values:[awsGroupToggle(key, name, open), amount(cents), share(amounts)], detail:children};
   });
-  const shown = history?.cents != null ? awsAmount(history) : amount(total);
-  rows.push({total:true, values:["Total", shown, total ? "100%" : "—"]});
+  rows.push({total:true, values:["Total", amount(total), saved.sum ? "100%" : "—"]});
+  const unbilled = history && awsEstimated(history) ? history.cents - total : 0;
+  if (unbilled > 0) rows.push({estimate:true, values:["Not in the AWS bill yet, estimate", awsMoney(unbilled, true), ""]});
   const note = periodDays ? `Amounts from the AWS bill. A new kind of charge gets its own row.${
     bills.length < periodDays ? ` ${bills.length} of ${periodDays} days billed.` : ""}` : "";
   const state = !periodDays && bills[0].state === "billed" ? awsState("billed") : "";
@@ -2488,7 +2492,7 @@ const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiti
 // nate, 12-01 (List 1080): the Machine header is a server icon; its title and label keep the word.
 const SERVER_ICON = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/>' +
   '<rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
-const WAITING_MACHINE_SPAN = 5;
+const WAITING_MACHINE_SPAN = 6;
 function ownerText(text) {
   const shown = publicText(text || '');
   return /not recorded/.test(shown) || /^(?:session:)?[a-f0-9]{8}(?:-?[a-f0-9]{4}){3}-?[a-f0-9]{12}$/i.test(shown)
@@ -5446,7 +5450,8 @@ function runningCostsAreLive() {
 function runningMachine(row) {
   const target = row.machine ?? "";
   const state = row.guest_unconfirmed === true ? "not confirmed" : row.guest_unconfirmed;
-  return {target, name:row.machine_name, state, destination:row.preparation_target ?? ""};
+  return {target, name:row.machine_name, region:row.aws_region || row.machine_place,
+    state, destination:row.preparation_target ?? ""};
 }
 function runningRowsFor(d, live, now, preview) {
   const origins = live ? new Map() : new Map(runningRows.origins);
@@ -5500,6 +5505,9 @@ function runningMachineHtml(machine) {
     (machine.destination ? ` <span>→ ${machineIcon(machine.destination)}</span>` : "") +
     (machine.state ? ` ${esc(machine.state)}` : "");
 }
+function runningRegionHtml(machine) {
+  return machine?.region ? `<span class="machine" data-machine="${esc(machine.target)}">${esc(machine.region)}</span>` : "—";
+}
 function runningCostText(display) {
   return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
 }
@@ -5523,8 +5531,12 @@ function refreshRunningCosts() {
 function showRunningDisplays() {
   for (const cell of $("walk").querySelectorAll("td[data-cost-row]")) {
     const display = runningRows.displays.get(cell.dataset.costRow);
+    const machineCell = cell.previousElementSibling;
+    const regionCell = machineCell.previousElementSibling;
+    const region = runningRegionHtml(display?.machine);
+    if (regionCell.innerHTML !== region) regionCell.innerHTML = region;
     const machine = runningMachineHtml(display?.machine);
-    if (cell.previousElementSibling.innerHTML !== machine) cell.previousElementSibling.innerHTML = machine;
+    if (machineCell.innerHTML !== machine) machineCell.innerHTML = machine;
     const text = runningCostText(display);
     if (cell.textContent !== text) {
       cell.textContent = text;
@@ -5549,7 +5561,8 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="step">Step</th><th scope="col" class="machine" title="${STEP_TABLE_HEADERS.machine}" aria-label="${STEP_TABLE_HEADERS.machine}"${running ? "" : ` colspan="${WAITING_MACHINE_SPAN}"`}>${SERVER_ICON}</th>` +
-    (running ? '<th scope="col" class="machine-label">Machine</th><th scope="col" class="run-cost">Cost</th>' +
+    (running ? '<th scope="col" class="machine-region">Region</th><th scope="col" class="machine-label">Machine</th>' +
+      '<th scope="col" class="run-cost">Cost</th>' +
       '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
@@ -5586,6 +5599,7 @@ function renderWalk(d) {
     const labels = queueRowLabels(r);
     const display = runningRows.displays.get(r.key);
     const target = targetCell(r.machine ? machineIcon(r.machine, "run", "", r.machine_kind) : "") +
+      `<td class="machine-region">${runningRegionHtml(display?.machine)}</td>` +
       `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
     const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);

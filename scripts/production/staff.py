@@ -746,7 +746,7 @@ class LegacyOwnership:
 
 
 # These live rows hold a recorded owner only during a profile switch.
-LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit")
+LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit", "worker")
 
 
 OWNERSHIP_FIELDS = ("owner_generation", "family", "host", "owner_fence")
@@ -1140,7 +1140,7 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_kind(kind) or kind in LIVE_SWITCH_KINDS:
+        if is_test_kind(kind) or (kind in LIVE_SWITCH_KINDS and "job_binding" not in fields):
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
@@ -3332,14 +3332,14 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
 _NO_KEYS: frozenset[str] = frozenset()
 
 
-def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
+def _request_unread(identity: StaffId, previous: StaffId, host: str, restarted: str = "") -> None:
     try:
         from scripts.agents import remote
 
         if not host:
             print(f"The previous host is unknown for {identity}. Check local transcripts.", file=sys.stderr)
         if not host or same_worktree_host(host, remote.local_machine()):
-            _pause_storage().request_unread_delivery(identity, previous)
+            _pause_storage().request_unread_delivery(identity, previous, restarted=restarted)
         else:
             # The authority must keep a request if SSH loses the reply.
             _pause_storage().request_unread_delivery(identity, previous, worktree_host(host))
@@ -3353,6 +3353,13 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
         except (Exception, SystemExit) as failure:
             print(f"Cannot request unread messages for {identity} from {previous}: {error}. "
                   + f"Cannot complete the notice: {failure}", file=sys.stderr)
+
+
+def recover_after_restart(row: StaffRow) -> None:
+    """The stopped process lost the messages that waited in its queue. The session stays the same."""
+    from scripts.agents import remote
+
+    _request_unread(row.id, row.current_session, remote.local_machine(), datetime.now(timezone.utc).isoformat())
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
@@ -4771,11 +4778,15 @@ def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
         raise StaffRefused(f"{row.id}: owner changed")
 
 
-def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+def _refuse_outside_switch(row: StaffRow) -> None:
     if (row.kind not in (*TEST_KINDS, *LIVE_SWITCH_KINDS)
-            or (row.kind == "test_worker" and isinstance(row.role, KnownWorkerRole)
+            or (base_kind(row.kind) == "worker" and isinstance(row.role, KnownWorkerRole)
                 and row.role.value in ("astra-designer", "astra-reviewer"))):
         raise StaffRefused(f"{row.id}: the member is outside the profile switch")
+
+
+def _switch_ownership(row: StaffRow) -> RecordedOwnership:
+    _refuse_outside_switch(row)
     if not isinstance(row.ownership, RecordedOwnership):
         raise StaffRefused(f"{row.id}: the switch source has no native owner proof")
     return row.ownership
@@ -4785,8 +4796,7 @@ def record_switch_source(expected: StaffRow, family: NativeFamily, host: str, *,
     """Record the proved owner of the current session before its fence."""
     if is_test_kind(expected.kind):
         return publish_owner(expected, expected.current_session, family, host, started_at=started_at)
-    if expected.kind not in LIVE_SWITCH_KINDS:
-        raise StaffRefused(f"{expected.id}: the member is outside the profile switch")
+    _refuse_outside_switch(expected)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
     owner = expected.ownership if isinstance(expected.ownership, RecordedOwnership) else RecordedOwnership(1, family, host)
@@ -5103,7 +5113,7 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
     owner = row.ownership
     if isinstance(owner, LegacyOwnership):
         return replace(row, current_session=native_session)
-    if row.kind in LIVE_SWITCH_KINDS:
+    if row.kind in LIVE_SWITCH_KINDS and not row.is_document_worker:
         if native_session == row.current_session:
             return row
         if owner.fenced:
@@ -6594,7 +6604,8 @@ class _PauseFiles(Protocol):
 
 
 class _PauseStorage(Protocol):
-    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "") -> None: ...
+    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "",
+                                restarted: str = "") -> None: ...
     PauseFiles: Callable[[StaffId, str], _PauseFiles]
     def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
     def message_state_directory(self) -> Path: ...

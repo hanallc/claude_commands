@@ -2187,6 +2187,25 @@ document.getElementById("result").textContent =
         self.assertNotIn("launch", linked)
         self.assertEqual(unlinked.get("machine_name"), "—")
 
+    def test_priced_scaler_launch_reports_its_region_without_remote_use(self) -> None:
+        reading, dispatch = self.scaler_type_fixture()
+        now = reading.explanation.now
+        region, zone, size = "eu-south-2", "eu-south-2b", "c7a.4xlarge"
+        folder = self.root / "launched-gate"
+        folder.mkdir()
+        _ = (folder / "launch.json").write_text(json.dumps({"instance": "i-scaler", "region": region,
+            "zone": zone, "arguments": {"InstanceType": size}, "launched_at": now - 24}))
+        _ = dispatch.binding.journal.write_text(wire.encode_record(replace(dispatch, folders=(folder,))))
+        _ = write_config_fixture(self.root / "aws_target.conf", "price_max_age_seconds=3600\ncredentials_profile=fixture\n")
+        ledger.write_spot_prices(dispatch.binding.directory,
+                                 (ledger.RegionalSpotPrice(region, zone, size, Decimal("0.4"), int(now)),))
+
+        page = self.read_aws_rows_without_processes(reading)
+        linked, unlinked = (row for row in page["walk"] if row.get("scaler_run"))
+        self.assertEqual(linked.get("aws_region"), region)
+        self.assertEqual(linked.get("spot_price"), {"usd_per_hour": "0.4", "source": ledger.SAVED_SPOT_PRICE, "zone": zone})
+        self.assertNotIn("aws_region", unlinked)
+
     def test_running_prices_require_a_link_to_the_aws_launch(self) -> None:
         reading, dispatch = self.scaler_type_fixture()
         now = reading.explanation.now
@@ -3100,7 +3119,8 @@ document.getElementById("result").textContent =
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
+                      + '</span></td><td class="machine-region">', table)
+        self.assertIn('<td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -3181,7 +3201,7 @@ document.getElementById("result").textContent =
                         self.assertTrue(machine)
                         self.assertEqual([name for _, name in machine_icons(cell)], [machine])
                     if kind == "wait":
-                        self.assertIn('<td class="machine" colspan="5">', cell)
+                        self.assertIn('<td class="machine" colspan="6">', cell)
                         self.assertNotIn('class="vcpus"', cell)
                         self.assertNotIn('class="cpu"', cell)
                     else:
@@ -4329,6 +4349,18 @@ document.getElementById("result").textContent =
         self.assertCountEqual([row["name"] for row in rows], ["AWS service · New usage", "AmazonCloudWatch"] * 2)
         self.assertCountEqual([row["parts"][0]["name"] for row in rows], names)
         self.assertCountEqual([row.get("usage") for row in rows], names)
+
+    def test_aws_bill_categories_put_kms_requests_of_all_regions_in_one_row(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        bill, = write_aws_cost_fixture(self.root).read_bills()
+        charges = tuple(ledger.UsageTypeCost(name, Decimal(amount)) for name, amount in (
+            ("eu-north-1-KMS-Requests", ".02"), ("us-east-2-KMS-Requests", ".004"), ("USW2-KMS-Requests", ".006")))
+        row, = aws_bill_categories.category_day(replace(bill, usage_types=charges))["categories"]
+        self.assertEqual((row["name"], row["amount_usd"], row.get("usage")), ("KMS requests", "0.030", None))
+        self.assertEqual({part["location"]: part["name"] for part in row["parts"]},
+                         {region: "KMS-Requests" for region in ("eu-north-1", "us-east-2", "us-west-2")})
 
     def test_aws_bill_categories_match_history_before_and_after_the_cache_read(self) -> None:
         from scripts.build_queue import aws_bill_categories
