@@ -18,6 +18,7 @@ from scripts.lib.showrunner_state import state_root
 from scripts.production import list_exchange, list_records, new_records, obsolete_records, proposal_issue, staff, the_list
 from scripts.production.issues import Issue, issue_text_header
 from scripts.production.list_records import ItemState, ListItem, ListReport, ReportKind
+from scripts.style import style_proposals
 
 
 class ProposalSource(TypedDict):
@@ -134,6 +135,12 @@ def read(row: ProposalSource, item: ListItem) -> Proposals:
         raise ValueError(f"{key}: the source digest changed")
     issue = Issue(path, issue_text_header(text).decoded_fields())
     details = proposal_issue.proposal_details(text)
+    if (item.state is ItemState.CLOSED and isinstance(item.closed, datetime) and issue.value("status") == "open"
+            and style_proposals.is_decision(issue)
+            and isinstance(proposal_issue.decision_answer(issue), proposal_issue.ApprovedDecision)):
+        # The answer of nate closed the item, but the style work of the decision is still open.
+        details["fields"] |= {proposal_issue.OPEN_AT_CLOSE: [item.closed.isoformat()],
+                              "date_created": issue.fields["date_created"]}
     saved = list_records.report_with_key(item, key)
     words = _words(text, item)
     if isinstance(saved, ListReport):

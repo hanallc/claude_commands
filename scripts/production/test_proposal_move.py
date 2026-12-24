@@ -9,6 +9,7 @@ import re
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
@@ -31,6 +32,7 @@ from scripts.review_links import review_actions, review_items, review_link, revi
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
+from scripts.style import style_config, style_proposals
 
 FAMILY = Family.PROPOSALS
 UNIT = staff.StaffId("df641d78-71ed-410e-9647-a66393b405dd")
@@ -553,6 +555,51 @@ class ProposalMoveTests(ListPageFixture):
                           review_submissions.ScreenshotAttachment.UNAVAILABLE)
         _ = self.move_records()
         return cases
+
+    def test_an_approved_style_decision_stays_open_until_its_work_ends(self) -> None:
+        approved = f"unit: {UNIT}\napproved_by: user\napproved_in: {OWNER.id}\n"
+        sources: dict[str, tuple[Path, ListItem]] = {}
+        for name, day, extra in (("Second", "2026-02-02", approved), ("First", "2026-02-03", approved),
+                                 ("Third", "2026-02-01", approved),
+                                 ("Declined", "2026-02-01", "style_answer: declined\n"), ("Plain", "2026-02-01", approved)):
+            path, item = self.source(name, closed=True, extra=f"date_created: {day}\n{extra}")
+            if name != "Plain":
+                _ = path.write_text(path.read_text().replace("tags: [issue, proposal]", "tags: [issue, proposal, style]"))
+            sources[name] = path, item
+
+        def decisions() -> list[tuple[str, str]]:
+            with (patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON),
+                  patch.object(style_proposals, "owned_decision_rules", return_value=frozenset(sources))):
+                return [(issue.path.stem, issue.value("date_created"))
+                        for issue in style_proposals.approved_decisions(self.folder, "names")]
+
+        def saved(name: str) -> ListItem:
+            return list_records.load(MORTY.id, sources[name][1].id)
+
+        def status(name: str) -> str:
+            return proposal_issue.read_proposal(sources[name][0]).value("status")
+
+        before = decisions()
+        self.assertEqual(before, [("Third", "2026-02-01"), ("Second", "2026-02-02"), ("First", "2026-02-03")])
+        _ = self.move_records()
+        self.assertEqual(decisions(), before)
+        for name, (_, item) in sources.items():
+            self.assertEqual(saved(name), replace(item, report=saved(name).report, record_details=saved(name).record_details))
+        self.assertEqual((status("Declined"), status("Plain")), ("closed", "closed"))
+
+        first = sources["First"][0]
+        _ = proposal_issue.refresh_decision(first, 3, "Three examples", "Low", TODAY)
+        self.assertEqual((saved("First").state, decisions()), (ItemState.CLOSED, before))
+        self.assertEqual(proposal_issue.edit(first, {"status": "closed", "as_built": "docs/names.md"}, TODAY), ["status"])
+        self.assertEqual((saved("First").state, status("First")), (ItemState.CLOSED, "closed"))
+        self.assertEqual(proposal_issue.edit(first, {"status": "closed", "as_built": "docs/names.md"}, TODAY), [])
+
+        # A later close from the List page also ends the decision.
+        _ = the_list.reopen(MORTY.id, saved("Second").id, source="nate")
+        self.assertEqual(decisions(), before[:2])
+        with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=1)):
+            _ = the_list.close(MORTY.id, saved("Second").id, "Not needed", source="nate")
+        self.assertEqual(decisions(), before[:1])
 
     def test_old_forms_deliver_the_item_words_until_an_answer(self) -> None:
         for path, item, key, _, original in self.moved_forms():
