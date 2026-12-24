@@ -1768,7 +1768,8 @@ The table includes tests that run through `cargo-tile-real`.
 The table excludes `gate.py --promote-only`.
 It scans agent and detached scopes and excludes session launchers, agents, bare shells, and queued work.
 It also excludes commands with waiting or admitted descendants in a separate scope.
-The table shows Command, Owner, Pid, Age, Current CPU, and CPU total.
+The table shows Command, Owner, Age, Current CPU, and CPU total, then the Kill control at the row end (List 1076).
+The tip of Kill shows the PID with a copy icon.
 An empty table shows “No test runs outside the queue now.”
 Each outside row, each kept place and the Mac offline row has a **New item for <name>** button, as a queue row has. The new item carries the row fields as evidence (List 595).
 
