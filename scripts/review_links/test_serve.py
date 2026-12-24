@@ -966,7 +966,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
             self.assertEqual(switches, 1)
             self.assertEqual(self.accounts_move_data(self.port)["moves"], [
-                {**moving, "state": "ended"}])
+                {**moving, "state": "pending", "reason": "The fixture destination has not started."}])
 
     def test_accounts_move_reports_a_fault_and_no_refusal(self) -> None:
         from scripts.herdr.herdr_types import HerdrFailure
@@ -1007,8 +1007,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 # A live member of the role comes, changes and goes. The failure stays.
                 live = {**row, "id": "live-1", "live": True}
                 for others in ([], [live], [{**live, "account": "claude3"}], []):
-                    self.assertEqual(runs.current([entry], [row, *others], []), [entry])
-                self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], []), [])
+                    self.assertEqual(runs.current([entry], [row, *others], [], []), [entry])
+                self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], [], []), [])
                 self.assertNotIn(scope, [entry["scope"] for entry in runs.entries()])
         roles: list[dict[str, object]] = [{"role": "unit", "group": "units", "profile": "claude:opus:high", "live": True}]
         for scope, group in (({"role": "unit"}, "units"), ({"role": "worker"}, "workers")):
@@ -1019,10 +1019,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 _ = runs.start(scope, {"account": "claude2"}, "installed" + group, lambda: refused, run_now)
                 [entry] = [entry for entry in runs.entries() if entry["request_id"] == "installed" + group]
                 for other in (named, {**named, "account": "claude3"}):
-                    self.assertEqual(runs.current([entry], [inherits, other], roles), [entry])
-                self.assertEqual(runs.current([entry], [{**inherits, "account": "claude2"}, named], roles), [])
+                    self.assertEqual(runs.current([entry], [inherits, other], roles, []), [entry])
+                self.assertEqual(runs.current([entry], [{**inherits, "account": "claude2"}, named], roles, []), [])
 
-    def test_a_role_move_shows_the_sessions_that_it_waits_for(self) -> None:
+    def test_a_pending_move_shows_its_reason_until_it_ends(self) -> None:
         runs = profile_move_runs.ProfileMoveRuns()
 
         def run_now(name: str, work: Callable[[], None]) -> bool:
@@ -1036,15 +1036,27 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         row: dict[str, object] = {"id": "live-1", "role": "producer", "group": "producers", "live": True,
                                   "profile": "claude:opus:high", "account": "claude1", "override": False}
         roles: list[dict[str, object]] = [{"role": "producer", "group": "producers", "live": True}]
-        for scope, state, reason in (({"role": "producer"}, "pending", "morty: The resume waits."),
-                                     ({"member": "live-1"}, "ended", "")):
-            with self.subTest(scope=scope):
-                _ = runs.start(scope, {"account": "claude2"}, json.dumps(scope), lambda: waits, run_now)
-                [entry] = [entry for entry in runs.entries() if entry["scope"] == scope]
-                self.assertEqual((entry["state"], entry["reason"]), (state, reason))
-                self.assertEqual(runs.current([entry], [row], roles), [entry])
-        [entry] = [entry for entry in runs.entries() if entry["scope"] == {"role": "producer"}]
-        self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], roles), [])
+        moved = {**row, "account": "claude2"}
+        waits_alone = profile_move_runs.MoveReply(200, {"state": "pending", "members": [
+            {"name": "morty", "operation_id": "two", "state": "pending", "reason": "The resume waits."}]})
+        role, member = {"role": "producer"}, {"group": "producers", "member": "live-1"}
+        for scope, reply, reason in ((role, waits, "morty: The resume waits."), (member, waits_alone, "The resume waits.")):
+            _ = runs.start(scope, {"account": "claude2"}, json.dumps(scope), partial(profile_move_runs.MoveReply, *reply), run_now)
+            [entry] = [entry for entry in runs.entries() if entry["scope"] == scope]
+            self.assertEqual((entry["state"], entry["reason"]), ("pending", reason))
+        of_role, of_member = runs.entries()
+        self.assertEqual(runs.current([of_role], [row], roles, []), [of_role])
+        self.assertEqual(runs.current([of_role], [moved], roles, []), [])
+        # The session has its new account before the move has a result, so only the receipt can end the move.
+        receipt: dict[str, object] = {"member_id": "live-1", "request_id": of_member["request_id"], "state": "pending"}
+        later: dict[str, object] = {"member_id": "live-1", "request_id": "later"}
+        other: dict[str, object] = {"member_id": "live-2", "request_id": "other", "state": "proved"}
+        for current in (row, moved):
+            self.assertEqual(runs.current([of_member], [current], roles, [receipt, other]), [of_member])
+        for receipts in ([{**receipt, "state": "proved"}], [{**receipt, "state": "saved"}], [{**receipt, "state": "failed"}],
+                         [receipt, {**later, "state": "proved"}], [receipt, {**later, "state": "pending"}], []):
+            with self.subTest(receipts=receipts):
+                self.assertEqual(runs.current([of_member], [moved], roles, receipts), [])
 
     def test_an_account_move_of_a_role_requires_the_configured_pilot_registry(self) -> None:
         from scripts.accounts import accounts
