@@ -277,11 +277,13 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 
 **Gotchas:** `release` and `restore` do not take the queue lock, because a queue command can hold it while it waits for the List. A Working Task cannot wait for an open item, so its wait is words and the Blocked mark. The move does not see a write to an old plan after the backup.
 
-### Phase 11 — The first owner move (step 32)  · status: todo
+### Phase 11 — The first two teams move their work to the List  · status: todo
 
 **Depends on:** Phase 5, Phase 6, Phase 7, Phase 8, Phase 10. Outside this plan: step 31, and the check of the owner mapping by nate.
 
 #### Work Order
+
+This phase is step 32 of the work queue design.
 
 **Goal:** item 1103 and one representative owner work from the List.
 
@@ -311,11 +313,13 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 
 **Acceptance gate:** the report gives each entry its result, and no item is made twice. The representative owner takes its next work from the List and brings one full item from start to Delivered.
 
-### Phase 12 — The other owner moves (step 33)  · status: todo
+### Phase 12 — The other teams move their work to the List  · status: todo
 
 **Depends on:** Phase 11
 
 #### Work Order
+
+This phase is step 33 of the work queue design.
 
 **Goal:** each other owner works from the List.
 
@@ -345,11 +349,13 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 
 **Acceptance gate:** each owner that is not a style team completes one full item after its move. The item of a style team stays Working until the team is retired. Each style team selects and merges one ticket, its count follows, and no item exists for the ticket.
 
-### Phase 13 — The old work sources stop (step 34A)  · status: todo
+### Phase 13 — The old work lists stop  · status: todo
 
 **Depends on:** Phase 12
 
 #### Work Order
+
+This phase is step 34A of the work queue design.
 
 **Goal:** no tool writes or reads a unit queue file, a "-next" file, an add-on list or a phased plan.
 
@@ -389,11 +395,13 @@ A style team that moved has one Working Task, `Style tickets`, that shows the co
 
 **Acceptance gate:** the affected gate of the Delegation Context passes. A search finds no supported writer of a retired source. A style team selects a ticket, restarts it and merges it. The Work Order reader accepts a sequenced plan and a ticket plan.
 
-### Phase 14 — The old model stops (step 34B)  · status: todo
+### Phase 14 — The old List rules stop  · status: todo
 
 **Depends on:** Phase 13
 
 #### Work Order
+
+This phase is step 34B of the work queue design.
 
 **Goal:** the List has one model, with no switch, no work source setting and no Unit field.
 
