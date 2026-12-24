@@ -1911,6 +1911,9 @@ The index selects recent rows by time and matches outcomes to launches by attemp
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
 A run keeps no row in memory for each past start. It keeps only the journal rows after the indexed end.
+After the launch, the run drops its ledger and journal reads and returns free memory to the system.
+The server that starts the runs imports no gate runner and no staff code. An alert imports the staff code when it needs it.
+Its close reads only the ended boxes that affect spending, not the full history.
 An index with the old layout fails the read, and the next ranking read rebuilds it from the journal.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.
