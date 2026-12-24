@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -1508,6 +1508,17 @@ def _account_pane_profile(client: herdr.Herdr, pane: str, identity: str, family:
     return PreviewProfile(family=family, model=visible.model, effort=visible.effort)
 
 
+def _match_saved_alias(saved: PreviewProfile, shown: PreviewProfile, home: Path) -> PreviewProfile:
+    """Give the saved profile when its Claude model is an alias of the version that the pane shows."""
+    if (saved["family"] == shown["family"] == "claude" and saved["effort"] == shown["effort"]
+            and session_footer.claude_model_key(saved["model"]) != shown["model"]):
+        with suppress(ValueError):
+            version = claude_account_model(saved["model"], home, pane_reader.PROGRAM_TIMEOUT_SECONDS)
+            if session_footer.claude_model_key(version) == shown["model"]:
+                return saved
+    return shown
+
+
 def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str, *,
                           scheduled: bool = False) -> ModelPreview:
     if target.effort:
@@ -1756,7 +1767,8 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                     observed_home = _account_process_home(client, pane, applied_id, family)
                     if observed_home.resolve() != home.resolve():
                         raise ValueError("the destination native account is unproved")
-                    result["observed_profile"] = _account_pane_profile(client, pane, applied_id, family, observed_home)
+                    shown = _account_pane_profile(client, pane, applied_id, family, observed_home)
+                    result["observed_profile"] = _match_saved_alias(item["profile"], shown, observed_home)
                     result["observed_account"] = destination.label
                     result["status"], result["reason"] = "confirmed", ""
             except (OSError, ValueError, staff.StaffRefused, accounts.AccountsError, HerdrFailure) as error:

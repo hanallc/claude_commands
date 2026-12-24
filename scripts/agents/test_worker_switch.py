@@ -392,16 +392,17 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         world = self.fixture.world
 
         def assign() -> None:
-            opened = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
+            with patch.object(herdr, "launch_prepared_agent", side_effect=world.launch):
+                opened = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
             self.assertIsInstance(opened, worker_panes.OpenWorker, opened)
             self.fixture.dispatch(self.current(row))
 
-        with self.connected(row), self.new_split() as splits:
+        with self.connected(row):
             self.close_pane(row)
             with self.after_admission(assign):
                 saved = self.submit_account(row, "claude2", "assigned")
         self.assertEqual((saved["state"], saved["reason"]), ("proved", ""), saved)
-        self.assertEqual((len(splits), world.stops, len(world.requests)), (1, [], 1))
+        self.assertEqual((world.stops, len(world.requests)), ([], 1))
         self.assertEqual(world.requests[0][2]["CLAUDE_CONFIG_DIR"], str(self.fixture.account_home("claude2")))
         self.assertEqual(self.prompts, [], "The worker already has its task.")
         self.assertEqual(self.task(row)["status"], "active")
