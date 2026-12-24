@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.agents import remote
-from scripts.lib import conf
+from scripts.lib import conf, peer_reach
 from scripts.production import delivery_state, duty_alert, record_store, staff, unrouted_alert
 from scripts.production.development_roles import base_kind
 from scripts.production.issues import source_paths
@@ -221,8 +221,9 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             if isinstance(machine, remote.MachineNameRefused):
                 return ReviewDocumentRoute.REMOTE_UNVERIFIED
             remote_read = shlex.join(["cat", "--", str(document.path)])
-            result = subprocess.run(["ssh", "-o", "BatchMode=yes", machine.alias, remote_read],
-                                    capture_output=True, text=True, timeout=2, check=False)
+            result = peer_reach.confirmed_process(
+                machine.alias, ("ssh", "-o", "BatchMode=yes", machine.alias), remote_read,
+                lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=2, check=False))
             if result.returncode:
                 return ReviewDocumentRoute.REMOTE_UNVERIFIED
             content = result.stdout

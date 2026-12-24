@@ -1930,6 +1930,10 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                                           read_at=read_at), started)
 
 
+class SnapshotNotReady(ValueError):
+    """The first build for this List has not ended. No save has started."""
+
+
 @dataclass(frozen=True)
 class SnapshotUnavailable:
     """No complete snapshot has passed its first read."""
@@ -2160,7 +2164,7 @@ class ReviewSnapshotCache:
                     lambda: ready() or (not self._busy and not self._wake.is_set()), timeout=15)
             current = self._snapshot
         if isinstance(current, SnapshotUnavailable) or current.list_view != view:
-            raise ValueError('The Review snapshot is not available.')
+            raise SnapshotNotReady('The Review snapshot is not available.')
         return current
 
     def published(self) -> ReviewSnapshot | SnapshotUnavailable:

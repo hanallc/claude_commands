@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.bytecode_test_support import child_bytecode_environment
+from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, link_verify_bytecode, verify_test_environment
 
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.checkout_test_support import write_python_tool, write_stdlib_tool
@@ -226,18 +227,22 @@ exit 0
 
 
 def verify_class_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
-    """Keep bytecode beside the case folder until the class removes its temporary directory."""
-    child = {**environment, "PYTHONPYCACHEPREFIX": str(root.parent / "bytecode")}
-    _ = child.pop("PYTHONDONTWRITEBYTECODE", None)
-    return child
+    """Link the compiled files of the gate into the private home, or keep private ones until the class ends."""
+    child = {name: value for name, value in environment.items() if name != "PYTHONDONTWRITEBYTECODE"}
+    bytecode = child_bytecode_environment(root.parent / "bytecode")
+    if "PYTHONPYCACHEPREFIX" not in bytecode:
+        link_verify_bytecode(root / "home")
+    return {**child, **bytecode}
 
 
 def clear_verify_bytecode(path: Path, environment: dict[str, str]) -> None:
-    """A child mirrors the absolute source path under its private bytecode prefix."""
+    """Remove the compiled file of a changed source: a private copy, or the link to the file of the gate."""
+    source = path.absolute()
+    name = Path(importlib.util.cache_from_source(str(source))).name
     if prefix := environment.get("PYTHONPYCACHEPREFIX"):
-        source = path.absolute()
-        name = Path(importlib.util.cache_from_source(str(source))).name
         (Path(prefix) / source.parent.relative_to(source.anchor) / name).unlink(missing_ok=True)
+    elif (link := source.parent / "__pycache__" / name).is_symlink():
+        link.unlink()
 
 
 class VerifyLintScopeFixture(unittest.TestCase):
