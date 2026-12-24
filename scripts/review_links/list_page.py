@@ -6466,8 +6466,11 @@ def lost_go_words(root: Path, ledger: Path, body: str, *, token_checked: bool = 
 
 
 def lost_go_note(root: Path, ledger: Path, body: str) -> unapplied_saves.Note | unapplied_saves.NoNote:
-    """Find the note for the words of a lost Go. The same words of one Go always have the same note."""
-    return unapplied_saves.find(ledger, _lost_go(root, body)[0])
+    """Find the note for the words of a lost Go. The same words of one Go always have the same note.
+
+    A receipt only reads a note that a checked request saved, so it needs no token check.
+    """
+    return unapplied_saves.find(ledger, _lost_go(root, body, token_checked=True)[0])
 
 
 def _lost_go(root: Path, body: str, *, needs_words: bool = True, token_checked: bool = False) -> tuple[str, list_records.Ask]:
@@ -6498,8 +6501,11 @@ def keep_lost_go_words(root: Path, ledger: Path, body: str, *, token_checked: bo
 
 
 def unsent_go_note(root: Path, ledger: Path, body: str) -> unapplied_saves.Note | unapplied_saves.NoNote:
-    """Find the note for words that no saved Go has. The same words of one ask and one answer always have the same note."""
-    return unapplied_saves.find(ledger, _unsent_go(root, body))
+    """Find the note for words that no saved Go has. The same words of one ask and one answer always have the same note.
+
+    A receipt only reads a note that a checked request saved, so it needs no token check.
+    """
+    return unapplied_saves.find(ledger, _unsent_go(root, body, token_checked=True))
 
 
 def _unsent_go(root: Path, body: str, *, token_checked: bool = False) -> str:
