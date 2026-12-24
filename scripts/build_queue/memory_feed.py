@@ -100,6 +100,7 @@ from scripts.lib import agent_program, background_read, code_version, conf, proc
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.free_memory import release_free_memory
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.relaunch_command import relaunch_command
 from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state, eligibility
@@ -4477,7 +4478,7 @@ class ToolProcessReader:
         return self.commands[pid]
 
     def verify_shell(self, pid: int) -> bool:
-        command = self.command(pid)
+        command = tuple(relaunch_command(self.command(pid)))
         if not command:
             return False
         program = Path(command[0]).name.lstrip("-")
@@ -4980,6 +4981,7 @@ def outside_scope_pids(scope: Path, processes: Mapping[int, OutsideProcess]) -> 
 
 
 def is_session_launcher(command: tuple[str, ...]) -> bool:
+    command = tuple(relaunch_command(command))
     return bool(command) and Path(command_script(command) or command[0]).name == "relaunch.py"
 
 
