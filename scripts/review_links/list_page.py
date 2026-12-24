@@ -9248,6 +9248,12 @@ function releaseFromShow(item){
  delete item.dataset.keptShow;
  delete item.dataset.keptMatch;
 }
+// An answer to a request in Needs me leaves the list. Other words keep the item in its place.
+// All shows each item, so a question keeps its item there.
+function sendKeepsRow(item,view,asksQuestion){
+ return !['needs-me','question'].includes(listRowChip(item.dataset)) ||
+  asksQuestion && view===tableView && closedRowsSelection?.active.show==='all';
+}
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
@@ -9848,6 +9854,27 @@ function refreshAfterOverlayPark(){
  overlayParkRefreshes.delete(item);
  void pageRefresh.refresh(true);
 }
+// The "Starts" menu can keep the focus after it closes, so only an open menu is in use.
+const startMenuInUse='[data-start-delay-choice]'+(CSS.supports('selector(:open)') ? ':open' : ':focus');
+function sequenceFieldInUse(item){
+ const sequence=item && recordDetails(item)?.querySelector('[data-sequence]');
+ if(!sequence) return false;
+ return sequence.contains(document.activeElement?.closest('[data-link-add],[data-start-delay-custom]') ?? null) ||
+  Boolean(sequence.querySelector(startMenuInUse));
+}
+const heldSequenceViews=new WeakSet();
+function sequenceFieldHoldsRefresh(view){
+ if(!sequenceFieldInUse(view.openItem)) return false;
+ if(!heldSequenceViews.has(view)) void refreshAfterSequenceField(view);
+ return true;
+}
+async function refreshAfterSequenceField(view){
+ heldSequenceViews.add(view);
+ do await new Promise(resolve=>setTimeout(resolve,200));
+ while(saving || sequenceFieldInUse(view.openItem));
+ heldSequenceViews.delete(view);
+ void pageRefresh.refresh(true);
+}
 // A failed batch needs the complete page even if an editor holds the first retry.
 const recoveryEditor=new MutationObserver(()=>{
  if(listEditorOpen()) return;
@@ -9867,6 +9894,12 @@ function refreshAfterListSave(needed){
  if(listOverlayBlocksRefresh()){refreshAfterOverlayPark();return;}
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
+}
+// A check found the save. End only the reason that the page could not confirm it.
+function endUnconfirmedSave(notices){
+ for(const notice of document.querySelectorAll(notices))
+  if(notice.textContent===reviewUnconfirmedSave) showActionFailure(notice);
+ refreshAfterListSave(true);
 }
 let parkExpiryTimer,parkExpiryOwed=false;
 const parkExpiryObserver=new MutationObserver(refreshAfterParkExpiry);
@@ -10426,7 +10459,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
   const sequence=detail.querySelector('[data-sequence]');
-  if(sequence) installSequenceHolds(sequence);
+  if(sequence){installSequenceHolds(sequence);keepSequenceState(item,view);}
   if(!form){
    bindActionWordsRetries(item,view);
    const notice=detail.querySelector('[data-send-status]');
@@ -10447,6 +10480,34 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
   const old=detail.querySelector('[data-old-detail]');
   if(old) void replaceOldDetail(key,view,old);
+}
+const shownSequences=new WeakMap();
+/** A new Sequence section takes the refusal text and the open add box, with its words, from the section it replaces. */
+function keepSequenceState(item,view,typing={}){
+ if(item!==view.openItem) return;
+ const section=recordDetails(item).querySelector('[data-sequence]'),session=view.openSession;
+ const previous=shownSequences.get(view);
+ shownSequences.set(view,{section,session});
+ if(!previous || previous.session!==session || previous.section===section) return;
+ const error=previous.section.querySelector('[data-unlink-error]');
+ if(!error.hidden) sequenceError(section,error.textContent);
+ const add=previous.section.querySelector('[data-link-add]');
+ if(add.hidden) return;
+ const button=previous.section.querySelector('[data-sequence-add][aria-expanded="true"]');
+ const numbers=control=>[...control.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
+  .map(card=>card.dataset.sequenceNumber);
+ const shown=numbers(button),places=[...section.querySelectorAll(
+  '.sequence-step:not([hidden]) [data-sequence-add="'+button.dataset.sequenceAdd+'"]')];
+ const place=places.find(next=>numbers(next).some(number=>shown.includes(number))) ?? places.at(-1);
+ if(!place) return;
+ const words=add.querySelector('[data-link-add-input]'),input=openSequencePicker(place,words.value);
+ if(typing.field!==words) return;
+ input.focus({preventScroll:true});
+ input.setSelectionRange(...typing.cursor);
+ // The new list keeps the match that nate selected.
+ const matches=box=>box.querySelector('[data-link-add-matches]');
+ matches(section).replaceChildren(...matches(add).childNodes);
+ showLinkMatches(input,true);
 }
 
 const linkedChangeLoads=new WeakMap();
@@ -10603,6 +10664,7 @@ function bindLinkedChange(card,view){
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
+   foundSaved:()=>endUnconfirmedSave('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]'),
    finished:()=>{
     saving--;
     pendingChangeVerdicts.delete(key);
@@ -10687,12 +10749,12 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    refreshQueuedWork(item,snapshot);
    return;
   }
-  const deferForPark=()=>{
-   if(!dateTimePickerOpen(shown)) return false;
+  const deferForField=()=>{
+   if(!dateTimePickerOpen(shown)) return sequenceFieldHoldsRefresh(view);
    overlayParkRefreshes.add(item);
    return true;
   };
-  if(deferForPark()) return;
+  if(deferForField()) return;
   if(next && (replaceDetails || changesChanged)){
    const opened=openLinkedChanges(previous);
    // Keep the current fields editable until the refreshed cards are ready.
@@ -10702,7 +10764,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     }));
   }
   await waitForStudioPointerHold();
-  if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
+  if(!current() || !view.currentItemRequest(request) || deferForField()) return;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
   const focusChanged=replaceDetails ? shown.contains(focused) :
@@ -11019,28 +11081,32 @@ function bindStudioQuestion(item,card,form,view){
   const submittedDraft=rememberReviewDraft(form,true);
   const asks=action==='question',closes=action==='answer' || asks;
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
-  const preview=closes && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{undoPressed(){
+  const staysInPlace=asks && sendKeepsRow(resultItem,tableView,true);
+  const preview=closes && !staysInPlace && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!staysInPlace,undoPressed(){
    if(!asks) return;
    stops.askEnded(key,false);
    preview?.restore();
    tableView.applyAction();
    return ()=>{stops.ask(key);preview?.hide();};
   }});
+  startListSave();
+  // The item closes at the press. Its row shows the result of the save.
+  if(asks) view.closeCard(key);
   const submission=tableView.startAction(resultItem,{questionKey});
   let saved=false;
-  startListSave();
   showNotice('');
   if(asks){
-   // The item closes at the press. Its row shows the result of the save.
    stops.ask(key);
-   (preview ?? hold).hide();
-   view.closeCard(key);
+   if(!staysInPlace) (preview ?? hold).hide();
    focusAfterAsk(key);
   }
   const refuse=async reason=>{
    // A failed question shows above the rows, because the item is closed.
-   tableView.showActionResult(resultItem,asks ? submission : undefined,'Item '+item.dataset.number,{kind:'failure',message:reason,questionKey});
+   // Its reason stays there after an action on a different item.
+   const label='Item '+item.dataset.number;
+   tableView.showActionResult(resultItem,asks ? submission : undefined,label,
+    {kind:'failure',message:reason,questionKey,hiddenMessage:asks ? label+': '+reason : undefined});
    if(view!==tableView && !asks){
     showNotice(reason);
     await refreshRefusedListOverlay(item,view,{questionKey});
@@ -11048,7 +11114,7 @@ function bindStudioQuestion(item,card,form,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
-   sending:stored=>{setCardSubmitting(form,true);if(stored){hold.preview();preview?.hide();}},
+   sending:stored=>{setCardSubmitting(form,true);if(stored && !staysInPlace){hold.preview();preview?.hide();}},
    confirmedSave:result=>{
     saved=true;
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
@@ -11066,6 +11132,12 @@ function bindStudioQuestion(item,card,form,view){
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
+   foundSaved:result=>{
+    if(asks && !result.words_saved) return;
+    tableView.clearQuestionNotice(resultItem,questionKey,reviewUnconfirmedSave);
+    if(asks){stops.ask(key);void stops.askEnded(key,true);}
+    endUnconfirmedSave('[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]');
+   },
    recover:async reason=>{
     if(view===tableView && !asks) await loadStudioQuestion(item,card,view);
     await refuse(reason);
@@ -11074,7 +11146,7 @@ function bindStudioQuestion(item,card,form,view){
     hold.restore();
     // An answered question stays off the page until the next refresh brings its saved state.
     if(!saved) preview?.restore();
-    else if(closes && !preview) holdCard(resultItem).hide();
+    else if(closes && !staysInPlace && !preview) holdCard(resultItem).hide();
     saving--;
     view.preserveRecordRowTop(()=>{
      if(saved && closes && !asks){
@@ -11182,9 +11254,7 @@ async function replaceOldDetail(key,view,old){
   return row?.dataset.key===key && view.openSession===session && old.hasAttribute('data-old-detail') &&
    recordDetails(row).contains(old) ? row : null;
  };
- // The current detail closes the add box and the custom wait, so the old detail stays while the cursor is in one.
- const inSequenceField=row=>recordDetails(row).contains(document.activeElement?.closest('[data-link-add],[data-start-delay-custom]') ?? null);
- const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || inSequenceField(row);
+ const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
  try{
   while(shown()){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
@@ -11825,15 +11895,17 @@ function bindAgentReply(form,item,view){
  };
  form.restoreReply();
  // The row and an open item window can both show this form.
- const showDraft=()=>{
+ // The copy that nate types in keeps its cursor, because it does not change.
+ const showDraft=typed=>{
   const shown=studioCopies(item.dataset.key).map(copy=>recordDetails(copy)
    .querySelector('[data-agent-reply="'+CSS.escape(form.dataset.agentReply)+'"]'));
-  for(const copy of new Set([form,...shown])) copy?.restoreReply?.();
+  for(const copy of new Set([form,...shown])) if(copy!==typed) copy?.restoreReply?.();
  };
  field.addEventListener('input',()=>{
   sync();
   if(field.value) agentDrafts.set(key,{words:field.value});
   else {agentDrafts.delete(key);queueMicrotask(releaseDraftRows);}
+  showDraft(form);
  });
  form.addEventListener('submit',async event=>{
   event.preventDefault();
@@ -12511,12 +12583,17 @@ function bindFeedbackForm(form,view=tableView){
     if(releasesLink) restoreLink=view.releaseLink(key);
     return view.startAction(item,{redraw:!changesPriority});
    };
-   // An answer to a request in Needs me leaves the list. Other words keep the item in its place.
-   // All shows each item, so a question keeps its item there.
    const keepChoiceDraft=action==='tell' && recordDetails(item).querySelector('.list-ask [name="answer"]');
-   const staysInPlace=keepChoiceDraft || (action==='tell' || asksQuestion) && !['needs-me','question'].includes(listRowChip(item.dataset)) ||
-    asksQuestion && view===tableView && closedRowsSelection?.active.show==='all';
+   const staysInPlace=keepChoiceDraft || (action==='tell' || asksQuestion) && sendKeepsRow(item,view,asksQuestion);
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
+   // A question closes its item. Without a row, the reason of a failed save shows above the rows.
+   const resultView=asksQuestion ? tableView : view;
+   const showUnsaved=(message,undone,shownSubmission)=>{
+    const label='Item '+item.dataset.number;
+    // The reason of a question stays above the rows after an action on a different item.
+    resultView.showActionResult(item,shownSubmission,label,{kind:undone ? 'undone' : 'failure',message,
+     hiddenMessage:asksQuestion && !undone ? label+': '+message : undefined});
+   };
 ''', WorkPreview(r'''   if(action==='approve-plan'){
     if(view===tableView) keepInShow(item);
     startRunningPlan(notice,submitter.textContent);
@@ -12933,9 +13010,10 @@ function bindFeedbackForm(form,view=tableView){
     const unknownRead=questionRead && !saved && !refused && !undone;
     if(!latestRequest()){
      if(unknownRead) reportReadFailure(error);
-     if(staysInPlace && !saved){
-      hold.restore();restoreAnswering();
-      view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:undone ? 'undone' : 'failure',message:error.message});
+     if((staysInPlace || asksQuestion) && !saved){
+      hold.restore();
+      if(staysInPlace) restoreAnswering();
+      showUnsaved(error.message,undone);
      }
      return;
     }
@@ -13025,14 +13103,9 @@ function bindFeedbackForm(form,view=tableView){
       if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim() ||
        error.message===''' + json.dumps(the_list.QUESTION_CHANGED_REFUSAL) + r'''){
        const prefix=repairRequests.get(key)?.accepted && rejectsRepair && !refused ? 'Delivery not confirmed: ' : '';
-       const label='Item '+item.dataset.number;
        if(!unknownRead){
         const reason=refused ? unsentListWords(error.message,refusedWords) : error.message;
-        const message=undone ? error.message : prefix+reason;
-        // A question closed its item. Without a row, the reason shows above the rows.
-        const [resultView,resultSubmission]=asksQuestion && view!==tableView ?
-         [tableView,tableView.startAction(item,{redraw:false})] : [view,submission];
-        resultView.showActionResult(item,resultSubmission,label,{kind:undone ? 'undone' : 'failure',message});
+        showUnsaved(undone ? error.message : prefix+reason,undone,submission);
        }
       }
      }
@@ -14196,7 +14269,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!current()) return;
  await applyDelivery(response);
  if(!current() || pageRefresh.pageHidden()) return;
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen());
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen() ||
+  sequenceFieldInUse(tableView.openItem));
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -14241,7 +14315,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  }
  const held=()=>!saveAllowsApply() || editorHoldsRefresh() ||
   document.querySelector('.schedule-dialog[open]') ||
-  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
+  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || sequenceFieldHoldsRefresh(tableView) ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
    !hasStudioQuestionUpdate(tableView.openItem,fresh && tableView.openItem &&
     rowIn(fresh,tableView.openItem.dataset.key)));
@@ -14793,7 +14867,11 @@ function listOverlayView(item,source){
   installOwnItemResult:(saved,_revision,render)=>{if(current() && request===saved) update(render);},
   startItemRequest:key=>(request={key}),
   currentItemRequest:saved=>current() && request===saved,
-  startAction:()=>notice(''),
+  // The rows can show an old reason of the item.
+  startAction:()=>{
+   notice('');
+   return tableView.startAction(rowIn(content,item.dataset.key) ?? item,{redraw:false});
+  },
   showActionResult:(_item,_submission,_label,result)=>{if(current()) notice(result.message);},
   savedItemError:()=>notice('Saved; the item could not refresh.'),
   closeCard:()=>{if(current()) closeListCard();},
@@ -14964,6 +15042,8 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
   item.querySelector('.go-failure')?.remove();
   const openDetails=source.openDetails;
   if(openDetails) detail.replaceChildren(...[...openDetails.childNodes].map(node=>node.cloneNode(true)));
+  // Only the row keeps the words of its open add box.
+  closeSequencePicker(detail);
   if(!detail.querySelector('[data-list-item-content]')){
    const cached=linkedListDetails.get(source);
    detail.innerHTML=cached && cached.version===source.dataset.listCardVersion ? cached.text : '';
@@ -15436,12 +15516,16 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
   }
   if(typeof result.sequence_html!=='string') throw new Error('The saved Sequence could not be displayed.');
   saved=true;
-  if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
-   const current=detail.querySelector('[data-sequence]');
-   const template=document.createElement('template');template.innerHTML=result.sequence_html;
-   if(current) current.replaceWith(...template.content.childNodes);
-   else detail.querySelector('.list-item-fields')?.after(template.content);
-  });
+  if(reading && view.currentItemRequest(reading)){
+   const field=document.activeElement,cursor=[field?.selectionStart,field?.selectionEnd,field?.selectionDirection];
+   view.updateItemDetail(view.openItem,detail=>{
+    const current=detail.querySelector('[data-sequence]');
+    const template=document.createElement('template');template.innerHTML=result.sequence_html;
+    if(current) current.replaceWith(...template.content.childNodes);
+    else detail.querySelector('.list-item-fields')?.after(template.content);
+   });
+   keepSequenceState(view.openItem,view,{field,cursor});
+  }
  }catch(error){if(!(error instanceof SendUndone)) showError?.(error.message,error.sequenceRestoreFailed);}
  finally{
   linkedItemSaves.delete(key);
@@ -15642,17 +15726,30 @@ async function previewSequenceEdit(editor,label,save){
  try{await save();}
  finally{preview.remove();editor.hidden=false;}
 }
-function toggleSequencePicker(button){
- const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
- if(sequenceIsSaving(section,recordFromDetail(button).dataset.key)) return;
- const previous=section.querySelector('[data-sequence-add][aria-expanded="true"]');
- previous?.setAttribute('aria-expanded','false');
- add.hidden=previous===button;
- if(add.hidden){hideLinkMatches(add);return;}
+function openSequencePicker(button,words=''){
+ const add=button.closest('[data-sequence]').querySelector('[data-link-add]'),input=add.querySelector('[data-link-add-input]');
+ add.hidden=false;
  button.setAttribute('aria-expanded','true');
  button.closest('.sequence-step').querySelector('.sequence-tools').before(add);
- const input=add.querySelector('[data-link-add-input]');
- input.value='';input.focus({preventScroll:true});
+ input.value=words;
+ return input;
+}
+/** Close the open add box and give its button. */
+function closeSequencePicker(detail){
+ const button=detail.querySelector('[data-sequence-add][aria-expanded="true"]');
+ if(!button) return null;
+ const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
+ button.setAttribute('aria-expanded','false');
+ add.hidden=true;add.querySelector('[data-link-add-input]').value='';
+ hideLinkMatches(add);sequenceError(section,'');
+ return button;
+}
+function toggleSequencePicker(button){
+ const section=button.closest('[data-sequence]');
+ if(sequenceIsSaving(section,recordFromDetail(button).dataset.key)) return;
+ if(closeSequencePicker(section)===button) return;
+ const input=openSequencePicker(button);
+ input.focus({preventScroll:true});
  showLinkMatches(input);
 }
 /** Item 1089: show the page rows that match the typed number or words, without the item and its links. */
@@ -15713,8 +15810,13 @@ async function linkListItem(add,picked=null){
  const column=[...add.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
   .map(card=>Number(card.dataset.sequenceNumber));
  sequenceError(section,'');hideLinkMatches(add);
- await previewSequenceEdit(add,'#'+number,()=>saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
-  freshListRequest(signed.request),message=>sequenceError(section,message)));
+ let saved=false;
+ await previewSequenceEdit(add,'#'+number,async()=>{
+  saved=await saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
+   freshListRequest(signed.request),message=>sequenceError(section,message));
+ });
+ // This section can stay until the next refresh, which must not find an open box or the saved words.
+ if(saved) closeSequencePicker(section);
 }
 document.addEventListener('input',event=>{
  const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');

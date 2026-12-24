@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -79,6 +80,15 @@ AWAITING: dict[str, object] = {"kind": "enrolled_awaiting_first_touch", "phase":
 EARLIER = "01a15ec6-0000-7000-8000-000000000001"
 ACTIVE_EARLIER: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": EARLIER, "coordination_run_id": RUN, "phase": "15", "phase_start_head": "f" * 40}}
+
+CAN_SKIP = "The next shell command can skip a file"
+
+
+def full_disk() -> contextlib.AbstractContextManager[object]:
+    """Each write of the record fails."""
+    from scripts.lib import atomic_file
+
+    return mock.patch.object(atomic_file, "write_text_atomic", side_effect=OSError(errno.ENOSPC, "No space left on device"))
 
 
 def wait_for_the_limit(*_arguments: object) -> None:
@@ -1047,6 +1057,18 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual(self.shell_hook().stdout, "")
                 self.assertEqual([call["argv"] for call in self.berth_calls()][before:], [hook, *calls])
 
+    def test_a_report_with_no_held_file_lets_the_next_holder_give_a_notice(self) -> None:
+        new = self.checked_file()
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
+        self.quiet_answer(new)
+        self.assertEqual(self.shell_hook().stdout, "")
+        line = "cargo-berth added src/free.rs to reservation own-1"
+        self.hook_answer(line, stop=False, foreign_held_files=[])
+        self.assert_overlap_notice(line)
+        self.other_unit_holds(Path("/tmp/worker"))
+        self.quiet_answer(new)
+        self.assert_overlap_notice(f"{new}: held by /tmp/worker")
+
     def test_a_refusal_keeps_the_overlap_report_of_cargo_berth(self) -> None:
         # List 6006: the command also changed a file that no files list has.
         self.open_second_phase()
@@ -1055,10 +1077,16 @@ class BerthHookTests(unittest.TestCase):
         new = self.checked_file()
         unlisted = self.repo / "src" / "unlisted.rs"
         _ = unlisted.write_text("fn b() {}\n")
+        refusal = "src/unlisted.rs is in no single open phase's files list"
+        with self.subTest("full disk"), full_disk():
+            output = self.shell_hook_here()
+            self.assertEqual((output.get("continue"), output.get("decision")), (False, "block"))
+            for text in (incursion(new), refusal, "could not clear its record", "No space left on device", CAN_SKIP):
+                self.assertIn(text, str(output["stopReason"]))
         output = cast(dict[str, object], json.loads(self.shell_hook().stdout))
         self.assertEqual((output["continue"], output["decision"]), (False, "block"))
         self.assertIn(incursion(new), str(output["stopReason"]))
-        self.assertIn("src/unlisted.rs is in no single open phase's files list", str(output["stopReason"]))
+        self.assertIn(refusal, str(output["stopReason"]))
         unlisted.unlink()
         self.assert_next_command_names(new)
 
@@ -1131,6 +1159,57 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((answer["continue"], answer["decision"]), (False, "block"))
         for text in (cause, "did not finish in 1 seconds. The next shell command can skip a file"):
             self.assertIn(text, str(answer["stopReason"]))
+
+    def test_the_clear_after_the_time_limit_or_a_fault_has_its_own_limit(self) -> None:
+        from scripts.lib import atomic_file
+
+        def wait_with_a_limit(*_arguments: object) -> None:
+            # Without a limit, this write ends at once, and the answer has no CAN_SKIP.
+            if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+                wait_for_the_limit()
+
+        _ = self.checked_file()
+        (self.root / "answer.json.hook").unlink()
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        fault = RuntimeError("the recorder state is old")
+        for waits, seconds, told in (("hook", berth_bound.ANSWER_SECONDS + 0.1, "did not finish in 0.1 seconds"),
+                                     ("", berth_bound.BERTH_HOOK_SECONDS, str(fault))):
+            with (self.subTest(told=told),
+                  mock.patch.dict(self.environment, {"FAKE_BERTH_WAITS": waits}),
+                  mock.patch.object(berth_edit_check, "check_edit", side_effect=fault),
+                  mock.patch.object(berth_bound, "CLEAR_SECONDS", 0.1),
+                  mock.patch.object(atomic_file, "write_text_atomic", wait_with_a_limit)):
+                answer = str(self.shell_hook_here(seconds)["systemMessage"])
+                self.assertIn(told, answer)
+                self.assertIn(CAN_SKIP, answer)
+
+    def test_a_failed_write_of_the_record_reaches_the_worker(self) -> None:
+        new = self.checked_file()
+
+        def assert_told(field: str, *texts: str) -> None:
+            with full_disk():
+                answer = str(self.shell_hook_here().get(field))
+            for text in (*texts, "No space left on device"):
+                self.assertIn(text, answer)
+            for text in (CAN_SKIP, "Tell your unit director"):
+                self.assertEqual(answer.count(text), 1, answer)
+
+        with self.subTest("the clear at a stop"):
+            cause = "DRIFT ATTRIBUTION REQUIRED: src/lib.rs needs one of two reservations."
+            self.hook_answer(cause, stop=True, stop_causes=["attribution_required"])
+            assert_told("stopReason", cause)
+        with self.subTest("the clear and the record at an overlap stop"):
+            _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+            self.hook_answer(incursion(new), stop=True)
+            assert_told("systemMessage", incursion(new), "could not clear its record", "its record was not written")
+        with self.subTest("the record after an overlap"):
+            self.quiet_answer(new)
+            assert_told("systemMessage", f"{new}: held by /tmp/worker")
+        with self.subTest("the end of the protection by another unit"):
+            _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
+            self.assertEqual(self.shell_hook().stdout, "")
+            self.quiet_answer()
+            assert_told("systemMessage", "The check of the changed files failed")
 
     def test_a_fault_in_the_check_reaches_the_worker(self) -> None:
         # List 6006: check_edit can raise OldRecorderState. The hook ended with a traceback and no answer.

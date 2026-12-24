@@ -449,6 +449,11 @@ class ItemWrites(ListPageFixture):
         self.assertEqual((result["Verdict"], result["Item"]), (review.WITHDRAWN, self.identity))
         self.assertEqual(review.entry_keys(), {(self.identity, "bbbbbb12")})
 
+    def test_entry_keys_after_a_person_withdrew_the_rows(self) -> None:
+        for number, reason in (("C1", "Wrong item"), (self.native(), r"Wrong \| item <br> here")):
+            self.assertTrue(review.withdraw_row(self.path, number, reason, MOMENT, self.root))
+        self.assertEqual(review.entry_keys(), {(self.identity, merge) for merge in ("abcdef12", "bbbbbb12", "bcdef123")})
+
     def test_take_back_batch(self) -> None:
         native = self.native()
         review.record_review_log(self.path, native, REPLY.words, self.root, REPLY.who,

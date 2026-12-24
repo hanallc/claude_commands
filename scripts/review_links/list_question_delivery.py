@@ -154,6 +154,8 @@ def ask_question(
             if back and item.conversation is not None:
                 for message in item.conversation.messages:
                     if message.local_question == pending.question_id and message.request.startswith(prefix):
+                        the_list.ListQuestionStore(keeper, request, ask_recipient=pending.recipient_id(keeper)).save_request(
+                            item, request, pending)
                         return claim_saved_question(keeper, item, message, status, retry=True)
                 continue
             if pending.recipient_id(keeper) == receiver.identity:

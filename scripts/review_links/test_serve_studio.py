@@ -2788,8 +2788,9 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               patch.object(serve.ReviewLinksServer, "server_bind", autospec=True, side_effect=check_bind) as observed,
               patch.object(serve.ReviewLinksServer, "serve_forever") as serve_requests,
-              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO())):
             self.assertEqual(serve.main(["--port", "0"]), 0)
+        self.assertRegex(output.getvalue(), r"review-links: serving .*\nreview-links start: .*, Accounts program [\d.]+\n")
         observed.assert_called_once()
         serve_requests.assert_called_once()
 
