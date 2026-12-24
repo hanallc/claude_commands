@@ -7500,27 +7500,32 @@ def question_wait_minutes() -> tuple[int, int]:
     return settings.whole("question_answer.owner_minutes"), settings.whole("question_answer.producer_minutes")
 
 
+def _question_order_sent(receipt: Path, moved: datetime | None) -> datetime | None:
+    """Return the time of the order, or None. An order from before the question moved to its agent does not count."""
+    try:
+        # An unreadable receipt gives its file time.
+        sent = _stored_moment(receipt.read_text()) or datetime.fromtimestamp(receipt.stat().st_mtime, UTC)
+    except FileNotFoundError:
+        return None
+    return None if moved is not None and sent < moved else sent
+
+
 def _question_reminder_due(subject: str, question: question_record.Question, receipts: Path,
-                           moment: datetime) -> QuestionReminder | None:
+                           moment: datetime, moved: datetime | None = None) -> QuestionReminder | None:
     """Return the next order that is due, or None.
 
     The owner order comes first. The producer wait starts at the owner order's receipt,
-    so the owner always gets its full wait.
+    so the owner always gets its full wait. The waits start again when the question moved to another agent.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
-    owner_receipt = _question_receipt(receipts, subject, question.question_id, QuestionReminder.OWNER)
-    try:
-        owner_sent = _stored_moment(owner_receipt.read_text())
-    except FileNotFoundError:
-        asked = _stored_moment(question.asked_at)
-        if asked is None or moment < asked + timedelta(minutes=owner_minutes):
+    owner_sent = _question_order_sent(_question_receipt(receipts, subject, question.question_id, QuestionReminder.OWNER), moved)
+    if owner_sent is None:
+        start = moved or _stored_moment(question.asked_at)
+        if start is None or moment < start + timedelta(minutes=owner_minutes):
             return None
         return QuestionReminder.OWNER
-    if _question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER).exists():
+    if _question_order_sent(_question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER), moved):
         return None
-    if owner_sent is None:
-        # An unreadable receipt starts the wait at its file time.
-        owner_sent = datetime.fromtimestamp(owner_receipt.stat().st_mtime, UTC)
     if moment < owner_sent + timedelta(minutes=producer_minutes):
         return None
     return QuestionReminder.PRODUCER
@@ -7577,9 +7582,11 @@ def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.St
     receipt = _question_receipt(receipts, order.subject, order.question.question_id, order.reminder)
     text = _question_order_text(order, _stored_moment(order.question.asked_at),
                                 owner.name if owner is not None else "its owner")
-    key, saved = f"list-question-late:{receipt.name}", now().isoformat()
+    saved = now().isoformat()
     if order.reminder is QuestionReminder.NEXT_AGENT:
-        key, saved = f"{key}:{target.id}", f"{saved} {target.id}"
+        saved = f"{saved} {target.id}"
+    # Two orders of one question can go to two agents. The key names the agent and the owner of the wait.
+    key = ":".join(("list-question-late", receipt.name, target.id, *([order.owner] if order.owner is not None else [])))
     _ = _send_assignment_notice(target, text, urgent=True, once_key=key)
     receipts.mkdir(mode=0o700, exist_ok=True)
     write_text_atomic(receipt, saved + "\n", new_file_mode=0o600)
@@ -7654,10 +7661,10 @@ def _native_question_order(item: ListItem, native: NativeQuestion, keeper: staff
     if not route:
         raise ListError("No agent can answer the question.")
     try:
-        sent_at, _, holder = _question_receipt(
+        moved_at, _, holder = _question_receipt(
             receipts, item.id, question.question_id, QuestionReminder.NEXT_AGENT).read_text().strip().partition(" ")
     except FileNotFoundError:
-        sent_at, holder = question.asked_at, native.asked
+        moved_at, holder = "", native.asked
     held = next((number for number, row in enumerate(route) if row.id == holder), 0)
     subject = f"{item.id}-{question.question_id}"
     number = next((number for number, row in enumerate(route[held:], held)
@@ -7667,7 +7674,7 @@ def _native_question_order(item: ListItem, native: NativeQuestion, keeper: staff
     if receiver.id != holder:
         return QuestionOrder(item.id, place, native.question, QuestionReminder.NEXT_AGENT, staff.StaffId(holder),
                              receiver.id, command)
-    reminder = _question_reminder_due(item.id, replace(question, asked_at=sent_at), receipts, moment)
+    reminder = _question_reminder_due(item.id, question, receipts, moment, _stored_moment(moved_at))
     if reminder is None:
         return None
     following = next((row for row in route[number + 1:] if not _session_stopped(row)), route[-1])

@@ -567,7 +567,7 @@ class ChangeMoveTests(ListPageFixture):
         def record(target: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
             self.assertTrue(urgent)
             self.assertIn(f"on change {KEY} (List item {item.number})", text)
-            tag = once_key.removeprefix(f"list-question-late:{item.id}-").rpartition("-")[0]
+            tag = once_key.removeprefix(f"list-question-late:{item.id}-").partition(":")[0].rpartition("-")[0]
             self.assertIn(f"change_page.py answer-question --item {KEY} --question {tag} ", text)
             sent.append((target.id, tag))
 

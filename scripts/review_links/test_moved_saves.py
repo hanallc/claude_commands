@@ -1863,6 +1863,51 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertEqual(receivers(16), [last.id])
             self.assertIn(f"{producer.name} is not available.", sent[0][1])
 
+    def test_a_new_agent_gets_its_full_waits_after_the_orders_of_the_last_agent(self) -> None:
+        """The orders of the last agent do not count for the next agent. The question stays Late."""
+        for both_orders in (False, True):
+            with self.subTest(both_orders=both_orders):
+                saved, identity, keeper = self.runner_question("Why does the page show unknown?")
+                runner, producer, last = self.question_agents(saved)
+                store, members = list_records.item_store(keeper), staff.snapshot()
+                waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+                asked = datetime.fromisoformat(waiting.question.asked_at)
+                sent: list[tuple[staff.StaffId, str]] = []
+                accepted: list[tuple[int, staff.StaffId]] = []
+                keys: set[str] = set()
+                stop_at = 22 if both_orders else 12
+                stopped: set[staff.StaffId] = set()
+
+                def is_stopped(member: staff.StaffRow) -> bool:
+                    return member.id in stopped
+
+                def send(recipient: staff.StaffRow, _text: str, *, urgent: bool, once_key: str) -> None:
+                    """Drop a repeat, as the message sender does."""
+                    self.assertTrue(urgent)
+                    if once_key not in keys:
+                        keys.add(once_key)
+                        sent.append((recipient.id, once_key))
+
+                def late() -> bool:
+                    return the_list.question_late(list_records.load(keeper, identity), keeper)
+
+                with (patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                      patch.object(the_list, "_send_assignment_notice", side_effect=send)):
+                    for minute in range(1, 61):
+                        if minute >= stop_at:
+                            stopped.add(runner.id)
+                        sent.clear()
+                        with (patch.object(the_list, "now", return_value=asked + timedelta(minutes=minute)),
+                              patch.object(the_list, "_session_stopped", side_effect=is_stopped)):
+                            the_list.remind_unanswered_questions(store, members)
+                        accepted.extend((minute, recipient) for recipient, _ in sent)
+                        if both_orders and minute >= 20:
+                            self.assertTrue(late())
+                moved = stop_at + 1
+                before = [(10, runner.id), (20, producer.id)] if both_orders else [(10, runner.id)]
+                self.assertEqual(accepted, [*before, (moved, producer.id), (moved + 10, producer.id), (moved + 20, last.id)])
+                self.assertTrue(late())
+
     def test_each_agent_on_the_route_can_answer_and_the_first_answer_stays(self) -> None:
         saved, identity, keeper = self.runner_question("Why does the page show unknown?")
         runner, producer, last = self.question_agents(saved)
