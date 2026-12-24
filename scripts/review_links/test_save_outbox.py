@@ -74,6 +74,9 @@ class SaveOutboxTests(unittest.TestCase):
         self.uploads: dict[str, list[tuple[str, str, bytes, str]]] = {}
         self.hanging = threading.Event()
         self.without_storage = False
+        self.page_copies: list[dict[str, object]] = []
+        self.copy_sent = threading.Event()
+        self.image_reads = 0
 
     def apply(self, request: str, body: bytes) -> None:
         with self.lock:
@@ -119,6 +122,9 @@ class SaveOutboxTests(unittest.TestCase):
                         self.reply('{"pending":true}', 202, "pending")
                     else:
                         self.reply('{"saved":true}', outcome="result")
+                elif "capture_key=" in self.path:
+                    case.image_reads += 1
+                    self.reply("snapshot", (202, 404, 200)[min(case.image_reads, 3) - 1])
                 elif self.path.startswith("/console/review/new-item"):
                     self.reply('{"token":"fresh","page_owner":"owner","recipients":[{"id":"owner","name":"sdlc","proposal":true}]}')
                 else:
@@ -127,7 +133,13 @@ class SaveOutboxTests(unittest.TestCase):
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 if self.path == "/console/review/new-item":
-                    if not cast(dict[str, object], json.loads(body)).get("request_id"):
+                    fields = cast(dict[str, object], json.loads(body))
+                    if "page_capture" in fields:
+                        case.page_copies.append(fields)
+                        self.reply("{}", 503 if len(case.page_copies) == 1 else 202)
+                        case.copy_sent.set()
+                        return
+                    if not fields.get("request_id"):
                         self.reply("{}")
                         return
                     request = self.headers["X-Undo-Request"]
@@ -450,6 +462,57 @@ choose('Dark');choose('Blue');choose('Light');
         _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
         self.until("!localStorage.length")
         self.assertEqual(list(self.applications.values()), [[b"words=Dark"], [b"words=Light"]])
+
+    def test_a_send_before_the_page_copy_is_ready_keeps_its_picture(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_workflow_fixture(folder)
+        _ = write_config_fixture(folder / "review_links.conf")
+        with patch.dict(os.environ, CONF_DIR=str(folder)):
+            dialog = new_item_dialog.render()
+        self.pages["/new"] = """<body><main><h1>Review</h1><div data-page-owner="review"><button data-owner-new>New item</button></div></main>
+<script>
+const stream=Blob.prototype.stream,gate=new Promise(done=>{window.finishCopy=done;});
+Blob.prototype.stream=function(){
+ return stream.call(this).pipeThrough(new TransformStream({async transform(chunk,controller){
+  await gate;
+  controller.enqueue(chunk);
+ }}));
+};
+</script>""" + dialog
+        self.pages["/frame"] = "<script>" + OUTAGE + "</script>" + self.pages["/console"] + '<iframe src="/new" width="900" height="700"></iframe>'
+        self.release.set()
+        for finished in (True, False):
+            with self.subTest(finished=finished), self.browser.page(self.origin + "/frame", 1000, 760):
+                self.first.clear()
+                self.confirmed.clear()
+                self.uploads.clear()
+                self.until("document.querySelector('iframe')?.contentDocument?.readyState==='complete' && "
+                           + "document.querySelector('iframe').contentDocument.querySelector('[data-owner-new]')")
+                _ = self.browser.script("document.querySelector('iframe').contentDocument.querySelector('[data-owner-new]').click();", [])
+                self.until("document.querySelector('iframe').contentDocument.querySelector('dialog[open] [data-recipients] input:checked')")
+                _ = self.browser.script("""
+const dialog=document.querySelector('iframe').contentDocument.querySelector('dialog[open]'),field=dialog.querySelector('textarea');
+field.value='Move the gate.';
+field.dispatchEvent(new Event('input',{bubbles:true}));
+dialog.querySelector('[type=submit]').click();
+""", [])
+                self.assertTrue(self.confirmed.wait(20))
+                self.assertEqual(self.uploads, {})
+                copies = len(self.page_copies)
+                if finished:
+                    _ = self.browser.script("document.querySelector('iframe').contentWindow.finishCopy();", [])
+                    self.assertTrue(self.copy_sent.wait(20))
+                _ = self.browser.script("document.querySelector('iframe').remove();", [])
+                self.until("!saveOutbox.active.size && !localStorage.length")
+                (hold, number, picture, _), = self.uploads["Screenshot.png"]
+                self.assertEqual((hold, number, picture), (self.posts[-1][0], "1", b"snapshot" if finished else b""))
+                if finished:
+                    # The server was busy one time, and its first image failed.
+                    self.assertEqual((len(self.page_copies), self.image_reads), (3, 3))
+                    self.assertEqual({copy["token"] for copy in self.page_copies}, {"fresh"})
+                    self.assertEqual(len({str(copy["capture_key"]) for copy in self.page_copies}), 1)
+                else:
+                    self.assertEqual(len(self.page_copies), copies)
 
     def test_new_item_keeps_words_without_storage(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

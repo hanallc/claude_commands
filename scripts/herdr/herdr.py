@@ -6451,8 +6451,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     session_id = ("" if isinstance(destination, ForkTab) else
                   next((agent_arguments[index + 1] for index, argument in enumerate(agent_arguments[:-1])
                         if argument in {"--resume", "--session-id", "resume"}), ""))
-    resuming_with_prompt = isinstance(opening, OpeningPrompt) and (
-        "--resume" in agent_arguments or kind == "codex" and "resume" in agent_arguments)
+    resuming = "--resume" in agent_arguments or kind == "codex" and "resume" in agent_arguments
+    resuming_with_prompt = isinstance(opening, OpeningPrompt) and resuming
     reuse_client = not isinstance(client, LaunchClientSource)
     client = Herdr(name) if isinstance(client, LaunchClientSource) else client
     member = ""
@@ -6477,7 +6477,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                                        unset_environment=prepared.unset_environment - {dialog})
                 if (owner.kind != "session" and kind in ("claude", "codex")
                         and isinstance(configured, member_launch.LaunchWithoutStaff)):
-                    configured = member_launch.configured_launch(owner.id, worker_family=kind)
+                    configured = member_launch.configured_launch(owner.id, worker_family=kind,
+                                                                 resume_family=kind if resuming else "assigned")
             observed = (read_conversation(session_id, kind,
                         **({"codex": codex} if isinstance(codex, CodexConversations) else {}))
                         if session_id else StoppedConversation())

@@ -2085,7 +2085,6 @@ class _RenameProofs:
 
 def _rust_renames(repo: Path, ledger: style_ledger.Ledger, ticket: str, approved: ApprovedTicket,
                   base: str, snapshot: str) -> _RenameProofs:
-    revision = ledger.selection_revision()
     ids = [finding.finding_id for finding in approved.findings if finding.kind == "rename"]
     if not ids:
         return _RenameProofs({}, {})
@@ -2093,9 +2092,6 @@ def _rust_renames(repo: Path, ledger: style_ledger.Ledger, ticket: str, approved
                          policy=str(Path(approved_renames.__file__).with_name("rename_policy.toml")),
                          snapshot=snapshot, ids=ids, moves={move.old: move.new for move in approved.moves},
                          comparison={"kind": "gate", "ticket": ticket, "base": base or git(repo, "rev-parse", "HEAD").strip()})
-    observed = "absent" if revision is None else {"revision": revision}
-    if reply.get("revision") != observed or ledger.selection_revision() != revision:
-        raise style_ledger.CheckCouldNotRun("the ledger changed during the gate rename proof")
     applied: dict[str, AppliedCheck] = {}
     blocked: dict[str, OuterBindingBlocked | OuterBindingUnproved] = {}
     try:
@@ -4874,6 +4870,7 @@ def main(argv: list[str]) -> int:
     args = cast(PlanArguments, parser.parse_args(argv))
     if args.command in ("next-phase", "gate", "split"):
         style_ledger.load_action_modules("style.coverage_report", "direct.phase_reservation", "berth.work_name", "lib.scratch")
+        style_ledger.load_decision_modules()
     if args.command == "next-phase":
         style_ledger.load_action_modules("prioritize.renumber", "whoami.quota_state")
     elif args.command == "gate":

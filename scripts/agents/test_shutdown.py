@@ -43,6 +43,7 @@ from scripts.production import (
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
 from scripts.whoami import quota_state
+from scripts.worktree import worktree_records, worktrees
 
 if TYPE_CHECKING:
     from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -301,6 +302,38 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         self.assertTrue(self.integration.is_dir())
         self.assertTrue(self.git("branch", "--list", "integration"))
         self.assertTrue(self.git("ls-remote", "--heads", "origin", "integration"))
+
+    def test_retirement_saves_a_tip_that_only_the_merge_branch_holds(self) -> None:
+        origin = self.root / "origin.git"
+        _ = subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=self.environment, check=True)
+        _ = self.git("remote", "add", "origin", str(origin))
+        feature = self.root / "feature"
+        _ = self.git("worktree", "add", "-qb", "feature", str(feature), "integration")
+        tip = commit_repository(feature, "Feature", allow_empty=True, env=self.environment)
+        _ = self.git("-C", str(self.integration), "merge", "-q", "--ff-only", "feature")
+        _ = self.git("push", "-q", "origin", "main", "integration", "feature")
+        unit = fixture_member("unit", name="feature", parent=self.owner.id,
+                              worktree=staff.PresentWorktree(remote.local_machine(), feature))
+        settings_path = self.root / "production.conf"
+        _ = write_config_fixture(settings_path, "retire_command_timeout_seconds=5\n")
+        settings = conf.read(settings_path)
+        retiring = shutdown.RetiringUnit(production_doc.read_production(self.owner), unit.name, feature, "feature", unit)
+        hidden = f"refs/rescue/discarded/feature/{tip[:12]}"
+        with (redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as output,
+              patch.object(finished_output, "submit_unused_folder_sweep")):
+            checked = shutdown.retirement_check(retiring, settings=settings)
+            with patch.object(worktrees, "check_discard_ref", side_effect=worktree_records.Refused(1, "TEST copy fault")):
+                self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings),
+                                 ["TEST copy fault"])
+            self.assertTrue(feature.is_dir())
+            self.assertEqual(self.git("rev-parse", "refs/heads/feature").strip(), tip)
+            self.assertTrue(self.git("ls-remote", "--heads", "origin", "feature"))
+            self.assertEqual(shutdown.retirement_remove(retiring, checked, close_tabs=lambda: "", settings=settings), [])
+        self.assertFalse(feature.exists())
+        self.assertEqual(self.git("branch", "--list", "feature"), "")
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "feature"), "")
+        self.assertEqual(self.git("rev-parse", hidden).strip(), tip)
+        self.assertIn(f"{hidden}: git push origin {tip}:refs/heads/feature", output.getvalue())
 
     def test_retirement_git_keeps_the_checkout_prefix_after_its_parent_exits(self) -> None:
         tools = self.root / "retirement-git-bin"

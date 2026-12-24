@@ -79,7 +79,7 @@ class RemoteCallCancellation:
     ) -> subprocess.CompletedProcess[str]:
         with self._lock:
             if self._cancelled:
-                return subprocess.CompletedProcess(command, 255, "")
+                return subprocess.CompletedProcess(command, 255, "", "")
             child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)
             self._child = child

@@ -186,6 +186,8 @@ Its `conf_value` uses shell builtins for valid integer and text settings and cal
 
 `/tune` saves one user-approved setting through `scripts/lib/tune.py`.
 It validates the requested value and preserves the line's comments and spacing.
+In a file with sections, `<section>.<key>` selects the row. The key alone selects it only when one section has the key.
+`conf.full_name` gives the one name that the live writes, the waiting list, the save orders and the commit use.
 Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
@@ -1235,8 +1237,10 @@ New answers mark the navigation entry until the user visits the page.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
-  A filing with a stable key can receive one model refusal.
-  For List fields and `/new_item`, a fixed-rule refusal is that one refusal and also gives the model findings.
+  A filing with a stable key can receive one refusal by the model.
+  A fixed-rule refusal is that one refusal and also gives the model findings. The next draft that keeps the fixed rules passes.
+  A limit that the filing command checks itself, such as a title limit, counts in the same way.
+  The save of an answer of nate is different: it is never refused, so a fixed-rule finding goes directly to the rewrite.
   The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
   Fixed rules apply on every retry.
   A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
@@ -1879,8 +1883,14 @@ It compares unwrapped text with unwrapped text when it checks for changes or ver
 The watcher leaves the pane alone if the owner or prompt is uncertain.
 A password, passphrase, or token input field in or after the dialog prevents the watcher from pressing a key.
 The watcher saves the skip reason and time. It writes the reason to stderr.
+It logs each new decision on a prompt one time in `~/.local/state/notifier/stall-watch/fire.log`, which stays after the prompt ends.
+The decisions are `Escape sent`, `not refused: <reason>`, `refused` and `no refusal notice: <result>`.
+A logged reason holds no command text. It names the last line of the prompt when the watcher cannot read that line.
 It saves a screen excerpt only if the screen shows a verified permission dialog.
 The watcher accepts wrapped choice text below its numbered choice.
+It reads the last line of a prompt as key hints between `·` marks, such as `tab to amend · esc to cancel`.
+One hint must cancel or confirm. The order, the capitals, the other hints, a cut hint and a wrapped line do not matter.
+Text below that line means that the pane shows no prompt.
 The watcher records Escape against the dialog and tool call.
 It sends the notice only after the dialog clears and the transcript proves refusal before execution.
 Codex can expose an approval request ID in its event stream.
@@ -1919,7 +1929,8 @@ The watcher treats those prompts as ordinary permission prompts when it cannot i
 Quoted text in a grep pattern, a message, or a quoted heredoc does not match a listed prefix.
 After `prompt_alert_seconds` plus `prompt_grace_seconds`, it verifies the pane and compares the displayed command with the pending call.
 It recognizes the `Bash command`, `Bash command (unsandboxed)` and `Run command` layouts.
-It uses the pane's text style to separate the description from the command.
+If two dotted rules enclose the command, it compares the text between them without spaces and line breaks.
+Otherwise it uses the pane's text style to separate the description from the command.
 It excludes the ask-rule explanation and the auto mode countdown from the command comparison.
 It saves a pending attempt before it presses Escape.
 It logs the latest skip reason and time in the attempt and writes the reason to stderr.

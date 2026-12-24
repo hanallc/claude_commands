@@ -452,12 +452,13 @@ class ProposalIssueTests(unittest.TestCase):
         _ = self.issue.write_text(draft)
         with (mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               mock.patch.object(review, "review_question",
-                                return_value=review.QuestionAccepted("Use the new layout.")) as reader):
+                                return_value=review.QuestionReviewFailed("", ("Name the layout.",))) as reader):
             code, _, errors = self.run_cli("number", str(self.issue))
             self.assertEqual(code, 2)
-            self.assertIn("Revise the proposal draft. omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertIn("Name the layout.", errors)
             self.assertEqual(self.issue.read_text(), draft)
-            reader.assert_not_called()
+            reader.assert_called_once()
 
             _ = self.issue.write_text(VAULT_ISSUE + "\nUse the new layout.\n")
             code, _, errors = self.run_cli("number", str(self.issue))

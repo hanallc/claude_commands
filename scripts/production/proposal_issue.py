@@ -56,6 +56,8 @@ CLOSE_FIELDS = ("as_built", "reason", "date_closed")
 PROPOSED_RANKING = re.compile(r"^Proposed ranking:[^\r\n]*", re.MULTILINE)
 EMPTY_RANKING = re.compile(r"^Proposed ranking:[ \t]*(?=\r?$)", re.MULTILINE)
 NUMBER_FIELD = "proposal_id"
+# The move saves the close time of an item whose approved style decision still has open work.
+OPEN_AT_CLOSE = "open_at_close"
 NUMBER = re.compile(r"P(\d+)")
 # The vault keeps closed issues under archive/ beside the issues folder; their numbers stay taken.
 ARCHIVE = "archive"
@@ -689,13 +691,15 @@ def list_issue(path: Path, item: list_records.ListItem) -> Issue:
     fields["production_id"] = [production or owner]
     fields["title"] = [item.title]
     fields["body"] = [report.words]
-    fields["status"] = ["closed" if item.state is list_records.ItemState.CLOSED else "open"]
+    # A saved close time keeps the decision open only for that close. A later close ends it.
+    kept_open = isinstance(item.closed, datetime) and fields.get(OPEN_AT_CLOSE) == [item.closed.isoformat()]
+    fields["status"] = ["closed" if item.state is list_records.ItemState.CLOSED and not kept_open else "open"]
     if item.closing_words:
         fields["reason"] = [item.closing_words]
     backlog = (list_records.ItemState.NEW, list_records.ItemState.QUEUED, list_records.ItemState.SCHEDULED)
     fields["stage"] = ["backlog" if item.state in backlog else IN_PROGRESS_STAGE]
     for name, stamp in (("date_created", item.opened), ("date_modified", item.updated), ("date_closed", item.closed)):
-        if isinstance(stamp, datetime):
+        if isinstance(stamp, datetime) and name not in details["fields"]:
             fields[name] = [stamp.astimezone(user_zone()).date().isoformat()]
     if "waiting_why" in details:
         fields["waiting_why"] = [details["waiting_why"]]
@@ -1199,6 +1203,9 @@ def edit(path: Path, fields: dict[str, str], today: date, *, check: Callable[[],
             if fields.get("status") == "closed" and row.item.state is not list_records.ItemState.CLOSED:
                 closing = "\n".join(fields[name] for name in ("reason", "as_built") if fields.get(name))
                 closing = closing or "Closed the proposal."
+                saved.append("status")
+            elif fields.get("status") == "closed" and list_issue(path, row.item).value("status") == "open":
+                updates, _ = remove_fields(updates, (OPEN_AT_CLOSE,), path)
                 saved.append("status")
             if saved:
                 _save_text(path, updates, closing=closing)

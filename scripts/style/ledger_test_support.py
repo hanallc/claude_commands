@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -85,7 +85,7 @@ else:
             with (patch.object(proposals, "proposal_command", issue_command), patch.object(proposals, "renumber"),
                   patch.object(issue, "_file_list_report", wraps=issue._file_list_report) as report):
                 result = proposals.main(sys.argv[1:])
-                if sys.argv[1] == "file":
+                if sys.argv[1] == "file" and not issue.moved():
                     report.assert_called_once()
 if not before:
     raise AssertionError("The command did not reach the observed action")
@@ -450,6 +450,34 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
                     continue
 
 
+@contextmanager
+def _writes_after_each_read(database: Path) -> Generator[None]:
+    """Let another session write after each read of the Rust writer. A write lock of the writer keeps it out."""
+    writes = 0
+
+    def after[**P, T](read: Callable[P, T]) -> Callable[P, T]:
+        def run(*args: P.args, **options: P.kwargs) -> T:
+            nonlocal writes
+            result = read(*args, **options)
+            with closing(sqlite3.connect(database, timeout=0)) as peer:
+                try:
+                    with peer:
+                        _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                    writes += 1
+                except sqlite3.OperationalError as error:
+                    if str(error) != "database is locked":
+                        raise
+            return result
+        return run
+
+    decide = cast(Callable[..., object], getattr(style_ledger, "_decision"))
+    with (mock.patch.object(style_ledger, "_decision", after(decide)),
+          mock.patch.object(_rule_request, "read", after(_rule_request.read))):
+        yield
+    if not writes:
+        raise AssertionError("The other session did not write")
+
+
 @dataclass(frozen=True)
 class _Refusal:
     message: str
@@ -459,6 +487,7 @@ class WriterComparisonCase(unittest.TestCase):
     root: Path = Path()
     repo: Path = Path()
     ticket_sql: list[str] | None = None
+    other_writer: bool = False
 
     refusal_errors: ClassVar[tuple[type[Exception], ...]] = (style_ledger.LedgerError,)
 
@@ -472,14 +501,18 @@ class WriterComparisonCase(unittest.TestCase):
             self.ticket_sql.append(sql)
 
     def ledger_contents(self, ledger: style_ledger.Ledger) -> tuple[str, ...]:
+        """Each saved row. The revision counts the writes of another session too, so it is absent beside one."""
         with closing(sqlite3.connect(ledger.database)) as connection:
-            return tuple(connection.iterdump())
+            return tuple(line for line in connection.iterdump()
+                         if not (self.other_writer and line.startswith('INSERT INTO "ledger_revision"')))
 
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
                                exercise: Callable[[style_ledger.Ledger], object], *, coverage: bool = False,
-                               proves: tuple[str, ...] = (), read_only: bool = False,
+                               proves: tuple[str, ...] = (), read_only: bool = False, other_writer: bool = False,
                                resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
         """Compare each result and each saved row. Keep the exact write order separate from the named proofs.
+
+        With other_writer, the Rust writer runs once more, and another session writes after each read without the write lock.
 
         Run test_ticket_writer_* and test_style_ledger_*_comparisons.py with unittest. The inventory checks live action names.
         """
@@ -496,7 +529,8 @@ class WriterComparisonCase(unittest.TestCase):
                   mock.patch.object(style_ledger, "_now", return_value=recorded_at),
                   mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
                   _ticket_trace(statements, self.observe_ticket_sql),
-                  closing(style_ledger.Ledger(self.repo, database)) as ledger):
+                  closing(style_ledger.Ledger(self.repo, database)) as ledger,
+                  _writes_after_each_read(database) if self.other_writer else nullcontext()):
                 before = ledger.revision()
                 statements.clear()
                 try:
@@ -513,7 +547,8 @@ class WriterComparisonCase(unittest.TestCase):
                     self.assertFalse(called, f"Python called ticket actions {sorted(called)}")
                 if read_only:
                     self.assertIsNotNone(result, "A read-only comparison needs a result")
-                    self.assertEqual(ledger.revision(), before)
+                    if not self.other_writer:
+                        self.assertEqual(ledger.revision(), before)
                 else:
                     self.assertNotEqual(ledger.revision(), before)
                 self.assertEqual(tuple(cast(str, call.args[1]) for call in writer.call_args_list),
@@ -525,16 +560,23 @@ class WriterComparisonCase(unittest.TestCase):
 
         sources = (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST)
         outcomes: list[list[tuple[object, list[str]]]] = []
+
+        def compare(first: style_config.ReaderSource, second: style_config.ReaderSource | None, name: str) -> None:
+            database = self.root / f"{name}.sqlite"
+            with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+                original.backup(copy)
+            outcome = [run(first, database, actions, exercise, proves)]
+            if resume and second:
+                outcome.append(run(second, database, *resume, ()))
+            outcomes.append(outcome)
+            self.assertEqual(outcomes[0], outcome, name)
+
         for second in sources if resume else (None,):
             for first in sources:
-                database = self.root / (f"{first.value}-{second.value}.sqlite" if second else f"{first.value}.sqlite")
-                with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
-                    original.backup(copy)
-                outcome = [run(first, database, actions, exercise, proves)]
-                if resume and second:
-                    outcome.append(run(second, database, *resume, ()))
-                outcomes.append(outcome)
-                self.assertEqual(outcomes[0], outcome, (first, second))
+                compare(first, second, f"{first.value}-{second.value}" if second else first.value)
+        if other_writer:
+            with mock.patch.object(self, "other_writer", True):
+                compare(style_config.ReaderSource.RUST, style_config.ReaderSource.RUST if resume else None, "rust-beside-writer")
 
 
 class LedgerTestCase(WriterComparisonCase):

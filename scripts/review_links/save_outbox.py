@@ -47,8 +47,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
    type:file.type,tooLarge:file.size>limit
   }));
  }
- function stage(id,rows,pictures,restore){
-  if(rows?.length) staged.set(id,{rows,pictures,restore});
+ function stage(id,rows,pictures,restore,view=window){
+  if(!rows?.length) return;
+  // A closed frame never finishes its copy of the page. An empty file then names the missing picture.
+  const closed=view===window ? null : new Promise(done=>view.addEventListener('pagehide',()=>done(new Blob()),{once:true}));
+  if(closed) pictures=pictures.map(file=>file?.then ? Promise.race([file,closed]) : file);
+  staged.set(id,{rows,pictures,restore});
  }
  function forgetPicture(row){
   files.delete(row.id);
@@ -71,6 +75,30 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(!files.has(row.id)) return;
   await draftTransaction('readwrite',store=>store.put({file:ready},row.id));
  }
+ // The server makes the image from the saved copy of the page. A failed image gets one more try.
+ async function captureImage(entry,{path,page,key},file){
+  if(!file.size) return new Blob();
+  // A Response of this window can read a file that a closed frame made.
+  const page_capture=await new Response(file).json();
+  const request=(query,options)=>window.fetch(path+(query ? '?'+new URLSearchParams(query) : ''),
+   {cache:'no-store',...options,signal:AbortSignal.timeout(entry.timeout)});
+  for(let attempt=0,failures=0;;attempt++){
+   try{
+    const {token}=await (await request({page},{headers:{'X-New-Item-Route':'producer'}})).json();
+    const started=token && await request(null,{method:'POST',headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({token,page_capture,capture_key:key})});
+    if(started && started.status>=400 && started.status<500 && started.status!==403) return new Blob();
+    while(started?.ok){
+     const image=await request({capture_key:key},{headers:{'X-Review-Token':token}});
+     if(image.status===200) return await image.blob();
+     if(image.status===404 && ++failures>1) return new Blob();
+     if(image.status!==202) break;
+     await retryAfter(250);
+    }
+   }catch{} // Try again after a lost connection or a slow answer.
+   await retryAfter(delays[Math.min(attempt,delays.length-1)]);
+  }
+ }
  async function sendPicture(entry,row){
   // A reload during the upload needs the file. The words never wait for this write.
   await writes.get(row);
@@ -89,7 +117,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(entry.stored && read(entry.key)===null){active.delete(entry.key);return;}
     await retryAfter(delays[Math.min(attempt,delays.length-1)]);
    }
-   try{body=await file.arrayBuffer();}catch{} // Zero bytes name a picture that nobody can read.
+   try{
+    if(row.capture) file=await captureImage(entry,row.capture,file);
+    body=await file.arrayBuffer();
+   }catch{} // Zero bytes name a picture that nobody can read.
   }
   await exchange(entry,url,{method:'POST',headers,body},'picture');
   entry.pictures=entry.pictures.filter(other=>other.id!==row.id);
