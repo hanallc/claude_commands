@@ -1036,26 +1036,38 @@ class ListPageTests(ListPageFixture):
     def test_a_closed_change_names_only_the_one_who_closed_it(self) -> None:
         item, page, status = self.linked_change_records()
         reason, earlier = 'The change is obsolete.', merge_records.EARLIER_VERDICT
+        by_agent = 'Closed by sdlc. The change is obsolete.'
         with patch.object(change_review, '_commit'), patch.object(change_review, 'append_row_review_log'):
-            # A verdict of nate from before the log has only the Verdict cell.
-            for row, verdict in (('C1', 'works'), ('C3', change_review.WITHDRAWN), ('C4', earlier)):
+            # An old verdict has only the Verdict cell.
+            for row, verdict in (('C1', 'works'), ('C3', change_review.WITHDRAWN), ('C4', earlier), ('C5', by_agent)):
                 result = change_review.record_verdict(page.review_list, row, verdict, NOW.date(), page.production)
                 self.assertIsInstance(result, change_review.VerdictRecorded)
         with patch.object(change_review, '_commit'), patch.object(change_review, '_caller_name', return_value='sdlc'):
             self.assertTrue(change_review.withdraw_row(page.review_list, 'C2', reason, NOW, page.production))
             change_review.record_review_log(page.review_list, 'C4', f'closed: {earlier}', page.production,
                                             who=change_review.BACKFILL_CLOSER)
+            change_review.record_review_log(page.review_list, 'C5', 'Marked read', page.production)
 
-        changes = review_page.read_linked_changes(status.root, {f'sdlc/C{number}' for number in range(1, 5)},
+        changes = review_page.read_linked_changes(status.root, {f'sdlc/C{number}' for number in range(1, 6)},
                                                   staff.snapshot(), zone=user_zone())
         self.assertEqual({key: [(event.who, event.words) for event in change.log[1:]] for key, change in changes.items()}, {
-            'sdlc/C1': [('nate', 'works')],
+            'sdlc/C1': [('', 'works')],
             'sdlc/C2': [('sdlc', f'Withdrawn: {reason}')],
             'sdlc/C3': [('', change_review.WITHDRAWN)],
             'sdlc/C4': [(change_review.BACKFILL_CLOSER, f'closed: {earlier}')],
+            'sdlc/C5': [('', by_agent), ('nate', 'Marked read')],
         })
-        card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', 'sdlc/C3')
-        self.assertIn('<span>withdrawn</span></li>', card)
+        for row, words in (('C1', 'works'), ('C3', 'withdrawn'), ('C5', by_agent)):
+            card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', f'sdlc/{row}')
+            self.assertIn(f'<span>{words}</span></li>', card)
+
+        with patch.object(change_review, '_commit'):
+            # The log keeps the white space of the form.
+            change_review.record_review_log(page.review_list, 'C1', 'works \n', page.production)
+        logged = review_page.read_linked_changes(status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())
+        self.assertEqual([(event.who, event.words) for event in logged['sdlc/C1'].log[1:]], [('nate', 'works \n')])
+        card = list_page.linked_change_card(status.root, f'{MORTY.id}/{item.id}', 'sdlc/C1')
+        self.assertRegex(card, r'<span>works\s+<small>— (<span[^>]*>)?nate<')
 
     def test_item_keeps_a_logged_fault_open_in_both_backfill_orders(self) -> None:
         item, page, status = self.linked_change_records()
