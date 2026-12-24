@@ -196,59 +196,42 @@ def read_since(folder: Path) -> list_records.Timestamp
 
 **Ruled out:** a repair of a record whose saved header is older than this rule: a record gets its new header at its next save. A check for a damaged `since` value.
 
-### Phase 5 — The work read on the pages (step 23A, pages)  · status: todo
+### Phase 5 — The work read on the pages (step 23A, pages)  · status: done
 
-**Depends on:** Phase 3. Outside this plan: step 22B of happy (the page of a Plan) on main.
+#### As-built
 
-nate approved the three pictures: `13156b99ff33` (the column Rank), `58b70436ccc2` (an item that waits for other items shows Queued, not Blocked) and `dd37eef8f656` (the part "Scheduled" of the org chart). The summaries and the org chart are on main. The column Rank and the mark rule are on branch `sneezy-blocked`. This phase is done when that branch is on main.
+With the model switch on, the List page and the org chart show the rank and the reason of the work read. An After link alone sets no Blocked mark. With `Model.OLD`, each page is as before.
 
-#### Work Order
+```python
+# owner_work.py
+def read(owner: staff.StaffId, *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED) -> tuple[WorkRow[ListSummary], ...]
+def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED) -> OwnerWork
+def queued_work(items: Sequence[ListSummary], now: datetime, zone: tzinfo, *, closed_imports: Iterable[int] = ()) -> dict[str, QueuedWork]
+# work_read.py
+def prepare[T: ListItem | ListSummary](items: Iterable[T]) -> WorkList[T]
+# followers.py
+def blocked_by_links_only(item: ListItem) -> bool
+```
 
-**Goal:** the List page and the org chart show the rank and the reason of the work read, and an After link alone sets no Blocked mark.
-
-**Spec:**
-1. The List page gets the column "Rank" after Owner (nate, Dec 22: "should be its own sortable column"). The look is picture `13156b99ff33`.
-   - The value is `WorkRow.place`: one number, from 1, in the queue of one owner. Only a Queued item has it. It keeps it with a Paused or Blocked mark, and while it waits for another item. Each other item has an empty cell.
-   - The column sorts with the sort control of the other columns. Equal ranks are in the order of the owner names. Items with no rank come last in both directions.
-   - Small text under the state gives "Ready" or the reason. It replaces the line "Waits for items".
-   - The open, linked and Closed rows, the filters and the updates in the browser use the same column order (`list_page.py`: cells, sort values and headers are in three places).
-   - `record_table.py` reverses the whole comparison for the descending order. Keep the empty ranks last and the owner names in their order there.
-   - A Queued item with no owner is not in `work_read`. Its reason comes from `readiness`, and it has no rank.
-
-   Each owner can have an item of rank 1. Rank 1 is not always the next start: the owner takes the first ready item. Each time on the page has its zone; `NotBefore.text` gives it. The page calculates from `ListSummary`: add the design value and `not_before` to it, and let the calculation accept summaries. The page reads no item log.
-2. The org chart uses the work read in place of `owner_queue`, in `queues` and in `fragment`. It counts the rows that the work read returns. Today it filters three states and counts records first, so it loses Scheduled items, members of other owners and the counted state of a Plan. A Plan has no rank. When no caller of `owner_queue` and `queue_json` is left for the new model, the two old functions stay only for `Model.OLD`.
-3. `ListSummary` gets `part_of`, the design value, `not_before` and the shown step. It also gets three facts that need the log or the full record: the Plan was approved, the item was delivered before, and the item is a Question (also an old one with no recorded type). `plan_state.counted` and `work_read` accept summaries and records with one calculation. An older List projection that lacks the facts is built again. happy adds some of these facts: use them. `owner_work.read` then reads the saved List projection and not each record: a full read takes about 7 seconds of processor time today. The take keeps its guarantee: it gives `start_item` the full `ListItem` of its read as `expected`, never a summary.
-4. With `Model.OLD`, each page is as before.
-5. An After link alone sets no Blocked mark (nate, picture `58b70436ccc2`). A Working item that gets an After link becomes Queued at place 1. The change starts in `followers.wait_marks` and in condition 3 of `followers.wait_end`. Also check each place that reads the mark as a sign of a wait: `has_wait_mark`, `finish`, `_settle_task`, `follow_start`, the link and mark edits, "Work on now", the edit that puts a Working follower at the end of the queue, and the repair of a lost end (`followers.WaitScan` and `_start_follower`).
-
-   When the last After link of a Queued item ends (workqueue, Dec 23):
-   - If After links alone explain the Blocked mark, the mark goes. The owner gets the notice, and a Task starts.
-   - If the next step names work that has no item, the mark stays. The item is not ready, no notice goes, and a Task does not start. The owner removes the mark when the other work is done.
-
-   The cutover removes each old mark that came from links only (`LINK_MARK` of Phase 2). The report names each item that loses it, with its next step.
+- `work_read` accepts summaries and full records with one calculation. `ListSummary` has the step, `part_of`, the design, `not_before`, `plan_approved`, the earlier delivery and `is_question`.
+- `owner_work.read` reads the saved List projection. A take still gives `start_item` the full `ListItem` of its read.
+- The List page has the sortable column Rank after Owner. Only a Queued item that is not a Plan has a rank. Empty ranks come last in both directions, and equal ranks are in the order of the owner names.
+- Text below the state of a Queued item gives "Ready" or the reasons.
+- The org chart takes its counts and its queue from `owner_work.read_many`. The part "Scheduled" is between Queued and New.
+- If an order file is not readable, the ranks of that owner are empty. The page still shows the reasons.
+- A Working item that gets an After link becomes Queued at place 1. When the last After link ends, `blocked_by_links_only` decides if the Blocked mark goes. A mark with a next step that names other work stays.
+- The cutover report names the After links of each item that loses its Blocked mark.
+- The Mac shows the pages of natedev, and each List command and stored press of the Mac runs on natedev.
 
 **Files:**
-- `scripts/production/work_read.py`, `scripts/production/test_work_read.py` — summaries
-- `scripts/production/list_records.py`, `scripts/production/the_list.py` — the facts of `ListSummary` and the List projection
-- `scripts/production/owner_work.py`, `scripts/production/test_owner_work.py` — the read from the projection
-- `scripts/production/followers.py`, `scripts/production/test_followers.py` — the mark rule
-- `scripts/review_links/list_page.py`, `scripts/review_links/test_list_page.py` — the column Rank and the reason
-- `scripts/review_links/org_chart.py`, `scripts/review_links/test_org_chart.py` — the queue rows and the counts
-- `scripts/review_links/record_table.py`, `scripts/review_links/test_record_table.py` — the sort with empty ranks last
-- `scripts/review_links/test_list_page_rows.py`, `scripts/review_links/test_list_page_firefox.py` — the rows and the sort
-- `scripts/production/plan_state.py`, `scripts/production/test_plan_state.py` — the count from summaries
-- `scripts/production/test_the_list.py`, `scripts/production/test_list_workflows.py` — the projection and the mark rule
-- `docs/as-built/the-list.md` — the page
+- `scripts/production/work_read.py`, `scripts/production/owner_work.py` — the calculation and the read
+- `scripts/production/list_records.py`, `scripts/production/the_list.py` — the facts of `ListSummary` and the projection
+- `scripts/production/followers.py` — the mark rule
+- `scripts/review_links/list_page.py`, `scripts/review_links/record_table.py` — the column Rank, the reasons and the sort
+- `scripts/review_links/org_chart.py` — the queue rows and the counts
+- `docs/as-built/the-list.md`, `docs/as-built/review-links.md` — the behavior, with the Mac part
 
-**Workers:** 2 writers — split by module. `test` opens as `impl` because the pages and the List operations are independent.
-- `impl` — `scripts/production/` files and the document; hub: `scripts/production/work_read.py`. It writes the new summary fields and row types first, and tells `test` on the board.
-- `test` — opens as `impl`: `scripts/review_links/` files
-
-**State:** the List projection cache.
-
-**Constraints from prior phases:** Phase 3 gives `owner_work.read` and `followers.py`. No page calculates readiness, place or reason itself. Phase 4 makes `plan_state.approved` and `plan_state.was_delivered` public: the new facts of `ListSummary` have the same meaning. An approved Plan is one with a `PlanApproved` entry, or with a saved state other than New or Closed. For a Task, `work_read` counts each link, with any condition. The scheduled job reads the headers itself (`followers.WAIT_FIELDS`), so a changed name of `state`, `blocked_by` or `part_of` changes that scan too.
-
-**Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy with the switch on: each row of both tables for a unit, a showrunner and a producer. The page shows the approved look. The command, the List page and the org chart give the same rows for one owner, and no page reads a full record. With the switch off, the page HTML and the queue JSON are the same as before.
+**Binds later work:** `owner_queue` and `queue_json` stay for `Model.OLD`. The Mac part has no proof on the real Mac: the Mac was off. The first check on it follows its next start.
 
 ### Phase 6 — The mapping of an owner move (step 27A)  · status: done
 
