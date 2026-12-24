@@ -17,13 +17,13 @@ import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, override
 from unittest import mock
-from scripts.style import rules
+from scripts.style import _rule_request, rules
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style import style_config, style_finding, style_ledger, style_reader
 from scripts.style.approved_renames import AppliedCheck
@@ -36,6 +36,66 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 
 if TYPE_CHECKING:
     from scripts.style import declarations
+
+
+def run_import_check(repo: Path, *action: str) -> subprocess.CompletedProcess[str]:
+    """Run one fixture command in a fresh process and report each late repository import."""
+    # The test modules already import dependencies such as the list writer.
+    script = r"""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.style import style_ledger
+
+before = set()
+def observe(action):
+    def start(*args, **kwargs):
+        if not before:
+            before.update(sys.modules)
+        return action(*args, **kwargs)
+    return start
+
+def issue_command(*args):
+    command = list(args)
+    if args[0] == "create":
+        command.extend(["--template", str(Path.home() / "issue.yaml")])
+    with patch.object(issue, "calling_showrunner", return_value="parent"):
+        if issue.main(command):
+            raise AssertionError(command)
+
+if sys.argv[1] in ("next-phase", "gate"):
+    from scripts.style import style_plan as plan
+    from scripts.lib import berth_board
+    catalog = Path.home().parent / "class-catalog/rust"
+    classes = plan.mechanical_classes
+    entries = classes.load(classes.CLASSES, frozenset(path.stem for path in catalog.glob("*.md")))
+    action = "next_phase" if sys.argv[1] == "next-phase" else "gate"
+    with (patch.object(classes, "classes", return_value=entries),
+          patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+          patch.object(plan.style_proposals, "renumber"),
+          patch.object(plan, action, observe(getattr(plan, action)))):
+        result = plan.main(sys.argv[1:])
+else:
+    with patch.object(style_ledger, "open_ledger", observe(style_ledger.open_ledger)):
+        if sys.argv[1] == "held":
+            result = style_ledger.main()
+        else:
+            from scripts.style import style_proposals as proposals
+            issue = proposals.proposal_issue
+            with (patch.object(proposals, "proposal_command", issue_command), patch.object(proposals, "renumber"),
+                  patch.object(issue, "_file_list_report", wraps=issue._file_list_report) as report):
+                result = proposals.main(sys.argv[1:])
+                if sys.argv[1] == "file":
+                    report.assert_called_once()
+if not before:
+    raise AssertionError("The command did not reach the observed action")
+added = sorted(name for name in set(sys.modules) - before if name.startswith("scripts."))
+if added:
+    raise AssertionError("Late imports\n" + "\n".join(added))
+sys.exit(result)
+"""
+    return subprocess.run([sys.executable, "-c", script, *action, "--repo", str(repo)],
+                          cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=False)
 
 
 def merged_not_built(result: style_ledger.TicketMergeResult) -> tuple[style_ledger.FindingNotBuilt, ...]:
@@ -553,6 +613,12 @@ class LedgerTestCase(WriterComparisonCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        # The reader inherits the rule folder at startup. Close it before this test removes the folder.
+        lifetime = self.enterContext(ExitStack())
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_lifetime", lifetime))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_reader", None))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_binary", None))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_requirements", ""))
         _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:

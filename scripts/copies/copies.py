@@ -3267,8 +3267,8 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
                  *, receiver_setup: str = "", protect_fixed_recovery: bool = False,
-                 refusal_key: str = "") -> list[str]:
-    """Refresh a leased mirror through the remote copy owner."""
+                 refusal_key: str = "", added_folder: Path | None = None) -> list[str]:
+    """Refresh a leased mirror through the remote copy owner. An added folder goes to the top of the mirror."""
     from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
@@ -3285,7 +3285,8 @@ def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path,
     return ["rsync", RSYNC_RECEIVER_WRITE_TIME_FLAGS, "--compress", "--delete", f"--rsync-path={receiver}",
             *(f"--exclude=/{name}" for name in exclusions),
             f"--exclude-from={excludes}", "-e", shlex.join(["ssh", *options]),
-            f"{source}/", f"{mirror.host}:{shlex.quote(mirror.path)}/"]
+            f"{source}/", *([str(added_folder)] if added_folder is not None else []),
+            f"{mirror.host}:{shlex.quote(mirror.path)}/"]
 
 
 def remote_use_command(mirror: RemoteFolderRegistration, command: str, *, clear_fetch: str = "") -> str:
