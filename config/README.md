@@ -546,11 +546,25 @@ the Mac. An empty `ci_repo` disables CI calls. `CONF_DIR` selects the fixture fo
 the trim after a run, the removal of abandoned compiler sessions, and the floor sweep. A file with no key keeps them on.
 A floor sweep that a person starts on that Mac obeys the key too: it only lists.
 
+`offload_exclude.<repo>` names the commands that default routing keeps off this Mac for one repository.
+
 The Mac floor sweep reads `sweep_floor_gib=150` from this file.
 The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
 `sweep_floor_roots` names `/tmp`, `~/rust`, and `~/.local/state/mac-test/mirror`.
 Only marked build output and mirrors inside these roots are eligible.
 The on-demand command and the future timer use `sweep.py --floor-only --host mac`.
+
+## max_test.conf
+
+Holds the settings of the M5 Max, the target `max`. It has the keys of `mac_test.conf`. These values differ:
+
+- `host=max` names its SSH host.
+- `ci_repo` is empty, because no CI job uses this Mac.
+- `offload_exclude.hana=lint,run` keeps Hana lint and hand-made runs off it.
+- `delete_build_output=off` keeps its build output.
+
+Two keys always come from `mac_test.conf`: `mirror_busy_backoff_s` and `abandoned_session_minutes`.
+`enabled.max` in `build_targets.conf` turns the machine on or off.
 
 ## aws_target.conf
 

@@ -21,6 +21,7 @@ A held target admits only work that its hold rules permit.
   The hourly Spot cap is 0.157 USD. The queue tries the next target if the box cannot run the test.
   natedev uses `kind.natedev=local` and `platform.natedev=linux`.
   The Mac uses `kind.mac=ssh`, `platform.mac=macos`, and `settings.mac=mac_test.conf`.
+  The M5 Max uses `kind.max=ssh`, `platform.max=macos`, and `settings.max=max_test.conf`. `enabled.max` turns it on or off.
   `config/mac_test.conf` retains the Mac settings.
   The user removed the permanent AWS builder.
   The registry lists the cloud gate scaler and the Cargo test target.

@@ -403,6 +403,7 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "cap.cargo-aws.cargo-liner",
             "lanes.cargo-aws.cargo-liner",
             "lanes.mac.cargo-liner",
+            "lanes.max.cargo-liner",
             "lanes.natedev.cargo-liner",
             "needs.cargo-aws.cargo-liner",
         )),
@@ -505,6 +506,11 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "name./build",
         )),
         ("mac_test", "The Mac test rules use repository names.", ExceptionLifetime.PERMANENT, (
+            "linux_only..claude",
+            "linux_only.cargo-liner",
+            "offload_exclude..claude",
+        )),
+        ("max_test", "The Mac test rules use repository names.", ExceptionLifetime.PERMANENT, (
             "linux_only..claude",
             "linux_only.cargo-liner",
             "offload_exclude..claude",
