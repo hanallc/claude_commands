@@ -115,7 +115,8 @@ class LastRecord:
         elif state != "confirmed":
             result = state
         elif result == "none":
-            # The server could not write the line of the result.
+            # The line of the result is missing, and it can be a refusal.
+            # The page already read that result, so the press does not run again.
             result = "applied"
         return LastRecord(press, state, stored, result)
 

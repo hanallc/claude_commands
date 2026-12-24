@@ -6187,9 +6187,10 @@ The action possibly ran before the damage, so the server checks its receipt firs
 Only for such a POST, the server reads the save log for the request ID. The log then decides what the server does:
 
 - Stored: the receipt check uses the first stored time. If it finds no receipt, the action runs.
-- Applied or kept: the action does not run again. If the check finds no receipt, the server writes a confirmation mark.
+- Applied or kept, or confirmed with no result line: the action does not run again.
+  If the check finds no receipt or only a refusal, the server writes a confirmation mark.
 - Undone: the server writes an Undo mark, and the action does not run.
-- Refused, or no line: the receipt check uses the time of the new POST. If it finds no receipt, the action runs.
+- Refused, no line, or a line for a different item or action: the receipt check uses the time of the new POST. If it finds no receipt, the action runs.
 
 If the server cannot read the log, the POST gets HTTP 503 and the damaged file stays. The browser tries again.
 If a page closes before its POST arrives, its early release writes a `closing` mark only when no file is there.

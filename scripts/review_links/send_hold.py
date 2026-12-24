@@ -750,7 +750,8 @@ class Holds:
                     if existing is NoHold.DAMAGED:
                         try:
                             last = save_log.last_records(self.root, (hold_id,))[hold_id]
-                            if last.result == "undone":
+                            same_press = last.target == save_log.target(path, body)
+                            if same_press and last.result == "undone":
                                 self._write(hold_id, {"state": "undone", "digest": digest, "undone_at": time.time()})
                                 return {"hold": hold_id, "seconds": 0}
                         except OSError as error:
@@ -760,9 +761,9 @@ class Holds:
                         saved["state"] = "applying"
                         saved["due"] = time.time()
                         seconds = 0
-                        if last.stored:
+                        if same_press and last.stored:
                             saved["first_stored"] = last.stored
-                        if last.result == "applied" or last.result == "kept by rule 3":
+                        if same_press and (last.result == "applied" or last.result == "kept by rule 3"):
                             saved["log_result"] = last.result
                     break
                 if existing["state"] == "joined":
@@ -1220,6 +1221,9 @@ class Holds:
                 except Exception as error:
                     # The handler can answer a form that the receipt reader cannot interpret.
                     print(f"review-links receipt {hold_id}: {error}", file=sys.stderr)
+                    receipt = NotDone()
+                if "log_result" in saved and isinstance(receipt, Done) and receipt.status >= 400:
+                    # This reply asks for a new press, but the log proves that the run ended.
                     receipt = NotDone()
                 if isinstance(receipt, Done):
                     response = HeldResponse(receipt.status, "application/json; charset=utf-8",
