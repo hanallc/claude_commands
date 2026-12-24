@@ -42,6 +42,8 @@ The generation grows by one when one of these changes: the holder, the current s
 
 The crate reads the staff record through its own index. After each write of the staff record, the staff authority runs `cargo-courier staff-index build`. Without this run, the crate answers “stale index”. The command comes with phase 3 of hermes, so it is a part of phase 3 here and not of phase 1.
 
+From phase 5.5 of hermes, the index build refuses a staff record with an unknown schema value, and the old index stays. A change of the schema in `staff.json` therefore needs a new cargo-courier first. Tell linus before such a change (cliff, December 25).
+
 nate approves the first assignment of each duty. The rule is in `docs/as-built/roles-and-names.md:47`: no change to a live duty before the user approves it.
 
 ## The family lock
