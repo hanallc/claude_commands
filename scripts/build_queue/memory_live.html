@@ -548,6 +548,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
   background: transparent; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
 .kill-buttons [type=submit] { background: #b83126; border-color: #b83126; color: white; }
 .kill-buttons button:disabled { opacity: .45; cursor: default; }
+/* The dialog is light in each theme, so Cancel keeps dark text in the High contrast theme. */
+#kill-cancel { --ink: #1b1b1a; --ink-3: #64635d; }
 .row-add { display: grid; place-items: center; width: 22px; height: 22px;
   padding: 0; border: 1px solid var(--ink-3); border-radius: 5px; background: var(--card); color: var(--ink-2); cursor: pointer; }
 .row-add:is(:hover, :focus-visible) { color: var(--accent); border-color: currentColor; }

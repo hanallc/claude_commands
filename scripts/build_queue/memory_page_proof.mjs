@@ -1189,6 +1189,28 @@ try {
   const outageView = killCellProof?.includes('S3') ? execFileSync(process.env.PYTHON || 'python3', ['-c',
     'from scripts.review_links.browser_test_support import outage_view_script; print(outage_view_script())'],
     {cwd:repo, encoding:'utf8'}) : '';
+  // The contrast ratio of a text or an outline on its background, as a page function.
+  const contrastRatio = `(foreground, background, opacity = 1) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const pixel = canvas.getContext('2d', {willReadFrequently:true});
+    const luminance = () => {
+      const channels = Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3));
+      const linear = channels.map(value => {
+        const s = value / 255;
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    };
+    pixel.fillStyle = background;
+    pixel.fillRect(0, 0, 1, 1);
+    const second = luminance();
+    pixel.fillStyle = foreground;
+    pixel.globalAlpha = opacity;
+    pixel.fillRect(0, 0, 1, 1);
+    const first = luminance();
+    return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+  }`;
   const killMessage = (step, pid) => `nate killed your run "${step}" (pid ${pid}) from the Builds page at ${killTime}.`;
   const killWarning = name => `The run stops at once and its work is lost. This message goes to ${name}:`;
   const killWordsLabel = 'Your own words, added to the message (optional)';
@@ -1796,27 +1818,6 @@ try {
             machine:'natedev', used:1, reserved:9, counted:10, vcpus:32, started_at:remote.read_at,
             progress:{kind:'NoProgress'}};
           const card = `document.querySelector('.running-card')`;
-          const contrast = `(foreground, background, opacity = 1) => {
-            const canvas = document.createElement('canvas');
-            canvas.width = canvas.height = 1;
-            const pixel = canvas.getContext('2d', {willReadFrequently:true});
-            const luminance = () => {
-              const channels = Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3));
-              const linear = channels.map(value => {
-                const s = value / 255;
-                return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-              });
-              return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-            };
-            pixel.fillStyle = background;
-            pixel.fillRect(0, 0, 1, 1);
-            const second = luminance();
-            pixel.fillStyle = foreground;
-            pixel.globalAlpha = opacity;
-            pixel.fillRect(0, 0, 1, 1);
-            const first = luminance();
-            return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
-          }`;
           const capHeight = `selector => {
             const style = getComputedStyle(document.querySelector(selector));
             const canvas = document.createElement('canvas').getContext('2d');
@@ -1845,7 +1846,7 @@ try {
             [...document.querySelectorAll(selector)].some(element => element.textContent.trim() === 'testing'))`);
           assert.deepEqual(testing, [true, true]);
           const metrics = await evaluate(`(() => {
-            const ratio = ${contrast};
+            const ratio = ${contrastRatio};
             const color = getComputedStyle(${card}).backgroundColor;
             const add = getComputedStyle(document.querySelector('.row-add'));
             const machine = getComputedStyle(document.querySelector('.walk-table .machine-icon.run'));
@@ -1874,7 +1875,7 @@ try {
             const tip = document.querySelector('#tip');
             const box = tip.getBoundingClientRect(), rows = runningRowBounds('row:' + ${JSON.stringify(gpu.key)});
             const machine = tip.querySelector('.machine[data-machine="hana-gpu"]:not(.machine-icon)');
-            const machineContrast = (${contrast})(getComputedStyle(machine).color, getComputedStyle(tip.firstElementChild).backgroundColor);
+            const machineContrast = (${contrastRatio})(getComputedStyle(machine).color, getComputedStyle(tip.firstElementChild).backgroundColor);
             return {title:tip.querySelector('dt.title')?.textContent, visible:tip.classList.contains('on'),
               clear:box.bottom <= rows.top || box.top >= rows.bottom || box.right <= rows.left || box.left >= rows.right,
               machineContrast};
@@ -2779,6 +2780,21 @@ try {
             assert.equal(confirmation.preview,killOffer.message);
             assert.equal(confirmation.warning,killWarning(killOffer.recipient_name));
             assert.equal(confirmation.wordsLabel,killWordsLabel);
+            const cancelRatios = await evaluate(`(() => {
+              const root = document.documentElement, cancel = getComputedStyle(document.querySelector('#kill-cancel'));
+              const ground = getComputedStyle(document.querySelector('#kill-dialog')).backgroundColor;
+              const ratio = () => (${contrastRatio})(cancel.color, ground, Number(cancel.opacity));
+              root.dataset.theme = 'contrast';
+              const on = ratio();
+              showKillWait({});
+              const off = ratio();
+              showKillWait(null);
+              delete root.dataset.theme;
+              return {on, off};
+            })()`);
+            for (const [state, ratio] of Object.entries(cancelRatios)) {
+              assert.ok(ratio >= 4.5, `The High contrast theme shows Cancel at ${ratio}:1 when it is ${state}.`);
+            }
             killResults = [{...killedResult,stop:'Run already ended',delivery:''}];
             assert.deepEqual(await evaluate(`(async () => {
               await refreshKill();
