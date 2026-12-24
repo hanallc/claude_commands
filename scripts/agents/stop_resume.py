@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar, copy_context
@@ -1277,13 +1277,17 @@ class MoveTurn:
                     return True
         return False
 
+    def for_session(self, identity: str) -> MoveTurn:
+        """Read the copied session when the move continued in a copy."""
+        transcript = self.cursor.transcript
+        if identity == transcript.session_id:
+            return self
+        copied = herdr.SessionTranscript(transcript.config_dir, identity)
+        return replace(self, cursor=herdr.TranscriptCursor(copied, self.cursor.since))
+
     def observe(self, result: ClaudeUp, deadline: float, requester: str, why: str) -> str:
         live = self.live
-        turn = self
-        transcript = self.cursor.transcript
-        if result.session_id != transcript.session_id:
-            copied = herdr.SessionTranscript(transcript.config_dir, result.session_id)
-            turn = replace(self, cursor=herdr.TranscriptCursor(copied, self.cursor.since))
+        turn = self.for_session(result.session_id)
         try:
             generation = live.started if isinstance(live.started, str) else session_records.process_start_before(
                 live.pid, deadline)
@@ -1332,6 +1336,8 @@ class MoveStopAttempt:
     names: LaunchNames | None = None
     turn: MoveTurn | None = None
     opening: Callable[[], moves.MoveResumeMessage] | None = None
+    # Reads the first answer while `opening` still delivers the resume message.
+    opening_turn: MoveTurn | None = None
     resume_command: str = ""
     late_resume: moves.LateResume | None = None
     retry_command: str = ""
@@ -3273,6 +3279,31 @@ def _wait_for_move_registration(client: herdr.Herdr, pane: str, identity: str, a
         f"{name}: {status}. The session did not register within {max(0.0, deadline - returned):g} s. Run {command}")
 
 
+def _start_delivery(opening: Callable[[], moves.MoveResumeMessage]) -> Future[moves.MoveResumeMessage]:
+    """Deliver the resume message beside the check for the first answer."""
+    deadline = worker_lifecycle.effective_deadline()
+
+    def deliver() -> moves.MoveResumeMessage:
+        with operation_deadline.within(deadline):
+            return opening()
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    delivery = pool.submit(copy_context().run, deliver)
+    pool.shutdown(wait=False)
+    return delivery
+
+
+def _answer_before_delivery(delivery: Future[moves.MoveResumeMessage], turn: MoveTurn) -> MoveTurn | None:
+    """Return the answered turn when another message starts the session before the resume message arrives."""
+    while not wait((delivery,), timeout=1.0).done:
+        try:
+            if turn.answered_or_compacting():
+                return replace(turn, submitted_at=monotonic())
+        except (OSError, ValueError):
+            _ = wait((delivery,))  # The check after delivery reports the error.
+    return None
+
+
 def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, account: str, message: str, *,
                    configuration: models_registry.LaunchModelConfiguration | None = None) -> sessions.LiveSessionProcess:
     """Run the account command in the session's own pane, with one resume message."""
@@ -3344,6 +3375,9 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
 
     if attempt is not None:
         attempt.opening = deliver
+        if isinstance(cursor, herdr.TranscriptCursor):
+            attempt.opening_turn = MoveTurn(
+                herdr.TranscriptCursor(transcript, cursor.since, dict(cursor.offsets), dict(cursor.sizes)), live, monotonic())
         attempt.resume_command = _resume_send_command(entry["session_id"], message)
     else:
         _ = deliver()
@@ -4187,8 +4221,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             with moves.time_step(moves.MoveStep.PANE_OPEN):
                 space = herdr.row_workspace(row or STAFF_ROOT, names.tab_record, entry["name"])
                 with herdr.restore_staff(names.tab_record, labels=names.labels):
-                    pane = client.open_tab(space,
-                        entry["name"] or identity, entry["cwd"], entry["environment"])
+                    environment = entry["environment"]
+                    pane = client.open_tab(space, entry["name"] or identity, entry["cwd"],
+                        code_mode.launch_environment(code_mode.live_mode(None, environment), environment))
                 entry = entry.copy()
                 entry["pane_id"] = pane
                 attempt_pane = pane
@@ -6987,6 +7022,17 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 if isinstance(pending, ResumePending):
                     _ = _early_exit(pending.session_id, "", target, 0.0, requester=requester, why=why, failure=pending.reason)
 
+    def delivered_message(identity: str, attempt: MoveStopAttempt,
+                          delivery: Future[moves.MoveResumeMessage]) -> moves.MoveResumeMessage:
+        try:
+            message = delivery.result()
+        except Exception as error:
+            print(f"{identity}: {error}. Run {attempt.resume_command}", file=sys.stderr)
+            return moves.MoveResumeMessage.UNCONFIRMED
+        if message is moves.MoveResumeMessage.UNCONFIRMED:
+            print(f"{identity}: resume message unconfirmed. Run {attempt.resume_command}", file=sys.stderr)
+        return message
+
     def move_member(session: str, attempt: MoveStopAttempt, stopped: StopResult,
                     reporting: ReportMoveFailureNow | DeferredUnitMoveFailure, defer_workers: bool,
                     policies: Mapping[StaffId, worker_panes.CheckedRolePolicy]) -> None:
@@ -7029,18 +7075,17 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             except Exception as error:
                 print(f"{session}: could not record the move: {error}", file=sys.stderr)
         message = None
+        turn: MoveTurn | None = None
+        delivery: Future[moves.MoveResumeMessage] | None = None
         if attempt.opening is not None or (isinstance(outcome, ClaudeUp) and attempt.turn is not None):
             locked.lock.close()
         if attempt.opening is not None:
             _write_move_progress(batch, session, MemberStopConfirmed(), resume_command=attempt.resume_command)
-            try:
-                message = attempt.opening()
-            except Exception as error:
-                print(f"{identity}: {error}. Run {attempt.resume_command}", file=sys.stderr)
-                message = moves.MoveResumeMessage.UNCONFIRMED
-            else:
-                if message is moves.MoveResumeMessage.UNCONFIRMED:
-                    print(f"{identity}: resume message unconfirmed. Run {attempt.resume_command}", file=sys.stderr)
+            delivery = _start_delivery(attempt.opening)
+            if isinstance(outcome, ClaudeUp) and attempt.opening_turn is not None:
+                turn = _answer_before_delivery(delivery, attempt.opening_turn.for_session(outcome.session_id))
+            if turn is None:
+                message = delivered_message(identity, attempt, delivery)
         director = deferred_workers.get(session)
         if isinstance(outcome, ClaudeUp) and director is not None:
             from scripts.agents import restart
@@ -7050,7 +7095,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 restart.restore_profile_move_workers(director.id)
             except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                 outcome = ResumePending(identity, target, str(error))
-        turn = attempt.turn
+        turn = turn or attempt.turn
         observed_turn = isinstance(outcome, ClaudeUp) and turn is not None
         if isinstance(outcome, ClaudeUp) and turn is not None:
             failure = turn.observe(outcome, move_deadline, requester, why)
@@ -7104,6 +7149,9 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                     print(f"{identity}: could not tell showrunner: {error}", file=sys.stderr)
         elif not observed_turn and session in units and isinstance(outcome, ResumePending) and not prompt_refused:
             batch.recovering.add(session)
+        if delivery is not None and message is None:
+            # The session answered first. Its move already counts, and its resume message still follows.
+            _record_resume_message(batch, session, delivered_message(identity, attempt, delivery))
 
     launch_names_seconds = 0.0
 

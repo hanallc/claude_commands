@@ -22,7 +22,7 @@ from scripts.lib import build_folders, main_publish
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_showrunner, add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
 from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
-from scripts.agents import pane_record, remote, stop_resume
+from scripts.agents import code_mode, pane_record, remote, stop_resume
 from scripts.production.development_roles import base_kind, is_test_kind
 
 
@@ -326,6 +326,7 @@ def restore(path: Path) -> int:
             configured = replace(configured, account=label, bound_home=restored.home.path)
         environment = {name: value for name, value in entry["environment"].items()
                        if name not in accounts.ACCOUNT_LAUNCH_VARIABLES}
+        environment = code_mode.launch_environment(code_mode.live_mode(None, environment), environment)
         environment.update(accounts.configured_launch_environment(configured))
         environment.update(berth_environment)
         host = herdr.shared_session()

@@ -172,6 +172,11 @@ def live_mode(row: staff.StaffRow | None, environment: Mapping[str, str]) -> sta
     return staff.CodeMode() if environment.get(CODE_MODE_ENV) == "1" else staff.NoCodeMode()
 
 
+def observed_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Save the mode of a live Claude process. A process without the variable runs without Code Mode."""
+    return {CODE_MODE_ENV: "0", **environment}
+
+
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
     """Use the staff setting, the saved environment, or the transcript."""

@@ -11995,6 +11995,9 @@ class MoveNowTests(unittest.TestCase):
     def test_answer_to_another_message_counts_while_resume_waits(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.QUEUED, proof="other message")
 
+    def test_answer_before_the_resume_message_counts_and_the_message_follows(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.QUEUED, proof="early answer")
+
     def test_two_second_answer_starts_the_stay_check_immediately(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT, proof="quick answer")
 
@@ -12139,6 +12142,13 @@ class MoveNowTests(unittest.TestCase):
         attempts: list[herdr.OpeningPrompt] = []
         command_seconds = 21 if proof == "late command" else 0
         registers_at = {"late live": 24, "late unknown": 24, "late command": 26}.get(proof)
+        moved = Event()
+        progress_write = moves.write_move_progress
+
+        def publish(record: moves.TrackedMove) -> None:
+            progress_write(record)
+            if record.progress.moved_count:
+                moved.set()
 
         def herdr_run(*args: str, deadline: float = math.inf) -> str:
             del deadline
@@ -12195,6 +12205,11 @@ class MoveNowTests(unittest.TestCase):
             elif delay is None and proof not in ("no turn", "exit"):
                 rows += record("assistant", 2, message={"model": "opus"})
             _ = path.write_text(rows)
+            if proof == "early answer":
+                self.assertTrue(moved.wait(TEST_HANG_GUARD_SECS))
+                early, = saved_move_progress().members
+                self.assertIs(early.resume_message, moves.MoveResumeMessage.PENDING)
+                self.assertIn("send.py", early.resume_command)
             if registers_at is not None:
                 self.assertTrue(saved_move_progress().active)
                 self.assertEqual(clock.elapsed, registers_at)
@@ -12205,6 +12220,7 @@ class MoveNowTests(unittest.TestCase):
             sources = self._scheduled_sources(stack, (identity,), [])
             _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))
             _ = stack.enter_context(patch.object(stop_resume, "resume", new=resume))
+            _ = stack.enter_context(patch.object(moves, "write_move_progress", new=publish))
             _ = stack.enter_context(patch.object(stop_resume, "_pane_command", return_value=["claude"]))
             _ = stack.enter_context(patch.object(pane_reader, "herdr_binary", return_value="fixture"))
             _ = stack.enter_context(patch.object(herdr.Herdr, "run_in_pane", new=run))
@@ -12409,7 +12425,7 @@ class MoveNowTests(unittest.TestCase):
         else:
             watch.assert_called_once()
             self.assertEqual(watch.call_args.args[0], destination)
-        if proof not in ("wrong", "gone", "unreadable"):
+        if proof not in ("wrong", "gone", "unreadable", "early answer"):
             self.assertEqual(checks[0], 0)
             self.assertTrue(all(b - a >= 1 for a, b in zip(checks, checks[1:])))
             if timeout:
@@ -12439,7 +12455,7 @@ class MoveNowTests(unittest.TestCase):
                 self.assertEqual(alert.values["title"], "Some sessions still need to move")
 
             check_alert(push.call_args.args)
-        elif proof in ("target", "other message", "compaction") or delay is not None:
+        elif proof in ("target", "other message", "early answer", "compaction") or delay is not None:
             self.assertEqual(result, self.up(destination))
             self.assertEqual(progress.moved_count, 1)
             assert isinstance(member.state, moves.MemberMoved)
