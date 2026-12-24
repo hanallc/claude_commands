@@ -20,6 +20,7 @@ from unittest import mock
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import queue_place as queue, step_estimator
 from scripts.lib import build_folders
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, child_named, sampled
 from scripts.lint.memory_test_support import admission_configuration_fixture
@@ -114,13 +115,14 @@ class ShellWaitTests(unittest.TestCase):
                 deadline = time.monotonic() + TEST_HANG_GUARD_SECS
                 while not started.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
-                program = int(started.read_text())
+                program = open_descendant_pidfd(int(started.read_text()))
                 try:
                     holder.send_signal(signal.SIGTERM)
                     _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)
                 finally:
                     # The stand-in end program does not stop the program.
-                    os.kill(program, signal.SIGKILL)
+                    signal.pidfd_send_signal(program, signal.SIGKILL)
+                    os.close(program)
             self.assertEqual(place.ending(), ["stopped", "TERM"])
 
     def test_the_holder_and_its_sampler_keep_to_the_wait_memory_limit(self) -> None:
