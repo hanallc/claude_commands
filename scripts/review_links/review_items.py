@@ -975,9 +975,13 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         if isinstance(request, delivery_state.OpenQuestion) or any(
                 status_time.timestamp() <= stamp.timestamp() for stamp in boundary_times):
             status_time = question_path.NO_ANSWER_TIME
-    if row.get('Verdict') and row['Verdict'].casefold() not in words and not any(
-            entry.words.startswith('feedback sent:') for entry in saved_log):
-        logs.append(ReviewLog(filed, 'nate', row['Verdict']))
+    if verdict := row.get('Verdict', ''):
+        withdrawn = verdict == change_review.WITHDRAWN
+        saved_forms = ('feedback sent:', *((change_review.WITHDRAWAL_PREFIX,) if withdrawn else ()))
+        if words.isdisjoint((verdict.casefold(), f'closed: {verdict}'.casefold())) and not any(
+                event.words.startswith(saved_forms) for event in saved_log):
+            # Only the log names who withdrew a change.
+            logs.append(ReviewLog(filed, '' if withdrawn else 'nate', verdict))
     for index, event in enumerate(saved_log):
         if (index == answer_at and isinstance(request, delivery_state.AnsweredQuestion)
                 and event.words == 'Answer: ' + request.answer and (not validating or not isinstance(request, CompletedFeedback))):
