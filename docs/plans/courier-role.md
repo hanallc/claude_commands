@@ -18,7 +18,7 @@ This differs from the design in one point. The design keeps a family lock as its
 
 | # | Problem | Evidence | Proposal | Who decides |
 | --- | --- | --- | --- | --- |
-| 1 | The crate reads `owner_generation` as the ownership generation. No live row has it. | All 426 live rows had none at 17:13 +07 on December 24. A live row holds it only during a profile switch (`production/staff.py:747`), and `end_live_switch` (4793) removes it. | Add a separate row field, `delivery_generation`, for the holder of a delivery duty. The crate reads that field for a Courier. For a recipient, the crate compares the staff ID and the current session, and an absent `owner_generation` is not an error. | Decided. cliff accepted the field on December 24: a top-level integer of 1 or more, with no default, on each holder. The crate does not read `owner_generation`. |
+| 1 | The crate reads `owner_generation` as the ownership generation. No live row has it. | All 426 live rows had none at 17:13 +07 on December 24. A live row holds it only during a profile switch (`production/staff.py:747`), and `end_live_switch` (4793) removes it. | Add a separate row field, `delivery_generation`, for the holder of a delivery duty. The crate reads that field for a Courier. For a recipient, the crate compares the staff ID and the current session, and an absent `owner_generation` is not an error. | Decided. cliff accepted the field on December 24: a top-level JSON integer of 1 or more on each holder. The crate refuses text and has no default. The crate does not read `owner_generation`. |
 | 2 | `mercury` runs on Claude now. The design refuses a holder of the wrong family, so `codex-delivery` cannot go active. | Its account home is a Claude home. | Keep the Codex route off until nate moves `mercury` to Codex. | nate: only nate moves a unit between families |
 | 3 | The tools refuse a unit on Codex. | `_refuse_codex_production`, `agents/set_model.py:603-606`: “units and showrunners start only on Claude until the pilot ends”. | Permit it for the holder of `codex-delivery` only, after nate ends the pilot or approves this exception. | nate |
 | 4 | `cliff` is a production that ends. Its units retire with it, but the Couriers are permanent. | The parent of both units is `cliff`. | Move both units to a permanent showrunner before activation. `linus` is the proposal, because `postmaster` works there. | nate. iris asks him with the first assignment. Phase 6 must work with each parent. |
@@ -39,6 +39,8 @@ Changes in `production/staff.py`:
 5. Add `delivery_generation` to the row. Only the staff authority writes it, in the same transaction as the change.
 
 The generation grows by one when one of these changes: the holder, the current session, the family, the account home, the machine, or the exited state. A rename, a new parent and a pause do not change it. On a duty move, the new holder gets the generation of the old holder plus one. So a generation is never used two times.
+
+The crate reads the staff record through its own index. After each write of the staff record, the staff authority runs `cargo-courier staff-index build`. Without this run, the crate answers “stale index”. The command comes with phase 3 of hermes, so it is a part of phase 3 here and not of phase 1.
 
 nate approves the first assignment of each duty. The rule is in `docs/as-built/roles-and-names.md:47`: no change to a live duty before the user approves it.
 
@@ -111,7 +113,7 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 | --- | --- | --- | --- |
 | 1 | The two duties, the family map, `can_take_duty`, `move_duty`, `delivery_generation`, and tests with a private staff record | Nothing. iris and cliff answered. | No |
 | 2 | The family lock at the authority and in the model commands | Phase 1 | No |
-| 3 | Move, exit, restart, reboot and retirement | Phases 1 and 2 on both machines | No |
+| 3 | Move, exit, restart, reboot and retirement. The index run after each write of the staff record. | Phases 1 and 2 on both machines, and `staff-index build` (hermes phase 3) | No |
 | 4 | `agents delivery check` and the notice | Phase 3, and `listen` with `endpoint.json` (hermes phase 5) | No |
 | 5 | The exit test with two test units: rename, new parent, pause, restart, account move and retirement | Phase 4 | No |
 | 6 | nate approves the duties. `hermes` gets `claude-delivery`. The route stays off. | Phase 5 and problem 4 | No |
