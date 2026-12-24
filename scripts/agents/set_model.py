@@ -1715,7 +1715,7 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         if proof.state is not SessionState.CONFIRMED or proof.account != target.account:
                             result["reason"] = proof.reason or "the destination native account is unproved"
                             result["short_reason"] = result["reason"].removeprefix(f"{row.id}: ").removeprefix(
-                                f"{row.current_session}: ")
+                                f"{row.current_session}: ").removeprefix("not moved: ").removeprefix("move pending: ")
                             continue
                         result["observed_account"], result["observed_profile"] = proof.account, profile
                         result["status"], result["reason"] = "confirmed", ""

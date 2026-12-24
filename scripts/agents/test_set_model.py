@@ -1773,12 +1773,15 @@ unit.director=flex
             self.assertNotEqual(retry.report.get("observed_account"), "claude2")
 
             fixture.account_home = self.root / ".claude1"
-            request = uuid4().hex
-            preview = accounts.preview_move(scope, target, request)
-            with patch.object(accounts, "move_profile_account", return_value=accounts.SessionMoveRefused(row.id, "Offline")):
-                refused = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
-            self.assertEqual([(item["status"], item["reason"], item.get("short_reason")) for item in refused.report.get("members", [])],
-                             [("pending", f"{row.id}: not moved: Offline", "not moved: Offline")])
+            for outcome, words in ((accounts.SessionMoveRefused(row.id, "Offline"), "not moved"),
+                                   (moves.MoveWaitingForRow(row.id, "Offline"), "move pending")):
+                request = uuid4().hex
+                preview = accounts.preview_move(scope, target, request)
+                with self.subTest(words), patch.object(accounts, "move_profile_account", return_value=outcome):
+                    refused = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+                    self.assertEqual([(item["status"], item["reason"], item.get("short_reason"))
+                                      for item in refused.report.get("members", [])],
+                                     [("pending", f"{row.id}: {words}: Offline", "Offline")])
 
     def test_live_worker_refuses_a_timed_move_and_another_codex_account(self) -> None:
         worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
