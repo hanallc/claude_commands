@@ -608,3 +608,20 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase typezero — the message tool files have no type warnings (List 5860)  · status: done (on main 5f02b9e7de)
 1. The files in `scripts/message` have no type errors and no type warnings. The behavior of the message tool stays the same.
+
+## Phase samesession — a restart finds the messages that the session did not read (List 5855)  · status: done (on main 7f77c78d43)
+1. A restart in the same conversation also searches for lost messages. Each search starts after the last search of that session.
+2. Each recovered message has its date and a request to check that it still applies.
+3. `send.py received NAME HH:MM` prints again a message that the calling session read.
+4. First real proof: linus started a new conversation at 16:15 +07 on Dec 24. The 6 lost messages of Oct 31 to Nov 25 came back within 45 seconds.
+
+## Phase lateresult — each failed try has a log row (List 5860)  · status: in the merge queue (postmaster-lateresult-r5 4497294cd9)
+1. At its time limit, a release worker starts its successor while its own deliveries still run. The successor makes the retries.
+2. Each delivery try without an arrival has a log row with its reason and its duration.
+
+## Phase nighttypes4 — the type warnings of the nightly check (List 5860)  · status: in the merge queue (postmaster-nighttypes4-r1 d298a8fb5d)
+1. The commit removes the 28 warnings of the nightly result. No behavior changes.
+
+## Phase keyappend — a message writes only its changed keys (List 3153)  · status: in the merge queue (postmaster-keyappend-r3 66c0e7c29c)
+1. For a large key file, each write adds one line to `keys.changes`. On a copy of the live file, the median write takes 3.5 ms. It took 64.2 ms before.
+2. A damaged line stops no send. The next writer moves it to `keys.damaged`, and the next send gives one notice.
