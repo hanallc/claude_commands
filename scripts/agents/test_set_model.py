@@ -1224,13 +1224,11 @@ unit.director=flex
                     self.assertNotIn(key, models_registry.parse_registry(self.registry.read_text())["roles"])
 
     def test_idle_worker_keeps_the_account_and_uses_the_new_model_at_start(self) -> None:
-        for family, model, default, paused in (
-                ("claude", "fable", "opus", False), ("codex", "gpt-6-astra", "gpt-6.1-sol", False),
-                ("codex", "gpt-6-astra", "gpt-6.1-sol", True)):
+        for family, model, paused in (("claude", "fable", False), ("codex", "gpt-6-astra", False), ("codex", "gpt-6-astra", True)):
             with self.subTest(family=family, paused=paused):
-                self.check_worker_keeps_account(family, model, default, paused)
+                self.check_worker_keeps_account(family, model, paused)
 
-    def check_worker_keeps_account(self, family: str, model: str, default: str, paused: bool) -> None:
+    def check_worker_keeps_account(self, family: str, model: str, paused: bool) -> None:
         current = f"{family}1"
         worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
                          home=staff.SessionHome(self.root / f".{current}"))
@@ -1252,11 +1250,12 @@ unit.director=flex
               patch.object(remote, "run_remote", return_value=(0, json.dumps({worker.id: ["absent", ""]}))),
               patch.object(moves, "pin_member", side_effect=AssertionError("Keep changed a pin.")),
               patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup())):
-            for selection, expected in ((target, model), (moves.ProfileMoveTarget(remove_override=True), default)):
+            # Without its own setting, the worker gets the role default, which is a Codex model.
+            for selection, expected in ((target, (family, model)),
+                                        (moves.ProfileMoveTarget(remove_override=True), ("codex", "gpt-6.1-sol"))):
                 request = uuid4().hex
                 preview = accounts.preview_move(scope, selection, request, pilot=True)
-                self.assertEqual(preview["profile"]["model"], expected)
-                self.assertEqual(preview["profile"]["family"], family)
+                self.assertEqual((preview["profile"]["family"], preview["profile"]["model"]), expected)
                 self.assertTrue(preview["eligible"], preview)
                 result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=selection, pilot=True)
                 self.assertEqual(result.report.get("status"), "scheduled", result)

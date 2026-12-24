@@ -2455,7 +2455,7 @@ def open_switch_split(row: staff.StaffRow, client: herdr.Herdr, directory: Path,
         return destination
     if not isinstance(destination, herdr.SplitPane):
         return NoSwitchSplit.OWNER_CLOSED
-    pane = client.open_split(replace(destination, label=label), directory, environment)
+    pane = herdr.open_split(client, replace(destination, label=label), directory, environment)
     client.label_pane(pane, label)
     return herdr.ExistingPane(pane, client.command_terminal(pane))
 

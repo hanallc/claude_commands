@@ -6536,7 +6536,7 @@ class StopResumeTests(unittest.TestCase):
         peer = ProfileSwitchRevision(self)
         interrupted = False
 
-        def open_pane(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr) -> str:
+        def open_pane(launch: restart.ProfileSwitchLaunch, client: herdr.Herdr, _source: object) -> restart.ProfileSwitchPane:
             self.assertIs(client, self.client)
             saved = stop_resume.ProfileSwitchJournal.read(path, member)
             self.assertIs(saved.step, stop_resume.ProfileSwitchStep.PANE_RESERVED)
@@ -6545,7 +6545,7 @@ class StopResumeTests(unittest.TestCase):
             self.assertTrue(launch.title.endswith(saved.launch_marker))
             self.client.rows.append({"pane_id": pane, "label": launch.title, "workspace_id": "w1",
                                      "terminal_id": "fixture-terminal"})
-            return pane
+            return restart.ProfileSwitchPane(client.session, pane, "fixture-terminal")
 
         def interrupt(journal: stop_resume.ProfileSwitchJournal, target_path: Path) -> None:
             nonlocal interrupted
@@ -6563,7 +6563,7 @@ class StopResumeTests(unittest.TestCase):
 
         with (self.profile_pane_sessions(), peer.connected((member,)),
               patch.object(accounts, "check_profile_switch_account", return_value=account),
-              patch.object(restart, "profile_switch_pane", side_effect=open_pane) as opened,
+              patch.object(restart, "open_profile_switch_pane", side_effect=open_pane) as opened,
               patch.object(stop_resume.ProfileSwitchJournal, "save", new=interrupt),
               patch.object(self.client, "close_tab_confirmed") as closed):
             with self.assertRaisesRegex(SystemExit, "before the open pane was saved"):

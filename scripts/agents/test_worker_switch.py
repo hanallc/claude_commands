@@ -232,13 +232,14 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         world = self.fixture.world
         splits: list[herdr.SplitPane] = []
 
-        def open_split(destination: herdr.SplitPane, directory: Path, _environment: dict[str, str]) -> str:
+        def open_split(_client: herdr.Herdr, destination: herdr.SplitPane, directory: Path,
+                       _environment: dict[str, str]) -> str:
             splits.append(destination)
             world.locations["w1:p9"] = {**world.locations[destination.of_pane], "pane_id": "w1:p9", "label": destination.label,
                                         "terminal_id": "terminal-w1:p9", "cwd": str(directory), "agent_status": "idle"}
             return "w1:p9"
 
-        with self.connected(source), patch.object(world, "open_split", side_effect=open_split):
+        with self.connected(source), patch.object(herdr, "open_split", side_effect=open_split):
             stop = cast(Callable[..., stop_resume.Stopped], stop_resume.stop)
 
             def stop_and_close(identity: str, family: str, **options: object) -> stop_resume.Stopped:
