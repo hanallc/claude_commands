@@ -26,7 +26,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     followers, delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
-    repeat_rule, showrunners, staff, the_list, update_registration, workflow,
+    repeat_rule, showrunners, staff, the_list, unrouted_alert, update_registration, workflow, session_pane,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -34,6 +34,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.process_supervisor import launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
@@ -679,6 +680,95 @@ class ListPageTests(ListPageFixture):
                     with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
                         self.assertNotEqual(the_list.main(args), 0)
                     self.answer_studio_question(saved)
+
+    def test_a_question_goes_to_the_producer_when_its_reader_left_the_staff(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for stop in ("before the send", "retry", "between the saves"):
+            with (self.subTest(stop=stop), patch.object(session_pane, "session_place"),
+                  patch.object(change_page, "send_question", return_value=question_outcome()) as send):
+                status = change_page.DeliveryStatus(root)
+                item = self.add("Check the view", owner=OWNER.id)
+                with patch.object(staff, "authority_snapshot", return_value=staff.snapshot()):
+                    _ = the_list.move_open_producer(MORTY.id, item.id, MORTY.id, DWIGHT.id, source="morty")
+                item = list_records.load(MORTY.id, item.id)
+                body = urlencode(self.fields(item, "question", words="Which views are available?"))
+                first = list_page.submit(root, body, status)
+                assert isinstance(first, list_page.ListQuestionDelivery)
+                question, = list_records.load(MORTY.id, item.id).questions
+                reader = question.recipient_id(MORTY.id)
+                self.assertEqual(reader, DWIGHT.id)
+                left = staff.StaffSnapshot(tuple(row for row in staff.snapshot().rows if row.id != reader))
+                partial = replace(left, completeness=staff.StaffCompleteness.INCOMPLETE)
+                if stop == "retry":
+                    send.return_value = question_outcome("refused", "Offline")
+                    with patch.object(change_page, "send_to_staff"), patch.object(staff, "snapshot", return_value=partial):
+                        _ = list_page.deliver_with_outcome(first)
+                    question, = list_records.load(MORTY.id, item.id).questions
+                    self.assertEqual(question.recipient_id(MORTY.id), reader, "An incomplete staff read moves no question.")
+                    send.return_value = question_outcome()
+                    send.reset_mock()
+                with patch.object(staff, "snapshot", return_value=left):
+                    if stop == "retry":
+                        change_page.resend_questions(status)
+                    elif stop == "between the saves":
+                        with patch.object(change_page, "advance_question_attempt", side_effect=SystemExit), self.assertRaises(SystemExit):
+                            list_page.deliver(first)
+                        send.assert_not_called()
+                        change_page.recover_pending(change_page.DeliveryStatus(root))
+                    else:
+                        list_page.deliver(first)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], MORTY.id)
+                self.assertIn("Which views are available?", cast(str, send.call_args.args[1]))
+                question, = list_records.load(MORTY.id, item.id).questions
+                self.assertEqual(question.recipient_id(MORTY.id), MORTY.id)
+
+    def test_an_unconfirmed_question_back_goes_again_until_it_arrives(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\ndelivery_timeout=40\ncaller_margin_seconds=15\n")
+        stopped = subprocess.TimeoutExpired("send.py", 55)
+        unconfirmed = subprocess.CompletedProcess([], 5, "PENDING: no receipt", "")
+        sent = subprocess.CompletedProcess([], 0, "SENT: ok", "")
+        for case, first_result in (("stopped", stopped), ("unconfirmed", unconfirmed), ("server start", stopped), ("second press", stopped)):
+            with self.subTest(case=case):
+                status = change_page.DeliveryStatus(root)
+                item = self.add("Check the view")
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=True, request="view")
+                detail = self.render_sequence_detail(list_records.load(MORTY.id, item.id))
+                form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+                fields = {match[1]: html.unescape(match[2]) for match in
+                          re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                body = urlencode(dict(fields, action="question", words="Which views are available?"))
+                first = list_page.submit(root, body, status)
+                assert isinstance(first, list_page.ListQuestionDelivery)
+                assert isinstance(first.delivery, change_page.PageQuestionSend)
+                path = status.path(first.delivery.page, first.delivery.row)
+                wire = Mock(side_effect=[first_result, stopped, sent])
+                with patch.object(unrouted_alert, "subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+                    list_page.deliver(first)
+                    self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.UNKNOWN)
+                    if case == "server start":
+                        # A new server process has no list of unsent questions.
+                        change_page._unsent_questions.clear()  # pyright: ignore[reportPrivateUsage]
+                        status = change_page.DeliveryStatus(root)
+                        change_page.recover_pending(status)
+                        list_page.recover_pending(root)
+                    else:
+                        if case == "second press":
+                            list_page.deliver(list_page.submit(root, body, status))
+                            self.assertEqual(wire.call_count, 1)
+                        change_page.resend_questions(status)
+                    self.assertEqual(wire.call_count, 2)
+                    for _ in range(2):
+                        change_page.resend_questions(status)
+                self.assertEqual(wire.call_count, 3)
+                self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+                commands = [cast(list[str], call.args[0]) for call in wire.call_args_list]
+                self.assertEqual(commands[1:], commands[:1] * 2)
+                self.assertIn("Which views are available?", " ".join(commands[0]))
+                self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
 
     def test_found_work_answers_use_the_signed_page_action(self) -> None:
         root = self.root / "reviews"
@@ -1384,8 +1474,12 @@ class ListPageTests(ListPageFixture):
 
     def test_closed_rows_wait_for_the_status_of_their_reviews(self) -> None:
         root = self.root / "reviews"
+        damaged = change_review.list_file("damaged")
+        damaged.parent.mkdir(parents=True, exist_ok=True)
+        _ = damaged.write_text("---\ntags: [change-review]\n")
         expected: dict[str, tuple[str, str]] = {}
         for key, status in ((f"proposal/{self.root / 'removed proposal.md'}", "Reviews done"),
+                            ("damaged/C1", list_page.REVIEW_UNAVAILABLE),
                             ("sdlc/C1", list_page.REVIEW_UNAVAILABLE)):
             item = self.add("Closed work")
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
@@ -1400,6 +1494,9 @@ class ListPageTests(ListPageFixture):
                 self.assertIn(f'data-closed-review-version="{version}"', rows)
                 self.assertIn(f'<template data-list-review-key="{key}" data-list-review-version="{version}">'
                               + f'<span data-list-review-summary>{status}</span></template>', updates)
+        with patch.object(the_list, "projected_import", return_value=True):
+            imported = list_page.render_closed_rows(root).decode()
+        self.assertEqual(imported.count(f"<small>{list_page.REVIEW_UNAVAILABLE}</small>"), 1)
 
     def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()
@@ -3296,6 +3393,10 @@ addEventListener('load',async()=>{
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if "detail=1" not in self.path:
+                    # The fixture reads the full page before the test starts.
+                    super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+                    return
                 write = self.wfile.write
 
                 def disconnect(data: bytes) -> int:

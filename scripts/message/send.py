@@ -721,6 +721,8 @@ class KeyState(CodexBatchReceiptTarget):
     missed_reviews: NotRequired[dict[str, MissedReview]]
     review_notices: NotRequired[dict[str, str]]
     review_receipts: NotRequired[dict[str, list[RelayTranscriptReceipt]]]
+    # Map each pane worker to the copies that each session got. A worker receipt does not hold the session.
+    worker_sessions: NotRequired[dict[str, dict[str, int]]]
     # Map each recipient to its claim time. A failed send releases its claim.
     last: dict[str, str]
     pause_acceptance: NotRequired[dict[str, str]]
@@ -3439,6 +3441,36 @@ def drained_review(state: KeyState, key: str, slot: str, wait: HandoffWait | Non
     return False
 
 
+def record_worker_session(key: str, person: str, session: str) -> None:
+    """Count a worker copy for the session that got it, so a new session of this worker gets its own copies."""
+    try:
+        with key_states(require_readable=True) as states:
+            copies = states.setdefault(key, {"last": {}}).setdefault("worker_sessions", {}).setdefault(person, {})
+            copies[session] = copies.get(session, 0) + 1
+    except (OSError, ValueError) as error:
+        # The worker can have the copy. A failed count must not lose the result of the send.
+        print(f"{key} for {person}: the copy count is not saved: {error}", file=sys.stderr)
+
+
+def continue_worker_copies(member: KeptMember, entries: list[QueuedMessage]) -> None:
+    """Give each notice the copy count of the current worker session."""
+    if not (isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker" and member.current_session):
+        return
+    session, owner = str(member.current_session), kept_owner(member)
+    with key_states(require_readable=True) as states:
+        for entry in entries:
+            key, person = entry["key"], entry.get("review_recipient")
+            if not key or not person or "review_notice" not in entry:
+                continue
+            attempt = states.get(kept_attempt_key(entry), {"last": {}}).get("delivery_copies", {})
+            sessions = states.get(key, {"last": {}}).get("worker_sessions", {}).get(person)
+            if sessions:
+                states.setdefault(kept_attempt_key(entry), {"last": {}}).setdefault("delivery_copies", {})[owner] = sessions.get(session, 0)
+            elif copies := attempt.get(owner, 0):
+                # A row of an older sender has only the count of the queue.
+                states.setdefault(key, {"last": {}}).setdefault("worker_sessions", {})[person] = {session: copies}
+
+
 def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
                         retry_words: bool) -> str | RepeatPending | StoppedReview | UnreadableReviewQueue:
     """Check late receipts outside the lock. Only one send can release the failed group."""
@@ -3533,7 +3565,11 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
         elif missed:
             mailbox = missed["mailbox"]
             stamp = missed["queued_at"]
-            new_group = retry_words or bool(session and receipts and all(item["session"] != session for item in receipts))
+            sessions = state.get("worker_sessions", {}).get(address, {})
+            known = {item["session"] for item in receipts}.union(sessions)
+            new_group = retry_words or bool(session and known and session not in known)
+            if not arrived and not new_group and sessions.get(session, 0) >= delivery_copy_limit():
+                return RepeatPending(missed["reason"])
             if arrived or new_group and not missed.get("copies_exhausted"):
                 _ = states.pop(attempt_key, None)
             if missed.get("copies_exhausted") and not arrived:
@@ -3546,10 +3582,13 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
                     _ = states.pop("kept-attempt:" + notice, None)
                     _ = states.pop("group-delay:" + notice, None)
             _ = state.get("missed_reviews", {}).pop(address, None)
+            if retry_words:
+                _ = state.get("worker_sessions", {}).pop(address, None)
         if arrived:
             if notice_id:
                 _ = states.pop("group-delay:" + notice_id, None)
             _ = state.get("review_receipts", {}).pop(address, None)
+            _ = state.get("worker_sessions", {}).pop(address, None)
         elif receipts and not queued:
             state.setdefault("review_receipts", {})[address] = receipts
         for slot in {address, mailbox}:
@@ -3621,6 +3660,8 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
                     # Keep the wait until a retry or a late drain takes this copy.
                     continue
                 if states.pop("group-delay:" + entry["review_notice"], None) is not None:
+                    changed = True
+                if state.get("worker_sessions", {}).pop(person, None) is not None:
                     changed = True
                 if state.get("missed_reviews", {}).pop(person, None) is not None:
                     changed = True
@@ -4801,6 +4842,7 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         if message.review_delivery and result.outcome == "sent":
             _ = state.get("delivery_copies", {}).pop(recipient.value, None)
             _ = state.get("review_receipts", {}).pop(recipient.value, None)
+            _ = state.get("worker_sessions", {}).pop(recipient.value, None)
             if notice := state.get("review_notices", {}).pop(recipient.value, ""):
                 _ = states.pop("kept-attempt:" + notice, None)
         _ = state.get("pending", {}).pop(message.to, None)
@@ -5111,7 +5153,7 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
                 "codex_batch_queue", "codex_batch_pane", "delay_notice_attempted",
                 "legacy_worker_pane", "batch_submission", "producer_receipts", "clearing", "clearings",
-                "review_notices", "missed_reviews", "review_receipts")):
+                "review_notices", "missed_reviews", "review_receipts", "worker_sessions")):
             del states[key]
 
 
@@ -14058,6 +14100,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     notice = is_delivery_notice(entries[0]["key"] or "")
     handoff = (entries[0]["key"] or "").startswith("kept-handoff:")
     limit = 1 if handoff else delivery_copy_limit()
+    continue_worker_copies(member, entries)
     copies = delivery_copies(keys, owner)
     entry: QueuedMessage = entries[0]
     if result_transport(entry):
@@ -15475,6 +15518,19 @@ def ordinary_review(options: Options) -> bool:
     return options.review_delivery and not options.once_per_key and options.kept_entry is None
 
 
+def worker_session(route: object) -> str:
+    """Return the current session of a pane worker, or no text for another route."""
+    return str(route.row.current_session or "") if isinstance(route, PaneWorkerRecipient) else ""
+
+
+def count_worker_copy(options: Options, session: str, review_key: str | None, person: str) -> None:
+    """Count a submitted worker copy for its review notice. A kept row names its own notice."""
+    if (kept := options.kept_entry) is not None:
+        review_key, person = (kept["key"], kept.get("review_recipient", "")) if "review_notice" in kept else (None, "")
+    if session and review_key and person:
+        record_worker_session(review_key, person, session)
+
+
 def _with_unread_header(message: Message, entry: QueuedMessage | None) -> Message:
     """Give a message that the previous session did not read its original header."""
     if not entry or "unread_header" not in entry:
@@ -15590,7 +15646,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
               else emergency_lifetime() if emergency else None)
     if key and ordinary_review(options):
         session = (conversation_recipient(mailbox).conversation
-                   if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox) else "")
+                   if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox) else worker_session(route))
         missed = retry_missed_review(key, stable.value, attempt_recipient.value, session, retry_words=options.retry_words)
         if isinstance(missed, UnreadableReviewQueue):
             reason = "The retry deadline passed."
@@ -16129,6 +16185,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                          retry_worker=(keep_review or options.kept_entry is not None
                                                        and options.kept_entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)))
             submitted = isinstance(result, WorkerMessageUnconfirmed)
+            if submitted:
+                count_worker_copy(options, worker_session(route), key if keep_review else None, stable.value)
             if (submitted and _can_keep_transport(options, message, pause_delivery)
                     or keep_review and result.outcome == "retry"):
                 if (no_notice := reply_without_notice(message, started, membership)) is not None:

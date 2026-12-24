@@ -819,6 +819,8 @@ class ListPageTests(ListPageFixture):
  await settle();
  let reads=closedReviewReads;
  const shown=closedRow();
+ const reviewLink=()=>closedRow().querySelector('[data-list-review-card]');
+ reviewLink().focus();
  refreshMarkup=refreshMarkup.replace(/data-closed-version="[^"]+"/,'data-closed-version="new"');
  closedReviewsMarkup=undefined;
  refresh();
@@ -826,10 +828,14 @@ class ListPageTests(ListPageFixture):
  await settle();
  check(shown!==closedRow() && summary()==='1 review for you',
   'A new copy of the row keeps the status until the next answer: '+summary());
+ check(reviewLink() && document.activeElement===reviewLink(),
+  'The new copy of the row keeps the focus on the link: '+document.activeElement.outerHTML.slice(0,80));
  closedReviewsMarkup=SECOND_ANSWER;
  refresh();
  await until(()=>summary()==='Reviews done');
  check(summary()==='Reviews done','A page without a change shows the changed status: '+summary());
+ check(document.activeElement===closedRow().querySelector('.list-toggle'),
+  'The row keeps the focus when its status has no link: '+document.activeElement.outerHTML.slice(0,80));
  await settle();
  show('working');
  reads=closedReviewReads;
@@ -857,7 +863,7 @@ class ListPageTests(ListPageFixture):
  await until(()=>opened()==='1 review for you');
  check(opened()==='1 review for you','An open item that changed shows its new status: '+opened());
 '''.replace("CHANGED_ITEM_ANSWER", answer("1 review for you", "new")).replace(
-            "FIRST_ANSWER", answer("1 review for you", version)).replace("SECOND_ANSWER", answer("Reviews done", version)).replace(
+            "FIRST_ANSWER", answer('<a href="#review" data-list-review-card="">1 review for you</a>', version)).replace("SECOND_ANSWER", answer("Reviews done", version)).replace(
             "PAGE", json.dumps(markup).replace("</", "<\\/")), add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -1761,6 +1767,13 @@ class ListPageTests(ListPageFixture):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn(sent, text(without_role_colors(markup)))
         self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
+        # List 6185: a Go whose action did not start waits for its start again, with no new request for nate.
+        _ = the_list.return_go(MORTY.id, item.id, ask.ask_id, "0" * 32, reason="The session stopped.", caller=merge)
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
+        self.assertIn("Go request A1 is given — natemerge: The session stopped.", text(without_role_colors(markup)))
+        self.assertEqual(list_page.go_rows(self.root / "reviews"), ())
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=list_records.AskKind.GO, target=merge.id, what="Merge.",
                              why="It needs nate.", config=False, requester=MORTY.id, source="morty")
@@ -1852,15 +1865,26 @@ class ListPageTests(ListPageFixture):
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
  const notice=section.querySelector('[data-for-you-notice]');
+ document.querySelector('#filter-show-needs-me').click();
+ // The fixture has no action list. Keep the read failure out, so only the notice can show the section.
+ Object.defineProperty(section.querySelector('[data-for-you-unavailable]'),'hidden',{get:()=>true,set(){}});
  for(const [answer,unconfirmed] of [['go',true],['no',false]]){
   const next=card.cloneNode(true);
   next.dataset.action+='/'+answer;
   cards.replaceChildren(next);
+  notice.hidden=true;
   next.querySelector('[data-go-box-form="'+answer+'"] button').click();
-  finishPost({send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.',
-              delivery_unconfirmed:unconfirmed});
+  finishPost({delivery:'check'});
   await flush();
-  check(!notice.hidden && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
+  check(requests.at(-1).get('delivery')==='check' && notice.hidden,answer+' asks for the result without a notice');
+  finishPost({words_delivery:'pending'});
+  await flush();
+  check(section.hidden,answer+' hides the section without a request or a notice');
+  check(notice.hidden,answer+' shows no failure during the send');
+  finishPost({words_delivery:unconfirmed ? 'unconfirmed' : 'failed',delivery_unconfirmed:unconfirmed,
+              send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.'});
+  await flush();
+  check(notice.checkVisibility() && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
   check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
    answer+' explains retries only for a failed send');
  }

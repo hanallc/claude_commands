@@ -34,7 +34,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import ANY, DEFAULT, Mock, call, patch  # pyright: ignore[reportAny]
 from typing import Literal, cast, override
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import SplitResult, parse_qsl, urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.disks import disks_page, report_health
@@ -50,7 +50,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_browser, for_you, for_you_page, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    change_browser, for_you, for_you_page, go_ledger, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
@@ -125,6 +125,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.request(review_page.PAGE_PATH, headers={"Origin": "http://other"}).status, 403)
             address.assert_not_called()
         self.assertEqual(self.request(review_page.NEW_ITEM_PATH, method="HEAD").status, 405)
+
+    def test_mac_go_records_on_natedev(self) -> None:
+        """natedev has the Go records and the result of each send."""
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        no_caller = urlencode({"item": "L1", "ask": "a1", "result": "Stopped.", "caller": "nobody"})
+        with (patch.object(mac.forward, "send", wraps=mac.forward.send) as send,
+              patch.object(list_page, "go_words_states", wraps=list_page.go_words_states) as states):
+            status, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode({"go-words": "keeper=x"}))
+            self.assertEqual((status, json.loads(reply)), (200, {"go_words": ["unknown"], "closed": [False]}))
+            self.assertEqual(states.call_args.args[:2], (self.server.root, self.server.store_folder))
+            self.assertEqual(self.request(f"{go_ledger.GO_RETURN_PATH}?{no_caller}").status, 403)
+            for path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
+                self.assertEqual(self.post(path, urlencode({"delivery-mode": "status", "delivery": "x"}))[0], 400)
+        self.assertEqual([cast(SplitResult, sent.args[1]).path for sent in send.call_args_list],
+                         [go_ledger.GO_WORDS_PATH, go_ledger.GO_RETURN_PATH, go_ledger.GO_PATH, go_ledger.GO_NO_PATH])
 
     def test_mac_settings_save_on_natedev(self) -> None:
         """The Studio reads its settings on natedev. An old Settings tab has the token of the Mac."""
