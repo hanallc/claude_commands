@@ -2140,8 +2140,8 @@ def command(arguments: list[str]) -> int:
             if not name:
                 return 1
             arguments = ["--production", name]
-        return ssh_command.show(staff.natedev_read(__file__, [*pane, *arguments]))
-    except (ssh_command.NatedevSilent, staff.StaffUnreadable) as error:
+        return ssh_command.show(staff.owner_read(__file__, [*pane, *arguments]))
+    except (ssh_command.OwnerSilent, staff.StaffUnreadable) as error:
         print(f"unit_phases: {error}", file=sys.stderr)
         return 1
 

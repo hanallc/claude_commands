@@ -1891,14 +1891,14 @@ def record_command(script: str, argv: list[str], local: Callable[[list[str]], in
                                label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 
-def natedev_path(path: Path) -> str:
+def owner_path(path: Path) -> str:
     """Write a path of the home folder so that natedev finds its own copy. The command there expands it."""
     home = Path.home()
     return f"~/{path.relative_to(home).as_posix()}" if path.is_relative_to(home) else str(path)
 
 
-def natedev_read(script: str, argv: list[str]) -> subprocess.CompletedProcess[str]:
-    """Ask natedev for a fact that the Mac cannot see. Raise ssh_command.NatedevSilent without an answer."""
+def owner_read(script: str, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """Ask natedev for a fact that the Mac cannot see. Raise ssh_command.OwnerSilent without an answer."""
     from scripts.lib import ssh_command
     path = Path(script)
     return ssh_command.read(f"{path.parent.name}/{path.name}", argv, ssh_program=os.environ.get("ZONE_SSH") or "ssh")

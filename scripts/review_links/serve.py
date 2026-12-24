@@ -2200,11 +2200,11 @@ def owner_tokens(timeout: float) -> tuple[str, str]:
         "change_browser.browser_manifest(review_root() / change_page.CONSOLE_FOLDER)[0], end='')"
     )
     command = '"$HOME/.claude/scripts/lib/py" -B -c ' + shlex.quote(code)
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", "natedev", command], stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=timeout, check=True)
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", staff.OWNER_MACHINE, command],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=True)
     token = rb"[A-Za-z0-9_-]{%d}" % PAGE_TOKEN_LENGTH
     if not re.fullmatch(token + b" " + token, result.stdout):
-        raise ValueError("Cannot read the form tokens from natedev.")
+        raise ValueError(f"Cannot read the form tokens from {staff.OWNER_MACHINE}.")
     page, browser = result.stdout.decode().split()
     return page, browser
 
@@ -2455,11 +2455,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             status, headers, result = forward.send(self.command, route, list(self.headers.items()), body, document=document)
         except AnswerLost as error:
             # natedev can have the press. With no answer, the page reads the result again or keeps the words.
-            self.log_error("No answer from natedev: %s", error)
+            self.log_error("No answer from %s: %s", staff.OWNER_MACHINE, error)
             self.close_connection = True
             return True
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            reason = "The Mac cannot connect to natedev. Nothing was sent. Your words stay on this page."
+            reason = f"The Mac cannot connect to {staff.OWNER_MACHINE}. Nothing was sent. Your words stay on this page."
             self.json_response(503, {"reason": reason, "error": reason})
             return True
         # A held answer has the time to the end of Undo, and not the setting.
@@ -8240,13 +8240,13 @@ class MacSendHolds(StudioSendHolds):
                 held = str(cast(dict[str, object], json.loads(result.body)).get("hold", hold_id))
                 result, hold, _ = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            return self._keep(hold_id, "No answer from natedev.")
+            return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.")
         if hold or result.needs_retry():
-            return self._keep(hold_id, f"natedev returned HTTP {result.status}.")
+            return self._keep(hold_id, f"{staff.OWNER_MACHINE} returned HTTP {result.status}.")
         self._reported.discard(hold_id)
         if result.status >= 400:
-            print(f"review-links: natedev refused a stored press with HTTP {result.status}. The Mac kept its words.",
-                  file=sys.stderr)
+            print(f"review-links: {staff.OWNER_MACHINE} refused a stored press with HTTP {result.status}. "
+                  + "The Mac kept its words.", file=sys.stderr)
         # The picture receipt reads the ID that natedev uses.
         self._active[hold_id] = {**saved, "request_id": held or hold_id}
         self._record_replay(hold_id, result)

@@ -446,7 +446,7 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
     if not staff.is_owner():
         # natedev goes first. After a failure the state here still names the units for the next run.
         if staff.record_command(__file__, [_OWNER, row.id, *sorted(units)], main):
-            raise TidyRefused("natedev did not close the records of this production")
+            raise TidyRefused(f"{staff.OWNER_MACHINE} did not close the records of this production")
         return _remove_state(row, units, paths, identities)
     _keep_open(row, units, document, identities)
     if can_hold_questions(document):

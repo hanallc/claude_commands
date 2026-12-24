@@ -1255,7 +1255,7 @@ def forward_filing(arguments: list[str], session: str, ssh_program: str) -> int:
     environment = shlex.join(variables)
     command = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py" '
                + shlex.join(arguments))
-    result = ssh_command.run_natedev(f"{environment} {command}", ssh_program=ssh_program)
+    result = ssh_command.run_owner(f"{environment} {command}", ssh_program=ssh_program)
     failure = ssh_command.no_answer(result, "" if "--preview" in arguments else MAY_BE_FILED)
     if failure is not None:
         print(f"new_item: natedev: {failure}", file=sys.stderr)

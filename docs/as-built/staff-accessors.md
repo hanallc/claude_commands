@@ -699,11 +699,12 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |
 | `scripts/style/coverage_report.py` | read | snapshot |
 | `scripts/style/ledger_test_support.py` | write | apply_seed, initial_snapshot, set_doc |
-| `scripts/style/live_proposals.py` | read | none (`is_owner`, `natedev_read` and `natedev_path` select the machine of the List) |
+| `scripts/style/live_proposals.py` | read | none (`is_owner`, `owner_read` and `owner_path` select the machine of the List) |
 | `scripts/style/moved_proposals_test_support.py` | read | snapshot, StaffId |
 | `scripts/style/style_config.py` | read | StaffRow, StaffSnapshot.find, StaffSnapshot.parent_of, LiveDoc, WrappedDoc |
 | `scripts/style/style_item.py` | read | local_snapshot |
 | `scripts/style/style_ledger.py` | read | snapshot |
+| `scripts/style/style_next_adapter.py` | read | none (`is_owner` selects the machine of the List) |
 | `scripts/style/style_plan.py` | read | snapshot |
 | `scripts/style/style_plan_test_support.py` | read | staff.json path |
 | `scripts/style/style_proposals.py` | read | snapshot, caller_identity, by_current_session |
