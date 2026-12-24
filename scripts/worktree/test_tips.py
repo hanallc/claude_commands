@@ -133,6 +133,29 @@ class TipTests(unittest.TestCase):
         self.assertEqual(rows["example-disk-r1"]["state"], "deleted")
         self.assertEqual((rows["example-disk-r2"]["kind"], rows["example-disk-r2"]["use_id"]), ("run", "fixture-run"))
 
+    def test_push_saves_an_older_round_that_the_new_commit_lacks(self) -> None:
+        tree = self.git(self.checkout, "rev-parse", "main^{tree}")
+        dropped = self.git(self.checkout, "commit-tree", tree, "-p", self.first, "-m", "Dropped round")
+        _ = self.push("disk", dropped)
+        ref = f"refs/rescue/discarded/example-disk-r1/{dropped[:12]}"
+        _ = self.git(self.checkout, "update-ref", ref, self.first)
+
+        output = self.push("disk", self.second)
+
+        self.assertIn(f"{ref} does not hold {dropped}", output)
+        self.assertEqual(self.branches()["example-disk-r1"], dropped)
+        self.assertEqual(self.rows()["example-disk-r1"]["state"], "pushed")
+
+        _ = self.git(self.checkout, "update-ref", "-d", ref)
+        output = self.push("disk", self.second)
+
+        self.assertNotIn("example-disk-r1", self.branches())
+        self.assertEqual(self.git(self.checkout, "rev-parse", ref), dropped)
+        self.assertIn(f"branch: saved — {ref}: git push origin {dropped}:refs/heads/example-disk-r1\n", output)
+        # The new commit holds the older round, so the round needs no hidden copy.
+        self.assertNotIn("example-disk-r2", self.branches())
+        self.assertEqual(self.git(self.checkout, "for-each-ref", "--format=%(refname)", "refs/rescue"), ref)
+
     def test_next_push_rechecks_a_tip_after_copy_use_ends(self) -> None:
         _ = self.push("disk", self.first)
         with build_copies.take_copy(self.checkout, self.first, showrunner="tools", unit="example",

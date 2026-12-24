@@ -511,6 +511,10 @@ In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Carg
 Under the locks one walk checks the fingerprint and gives the part rule its newest mtime, then the part is removed.
 The build log records each removal with the cause `leftover part`.
 `LeftoverPartProofTests` in `scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap.
+A finished build folder, an idle build folder, a kind 1 row and a kind 2 row are of the removal kind `build-output`.
+The sweep removes such a row only with nate's approval of `build-output` and the proof record `build-output-removal-proof.json` (`sweep.BUILD_OUTPUT_RULE`).
+With the approval but without the proof record, the row stays with `old build output waits for the build-output proof record`.
+`BuildOutputProofTests` proves in bubblewrap that only the listed rows go. A folder in use, a changed folder and a row of another reason stay.
 A kind 3 row removes only when its proof record `old-unit-removal-proof.json` exists (`target_leftovers.OLD_UNIT_RULE`, the session proof idiom below).
 Until then the line of the output ends with `kept n: kind 3 rows wait for the old-unit proof record`.
 With the record, a kind 3 row also waits for nate's approval of `old-unit` ("nate's approval of each kind" below).
@@ -678,6 +682,7 @@ With the record, session rows also wait for nate's approval of `session` ("nate'
 After the tests are on main and three report runs in a row passed, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
+`sweep.py prove build-output <list> <list> <list>` writes `build-output-removal-proof.json` the same way. Each list must hold a `build-output` row.
 `sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
 `sweep.py prove retired-unit-run <list> <list> <list>` writes `retired-unit-run-removal-proof.json` in the sweep state folder.

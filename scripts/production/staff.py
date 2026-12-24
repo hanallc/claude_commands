@@ -52,7 +52,7 @@ from scripts.agents.staff_record import (
 )
 from scripts.lib import conf
 from scripts.production.development_roles import (
-    BaseKind, base_kind, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
+    TEST_KINDS, BaseKind, base_kind, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
 )
 
 # The status line imports this module on each refresh. Defer imports for other paths.
@@ -689,6 +689,12 @@ class NoCodeMode:
     """The unit runs with the normal tools."""
 
 
+class UnchangedCodeMode(Enum):
+    """A switch keeps the Code Mode mark of the row."""
+
+    CURRENT = "current"
+
+
 @dataclass(frozen=True)
 class PriorityRequestKey:
     """Identify one priority request with the key of its words delivery."""
@@ -736,6 +742,10 @@ class RecordedOwnership:
 @dataclass(frozen=True)
 class LegacyOwnership:
     """The member uses its existing route."""
+
+
+# These live rows hold a recorded owner only during a profile switch.
+LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit")
 
 
 OWNERSHIP_FIELDS = ("owner_generation", "family", "host", "owner_fence")
@@ -1129,10 +1139,11 @@ class StaffRow:
         deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
         settlements: dict[str, datetime] = {}
         pending_deliveries: dict[str, PendingDelivery] = {}
-        if is_test_kind(kind):
+        if is_test_kind(kind) or kind in LIVE_SWITCH_KINDS:
             ownership = _read_ownership(fields)
             if isinstance(ownership, RecordedOwnership):
                 known_fields.update(OWNERSHIP_FIELDS)
+        if is_test_kind(kind):
             known_fields.update(("owner_receipts", "delivery_ids", "pending_deliveries"))
             try:
                 raw_receipts = cast(list[object], fields.get("owner_receipts", []))
@@ -1226,9 +1237,10 @@ type OwnerResolution = StaffOwner | LegacyOwner | OwnerFenced | OwnerStopped | O
 def _resolve_owner(row: StaffRow | None, reference: str) -> OwnerResolution:
     if row is None or row.awaits_legacy_removal:
         return OwnerUnproved(f"{reference}: no current staff owner")
-    if not is_test_kind(row.kind) and not row.is_live_document_worker:
-        return LegacyOwner(row)
     proof = row.ownership
+    switch_fenced = row.kind in LIVE_SWITCH_KINDS and isinstance(proof, RecordedOwnership) and proof.fenced
+    if not is_test_kind(row.kind) and not row.is_live_document_worker and not switch_fenced:
+        return LegacyOwner(row)
     if isinstance(proof, LegacyOwnership):
         if any(key in row.unknown_fields for key in OWNERSHIP_FIELDS):
             return OwnerUnproved(f"{reference}: incomplete owner proof")
@@ -1479,6 +1491,11 @@ class StaffSnapshot:
         if member is not None:
             return member.name
         return unavailable if _valid_id(identity) else identity
+
+    def name_with_runner(self, row: StaffRow) -> str:
+        """Name a member for a list. A worker name repeats in many units, so it follows the unit or showrunner that runs it."""
+        runner = self.parent_of(row) if base_kind(row.kind) == "worker" else None
+        return row.name if runner is None else f"{runner.name}/{row.name}"
 
     def qualified_name(self, row: StaffRow) -> str:
         names = [row.name]
@@ -3884,7 +3901,7 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
             if isinstance(start, NativeOwnerStart):
                 owner = _with_owner_receipt(owner, start.family, start.host, start.started_at)
         elif runtime_id:
-            owner = replace(existing, current_session=native_id(runtime_id))
+            owner = _changed_native_session(existing, native_id(runtime_id), start)
         admitted = replace(owner,
                            worktree=existing.worktree if isinstance(worktree, WorktreeUnfilled) else worktree,
                            doc=existing.doc if isinstance(doc, DocUnfilled) else doc,
@@ -4716,6 +4733,9 @@ def _remote_owner_write(action: str, row: StaffRow, fields: dict[str, object]) -
 
 def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
     _check_owner_version(row, expected)
+    if row.kind in LIVE_SWITCH_KINDS:
+        # A live member can pause or open a run during its switch. Its row keeps both.
+        expected = replace(expected, paused=row.paused, run=row.run)
     if ((row.kind, row.name, row.role, row.paused, row.home, row.worktree, row.run)
             != (expected.kind, expected.name, expected.role, expected.paused,
                 expected.home, expected.worktree, expected.run)):
@@ -4723,13 +4743,62 @@ def _check_switch_version(row: StaffRow, expected: StaffRow) -> None:
 
 
 def _switch_ownership(row: StaffRow) -> RecordedOwnership:
-    if (not is_test_kind(row.kind) or base_kind(row.kind) not in ("producer", "showrunner", "unit", "worker")
-            or (base_kind(row.kind) == "worker" and isinstance(row.role, KnownWorkerRole)
+    if (row.kind not in (*TEST_KINDS, *LIVE_SWITCH_KINDS)
+            or (row.kind == "test_worker" and isinstance(row.role, KnownWorkerRole)
                 and row.role.value in ("astra-designer", "astra-reviewer"))):
-        raise StaffRefused(f"{row.id}: the member is outside the test switch")
+        raise StaffRefused(f"{row.id}: the member is outside the profile switch")
     if not isinstance(row.ownership, RecordedOwnership):
         raise StaffRefused(f"{row.id}: the switch source has no native owner proof")
     return row.ownership
+
+
+def record_switch_source(expected: StaffRow, family: NativeFamily, host: str, *, started_at: datetime) -> StaffRow:
+    """Record the proved owner of the current session before its fence."""
+    if is_test_kind(expected.kind):
+        return publish_owner(expected, expected.current_session, family, host, started_at=started_at)
+    if expected.kind not in LIVE_SWITCH_KINDS:
+        raise StaffRefused(f"{expected.id}: the member is outside the profile switch")
+    if not host or host != host.strip() or started_at.utcoffset() is None:
+        raise StaffRefused(f"{expected.id}: incomplete native owner proof")
+    owner = expected.ownership if isinstance(expected.ownership, RecordedOwnership) else RecordedOwnership(1, family, host)
+    if (owner.family, owner.host, owner.fenced) != (family, host, False):
+        raise StaffRefused(f"{expected.id}: owner changed")
+    if not is_owner():
+        return StaffRow.from_json(_remote_owner_write("record-switch", expected, {
+            "family": family, "host": host, "started_at": started_at.isoformat()}))
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, expected.id)
+        if row.ownership == owner:
+            _check_switch_version(row, replace(expected, ownership=owner))
+            return row
+        _check_switch_version(row, expected)
+        changed = replace(row, ownership=owner)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
+
+
+def end_live_switch(expected: StaffRow) -> StaffRow:
+    """Return a live row to its existing route after a switch or its way back."""
+    if expected.kind not in LIVE_SWITCH_KINDS:
+        return expected
+    if not is_owner():
+        return StaffRow.from_json(_remote_owner_write("end-switch", expected, {}))
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, expected.id)
+        if isinstance(row.ownership, LegacyOwnership):
+            return row
+        # The member can pause, move or open a run after the new owner is published.
+        if (row.kind, row.current_session, row.ownership) != (expected.kind, expected.current_session, expected.ownership):
+            raise StaffRefused(f"{row.id}: owner changed")
+        changed = replace(row, ownership=LegacyOwnership())
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
 def fence_switch_owner(expected: StaffRow) -> StaffRow:
@@ -4758,8 +4827,9 @@ def switch_native_conflicts(rows: Iterable[StaffRow], member: StaffId, native_se
 
 
 def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: NativeOwnerStart, *,
-                         home: SessionHome) -> StaffRow:
-    """Publish a verified successor and its account as one conditional staff write."""
+                         home: SessionHome,
+                         code_mode: CodeMode | NoCodeMode | UnchangedCodeMode = UnchangedCodeMode.CURRENT) -> StaffRow:
+    """Publish a verified successor, its account and its Code Mode mark as one conditional staff write."""
     owner = _switch_ownership(expected)
     if not owner.fenced:
         raise StaffRefused(f"{expected.id}: the switch source is not fenced")
@@ -4769,6 +4839,7 @@ def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: Nat
     if not is_owner():
         return StaffRow.from_json(_remote_owner_write("publish-switch", expected, {
             "native_session": native_session, "proof": proof.encode(), "home": str(home.path),
+            **({} if isinstance(code_mode, UnchangedCodeMode) else {"code_mode": isinstance(code_mode, CodeMode)}),
         }))
     receipt = OwnerReceipt(expected.id, native_session, proof.family, proof.host, proof.started_at)
     successor = replace(expected, current_session=native_session, home=home, exited=Active(),
@@ -4776,14 +4847,16 @@ def publish_switch_owner(expected: StaffRow, native_session: StaffId, proof: Nat
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, expected.id)
-        if receipt in row.owner_receipts and row.ownership == successor.ownership:
+        # A live row holds no owner receipt. Its session and generation prove the repeat.
+        if row.ownership == successor.ownership and (not is_test_kind(row.kind) or receipt in row.owner_receipts):
             _check_switch_version(row, successor)
             return row
         _check_switch_version(row, expected)
         if switch_native_conflicts(rows, row.id, native_session):
             raise StaffRefused(f"{native_session}: runtime identity already belongs to another member")
         changed = replace(row, current_session=native_session, home=home, exited=Active(),
-                          ownership=successor.ownership)
+                          ownership=successor.ownership,
+                          code_mode=row.code_mode if isinstance(code_mode, UnchangedCodeMode) else code_mode)
         changed = _with_owner_receipt(changed, proof.family, proof.host, proof.started_at)
         rows[rows.index(row)] = changed
         return changed
@@ -5001,6 +5074,13 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
     owner = row.ownership
     if isinstance(owner, LegacyOwnership):
         return replace(row, current_session=native_session)
+    if row.kind in LIVE_SWITCH_KINDS:
+        if native_session == row.current_session:
+            return row
+        if owner.fenced:
+            raise StaffRefused(f"{row.id}: owner transfer is fenced")
+        # The recorded proof names the previous session only.
+        return replace(row, current_session=native_session, ownership=LegacyOwnership())
     if (native_session == row.current_session and (not isinstance(start, NativeOwnerStart)
             or (owner.family, owner.host, owner.fenced) == (start.family, start.host, False))):
         return row
@@ -5218,8 +5298,7 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
         if base_kind(row.kind) != "producer" or row.awaits_legacy_removal:
             raise StaffRefused("transfer-producer requires an active producer")
         test_role = is_test_kind(row.kind)
-        if test_role:
-            _check_handoff_owner(row, expected_owner)
+        _check_handoff_owner(row, expected_owner if test_role else None)
         if any(session in (other.id, other.current_session) for other in rows if other.id != row.id):
             raise StaffRefused(f"{session}: runtime identity already belongs to another member")
         if row.worktree != previous:
@@ -5232,8 +5311,7 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
                     and (not isinstance(start, NativeOwnerStart)
                          or worktree_host(start.host) != worktree_host(folder.machine))):
                 raise StaffRefused(f"{row.id}: the new owner has no native proof on {folder.machine}")
-        owner = _changed_native_session(row, session, start) if test_role else row
-        changed = replace(owner, current_session=session, home=home,
+        changed = replace(_changed_native_session(row, session, start), home=home,
                           worktree=_keep_location_fields(folder, row.worktree))
         if isinstance(row.ownership, LegacyOwnership) and isinstance(start, NativeOwnerStart):
             has_receipt = row.current_session == session and any(
@@ -7929,7 +8007,8 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
     owner_write = verbs.add_parser("owner-write", help=argparse.SUPPRESS)
-    _ = owner_write.add_argument("value", choices=("publish", "fence-switch", "publish-switch", "reserve-delivery",
+    _ = owner_write.add_argument("value", choices=("publish", "record-switch", "fence-switch", "publish-switch",
+                                                   "end-switch", "reserve-delivery",
                                                    "start-delivery", "prove-delivery", "confirm-delivery",
                                                    "release-delivery", "import-assignment-delivery", "publish-job",
                                                    "bind-job", "retire-job", "reserve-job", "publish-job-reply",
@@ -8367,12 +8446,22 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
     expected = StaffRow.from_json(fields.get("expected"))
     if action == "fence-switch":
         return fence_switch_owner(expected)
+    if action == "end-switch":
+        return end_live_switch(expected)
     if action == "publish-switch":
         session, proof, home = (fields.get(key) for key in ("native_session", "proof", "home"))
         if not isinstance(session, str) or not isinstance(proof, str) or not isinstance(home, str) or not home:
             raise StaffRefused("incomplete switch owner proof")
+        code_mode = (UnchangedCodeMode.CURRENT if "code_mode" not in fields
+                     else CodeMode() if fields["code_mode"] is True else NoCodeMode())
         return publish_switch_owner(expected, native_id(session), NativeOwnerStart.decode(proof),
-                                    home=SessionHome(Path(home)))
+                                    home=SessionHome(Path(home)), code_mode=code_mode)
+    if action == "record-switch":
+        family, host, started_at = (fields.get(key) for key in ("family", "host", "started_at"))
+        if (not isinstance(family, str) or family not in ("claude", "codex") or not isinstance(host, str)
+                or not isinstance(started_at, str)):
+            raise StaffRefused("incomplete native owner proof")
+        return record_switch_source(expected, family, host, started_at=datetime.fromisoformat(started_at))
     if action == "publish":
         family, host, session, started_at = (fields.get(key) for key in ("family", "host", "native_session", "started_at"))
         if (not isinstance(family, str) or family not in ("claude", "codex") or not isinstance(host, str)

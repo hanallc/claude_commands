@@ -3206,6 +3206,18 @@ with mock.patch.object(folder_publication.pwd, "getpwuid", return_value=SimpleNa
         result = subprocess.run(command, cwd=repository, env=environment, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_parent_that_another_run_makes_during_the_wait_is_used(self) -> None:
+        parent = self.root / "output/test-runs"
+        name = folder_publication.verify_publication_name(folders.PublicationName(self.root, parent))
+
+        def lose_the_race(*_names: object, **_options: object) -> Never:
+            parent.mkdir(parents=True)
+            raise folders.PublicationNameHeld(name.key)
+
+        with mock.patch.object(folders, "hold_publication_names", side_effect=lose_the_race):
+            folders.make_test_runs_parent(parent)
+        self.assertTrue(parent.is_dir())
+
     def test_host_gate_publication_uses_one_lock_with_command_environment(self) -> None:
         gate = self.root / "gate"
         gate.mkdir()

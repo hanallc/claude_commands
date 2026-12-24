@@ -75,12 +75,18 @@ def _send(recipient: staff.StaffId, label: str, key: str, line: str) -> None:
         raise OSError("Studio could not deliver the picture.")
 
 
-def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: str) -> None:
+def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: str, *, failed: bool) -> None:
     if target["kind"] == "submission":
         scoped = new_item_dialog.read_submission_key(target["submission"])
         with review_submissions.scoped_submission(scoped) as located:
             recipient = located.destination.owner
-        _send(recipient, scoped.item_id, key, line)
+            saved = located.saved()
+        place = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+        if failed and isinstance(place, list_destination.ListDestination):
+            # The item shows no picture, so its log names the picture and the reason.
+            _list_notice(place.keeper, f"L{place.number}", key, line)
+        else:
+            _send(recipient, scoped.item_id, key, line)
         return
     if target["kind"] == "kill":
         _send(staff.StaffId(target["recipient"]), "Builds Kill " + target["reference"], key, line)
@@ -109,6 +115,10 @@ def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: st
         owner, label = destination.keeper, f"L{destination.number}"
     else:
         owner, label = staff.StaffId(target["keeper"]), target["item"]
+    _list_notice(owner, label, key, line)
+
+
+def _list_notice(owner: staff.StaffId, label: str, key: str, line: str) -> None:
     item_record = list_records.load(owner, label)
     feedback = list_records.PageFeedback(key, f"{label}\n{line}", action="action-words", recipient=item_record.producer)
     if the_list.save_feedback(owner, label, feedback).state != "sent":
@@ -135,7 +145,7 @@ def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: st
         detail = result["path"] if result["result"] == "stored" else result["reason"]
         line = f"Picture {number} ({result['name']}) {detail}"
         key = hashlib.sha256(f"{hold}/{number}".encode()).hexdigest()[:32]
-        _notice(root, saved["target"], key, line)
+        _notice(root, saved["target"], key, line, failed=result["result"] != "stored")
         holds.record_picture(hold, number, result)
         return result
 

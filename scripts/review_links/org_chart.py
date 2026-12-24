@@ -9,7 +9,6 @@ from __future__ import annotations
 import html
 import json
 import re
-import secrets
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,7 +21,7 @@ from scripts.production import (
     list_records, list_settings, owner_work, pause_tree, producer_map, queue_move, staff, the_list, workflow,
 )
 from scripts.production.work_read import WorkRow
-from scripts.review_links import change_page, list_page, page_frame, review_actions, setting_controls, staff_names, studio_page
+from scripts.review_links import change_page, form_nonce, list_page, page_frame, review_actions, setting_controls, staff_names, studio_page
 
 QUEUE_ACTIONS = frozenset(("queue-bottom", "queue-top", "queue-move", "queue-start"))
 _ITEM_ID = re.compile(r"L[1-9]\d*")
@@ -278,7 +277,7 @@ def _row_html(row: QueueItem | WorkRow[list_records.ListSummary], context: Queue
     elif state == "New":
         end = ''.join(f'<button type="button" data-org-action="{action}">{label}</button>' for action, label in (
             ("queue-bottom", "Bottom of queue"), ("queue-top", "Top of queue"), ("queue-start", "Start now")))
-    request = secrets.token_hex(16)
+    request = form_nonce.take()
     token = list_page.signed_token(context.secret, item.keeper, item.id, request)
     signed = f' data-key="{html.escape(item.key, quote=True)}" data-request="{request}" data-token="{token}"'
     flag = list_page.TOP_ITEM_MARK if top else ''

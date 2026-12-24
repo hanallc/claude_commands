@@ -490,6 +490,9 @@ with Path({str(log)!r}).open("a") as out:
         self.assertFalse(self.completion().exists())
 
     def test_the_remote_default_branch_requires_review_even_with_a_stale_local_head(self) -> None:
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "behavior_check.conf", "enabled=true\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config)))
         test = self.write(self.repo / "test_default.py", "def test_fixture():\n    assert 1\n")
         _ = self.git("add", test.name)
         base = self.next_commit()
@@ -535,6 +538,9 @@ with Path({str(log)!r}).open("a") as out:
         self.assertEqual(len((self.repo / ".git" / main_push_lock.RECORD_NAME).read_text().splitlines()), 1)
 
     def test_the_land_requires_clear_or_yes_for_an_altered_test(self) -> None:
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "behavior_check.conf", "enabled=true\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config)))
         test = self.write(self.repo / "test_approval.py", "def test_fixture():\n    assert 1\n")
         _ = self.git("add", test.name)
         base = self.next_commit("test base\n")

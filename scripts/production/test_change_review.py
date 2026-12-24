@@ -5045,6 +5045,19 @@ class ActionTest(unittest.TestCase):
                 self.assertEqual(code, 0, errors)
                 self.assertIn("Keep the icons visible", self.path.read_text())
 
+    def test_a_fixed_rule_refusal_of_a_change_is_its_one_refusal(self) -> None:
+        command = ("add", "--production", DOC, "--list", str(self.path), "--image", fixture_image(),
+                   "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with mock.patch.object(review, "review_question", return_value=refused) as reader:
+            code, _, errors = run(*command, "--check", "Read /tmp/icons.png.")
+            self.assertEqual(code, 1)
+            self.assertIn("omit-file-path: /tmp/icons.png", errors)
+            self.assertIn("Name the panel.", errors)
+            code, _, errors = run(*command, "--check", "Open the panel.")
+            self.assertEqual(code, 0, errors)
+            reader.assert_called_once()
+
     def test_change_add_accepts_a_repeat_after_model_feedback(self) -> None:
         command = ("add", "--production", DOC, "--list", str(self.path), "--image", fixture_image(),
                    "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
