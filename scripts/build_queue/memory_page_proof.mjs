@@ -1335,7 +1335,8 @@ try {
       };
       if (!queueFixture) return json(403, {});
       if (req.method === 'GET') {
-        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds};
+        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds,
+          reply_seconds:15, repeat_seconds:2};
         await accessDelays.shift();
         return json(200, access);
       }

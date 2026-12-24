@@ -4569,8 +4569,6 @@ function cpuShareText(share) {
 const queueMovePath = "/console/builds/queue-move";
 const queueOutsideMessage = "Not moved. Release the row inside the list.";
 const queueUnconfirmedMessage = "The queue could not confirm the move.";
-const queueReplyMs = 10000;
-const queueRepeatMs = 2000;
 let queueAccess = null;
 let queueDrag = null;
 // Moves show at once and stay until a reading written after the service answered them (List 944).
@@ -4599,6 +4597,10 @@ function queueWait(text) {
   queueWaiting = text;
   // The end of the wait removes only its own line. A drag keeps its own text.
   if (text ? !queueDrag : own) queueMessage("");
+}
+
+function queueMoveWaits() {
+  return Boolean(queueWaiting) || queueMoves.some(move => !move.answeredAt);
 }
 
 function queueWithOrder(reading, line) {
@@ -4960,7 +4962,8 @@ function undoQueueMove(move, row) {
 // Show each change at once. Send the requests in the order of the actions.
 function addQueueMove(row, reading, request, drop, {id = queueRequestId(), start, original}) {
   const rowId = row.move.row_id;
-  const move = {id, rowId, drop, start, original, answeredAt:0};
+  // An Undo keeps the access of its move, also when a later read gives none.
+  const move = {id, rowId, drop, start, original, access:original?.access ?? queueAccess, answeredAt:0};
   queueMoves.push(move);
   const shown = queueReading(latest);
   queueHighlight = rowId;
@@ -4998,18 +5001,19 @@ async function sendQueueMove(move, revision, request) {
     }
     queueMessage(request.kind === "QueueUndoRequest" ? "Undo not available" : reason, true);
   };
+  const {token, reply_seconds, repeat_seconds} = move.access;
   const options = {method:"POST", headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})};
+    body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token})};
   let response, result;
   for (;;) {
     try {
-      response = await fetch(queueMovePath, {...options, signal:AbortSignal.timeout(queueReplyMs)});
+      response = await fetch(queueMovePath, {...options, signal:AbortSignal.timeout(reply_seconds * 1000)});
       if (response.ok) result = await response.json();
       else if (response.status < 500) result = await response.json().catch(() => ({}));
     } catch { /* The next request repeats the move. */ }
     if (result) break;
     queueWait(queueUnconfirmedMessage);
-    await new Promise(resolve => setTimeout(resolve, queueRepeatMs));
+    await new Promise(resolve => setTimeout(resolve, repeat_seconds * 1000));
   }
   queueWait("");
   if (response.ok) move.answeredAt = result.answered_at;
@@ -6471,10 +6475,10 @@ const pageVersion = document.querySelector('meta[name="builds-page-version"]')?.
 let pageReloading = false;
 async function reloadWhenPageChanges() {
   // A reload would lose a move that waits for the queue.
-  if (consoleHidden() || paused || pageReloading || queueWaiting) return;
+  if (consoleHidden() || paused || pageReloading || queueMoveWaits()) return;
   try {
     const r = await fetch(location.pathname, { method: "HEAD", cache: "no-store" });
-    if (!r.ok || consoleHidden() || paused || pageReloading || queueWaiting) return;
+    if (!r.ok || consoleHidden() || paused || pageReloading || queueMoveWaits()) return;
     const version = r.headers.get("X-Builds-Page-Version");
     if (pageVersion && version && version !== pageVersion) {
       pageReloading = true;

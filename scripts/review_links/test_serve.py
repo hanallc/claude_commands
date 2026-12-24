@@ -2292,7 +2292,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         configuration.mkdir()
         _ = write_config_fixture(configuration / "build_queue.conf",
             "move_timeout_seconds=3\nmove_request_bytes=512\nmove_highlight_seconds=2\n")
-        _ = write_config_fixture(configuration / "review_links.conf", "undo_seconds=7\n")
+        _ = write_config_fixture(configuration / "review_links.conf",
+            "undo_seconds=7\npage_request_timeout_seconds=9\nframe_retry_seconds=0.5\n")
         origin = f"http://127.0.0.1:{self.port}"
         request = admission.QueueMoveRequest("1" * 32, "2" * 32, "3" * 32, admission.QueueDrop("4" * 32, "before"))
         line = records.QueueMoveLine("5" * 32, (records.QueueMoveMember(request.row_id),))
@@ -2331,7 +2332,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             token = self.request(serve.QUEUE_MOVE_PATH)
             self.assertEqual(token.status, 200)
             self.assertEqual(json.loads(token.body),
-                             {"token": self.server.new_item_token, "highlight_seconds": 2, "undo_seconds": 7})
+                             {"token": self.server.new_item_token, "highlight_seconds": 2, "undo_seconds": 7,
+                              "reply_seconds": 9, "repeat_seconds": 0.5})
             content["token"] = undo_content["token"] = self.server.new_item_token
             body = json.dumps(content)
             for sent, sent_origin, status in (

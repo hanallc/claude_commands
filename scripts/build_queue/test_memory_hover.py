@@ -309,21 +309,23 @@ class MemoryHoverTests(unittest.TestCase):
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
 
     def queue_move_page(self, script: str) -> bytes:
-        """Return a page with the queue move functions and the shared save functions. It repeats a move after 1 ms."""
+        """Return a page with the queue move functions, the reload check and the shared save functions."""
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         start = html.index("const queueMovePath =")
         moves = html[start:html.index("const mergeGroupDialog =", start)]
-        self.assertEqual(moves.count("queueRepeatMs = 2000;"), 1)
-        return ("""<!doctype html><body><div id="queue-feedback" hidden><span id="queue-status"></span></div><script>"""
-                + page_frame.HELD_SEND_SCRIPT + "\n(async()=>{\n" + moves.replace("queueRepeatMs = 2000;", "queueRepeatMs = 1;") + """
+        start = html.index("const pageVersion =")
+        reload = html[start:html.index("const pageRefresh=", start)]
+        return ("""<!doctype html><meta name="builds-page-version" content="v1"><body>
+<div id="queue-feedback" hidden><span id="queue-status"></span></div><script>"""
+                + page_frame.HELD_SEND_SCRIPT + "\n(async()=>{\n" + moves + reload + """
  const $=id=>document.getElementById(id), latest=null, failures=[];
  let refreshes=0;
  const pageRefresh={refresh:()=>refreshes++};
  const unconfirmed='The queue could not confirm the move.', line=()=>$('queue-status').textContent;
  const check=(pass,problem)=>{ if(!pass) failures.push(problem); };
  const busy=()=>Response.json({reason:'The queue is busy.'},{status:503});
- const moveOf=digit=>({id:digit.repeat(32),rowId:'build',answeredAt:0});
- queueAccess={token:'fixture'};
+ const access={token:'fixture',reply_seconds:30,repeat_seconds:0.001};
+ const moveOf=digit=>({id:digit.repeat(32),rowId:'build',access,answeredAt:0});
 """ + script + "\n})();\n</script>").encode()
 
     def test_queue_move_repeats_and_shows_the_waiting_line(self) -> None:
@@ -362,6 +364,32 @@ class MemoryHoverTests(unittest.TestCase):
  window.fetch=async()=>++requests===1 ? busy() : Response.json({reason:'That step left the queue.'},{status:409});
  await sendQueueMove(refused,'1',{kind:'QueueMoveRequest'});
  check(line()==='That step left the queue.' && !queueMoves.length,'A refusal must replace the waiting line.');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_the_page_does_not_reload_before_each_queue_move_has_its_answer(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch, consoleHidden=()=>false, paused=false;
+ let reloads=0;
+ const location={pathname:'/memory_live.html',reload:()=>reloads++};
+ const answers=[], sent=[0,1].map(()=>Promise.withResolvers());
+ window.fetch=(path,options)=>options.method==='HEAD'
+  ? Promise.resolve(new Response(null,{headers:{'X-Builds-Page-Version':'v2'}}))
+  : new Promise(resolve=>{answers.push(resolve);sent[answers.length-1].resolve();});
+ const first=moveOf('a'), second=moveOf('b');
+ queueMoves=[first,second];
+ const sends=sendQueueMove(first,'1',{kind:'QueueMoveRequest'})
+  .then(()=>sendQueueMove(second,'1',{kind:'QueueUndoRequest',move_request_id:first.id}));
+ for(const request of sent){
+  await request.promise;
+  await reloadWhenPageChanges();
+  check(!line() && !reloads,'The page must not reload while a move has no answer.');
+  answers.at(-1)(Response.json({answered_at:123}));
+ }
+ await sends;
+ await reloadWhenPageChanges();
+ check(reloads===1,'The page must reload after the last answer.');
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 """)
         self.assertEqual(firefox_probe_results(probe), [[]])
@@ -3775,7 +3803,7 @@ document.querySelector('#result').textContent = JSON.stringify(
 
     def test_a_hidden_console_frame_reads_nothing_until_the_console_shows_it(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const calls = [];
 const listeners = [];
@@ -3811,7 +3839,7 @@ process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(
 
     def test_page_reload_compares_the_loaded_page_on_start_and_on_visibility(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const [initial, shown] = JSON.parse(process.argv[1]);
 let stamp = initial, reloads = 0;
@@ -3857,7 +3885,7 @@ void check();
     def test_space_pauses_every_read_and_space_again_resumes(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertIn('<div class="paused-badge" id="paused" role="status" hidden>', html)
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         text_fields = html[html.index("const textFieldTypes ="):html.index("function captureReportView(")]
         javascript = """
 const calls = [];

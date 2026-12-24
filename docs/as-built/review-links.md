@@ -6241,7 +6241,7 @@ One document listener also handles code blocks from page updates.
 
 ### Builds queue moves
 
-The Builds page requests a token, `highlight_seconds` and `undo_seconds` with `GET /console/builds/queue-move`.
+The Builds page requests a token, `highlight_seconds`, `undo_seconds`, `reply_seconds` and `repeat_seconds` with `GET /console/builds/queue-move`.
 The page requests these values when it opens and when the operator lifts a row.
 A drop uses the latest reply and sends the move immediately.
 For a positive Undo time, `heldFetch.showSaved` adds the move to the shared stack of fading messages.
@@ -6265,10 +6265,11 @@ The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
 Only the open page holds a move that waits for an answer. The page and the server do not store it.
-After a 5xx reply, no reply or an incomplete reply, the page sends the same request again after 2 seconds.
-The page stops a request that has no reply after 10 seconds.
+After a 5xx reply, no reply or an incomplete reply, the page sends the same request again after `frame_retry_seconds`.
+The page stops a request that has no reply after `page_request_timeout_seconds`.
+Both settings are in `config/review_links.conf`.
 While a move waits, `queue-status` shows "The queue could not confirm the move."
-The answer removes that line, and a refusal shows its reason. A page with a waiting move does not reload for a new version.
+The answer removes that line, and a refusal shows its reason. A page does not reload for a new version before each move has its answer.
 A closed or loaded page sends no old move, and a server restart repeats none.
 The server refuses a stored move of an older version with HTTP 409.
 The console returns HTTP 409 with the current order when it detects a conflict.

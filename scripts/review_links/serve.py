@@ -5515,7 +5515,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         server = cast(ReviewLinksServer, self.server)
         seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
-        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight, "undo_seconds": seconds})
+        limits = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+        self.json_response(200, {"token": server.new_item_token, "highlight_seconds": highlight, "undo_seconds": seconds,
+                                 "reply_seconds": limits.whole("page_request_timeout_seconds"),
+                                 "repeat_seconds": limits.number("frame_retry_seconds")})
 
     def queue_move_post(self, query: str) -> None:
         settings = conf.read_or_repository("build_queue")
