@@ -13,12 +13,14 @@ from scripts.alerts import active, registry, switch
 from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
-from scripts.production import duty_alert, staff
+from scripts.message.address import STAFF_PREFIX
+from scripts.production import duty_alert, producer_map, staff
 from scripts.review_links import change_page, console_theme, console_tune, latest_save, page_frame, page_version, setting_controls
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
 OWN_SETTINGS = {18: ("gate", "nightly_result_push")}
+STAFF_ADDRESS = re.compile(re.escape(STAFF_PREFIX) + r"([\w-]+)")
 DETAIL_CLASSES = {"What happened": ' class="happened"', "Notice": ' class="quote"'}
 
 
@@ -139,7 +141,8 @@ def _receiver_duty(route: registry.DutyRoute | registry.CodeDuty, configs: regis
 def move_receiver(number: str, expected_duty: str, recipient: str) -> staff.DutyMove:
     """Move one current duty of the alert through the staff authority."""
     alert = next((alert for alert in registry.alerts() if str(alert.number) == number), None)
-    routes = [part for part in alert.receivers if not isinstance(part, str)] if alert is not None else []
+    routes = ([part for part in alert.receivers if isinstance(part, (registry.DutyRoute, registry.CodeDuty))]
+              if alert is not None else [])
     if not routes:
         raise staff.StaffRefused("This alert has no receiver duty.")
     configs = registry.Configs()
@@ -147,6 +150,16 @@ def move_receiver(number: str, expected_duty: str, recipient: str) -> staff.Duty
     if duty is None:
         raise staff.StaffRefused("The alert duty changed. Open the receiver control again.")
     return staff.move_duty(duty, recipient)
+
+
+def _duty_producer(duty: staff.Duty, record: staff.StaffSnapshot) -> str:
+    holder = staff.duty_holder(record, duty)
+    if isinstance(holder, staff.NoDutyHolder):
+        raise ValueError(f"No agent holds the duty {duty}.")
+    mapped = producer_map.producer_for(holder.id, record)
+    if not isinstance(mapped, producer_map.MappedProducer):
+        raise ValueError(f"The producer of {holder.name} is unknown.")
+    return record.page_name(mapped.producer.id)
 
 
 def _receiver(
@@ -157,6 +170,8 @@ def _receiver(
     if isinstance(record, ReceiverUnavailable):
         return record
     try:
+        if isinstance(part, registry.DutyProducer):
+            return _duty_producer(part.duty, record)
         duty = _receiver_duty(part, configs)
         try:
             recipient = duty_alert.recipient(duty, record)
@@ -237,7 +252,16 @@ def _since(moment: float) -> str:
     return f"{shown_time(when)} {zone_label(when)}"
 
 
-def detail(row: Row) -> str:
+def _shown_text(text: str, record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
+    """Show each staff address as the present name, and each time mark in the zone of the user."""
+    def name(address: re.Match[str]) -> str:
+        return staff.NAME_UNAVAILABLE if isinstance(record, ReceiverUnavailable) else record.page_name(address[1])
+
+    text = STAFF_ADDRESS.sub(name, text)
+    return active.TIME_MARK.sub(lambda mark: _since(float(mark[1])), text)
+
+
+def detail(row: Row, record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
     alert = row.alert
     found = row.opened
     if found is None:
@@ -246,7 +270,7 @@ def detail(row: Row) -> str:
              ("Notice", found.notice), ("Sent to", found.sent_to), ("Clears when", found.clears))
     cells: list[str] = []
     for name, value in items:
-        text = html.escape(value or "—")
+        text = html.escape(_shown_text(value, record) or "—")
         if name == "Action" and alert.number == registry.DISKS_REPORT_ALERT:
             try:
                 url = disks_page.repair_url()
@@ -294,7 +318,7 @@ def row_html(row: Row, configs: registry.Configs, record: staff.StaffSnapshot | 
             f'<td class="name">{opener}</td><td>{html.escape(starts)}</td>'
             f'<td class="value">{_value(row)}</td><td>{receiver}</td>'
             f'<td>{html.escape(row.repeats)}</td><td>{html.escape(clears)}</td>'
-             f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row))
+             f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row, record))
 
 
 def slug(title: str) -> str:

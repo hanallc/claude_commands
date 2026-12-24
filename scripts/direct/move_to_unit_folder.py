@@ -3,7 +3,8 @@
 
 The run files go to `unit` in the owner's session folder. Each open work folder goes beside it under its work name.
 Finished work and temporary files stay in the old run folder. The history file keeps its path.
-The command refuses while a worker or a command uses the run. File claims move with their work folder.
+The command refuses while a worker or a command uses the run, or a repository outside a moved folder uses its Git objects.
+File claims move with their work folder.
 A journal is the first write. After a stop, the same command completes the move.
 """
 from __future__ import annotations
@@ -17,12 +18,13 @@ import json
 import os
 import sys
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import count
 from pathlib import Path
 from typing import TypedDict, cast
 
 from scripts.direct import pass_record, phase_paths, phase_reservation, progress_history, recorder_state, work_names, work_record
-from scripts.lib import session_folder, unit_runs
+from scripts.lib import scratch, session_folder, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.development_roles import is_test_kind
@@ -101,6 +103,8 @@ def plan_move(old: Path, unit: Path, state: dict[str, object]) -> Move:
         phase = opened.get(name, {"id": name})
         work = progress_history.recorded_work(state, phase, folder / "implementation_prompt.md")
         names[name] = work_names.free_name(unit.parent, {**taken, **names}, work)
+        # A file of this folder is never the new folder of a second work of the item.
+        taken.update({f"existing/{path}": f"{names[name]}/{path.name}" for path in folder.iterdir()})
         if isinstance(work_record.read(folder), work_record.NoWorkRecord):
             records[name] = asdict(_work_record(work, phase, folder, is_open=name in opened))
     moved = cast(dict[str, object], _new_paths(state, old, unit, names))
@@ -112,6 +116,15 @@ def plan_move(old: Path, unit: Path, state: dict[str, object]) -> Move:
 
 def _run_files(old: Path) -> list[Path]:
     return sorted(path for path in old.iterdir() if path.name not in _STAY)
+
+
+def _refuse_borrowed(move: Move) -> None:
+    """Refuse a move that breaks a repository: a borrower keeps the absolute path of the Git objects."""
+    old = Path(move.old)
+    folders = [old / phase_paths.PHASES_DIR / name for name, _ in _parents_first(move.folders)]
+    folders += [path for path in _run_files(old) if path.is_dir()]
+    if borrowed := [f"{folder}: {reason}" for folder in folders if (reason := scratch.borrower_reason(folder))]:
+        raise MoveRefused("; ".join(borrowed))
 
 
 def _rename(source: Path, target: Path) -> None:
@@ -129,6 +142,37 @@ def _parents_first(folders: Mapping[str, str]) -> Iterable[tuple[str, str]]:
     return sorted(folders.items(), key=lambda pair: (pair[1].count("/"), pair[1]))
 
 
+def _with_new_start(value: object, start: str, new_start: str) -> object:
+    """Change the start of each saved path at or below `start`."""
+    if isinstance(value, dict):
+        return {key: _with_new_start(item, start, new_start) for key, item in cast(dict[str, object], value).items()}
+    if isinstance(value, list):
+        return [_with_new_start(item, start, new_start) for item in cast(list[object], value)]
+    if isinstance(value, str) and f"{value}/".startswith(f"{start}/"):
+        return new_start + value.removeprefix(start)
+    return value
+
+
+def _give_free_names(journal: Path, move: Move) -> Move:
+    """Give a new name to each folder that still waits for the move while its name is in use. Save the new names first."""
+    session = Path(move.unit).parent
+    changed = move
+    for name, _ in _parents_first(move.folders):
+        target = changed.folders[name]
+        if not (os.path.lexists(Path(move.old) / phase_paths.PHASES_DIR / name) and os.path.lexists(session / target)):
+            continue
+        used = set(changed.folders.values())
+        free = next(other for number in count(2)
+                    if (other := f"{target}-{number}") not in used and not os.path.lexists(session / other))
+        state = cast(dict[str, object], _with_new_start(changed.state, str(session / target), str(session / free)))
+        state[recorder_state.WORK_NAMES_KEY] = _with_new_start(state[recorder_state.WORK_NAMES_KEY], target, free)
+        changed = replace(changed, state=state,
+                          folders=cast(dict[str, str], _with_new_start(changed.folders, target, free)))
+    if changed is not move:
+        write_text_atomic(journal, json.dumps(asdict(changed), ensure_ascii=False) + "\n")
+    return changed
+
+
 def _read_journal(journal: Path) -> Move:
     return Move(**cast(Journal, json.loads(journal.read_text(encoding="utf-8"))))
 
@@ -139,6 +183,7 @@ def complete(journal: Path) -> Path:
     old, unit = Path(move.old), Path(move.unit)
     old_state = old / recorder_state.STATE_FILENAME
     if os.path.lexists(old_state):
+        move = _give_free_names(journal, move)
         for name, target in _parents_first(move.folders):
             folder = unit.parent / target
             _rename(old / phase_paths.PHASES_DIR / name, folder)
@@ -217,6 +262,7 @@ def move_unit(reference: str, *, dry_run: bool) -> None:
                      if os.path.lexists(unit / path.name)]:
             raise MoveRefused(f"{unit} already has {', '.join(clash)}")
         move = plan_move(old, unit, state)
+        _refuse_borrowed(move)
         if dry_run:
             _show(move)
             return

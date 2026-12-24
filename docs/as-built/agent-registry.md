@@ -27,6 +27,8 @@ A switch with a new model keeps the old entry for the other family.
 
 Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
 The resolver checks the named row, then the role default.
+`[code_mode]` has one row for `unit` and one row for `showrunner`, with the value `true` or `false`.
+`code_mode.start_mode()` reads it when `add_unit.py` or `add_showrunner.py` starts a new Claude session.
 For a worker, it checks the staff ID, the kind, then the worker default.
 The worker kinds are implement, test, fix, and review.
 With no tier row, Codex uses its native setting.
@@ -62,6 +64,10 @@ design_reviewer=codex:astra:xhigh
 producer=383000
 showrunner=283800
 unit=283800
+
+[code_mode]
+unit=false
+showrunner=false
 
 [service_tiers]
 worker.test=flex
@@ -339,8 +345,9 @@ An executable invocation runs `assign_gate.py` before dispatch.
 `assign.py` submits assignments through native worker panes.
 Live displays read staff membership and pane evidence.
 Only test roles use the recorded owner for delivery to a fixed staff ID.
+A live member uses it only while a [program change](shutdown-and-restart.md#program-change) fences its old session. A message then waits for the new session.
 The fixed staff ID resolves to the current native address and owner generation.
-Live roles keep their native session routes.
+At all other times, live roles use their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 
@@ -431,11 +438,20 @@ The command refuses internal task IDs and lists the public names.
 The next designer or reviewer job uses the selected profile.
 An active job keeps its launch profile.
 
+`agents set-model ROLE MODEL [EFFORT] --member NAME [--account ACCOUNT]` moves one member at once.
+A live producer, showrunner or unit director can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
+Until the Codex pilot ends, a live unit or showrunner cannot move to Codex.
+A live worker keeps its program. Only test members can schedule a move.
+Without `--account`, the member uses the account of its role. For Codex, this is the workers account.
+`--member NAME --remove-override` gives the member the role default. If the default has the other program, a producer, showrunner or unit director moves to it.
+A live worker takes the role model for its current program.
+
 `--dry-run` prints a preview without changes.
-Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+With `--remove-override`, it also says when a new conversation starts.
+Without `--member`, use `--account` with `--dry-run` to check the account in a group preview, or with the `--request-id` and `--preview-id` of a saved move.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.
-Use `agents move` for an account change.
+Use `agents move` to change only the account.
 
 The command checks the role's live sessions on both hosts when it applies a live update.
 It sends model and effort commands during a turn or while idle.

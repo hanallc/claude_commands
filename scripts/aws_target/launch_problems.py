@@ -36,7 +36,12 @@ def main(arguments: list[str]) -> int:
         if directory.is_dir():
             with exclusive(directory / launch_watch.PROBLEMS_LOCK):
                 state = launch_watch.read_state(directory)
-                if key in state["causes"]:
+                matches = [full for full in state["causes"] if key and full.startswith(key)]
+                if len(matches) > 1:
+                    print(f"AWS launch problems: more than one cause starts with {key}", file=sys.stderr)
+                    return 1
+                if matches:
+                    key, = matches
                     if marking is None:
                         cause = state["causes"][key]
                         state.setdefault("cleared", {})[key] = max(time.time(), cause["last_at"])
@@ -44,6 +49,8 @@ def main(arguments: list[str]) -> int:
                     else:
                         state["causes"][key]["mark"] = marking
                     launch_watch.save_state(directory, state)
+                    if marking is None:
+                        launch_watch.record_active(state)
                     return 0
     except (OSError, ValueError) as error:
         print(f"AWS launch problems: {error}", file=sys.stderr)

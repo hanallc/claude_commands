@@ -96,6 +96,22 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertEqual(launch.call_args.args[2], "row-name")
         self.assertNotIn("STAFF_ID", cast(dict[str, str], launch.call_args.args[4]))
 
+    def test_a_resumed_showrunner_keeps_claude_when_the_role_names_codex(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "demo-production.md"
+        _ = document.write_text("# Demo production\n")
+        owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        models = write_registry(self.root / "models.conf", {"roles": {"showrunner": "codex:gpt-test:high"}})
+        saved = models_registry.LaunchSettings("claude", "saved-model", "low", "")
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
+              herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
+            _ = add_showrunner.launch(read_production("demo"), "", "", owner.current_session,
+                                      self.root, accounts.NamedAccount("claude1", self.root))
+        configured = cast(member_launch.ConfiguredLaunch, launch.call_args.kwargs["configured"])
+        self.assertEqual((configured.account.tool, configured.model, configured.effort), ("claude", "saved-model", "low"))
+
     def test_fresh_showrunner_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
@@ -818,9 +834,24 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         started, = self.claude_arguments()
         self.assertEqual(UUID(started[1]).version, 4)
         self.assertEqual(started, ["--session-id", started[1], "--model", "opus", "--effort", "high",
-            "--remote-control", "kid", "-n", "kid", "--settings", '{"disableAgentView": true}'])
+            "-n", "kid", "--remote-control", "kid", "--settings", '{"disableAgentView": true}'])
         self.assertEqual([row for row in calls if row[2:4] == ["agent", "prompt"]], [[
             "--session", "agents", "agent", "prompt", "w1:p1", f"/showrunner:produce {self.doc('kid')}"]])
+
+    def test_the_showrunner_setting_starts_a_new_session_in_code_mode(self) -> None:
+        registry = write_registry(self.root / "director-models.conf", {
+            "roles": {"showrunner": "claude:opus:high, codex:gpt-test:medium"}, "code_mode": {"showrunner": "true"},
+        })
+        self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
+        self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
+        result = self.run_command("kid", subprocess_cli=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        started, = self.claude_arguments()
+        self.assertEqual(started[started.index("--remote-control") + 1], "kid")
+        self.assertIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1", self.opened())
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="showrunner") if row.name == "kid")
+        self.assertEqual(row.code_mode, staff.CodeMode())
 
     def test_resume_refuses_an_unreadable_registry(self) -> None:
         _ = self.doc("kid")
@@ -1298,7 +1329,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53")
         result = self.run_command("kid", "--resume", "cfc4564d-fed3-5803-9a4c-e3119733bb53", "--cwd", str(self.root), "--account", "claude2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["started kid: herdr session attach agents, workspace kid, tab kid", "kid already reports to top"])
+        self.assertEqual(result.stdout.splitlines(), ["started kid: herdr session attach agents, workspace kid, tab kid", "kid already reports to top; done"])
         self.assertEqual(self.sent_to(), [])
 
     def test_a_stored_timer_alone_is_not_a_showrunner_that_appeared(self) -> None:
@@ -1372,6 +1403,24 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         (self.state / "live-agents").touch()
         self.refused(self.run_command("kid", "--check"), "a tab named kid is already open in herdr session agents")
         self.assertIn(["--session", "agents", "pane", "list"], self.herdr_calls())
+
+    def test_the_check_before_a_promotion_finds_another_retained_shell_of_the_live_unit(self) -> None:
+        """List 5673: a promotion stopped its unit, then found the shell that a cast had left open."""
+        case = StaffTestCase()
+        case.setUp()
+        try:
+            world = PaneWorld()
+            world.setup(case)
+            unit = fixture_member("unit", name="demo", parent=fixture_member("showrunner", name="parent").id)
+            world.add(unit, "w1:p1")
+            ending = add_showrunner.EndingUnitTab("w1:p1")
+            with patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]):
+                self.assertFalse(add_showrunner.herdr_tab_open("child", ending))
+                world.add(unit, "w1:p2", live=False, label="Test session")
+                world.record(unit, "w1:p2")
+                self.assertTrue(add_showrunner.herdr_tab_open("child", ending))
+        finally:
+            case.doCleanups()
 
     def test_each_refusal_names_its_cause_and_starts_nothing(self) -> None:
         not_a_doc = self.invoke(["--production", "unknown", "--model", "opus", "--effort", "high"])

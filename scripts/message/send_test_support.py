@@ -33,7 +33,8 @@ from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.hooks import conversation_pause
 from scripts.lib.stop_injection_test_support import stop_in_child
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import escalate, review_hold, send
 from scripts.message import failed_lookup
 from scripts.message.relay_test_support import write_relay_record
@@ -60,6 +61,7 @@ from scripts.production.staff_test_support import duty_holder_fixture, fixture_r
 
 RELAY = send.relay
 REQUEST_UNREAD_DELIVERY = review_hold.request_unread_delivery
+RELEASE_COMMANDS = frozenset(("release-worker", "deliver-kept", "release-producer-batch"))
 
 
 def setUpModule() -> None:
@@ -69,6 +71,25 @@ def setUpModule() -> None:
     notice_sender = mock.patch.object(failed_lookup, "send_notice")
     _ = notice_sender.start()
     unittest.addModuleCleanup(notice_sender.stop)
+
+
+@contextmanager
+def no_release_worker() -> Generator[None]:
+    """Start no detached release worker: it outlives its test and writes in the fixture folder during the removal.
+
+    The request file and the owner lock stay real. A test that replaces subprocess.Popen still sees the launch.
+    """
+    start = cast(Callable[..., None], subprocess.Popen.__init__)
+
+    def launch(process: subprocess.Popen[bytes], *args: object, **options: object) -> None:
+        command = args[0] if args else options.get("args")
+        if (options.get("start_new_session") and isinstance(command, list)
+                and not RELEASE_COMMANDS.isdisjoint(cast(list[object], command))):
+            return
+        start(process, *args, **options)
+
+    with mock.patch.object(subprocess.Popen, "__init__", launch):
+        yield
 
 
 def stream(*events: dict[str, object]) -> str:
@@ -374,6 +395,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
         super().setUp()
+        _ = self.enterContext(real_exit_codes())
         self.staff_rows: dict[str, staff.StaffRow] = {}
         def read_membership() -> staff.StaffSnapshot:
             return staff.StaffSnapshot(tuple(self.staff_rows.values()))
@@ -381,9 +403,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             _ = self.enterContext(mock.patch.object(staff, reader, side_effect=read_membership))
         for identity in ("absent", "gone", "id-1", "id-2", "restarted", "remote-thread", "missing", "recipient"):
             self.staff_member(identity, identity)
-        directory = short_socket_directory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(self.enterContext(shared_socket_directory()))
         # No test opens a real rca.py case: it would write the machine's cases and message its owner.
         _ = self.enterContext(mock.patch.object(rca, "open_case", self.open_case))
         # Use a fake review for the waits clause.
@@ -409,6 +429,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         FakeProducerTimers(self.root).install(binaries)
         _ = self.enterContext(mock.patch.object(review_hold, "_timer_output", self.timer_output))
         _ = self.enterContext(mock.patch.object(review_hold, "start_reply_timer_check"))
+        self.enterContext(no_release_worker())
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             **daemon_environment(self.root), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -634,8 +655,11 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(escalate, "typed"),
               mock.patch.object(conversation_pause, "is_showrunner_or_unit_director", return_value=False),
               mock.patch.object(review_hold, "_start_release") as launch,
+              # The real activity program outlives the hook and writes in the folder that the test removes.
+              mock.patch.object(os, "posix_spawnp") as activity,
               redirect_stdout(output)):
             main()
+            self.assertEqual(activity.call_count, 1 if trigger == "typed-prompt" else 0)
             launch.assert_called_once()
             command = cast(list[str], launch.call_args.args[0])
             self.assertEqual(command[-2:], ["release-legacy-review", session])

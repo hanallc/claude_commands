@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from datetime import UTC, datetime
 from typing import cast, final
 from unittest import mock
 
 from scripts.production import style_units
-from scripts.style import refill_facts, rules, style_ledger, style_plan, style_proposals, style_reader, unit_plans
+from scripts.style import _rule_request, rules, style_ledger, style_plan, style_proposals, style_reader, unit_plans
 from scripts.style.ledger_test_support import LedgerTestCase, WriterComparisonCase, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -246,7 +248,8 @@ class RecordComparisons(LedgerTestCase):
                                             "decide-checkpoint/require", "decide-history/carry",
                                             "decide-history/gaps", "decide-history/merge_branch",
                                             "decide-history/progress", "decide-history/restamp",
-                                            "decide-reservation-at-tip", "decide-reservation-open"))
+                                            "decide-reservation-at-tip", "decide-reservation-open"),
+                                    other_writer=True)
 
     def test_missing_judgments(self) -> None:
         seed, _, tip = self.removed_ticket()
@@ -289,6 +292,106 @@ class RecordComparisons(LedgerTestCase):
 
         compare()
         _reject_decision_change(self, compare, "record-generation", 99)
+
+    def _write_before_the_lock(self, copy: style_ledger.Ledger, method: str, change: str) -> AbstractContextManager[mock.MagicMock]:
+        """Let another session write once, after the named step has read and before the write lock."""
+        step = cast(Callable[..., object], getattr(copy, method))
+        written = False
+
+        def read_then_change(*args: object, **options: object) -> object:
+            nonlocal written
+            result = step(*args, **options)
+            if not written and not cast(sqlite3.Connection, getattr(copy, "_connection")).in_transaction:
+                with closing(sqlite3.connect(copy.database)) as peer, peer:
+                    _ = peer.execute(change)
+                    _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                written = True
+            return result
+
+        return mock.patch.object(copy, method, side_effect=read_then_change)
+
+    def test_record_beside_another_writer(self) -> None:
+        seed, rule, tip = self.removed_ticket()
+        kept, removed = self.sources[:2]
+        (self.repo / removed).unlink()
+        deleting = self.commit("Delete the second file")
+        blob = self.blob(rule)
+
+        def record(copy: style_ledger.Ledger) -> object:
+            change = "UPDATE sync SET synced_at=synced_at || '+'"
+            with self._write_before_the_lock(copy, "_tip", change):
+                copy.record(rule, kept, tip, blob, "clean", ticket="1", worker="judge",
+                            input_scope=style_ledger.DeclaredInputScope.RULE)
+            with self._write_before_the_lock(copy, "_tip", change):
+                self.record_removed(copy, rule, removed, deleting)
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertTrue(cast(tuple[str], db.execute("SELECT synced_at FROM sync").fetchone())[0].endswith("++"))
+            return [(item.rule, item.path, item.commit, item.verdict) for item in copy.latest_ticket_judgments("1")]
+
+        def rows(copy: style_ledger.Ledger) -> object:
+            result = record(copy)
+            with closing(sqlite3.connect(copy.database)) as peer, peer:
+                _ = peer.execute("UPDATE sync SET synced_at=''")
+            return result
+
+        self.compare_ticket_writers(seed, ("generation", "record") * 2, rows, proves=("decide-record-lock",))
+
+    def test_lint_beside_another_writer(self) -> None:
+        _ = self.rule("locked", "tier: A\nmechanism: clippy\n")
+        self.set_tip(self.initial_tip)
+
+        def lint(copy: style_ledger.Ledger) -> object:
+            read = _rule_request.read
+
+            def read_then_change(operation: str, **inputs: object) -> dict[str, object]:
+                reply = read(operation, **inputs)
+                with closing(sqlite3.connect(copy.database)) as peer, peer:
+                    _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                return reply
+
+            with mock.patch.object(_rule_request, "read", side_effect=read_then_change):
+                copy.lint_record(self.initial_tip, "clippy", True, {self.sources[0]: 1})
+            with closing(sqlite3.connect(copy.database)) as db:
+                return db.execute("SELECT tip,tree,tool,config_hash,passed,diagnostics_json,rule_blobs_json FROM lint_runs").fetchall()
+
+        self.compare_ticket_writers(self.ledger(), ("lint",), lint, proves=("lint",))
+
+    def test_sync_beside_another_writer(self) -> None:
+        seed, _, _, _, checkpoint = self.checkpointed_decision_ticket()
+        with closing(sqlite3.connect(seed.database)) as db:
+            plan = cast(dict[str, object], json.loads(cast(tuple[str], db.execute(
+                "SELECT plan FROM ticket_reservations WHERE ticket='1'").fetchone())[0]))
+        self.write("docs/later.md", "The file names LaterName.\n")
+        tip = self.commit("Name the later item")
+        self.assertNotEqual(tip, checkpoint)
+        plan["names"] = ["LaterName"]
+        change = "UPDATE ticket_reservations SET plan='" + json.dumps(plan).replace("'", "''") + "' WHERE ticket='1'"
+
+        def sync(copy: style_ledger.Ledger) -> object:
+            with self._write_before_the_lock(copy, "_refresh_sites", change) as reads:
+                copy.set_tip(tip, "main")
+                self.assertEqual(reads.call_count, 1)
+            with closing(sqlite3.connect(copy.database)) as db:
+                saved = cast(tuple[str], db.execute("SELECT plan FROM ticket_reservations WHERE ticket='1'").fetchone())[0]
+            # The lock reads the plan of the other session, so the new reference is part of the reservation.
+            self.assertIn("docs/later.md", saved)
+            return copy.synced_commit(), copy.open_ticket_reservation(copy.ticket_get("1"))
+
+        self.compare_ticket_writers(seed, ("set-tip", "reservation"), sync, proves=("decide-sync",))
+
+    def test_listing_beside_another_writer(self) -> None:
+        rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
+                         + "  kind: regex\n  pattern: value\n  surface: partial\n  uncovered: other names\n")
+        seed = self.ledger()
+
+        def sites(copy: style_ledger.Ledger) -> object:
+            with self._write_before_the_lock(copy, "_rust_listed_sites", "DELETE FROM sync") as reads:
+                copy.set_tip(self.initial_tip, "main")
+                self.assertEqual(reads.call_count, 1)
+            return copy.listed_sites(rule)
+
+        with mock.patch.dict(os.environ, {"STYLE_TEST_MEMBERSHIP_SOURCE": "rust"}):
+            self.compare_ticket_writers(seed, ("listed-sites", "set-tip"), sites, proves=("decide-listing",))
 
     def test_correction(self) -> None:
         rule = self.rule("correct")
@@ -367,20 +470,6 @@ class RecordComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation"),
                                     assign, proves=("decide-reservation-base", "decide-reservation-commits"))
-
-    def test_ancestor(self) -> None:
-        self.write(self.sources[0], "pub fn next() {}")
-        tip = self.commit("Add a descendant")
-        seed = self.ledger()
-        seed.set_tip(tip)
-
-        def ancestry(copy: style_ledger.Ledger) -> object:
-            facts = cast(Callable[[], refill_facts.RefillFacts], getattr(copy, "_judgment_facts"))()
-            ancestor = cast(Callable[[refill_facts.RefillFacts, str, str], bool], getattr(copy, "_synced_cell_ancestor"))
-            with facts.connection:
-                return ancestor(facts, self.initial_tip, tip), ancestor(facts, tip, self.initial_tip)
-
-        self.compare_ticket_writers(seed, (), ancestry, read_only=True, proves=("decide-history/ancestor",))
 
 
 @final

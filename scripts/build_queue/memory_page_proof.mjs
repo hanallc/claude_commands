@@ -16,6 +16,7 @@
 // Use --ci-services with a private memory.json copy for the CI service proof.
 // Use --outside-queue after the output folder to check the outside command table.
 // Add a published page from main to save the before image.
+// Use --queue-drag with an optional baseline HTML file to compare the messages after a drop.
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
@@ -1030,7 +1031,7 @@ try {
       'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
       {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
-  const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
+  const beforePath = queueDragProof || queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
     .replace('__MEMORY_FEED_INTERVAL_SECONDS__', '0.125') : null;
   const swapBeforePage = !gateMode && process.env.SWAP_BEFORE_PAGE
@@ -1239,6 +1240,11 @@ try {
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
+  let queueUndoSeconds = 5;
+  let queueRefusal = null;
+  const accessDelays = [];
+  let loseMoveReply = false;
+  const moveReplies = new Map();
   let unnamedPlace = -1;
   let confirmedQueueLine = null;
   const undoAnchors = new Map();
@@ -1319,7 +1325,11 @@ try {
         res.end(JSON.stringify(result));
       };
       if (!queueFixture) return json(403, {});
-      if (req.method === 'GET') return json(200, {token:'fixture-token', highlight_seconds:20});
+      if (req.method === 'GET') {
+        const access = {token:'fixture-token', highlight_seconds:20, undo_seconds:queueUndoSeconds};
+        await accessDelays.shift();
+        return json(200, access);
+      }
       req.setEncoding('utf8');
       let body = '';
       for await (const part of req) body += part;
@@ -1338,6 +1348,10 @@ try {
       assert.deepEqual(Object.keys(request).sort(), undo
         ? ['kind', 'move_request_id', 'request_id', 'revision', 'row_id', 'token']
         : ['destination', 'kind', 'request_id', 'revision', 'row_id', 'token']);
+      if (queueRefusal && (!queueRefusal.row || queueRefusal.row === row_id)) {
+        return json(queueRefusal.status, {reason:queueRefusal.reason, line:line()});
+      }
+      if (moveReplies.has(request.request_id)) return json(200, moveReplies.get(request.request_id));
       const previous = undoAnchors.get(request.move_request_id);
       const drop = undo
         ? previous === null ? {kind:'QueueHeadDrop'} : {kind:'QueueDrop', neighbor:previous, side:'after'}
@@ -1360,7 +1374,10 @@ try {
       // Readings of this fixture written after the answer hold the move.
       queueFixture.read_at += 1;
       confirmedQueueLine = line();
-      return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
+      const reply = {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5};
+      moveReplies.set(request.request_id, reply);
+      if (loseMoveReply) return res.end();
+      return json(200, reply);
     }
     if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
       res.setHeader('Content-Type','application/json');
@@ -1587,7 +1604,7 @@ try {
           const style = document.createElement('style');
           style.textContent = '* { transition: none !important; }';
           document.head.append(style);
-          await ${path === 'memory_live.html' ? 'pageRefresh.refresh(true)' : 'tick()'};
+          await ${path === 'memory_live.html' || queueDragProof ? 'pageRefresh.refresh(true)' : 'tick()'};
           if (typeof reportRequest !== 'undefined') await reportRequest;
           window.proofTip = (kind, index) => kind + ':' + (kind === 'row' ? latest.walk : latest.waiters)[index].key;
           window.proofRun = index => latest.walk[index].key;
@@ -2436,7 +2453,7 @@ try {
             name:'research nextest',unit:'research',kill_ref:researchRef,started_at:fixtureTime - 1200};
           servedReading = {...(killBothShot ? readings.outside_queue : base),
             psi:{some:0,full:0}, pressure:'none',
-            walk:[other,local], waiters:[], queued_priority_units:[], outside_queue:killShot ? [] : outsideRows};
+            walk:[other,local], waiters:[], outside_queue:killShot ? [] : outsideRows};
           await call('Page.addScriptToEvaluateOnNewDocument', {source:`(() => {
             const add = EventTarget.prototype.addEventListener;
             window.killReplies = [];
@@ -3246,23 +3263,25 @@ try {
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-gpu']});
           const cloudWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
             key:'shot-aws-wait', targets:['aws']};
+          const cloudOff = {...cloudWait, key:'shot-aws-off', targets:[], off_targets:['aws']};
           const ci = {key:'shot-ci',name:'hana CI',ci_label:'hana CI',queued:true,started_at:reading.read_at-120,
             machine:'natedev',used:0.5,reserved:0,counted:0.5};
           reading.walk = [rust, guest, mac, ci];
           reading.waiters = [waiting];
+          reading.off_targets = ['mac', 'mac-linux', 'aws'];
           const runAgeMinutes = 3;
           const pacificTime = new Intl.DateTimeFormat('en-US', {
             timeZone:'America/Los_Angeles', hourCycle:'h23', hour:'2-digit', minute:'2-digit', timeZoneName:'short',
           });
           const clock = seconds => pacificTime.format(seconds * 1000);
           const runStart = reading.read_at - runAgeMinutes * 60;
-          const bumpTime = clock(runStart - 3 * 60);
           const keptUntil = clock(reading.read_at + 12 * 60);
           if (!shootBefore) {
             reading.move_revision = 'shot-queue';
             rust.started_at = runStart;
-            rust.last_move = {kind:'bump', who:'nate', from_place:31, to_place:1, at:bumpTime};
             waiting.place = 2;
+            waiting.approved_move = {from_place:3, to_place:2, at:clock(reading.read_at - 60),
+              by:'nate', words:'Move the admin-console test to place 2.', grant:false};
             waiting.move = {row_id:'shot-admin-console', movable:true, kept_before:1};
             reading.held_places = [{kind:'held', key:'proof-kept', unit:'admin-console',
               // List 834: the kept place of a gate run names its job, as the feed sends it, never "gate".
@@ -3270,7 +3289,6 @@ try {
               targets:['natedev','hana-gpu']}];
             reading.move_line = {revision:reading.move_revision, members:[waiting.move], kept_runs:['proof-kept']};
           }
-          reading.queued_priority_units = [];
           if (guestTipProof) {
             guest.started_at = reading.read_at - 4 * 60;
             reading.walk[2] = {...mac, started_at:reading.read_at - 3 * 60, read_at:reading.read_at};
@@ -3279,7 +3297,7 @@ try {
           }
           const navigateQueueRows = async width => {
             const showHandle = !shootBefore && width === 1440;
-            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait]} : reading;
+            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait,cloudOff]} : reading;
             // The narrow layout checks use the read-only view.
             queueFixture = showHandle ? servedReading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
@@ -3303,6 +3321,7 @@ try {
           const expectedIcon = name => [name, name, ...machineGraphics[name]];
           const runningIcon = name => [...expectedIcon(name), 'img', 'run'];
           const waitingIcons = names => names.map(name => [...expectedIcon(name), 'img', 'dim']);
+          const offIcon = name => [`${name} (not available)`, ...expectedIcon(name).slice(1)];
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           // At 800 px the walk uses compact gaps. At 900 px the font metrics determine the gaps.
           let rows;
@@ -3324,7 +3343,7 @@ try {
                 icon?.querySelector('svg use')?.getAttribute('href'),
                 icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
               const rowIcons = key => [...(table(key)?.querySelectorAll('td.machine .machine-icon') ?? [])].map(icon =>
-                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))]);
+                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim', 'off'].find(state => icon.classList.contains(state))]);
               const sizes = selector => [...walk.querySelectorAll(selector)].map(icon => {
                 const {width, height} = icon.getBoundingClientRect();
                 return [width, height];
@@ -3339,6 +3358,7 @@ try {
                 names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.step').textContent]),
                 icons:keys.map(rowIcons),
                 cloudIcons:rowIcons('wait:shot-aws-wait'),
+                cloudOffIcons:rowIcons('wait:shot-aws-off'),
                 iconSizes:sizes('td.machine .machine-icon'),
                 badgeSizes:sizes('td.machine .machine-badge'),
                 wrappedIcons:[...walk.querySelectorAll('tbody td.machine')].filter(cell =>
@@ -3362,12 +3382,16 @@ try {
                 ['admin-console','builds','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
                 [runningIcon('natedev')],waitingIcons(waiting.targets)]);
-              if (queueRowsProof && width === 1440) assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+              if (queueRowsProof && width === 1440) {
+                assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+                assert.deepEqual(rows.cloudOffIcons, cloudOff.off_targets.map(name => [...offIcon(name), 'img', 'off']));
+              }
               const iconWidth = rows.tight ? 24 : 28;
               assert.ok(rows.iconSizes.every(([w,h]) => w === iconWidth && h === 24), 'A machine icon changed box size.');
               assert.ok(rows.badgeSizes.every(([w,h]) => w === 14 && h === 14), 'A symbol badge changed box size.');
               assert.deepEqual(rows.wrappedIcons, [], `A Machine icon row wraps at ${width} px.`);
-              assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name => [name, ...expectedIcon(name)]));
+              assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name =>
+                [name, ...(reading.off_targets.includes(name) ? offIcon(name) : expectedIcon(name))]));
               assert.deepEqual(rows.colors, Array.from({length:3},()=>['role.unit-director','role.showrunner']));
               assert.equal(rows.heading, 'Waiting, in queue order');
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
@@ -3456,14 +3480,16 @@ try {
               const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:rows.clip});
               await writeFile(output, Buffer.from(shot.data,'base64'));
               if (!shootBefore && width === 1440) {
-                // A row with a saved move shows no Moved cell, no bump mark and no bump key.
-                const bump = await evaluate(`(() => {
+                // The tooltip shows the move time. The row shows only the change of place.
+                const movedRow = await evaluate(`(() => {
                   const card = document.querySelector('#walk').closest('.card');
-                  return {moved:card.querySelectorAll('.moved, .move-mark, [data-tip^="moved:"]').length,
-                    key:document.querySelector('#bump-key') !== null, text:card.innerText};
+                  const row = card.querySelector('.wrow.wait[data-tip="wait:' + latest.waiters[0].key + '"]');
+                  return {text:card.innerText, note:row.innerText, moved:card.querySelectorAll('.moved, .move-mark, [data-tip^="moved:"]').length,
+                    key:document.querySelector('#bump-key') !== null};
                 })()`);
-                assert.deepEqual([bump.moved, bump.key], [0, false], 'The Moved column or the bump mark is back.');
-                assert.ok(!bump.text.includes(bumpTime), 'The page shows the saved move time.');
+                assert.ok(!movedRow.text.includes(waiting.approved_move.at));
+                assert.match(movedRow.note, /moved to place 2 from place 3/);
+                assert.deepEqual([movedRow.moved, movedRow.key], [0, false], 'The Moved column or the bump mark is back.');
               }
             }
           }
@@ -3620,20 +3646,22 @@ try {
               targets:['natedev', 'claude-aws'], because:'natedev: AWS is on',
               machine_waits:[{machine:'natedev', place:1, reason:'AWS is on'},
                 {machine:'claude-aws', place:1, reason:'AWS slot'}]},
+            {...wait, place:undefined, key:'busy', name:'busy', targets:['natedev'], because:'natedev: the target is busy'},
           ];
           const reading = {...base, walk:running, waiters:waiting,
             held_places:[{kind:'held', key:'mac-kept', unit:'sample', position:2,
               kept_until:'20:00', step:'test', targets:['mac']}],
-            move_revision:undefined, queued_priority_units:[]};
+            move_revision:undefined};
           const cases = [
-            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
+            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6'], ['wait:busy', '9']]],
             ['mac', ['mac', 'mac-linux'],
               [['held:mac-kept', '2'], ['wait:mac', '3'], ['wait:mac-linux', '4'], ['wait:either', '6'], ['wait:fallback', '7']]],
             ['cloud', ['hana-gpu', 'aws', 'claude-aws'],
               [['wait:hana-gpu', '5'], ['wait:claude-aws', '8']]],
           ];
           const allWaiting = [['wait:natedev', '1'], ['held:mac-kept', '2'], ['wait:mac', '3'],
-            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8']];
+            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8'],
+            ['wait:busy', '9']];
           const filterCenters = `(() => {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');
@@ -3871,7 +3899,7 @@ try {
         if (standingProof || !focusedProof) {
           const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
           servedReading = {...structuredClone(readings.good), staff_names:real.staff_names, walk:real.walk, waiters:real.waiters,
-            queued_priority_units:real.queued_priority_units, move_revision:real.move_revision};
+            move_revision:real.move_revision};
           servedReading.ram = {...servedReading.ram, build_tools_bytes:real.build_tools_bytes};
           // The queue-move stub gives the page a token, so the reorder handles draw.
           queueFixture = servedReading;
@@ -3888,6 +3916,10 @@ try {
           await checkLongQueueDrag(navigate, evaluate, call);
           console.log(JSON.stringify({pass:true,proof:'Queue conflict'}));
           break browserProof;
+        }
+        if (queueDragProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:800,deviceScaleFactor:1,mobile:false});
+          if (beforePage) await checkQueueDrag(navigate, evaluate, call, true);
         }
         await checkQueueDrag(navigate, evaluate, call);
         await checkLongQueueDrag(navigate, evaluate, call);
@@ -3991,7 +4023,7 @@ try {
         });
       }
 
-      async function checkQueueDrag(navigate, evaluate, call) {
+      async function checkQueueDrag(navigate, evaluate, call, before = false) {
         const template = readings.spacing.waiters.find(row => row.kind !== 'cloud');
         const units = ['natemerge', 'unit-board', 'aws', 'postmaster', 'typesafe'];
         unnamedPlace = -1;
@@ -4007,7 +4039,7 @@ try {
           queueFixture.waiters.push({...cloud, kind:'cloud', name:'cloud fixture', pid:600});
         }
         servedReading = queueFixture;
-        await navigate('memory_live.html');
+        await navigate(before ? 'before.html' : 'memory_live.html');
         await evaluate('window.render = window.renderReading; true');
         await waitForMoveHandle(evaluate, 'typesafe');
         const snapshot = () => evaluate(`({
@@ -4015,7 +4047,8 @@ try {
           lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
-          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent
+          action:document.querySelector('#queue-action').hidden ? '' : document.querySelector('#queue-action').textContent,
+          messages:[...document.querySelectorAll('[data-send-undo] span')].map(node => node.textContent)
         })`);
         await evaluate("document.querySelector('#walk .queue-title').scrollIntoView({block:'center'}); true");
         const point = selector => evaluate(`(() => {
@@ -4047,37 +4080,165 @@ try {
         await evaluate(`renderReading({...latest, read_at:${dragReadAt}}); true`);
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
-        // The page writes the line in the same event as the drop, the key or the click. When the page has
-        // no drag and no move waits for its answer, another line is a failure: it ends at once with the page state.
-        const waitForLine = async line => {
-          const shown = await evaluate(`new Promise(resolve => {
-            const node = document.querySelector('#queue-status');
-            const ready = () => node.textContent === ${JSON.stringify(line)};
-            if (ready()) return resolve(true);
-            const observer = new MutationObserver(() => {
-              if (ready()) { observer.disconnect(); resolve(true); }
-            });
-            observer.observe(node, {childList:true, characterData:true, subtree:true});
-            // The action that writes the line also ends its drag, so an open drag here is part of the failure.
-            void queueSends.then(() => new Promise(next => setTimeout(next))).then(() => {
-              if (ready()) return;
-              observer.disconnect();
-              resolve({line:node.textContent, handles:[...document.querySelectorAll('.queue-grip')].map(grip => grip.dataset.moveId),
-                drag:queueDrag?.row.move.row_id ?? null, moves:queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
-                ready:displayedQueue?.queueReady ?? null});
-            });
-          })`);
-          assert.equal(shown, true, `The queue line is not ${JSON.stringify(line)}: ${JSON.stringify(shown)}`);
-        };
-        // Each move waits for its answer before the next step, so no answer changes the fixture during a step.
         const sent = () => evaluate('queueSends.then(() => true)');
-        await waitForLine('typesafe · test affected moved from 5 to 2');
+        const message = async text => assert.equal((await snapshot()).messages.at(-1), text);
+        const undo = async (id, place) => {
+          const restored = await evaluate(`(() => {
+            const button = [...document.querySelectorAll('[data-send-undo] button')].at(-1);
+            button.click();
+            return queuePlace(displayedQueue, ${JSON.stringify(id)});
+          })()`);
+          assert.equal(restored, place);
+          await sent();
+        };
         await sent();
-        assert.equal((await snapshot()).action,'Undo');
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('typesafe · test affected moved from 2 to 5');
-        await sent();
+        if (queueDragProof) {
+          const clip = await evaluate(`(async () => {
+            const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+            const title = '#walk .queue-title';
+            const bottom = [...document.querySelectorAll('#walk tr.wait')].at(-1).getBoundingClientRect().bottom;
+            scrollBy(0, bottom - innerHeight + 105);
+            await new Promise(requestAnimationFrame);
+            const y = Math.floor(bounds(title).top) - 8;
+            return {x:0, y:y + scrollY, width:innerWidth, height:innerHeight-y, scale:1};
+          })()`);
+          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
+          await writeFile(join(folder, before ? 'before.png' : 'drag-dark.png'), Buffer.from(shot.data,'base64'));
+          if (before) return;
+        }
+        await message('typesafe · test affected moved from 5 to 2');
+        assert.equal(await evaluate("document.querySelector('[data-send-undo] button').textContent"), 'Undo');
+        assert.equal((await snapshot()).action, '');
+        await undo('typesafe', 5);
         assert.deepEqual((await snapshot()).handles, units);
+        await evaluate(`(() => {
+          window.queueKeys = (id, ...keys) => {
+            for (const key of keys) document.querySelector('.queue-grip[data-move-id="' + id + '"]')
+              .dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true}));
+          };
+          window.liftQueueRow = async (id, seconds) => {
+            queueKeys(id, ' ');
+            const start = performance.now();
+            while (queueAccess.undo_seconds !== seconds) {
+              if (performance.now() - start > 3000) throw new Error('The lift did not refresh the Undo time.');
+              await new Promise(requestAnimationFrame);
+            }
+          };
+        })()`);
+        const keyMove = async (id, direction, seconds, undoNow = false) => {
+          queueUndoSeconds = seconds;
+          await evaluate(`(async () => {
+            const id = ${JSON.stringify(id)};
+            await liftQueueRow(id, ${seconds});
+            queueKeys(id, ...${JSON.stringify([direction].flat())}, 'Enter');
+            if (${undoNow}) document.querySelector('[data-send-undo] button').click();
+            await queueSends;
+          })()`);
+        };
+        const duration = () => evaluate(
+          "document.querySelector('[data-send-undo]').getAnimations()[0].effect.getTiming().duration");
+
+        // The first lift returns zero while the second read has no reply.
+        queueUndoSeconds = 0;
+        const secondRead = Promise.withResolvers();
+        accessDelays.push(null, secondRead.promise);
+        try {
+          await evaluate(`queueKeys('aws', ' ', 'Escape'); liftQueueRow('typesafe', 0)`);
+          await evaluate("queueKeys('typesafe', 'ArrowUp', 'Enter'); queueSends");
+          assert.deepEqual((await snapshot()).messages, []);
+          assert.equal((await snapshot()).handles[3], 'typesafe');
+        } finally {
+          secondRead.resolve();
+        }
+        await keyMove('typesafe', 'ArrowDown', 0);
+        queueUndoSeconds = 5;
+        await evaluate('refreshQueueAccess()');
+
+        // Send both moves before Chrome can process the first refusal.
+        queueRefusal = {row:'aws', status:409, reason:'The queue refused the move.'};
+        await evaluate(`queueKeys('aws', ' ', 'ArrowUp', 'Enter');
+          queueKeys('unit-board', ' ', 'ArrowUp', 'ArrowUp', 'Enter'); queueSends`);
+        queueRefusal = null;
+        assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
+        await undo('unit-board', 2);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        // The feed shows the accepted move before Retry gets its saved reply.
+        loseMoveReply = true;
+        await keyMove('aws', ['ArrowUp', 'ArrowUp'], 5);
+        loseMoveReply = false;
+        const lostId = queuePost.request_id;
+        await evaluate('pageRefresh.refresh(true)');
+        assert.equal((await snapshot()).handles[0], 'aws');
+        assert.equal((await snapshot()).action, 'Retry');
+        await evaluate("document.querySelector('#queue-action').click(); queueSends");
+        assert.equal(queuePost.request_id, lostId);
+        await message('aws · test affected moved from 3 to 1');
+        await undo('aws', 3);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        // Click Undo while the keyboard holds another row.
+        await keyMove('typesafe', 'ArrowUp', 5);
+        await evaluate("queueKeys('aws', ' ', 'ArrowUp')");
+        assert.equal((await snapshot()).lifted, 'aws');
+        const undoPoint = await point('[data-send-undo] button');
+        await call('Input.dispatchMouseEvent',{type:'mousePressed', ...undoPoint, button:'left', buttons:1, clickCount:1});
+        await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...undoPoint, button:'left', buttons:0, clickCount:1});
+        await sent();
+        assert.equal((await snapshot()).lifted, undefined);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        await keyMove('unit-board', 'ArrowUp', 5);
+        const firstMove = queuePost.request_id;
+        assert.equal(await duration(), 5000);
+        await keyMove('typesafe', 'ArrowUp', 5);
+        const secondMove = queuePost.request_id;
+        assert.deepEqual((await snapshot()).messages, [
+          'unit-board · test affected moved from 2 to 1', 'typesafe · test affected moved from 5 to 4']);
+        await undo('typesafe', 5);
+        assert.equal(queuePost.move_request_id, secondMove);
+        await undo('unit-board', 2);
+        assert.equal(queuePost.move_request_id, firstMove);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        queueRefusal = {status:409, reason:'That step left the queue.'};
+        const posts = queuePostCount;
+        await keyMove('typesafe', 'ArrowUp', 5);
+        assert.equal((await snapshot()).line, queueRefusal.reason);
+        assert.deepEqual((await snapshot()).messages, []);
+        queueRefusal = {status:503, reason:'The queue could not confirm the move.'};
+        await keyMove('typesafe', 'ArrowUp', 5, true);
+        assert.equal(queuePostCount, posts + 2, 'A failed move must cancel its pending Undo.');
+        assert.deepEqual((await snapshot()).handles, units);
+        assert.equal((await snapshot()).line, queueRefusal.reason);
+        assert.equal((await snapshot()).action, 'Retry');
+        const failedId = queuePost.request_id;
+        queueRefusal = null;
+        await evaluate("document.querySelector('#queue-action').click(); queueSends");
+        assert.equal(queuePost.request_id, failedId);
+        await message('typesafe · test affected moved from 5 to 4');
+        queueRefusal = {status:409, reason:'The old neighbor left the queue.'};
+        await undo('typesafe', 5);
+        assert.equal((await snapshot()).line, 'Undo not available');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        queueRefusal = null;
+        await keyMove('typesafe', 'ArrowDown', 0);
+        assert.deepEqual((await snapshot()).messages, []);
+        assert.deepEqual((await snapshot()).handles, units);
+
+        await keyMove('typesafe', 'ArrowUp', 1);
+        await message('typesafe · test affected moved from 5 to 4');
+        assert.equal(await duration(), 1000);
+        await evaluate("document.querySelector('[data-send-undo]').getAnimations()[0].finished.then(() => true)");
+        assert.deepEqual((await snapshot()).messages, []);
+        assert.equal((await snapshot()).action, '');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        await keyMove('typesafe', 'ArrowDown', 5, true);
+        assert.equal(queuePost.kind, 'QueueUndoRequest');
+        assert.equal((await snapshot()).handles[3], 'typesafe');
+        await keyMove('typesafe', 'ArrowDown', 0);
+        queueUndoSeconds = 5;
+        await evaluate('refreshQueueAccess()');
         unnamedPlace = 0;
         queueFixture.move_revision += 'head';
         await evaluate('pageRefresh.refresh(true)');
@@ -4090,13 +4251,20 @@ try {
         })()`);
         assert.equal((await snapshot()).line, 'Place 1');
         await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
-        await waitForLine('unit-board · test affected moved from 3 to 1');
+        await message('unit-board · test affected moved from 3 to 1');
+        assert.equal(await evaluate('document.activeElement.dataset.moveId'), 'unit-board');
         await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unit-board', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('unit-board · test affected moved from 1 to 3');
+        assert.equal(await evaluate(`(() => {
+          const button = document.querySelector('[data-send-undo] button');
+          button.focus();
+          return document.activeElement === button && button.tabIndex >= 0;
+        })()`), true);
+        await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',text:'\r',windowsVirtualKeyCode:13});
+        await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+        assert.equal(await evaluate("queuePlace(displayedQueue, 'unit-board')"), 3);
         await sent();
         unnamedPlace = -1;
         queueFixture.move_revision += 'named';
@@ -4109,7 +4277,7 @@ try {
           document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
           return true;
         })()`);
-        await waitForLine('unit-board · test affected moved from 2 to 3');
+        await message('unit-board · test affected moved from 2 to 3');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
         const moveStart = await grip('typesafe');
@@ -4123,7 +4291,7 @@ try {
           move:{row_id:'remote-start', movable:false}}, ...queueFixture.waiters]);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...moveTarget, button:'left', buttons:0, clickCount:1});
         const changed = ['natemerge', 'typesafe', 'aws', 'unit-board', 'postmaster'];
-        await waitForLine('typesafe · test affected moved from 5 to 2');
+        await message('typesafe · test affected moved from 5 to 2');
         assert.deepEqual((await snapshot()).handles, changed);
         await sent();
         // A reading written before the answer keeps the move on the page.
@@ -4146,7 +4314,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...retryStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 4 to 3');
+        await message('typesafe · test affected moved from 4 to 3');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
@@ -4162,7 +4330,7 @@ try {
         assert.ok(await evaluate('!latest.waiters.some(row => row.key === "remote-start")'));
         assert.ok(await evaluate(`Boolean(document.querySelector('tr[data-tip="wait:remote-start"]'))`));
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...nextTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 3 to 4');
+        await message('typesafe · test affected moved from 3 to 4');
         await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'new-unit', 'aws', 'typesafe', 'unit-board', 'postmaster']);
         assert.ok(await evaluate('!document.querySelector(\'tr[data-tip="wait:remote-start"]\')'));
@@ -4179,7 +4347,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...macStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...macTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...macTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 5 to 1');
+        await message('typesafe · test affected moved from 5 to 1');
         assert.deepEqual(await evaluate(`['typesafe', 'natemerge', 'new-unit', 'mac-only'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '2', '3', '4']);
         assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr[data-tip="wait:mac-only"] td.machine .machine')]
@@ -4201,27 +4369,15 @@ try {
           document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
           return true;
         })()`);
-        await waitForLine('typesafe · test affected moved from 1 to 3');
+        await message('typesafe · test affected moved from 1 to 3');
         await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unnamed-wait', 'natemerge', 'typesafe']);
-        await evaluate("document.querySelector('#queue-action').click(); true");
-        await waitForLine('typesafe · test affected moved from 3 to 1');
-        await sent();
+        await undo('typesafe', 1);
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['typesafe', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles.slice(0, 2), ['typesafe', 'natemerge']);
 
-        if (queueDragProof) {
-          const clip = await evaluate(`(() => {
-            const walk = document.querySelector('#walk').getBoundingClientRect();
-            const top = document.querySelector('#walk .queue-title').getBoundingClientRect().top + scrollY - 10;
-            const bottom = document.querySelector('#queue-feedback').getBoundingClientRect().bottom + scrollY + 12;
-            return {x:Math.max(0,walk.left-10),y:top,width:Math.min(innerWidth-walk.left,walk.width+20),height:bottom-top,scale:1};
-          })()`);
-          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
-          await writeFile(join(folder, 'drag-dark.png'), Buffer.from(shot.data,'base64'));
-        }
         queueFixture = null;
         servedReading = base;
       }
@@ -4289,6 +4445,7 @@ try {
             destination:{kind:'QueueDrop', neighbor:'drag-7', side:'before'},
             message:'That step left the queue.',
           });
+          assert.equal(await evaluate("document.querySelectorAll('[data-send-undo]').length"), 0);
           assert.ok(await evaluate(`(() => {
             const {top, bottom, height} = document.querySelector('#queue-feedback').getBoundingClientRect();
             return height > 0 && top >= 0 && bottom <= innerHeight;
@@ -4698,12 +4855,11 @@ try {
           // nate, 12-06 (List 2472, picture 040cdaff4665): the run tooltip is narrow and stays inside the window
           // at each row position. A long value wraps onto more lines, and each value shows in full.
           // The run of nate's picture had no program memory, so no chart sized its tooltip.
-          const bump = "natemerge (the user's bump: natemerge merge tests first while AWS holds the account)";
+          const words = 'Move the natemerge tests to the first place while AWS holds the account for the next run.';
           const {program_memory:_memory, ...plainRun} = run;
           servedReading = {...base, waiters:[], held_places:[], walk:[{...plainRun,
             run_folder:{...run.run_folder, path:'/home/fixture/build/claude/mac-linux/natemerge/test-all'},
-            priority_entries:[{unit:'natemerge', why:"the user's bump: natemerge merge tests first while AWS holds the account"}],
-            priority_lines:[bump],
+            approved_move:{from_place:4, to_place:1, by:'nate', at:'14:30 PST', words, grant:false},
             machine_runs:[{started_at:run.started_at, ended_at:run.started_at + 240, aws_ended:true, ended_text:'17:41 EST'},
               {started_at:run.started_at + 300}]}]};
           for (const width of [1440, 600]) {
@@ -4717,16 +4873,16 @@ try {
                 const tip = document.querySelector('#tip'), card = tip.firstElementChild, box = tip.getBoundingClientRect();
                 const lines = cell => { const range = document.createRange(); range.selectNodeContents(cell);
                   return new Set([...range.getClientRects()].map(line => Math.round(line.top))).size; };
-                const bumpCell = [...card.querySelectorAll(':scope > dd')].find(cell => cell.textContent === ${JSON.stringify(bump)});
+                const approval = [...card.querySelectorAll(':scope > dt')].find(cell => cell.textContent === 'Approval')?.nextElementSibling;
                 return {width:${width}, tooltipWidth:box.width, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
                   full:[card, ...card.querySelectorAll(':scope > dd')].every(cell => cell.scrollWidth <= cell.clientWidth + 1),
-                  bump:Boolean(bumpCell), wrapped:[bumpCell, card.querySelector(':scope > dd.folder')].every(cell => cell && lines(cell) > 1),
+                  approval:approval?.textContent, wrapped:[approval, card.querySelector(':scope > dd.folder')].every(cell => cell && lines(cell) > 1),
                   zoom:card.style.zoom};
               });
             })()`);
             assert.ok(placed.every(place => Math.abs(place.tooltipWidth - 376) <= 0.5),
               'The tooltip with long values must be 376 px wide. ' + JSON.stringify(placed));
-            assert.ok(placed.every(place => place.inside && place.full && place.bump && place.wrapped && !place.zoom),
+            assert.ok(placed.every(place => place.inside && place.full && place.approval === words && place.wrapped && !place.zoom),
               'The run tooltip must stay inside the window and wrap long values in full. ' + JSON.stringify(placed));
           }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
@@ -4793,14 +4949,12 @@ try {
           queued:'Queued, in order of submission (4)',tools:'',free:'Free'});
         if (headcountComparison) await captureHeadings('after');
         await evaluate('window.render = window.renderReading');
-        const longUnit = 'research-with-a-long-unit-name'.repeat(8);
-        for (const [units, walk, count, queued] of [
-          [['research'], [local, aws, macStatus], 2, 'Queued, research first, then in submission order (2)'],
-          [[longUnit], [local, aws, macStatus], 2, `Queued, ${longUnit} first, then in submission order (2)`],
-          [['research', 'cables'], [local], 1, 'Queued, research followed by cables and then in submission order (1)'],
-          [['research'], [macStatus], 0, 'Queued, in order of submission (0)'],
+        for (const [walk, count, queued] of [
+          [[local, aws, macStatus], 2, 'Queued, in order of submission (2)'],
+          [[local], 1, 'Queued, in order of submission (1)'],
+          [[macStatus], 0, 'Queued, in order of submission (0)'],
         ]) {
-          servedReading = {...headingReading, walk, waiters:headingReading.waiters.slice(0,count), queued_priority_units:units};
+          servedReading = {...headingReading, walk, waiters:headingReading.waiters.slice(0,count)};
           await evaluate('pageRefresh.refresh(true)');
           assert.deepEqual(await evaluate(headerState), {
             running:`Running, in start order (${walk.filter(row=>row.kind!=='mac-unavailable').length})`,
@@ -4809,13 +4963,6 @@ try {
             document.querySelectorAll('#walk .wrow.wait').length,
             document.querySelectorAll('#walk tr.wait').length
           ]`), [count, count]);
-          if (units.includes(longUnit)) {
-            assert.deepEqual(await evaluate(`(() => {
-              const heading = document.querySelector('#walk .queue-title');
-              const [label, count] = heading.children;
-              return {ellipsis: getComputedStyle(label).textOverflow === 'ellipsis', count: count.textContent.trim()};
-            })()`), {ellipsis:true, count:'(2)'});
-          }
         }
       }
 
@@ -4935,8 +5082,6 @@ try {
         await evaluate(`(() => {
           const pane = document.querySelector('#aws-costs');
           pane.querySelector('[data-aws-view="month"]').click();
-          pane.querySelector('tr[data-period^="week-"] button').click();
-          pane.querySelector('[data-tip="aws-cost:day-2026-11-17"]').click();
         })()`);
         await capture('aws-cost-month-open-dark');
         return ['aws-cost-day-dark.png', 'aws-cost-month-open-dark.png'];
@@ -4969,6 +5114,9 @@ try {
           const sameContent = content === pane.querySelector('.aws-rule');
           const row = id => pane.querySelector('tr[data-period="' + id + '"]');
           const open = id => row(id).querySelector('button').click();
+          const panel = id => pane.querySelector('[data-aws-period-detail="' + id + '"]');
+          const showPeriods = id => panel(id).querySelector('[data-aws-period-view="periods"]').click();
+          const chart = id => [...panel(id).querySelectorAll('.aws-bill-slot')].map(slot => slot.getAttribute('aria-label'));
           const fields = key => {
             const trigger = pane.querySelector('[data-tip="aws-cost:' + key + '"]');
             const box = trigger.getBoundingClientRect();
@@ -5012,17 +5160,42 @@ try {
           idleTimes.push(idleCharge());
           groupBy('none');
           const rawRows = detail.querySelectorAll('.aws-run-scroll tbody tr').length;
+          groupBy('bill');
+          const missingBill = detail.querySelector('.aws-run-content').textContent.trim();
           groupBy('job');
           open('day-2026-11-19');
           select('week');
           const week = [...row('week-2026-11-16').cells].slice(1,3).map(cell => cell.textContent);
+          const weekChart = chart('week-2026-11-16');
           select('month');
-          const month = [...row('month-2026-11-01').cells].slice(1,3).map(cell => cell.textContent);
-          open('week-2026-11-16');
+          const monthId = 'month-2026-11-01';
+          const weekId = 'week-2026-11-16';
+          const month = [...row(monthId).cells].slice(1,3).map(cell => cell.textContent);
+          const monthChart = chart(monthId);
+          const monthPanel = panel(monthId);
+          const monthNote = monthPanel.querySelector('.aws-bill-categories .aws-note').textContent;
+          const monthControls = [...monthPanel.querySelectorAll('[data-aws-period-view]')]
+            .map(button => [button.textContent, button.getAttribute('aria-pressed')]);
+          const categoryBars = monthPanel.querySelectorAll('.aws-bill-categories i, .aws-bill-categories .aws-bar').length;
+          showPeriods(monthId);
+          open(weekId);
+          showPeriods(weekId);
           open('day-2026-11-17');
-          const billed = pane.querySelector('.aws-day-detail').innerText.replace(/\\s+/g, ' ');
+          const billedDay = pane.querySelector('[data-aws-day="2026-11-17"]');
+          const billed = billedDay.innerText.replace(/\\s+/g, ' ');
+          const firstGroup = billedDay.querySelector('[data-aws-group-by]');
+          firstGroup.click();
+          const categoryList = billedDay.querySelector('.aws-bill-categories');
+          const billState = categoryList.querySelector('.aws-state').textContent;
+          const categoryRows = [...categoryList.querySelector('tbody').rows]
+            .map(row => [...row.cells].map(cell => cell.textContent.trim()));
+          categoryList.querySelector('tbody button').click();
+          const machineDetail = [...billedDay.querySelector('.aws-group-detail tbody tr').cells]
+            .map(cell => cell.textContent);
           select('year');
-          const year = [...row('year-2026-01-01').cells].slice(1,3).map(cell => cell.textContent);
+          const yearId = 'year-2026-01-01';
+          const year = [...row(yearId).cells].slice(1,3).map(cell => cell.textContent);
+          const yearChart = chart(yearId);
           select('day');
           const savedDay = row('day-2026-11-19').querySelector('button').getAttribute('aria-expanded');
           select('month');
@@ -5030,7 +5203,9 @@ try {
           select('day');
           open('day-2026-11-19');
           return {sameContent,dayLimit,monthLimit,dayTip,count,missing,zero,runCount,runFields,hanaTime,hanaPerRun,hanaDetails,
-            totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay};
+            totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay,
+            weekChart,monthChart,yearChart,monthNote,monthControls,categoryBars,firstGroup:firstGroup.textContent,
+            billState,categoryRows,machineDetail,missingBill};
         })()`);
         assert.equal(result.sameContent,true);
         assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],
@@ -5053,6 +5228,22 @@ try {
         assert.deepEqual(result.week,['934','~$19.87']);
         assert.deepEqual(result.month,['2,986','~$104.47']);
         assert.deepEqual(result.year,result.month);
+        assert.equal(result.weekChart.length,7);
+        assert.equal(result.weekChart[1],'2026-11-17 · $2.53 · Billed, not final');
+        assert.equal(result.monthChart.length,30);
+        assert.equal(result.monthChart[16],result.weekChart[1]);
+        assert.equal(result.monthChart[17],'2026-11-18 · No AWS amount');
+        assert.equal(result.yearChart.length,12);
+        assert.equal(result.yearChart[10],'November 2026 · $5.59 · Billed, not final');
+        assert.match(result.monthNote,/2 of 18 days billed/);
+        assert.deepEqual(result.monthControls,[['Bill categories','true'],['Weeks','false']]);
+        assert.equal(result.categoryBars,0);
+        assert.equal(result.firstGroup,'Bill category');
+        assert.equal(result.billState,'Billed, not final');
+        assert.deepEqual(result.categoryRows,[['Machines','$1.20','47.6%'],['AWS API requests','$0.89','35.3%'],
+          ['AmazonCloudWatch','$0.43','17.1%'],['Total','$2.53','100%']]);
+        assert.deepEqual(result.machineDetail,['c7i.8xlarge','us-east-1','$1.20']);
+        assert.equal(result.missingBill,'AWS has no amount for this day yet.');
         assert.match(result.billed,/Job not recorded/);
         assert.match(result.billed,/Runs before Thu Nov 19 have no unit record\./);
         assert.doesNotMatch(result.billed,/Our estimate before the AWS amount/);
@@ -6367,50 +6558,20 @@ try {
               await saveScreenshot(`${theme}-${width}-bar-cap`,{captureBeyondViewport:true,clip:{...barMark.card,scale:1}});
             }
             proof.barMark=barMark;
-            for(const [name,expected] of [['priority',"queue priority: research (the user's bump)"],
-              ['priority_unmatched',''],['good','']]) {
-              await show(readings[name]);
-              const priority=await evaluate(`(() => {
-                const index=latest.walk.findIndex(row=>row.queued);
-                return tipText(proofTip('row',index),latest).join(' ');
-              })()`);
-              assert.equal(priority.includes("Priority  "),!!expected);
-              if(expected) assert.ok(priority.includes("Priority  research"));
-              const heading=await evaluate("tipText('walkhead',latest).join(' ')");
-              const unmatched=name==='priority_unmatched';
-              assert.equal(heading.includes("Priority  "),unmatched);
-              if(unmatched) assert.equal(heading.split("Priority  research").length-1,1);
-              if(unmatched && theme==='dark' && width===1400) {
-                const clip=await evaluate(`(() => {
-                  const heading=document.querySelector('[data-tip="walkhead"]');
-                  heading.scrollIntoView({block:'start'});
-                  const h=heading.getBoundingClientRect();
-                  heading.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:h.left+10,clientY:h.bottom}));
-                  const tip=document.querySelector('#tip');
-                  if(!tip.classList.contains('on') || !tip.textContent.includes('research'))
-                    throw new Error('The heading click loses the unmatched priority.');
-                  if (!${comparisonImages}) return;
-                  const r=heading.closest('.card').getBoundingClientRect();
-                  return {x:0,y:r.top+scrollY,width:document.documentElement.clientWidth,height:r.height,scale:1};
-                })()`);
-                await saveScreenshot('unmatched-priority-1400',{captureBeyondViewport:true,clip});
-                await evaluate("hideTip();window.scrollTo(0,0)");
-              }
-            }
             // Use the pending and refused notices from the memory feed test.
-            await show({...base, bump_notices:[
-              {unit:'queue', detail:'not applied: the step left the queue'},
-              {unit:'report', detail:'saved at 08:30 PST, waiting for the queue'},
+            await show({...base, move_notices:[
+              {unit:'report', detail:'Not applied: no grant missing'},
+              {unit:'report', detail:'Move saved at 08:30 PST, waiting for the queue'},
             ]});
             const notices = await evaluate(`(() => {
-              const panel = document.querySelector('#bump-notices');
+              const panel = document.querySelector('#move-notices');
               return {visible:!!panel?.getClientRects().length,
                 lines:[...(panel?.children ?? [])].map(row => row.textContent)};
             })()`);
             assert.deepEqual(notices, {visible:true, lines:[
-              'Bump for queue not applied: the step left the queue',
-              'Bump for report saved at 08:30 PST, waiting for the queue',
-            ]}, 'The page must show the pending and refused bump notices.');
+              'report: Not applied: no grant missing',
+              'report: Move saved at 08:30 PST, waiting for the queue',
+            ]}, 'The page must show the pending and refused move notices.');
             await show(base);
 
             for (const state of ['idle','waiting','unmatched','busy']) {
@@ -6630,7 +6791,7 @@ try {
 
             for (const [name, expected] of [['pressure','memory'],['spacing','its turn'],['head','its turn']]) {
               await show(readings[name]);
-              const state=await evaluate(`({list:document.querySelector('#priority-line,#head-line,#wait-reasons'),
+              const state=await evaluate(`({list:document.querySelector('#head-line,#wait-reasons'),
                 hover:tipText(proofTip('wait', 0),latest)[1], rows:document.querySelectorAll('.wrow[data-run]').length})`);
               assert.equal(state.list,null,'The removed list remains.');
               assert.ok(state.hover.includes(expected), name+' has no hover reason.');
@@ -7103,94 +7264,114 @@ try {
         }
         if (queuedComparison) {
           assert.ok(beforePage, 'The queued comparison needs the previous page.');
-          const cases = [
-            ['queued_none','Queued, in order of submission'],
-            ['queued_one','Queued, research first, then in submission order'],
-            ['queued_two','Queued, research followed by cables and then in submission order'],
-          ];
-          readings.queued_long = structuredClone(readings.queued_two);
-          readings.queued_long.queued_priority_units = ['research-with-a-long-unit-name'.repeat(4),'cables'.repeat(8)];
-          cases.push(['queued_long',`Queued, ${readings.queued_long.queued_priority_units.join(' followed by ')} and then in submission order`]);
+          const reading = readings.queued_none;
+          const title = 'Queued, in order of submission';
+          const queuedTextOffsets = `(() => {
+            const walk=document.querySelector('#walk');
+            const textBottom=element=>{
+              const range=document.createRange();
+              range.selectNodeContents(element);
+              return range.getBoundingClientRect().bottom;
+            };
+            const title=walk.querySelector('.walk-chart .queue-title > :first-child');
+            const titleBottom=textBottom(title);
+            const free=walk.querySelector('.walk-chart .queue-head .free-amount');
+            const column=walk.querySelector('.walk-table tr.queue-head th');
+            const columnStyle=getComputedStyle(column);
+            // With bottom alignment, the shorter line box has a lower center.
+            const lineOffset=!free && columnStyle.verticalAlign === 'bottom'
+              ? (parseFloat(getComputedStyle(title).lineHeight)-parseFloat(columnStyle.lineHeight))/2 : 0;
+            const header=title.closest('.queue-head');
+            const border=getComputedStyle(header,'::before');
+            return {title:title.textContent, border:[border.borderTopWidth,border.borderTopStyle,border.borderTopColor],
+              free:free ? textBottom(free)-titleBottom : null,
+              column:textBottom(column)-titleBottom-lineOffset};
+          })()`;
+          let baselineMissingHeaderFree = false;
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const width of [1400,900,390]) {
               await call('Emulation.setDeviceMetricsOverride', {width,height:1200,deviceScaleFactor:1,mobile:false});
+              await navigate('before.html');
+              await show(reading);
+              const beforeText=await evaluate(queuedTextOffsets);
+              if (width===1400) await capture(`before-${theme}-queued`,'#walk');
               await navigate('memory_live.html');
-              for (const [name,title] of cases) {
-                await show(readings[name]);
-                const state=await evaluate(`(() => {
-                  const walk=document.querySelector('#walk');
-                  const heading=walk.querySelector('.walk-chart .queue-title');
-                  const header=heading.parentElement;
-                  const columns=walk.querySelector('.walk-table tr.queue-head');
-                  const room=walk.querySelector('.wrow.room');
-                  const after=getComputedStyle(room,'::after'),before=getComputedStyle(room,'::before');
-                  const running=getComputedStyle(document.querySelector('.section-head'));
-                  const rows=[...walk.querySelectorAll('.walk-table tr[data-tip]')];
-                  const textBottom=element=>{
-                    const range=document.createRange();range.selectNodeContents(element);
-                    return range.getBoundingClientRect().bottom;
-                  };
-                  return {title:heading.textContent,font:getComputedStyle(heading).font,
-                    hover:tipText(heading.dataset.tip,latest).join('\\n'),
-                    clipped:getComputedStyle(heading.firstElementChild).textOverflow==='ellipsis' && getComputedStyle(heading.firstElementChild).overflow==='hidden',
-                    headerHeight:header.getBoundingClientRect().height,
-                    headerOffset:header.getBoundingClientRect().top-columns.getBoundingClientRect().top,
-                    bottomOffset:textBottom(heading)-textBottom(columns.querySelector('th')),
-                    nextGap:header.nextElementSibling.getBoundingClientRect().top-header.getBoundingClientRect().bottom,
-                    noEmptyRow:!walk.querySelector('tr.queue-title'),
-                    runningFont:running.font,afterWidth:after.borderTopWidth,beforeWidth:before.borderTopWidth,
-                    afterColor:after.borderTopColor,beforeColor:before.borderTopColor,
-                    roomTop:room.getBoundingClientRect().top,headingTop:heading.getBoundingClientRect().top,
-                    roomBottom:room.getBoundingClientRect().bottom,
-                    aligned:walk.classList.contains('beside') && rows.every(row=>{
-                      const chart=walk.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]') || room;
-                      return Math.abs(row.getBoundingClientRect().top-chart.getBoundingClientRect().top)<=1;
-                    }),beside:walk.classList.contains('beside')};
-                })()`);
-                assert.equal(state.title,`${title} (${readings[name].waiters.length})`);
-                assert.ok(state.hover.startsWith('Queued  ' + readings[name].waiters.length + '\n'));
-                assert.match(state.hover,/Order  submission order/);
-                assert.equal(state.font,state.runningFont);
-                assert.equal(state.headerHeight,30);
-                assert.equal(state.nextGap,0);
-                assert.equal(state.noEmptyRow,true);
-                if(name==='queued_long') assert.equal(state.clipped,true);
-                assert.equal(state.afterWidth,'1px');
-                assert.equal(state.afterWidth,state.beforeWidth);
-                assert.equal(state.afterColor,state.beforeColor);
-                assert.ok(state.headingTop>=state.roomBottom);
-                if(state.beside) {
-                  assert.equal(state.aligned,true);
-                  assert.ok(Math.abs(state.headerOffset)<=1,'The title and columns use different rows.');
-                  assert.ok(Math.abs(state.bottomOffset)<=2,'The title and columns have different text bottoms.');
-                }
-                if (comparisonImages) comparisons.push({theme,width,name,...state});
-              }
-            }
-            await call('Emulation.setDeviceMetricsOverride', {width:1400,height:1200,deviceScaleFactor:1,mobile:false});
-            let beforeRoomTop, beforeWaitTop;
-            for (const version of ['before','after']) {
-              await navigate(version==='before'?'before.html':'memory_live.html');
-              await show(readings.queued_two);
+              await show(reading);
               const state=await evaluate(`(() => {
                 const walk=document.querySelector('#walk');
-                return {roomTop:walk.querySelector('.wrow.room').getBoundingClientRect().top,
-                  waitTop:walk.querySelector('.wrow.wait').getBoundingClientRect().top,
-                  title:walk.querySelector('.walk-chart .queue-title')?.textContent || ''};
+                const heading=walk.querySelector('.walk-chart .queue-title');
+                const header=heading.parentElement;
+                const columns=walk.querySelector('.walk-table tr.queue-head');
+                const rows=[...walk.querySelectorAll('.walk-table tr[data-tip]')];
+                const border=getComputedStyle(header,'::before');
+                const memory=header.querySelector('.row-memory').getBoundingClientRect();
+                const bar=header.querySelector('.roomb').getBoundingClientRect();
+                const free=header.querySelector('.free-amount').getBoundingClientRect();
+                const below=header.classList.contains('free-below-title');
+                const running=getComputedStyle(document.querySelector('#walk-title'));
+                return {title:heading.textContent,font:getComputedStyle(heading).font,
+                  border:[border.borderTopWidth,border.borderTopStyle,border.borderTopColor],
+                  line:getComputedStyle(walk.closest('.card')).borderTopColor,
+                  below, titleTop:heading.getBoundingClientRect().top-header.getBoundingClientRect().top,
+                  barTop:bar.top-memory.top, freeTop:free.top-bar.bottom,
+                  memoryTop:memory.top-header.getBoundingClientRect().top,
+                  hover:tipText(heading.dataset.tip,latest).join('\\n'),
+                  headers:[...columns.querySelectorAll('th:not(.row-action, .kill)')].map(${headerName}),
+                  free:header.querySelector('.free-amount')?.textContent,
+                  freeBarWidth:header.querySelector('.roomb')?.getBoundingClientRect().width,
+                  headerHeight:header.getBoundingClientRect().height,
+                  columnsHeight:columns.getBoundingClientRect().height,
+                  headerOffset:header.getBoundingClientRect().top-columns.getBoundingClientRect().top,
+                  nextGap:header.nextElementSibling.getBoundingClientRect().top-header.getBoundingClientRect().bottom,
+                  extraRow:!!walk.querySelector('.wrow.room, tr.room, tr.queue-title'),
+                  runningFont:running.font.replace(running.lineHeight,'20px'),
+                  aligned:rows.every(row=>{
+                    const chart=walk.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]');
+                    return chart && Math.abs(row.getBoundingClientRect().top-chart.getBoundingClientRect().top)<=1;
+                  }),beside:walk.classList.contains('beside')};
               })()`);
-              if(version==='before') {
-                beforeRoomTop=state.roomTop;
-                beforeWaitTop=state.waitTop;
-                assert.equal(state.title,cases[2][1]);
+              assert.equal(state.title,`${title} (${reading.waiters.length})`);
+              assert.ok(state.hover.startsWith('Queued  ' + reading.waiters.length + '\n'));
+              assert.match(state.hover,/Order  submission order/);
+              assert.deepEqual(state.headers,queuedHeaders);
+              assert.match(state.free,/^Free .*GiB$/);
+              assert.ok(state.freeBarWidth>0,'The Waiting header has no Free bar.');
+              assert.deepEqual(state.font,state.runningFont);
+              assert.equal(state.headerHeight,state.below ? 60 : 44);
+              assert.equal(state.headerHeight,state.columnsHeight);
+              assert.equal(state.titleTop,3);
+              assert.equal(state.memoryTop,state.below ? 23 : 3);
+              assert.equal(state.barTop,1);
+              assert.equal(state.freeTop,2);
+              assert.deepEqual(state.border,['1px','solid',state.line]);
+              assert.deepEqual(state.border,beforeText.border);
+              assert.equal(beforeText.title,title);
+              assert.equal(state.nextGap,0);
+              assert.equal(state.extraRow,false);
+              const afterText=await evaluate(queuedTextOffsets);
+              assert.notEqual(afterText.free,null,'The current page has no Free label in the Waiting header.');
+              if (beforeText.free === null) {
+                baselineMissingHeaderFree = true;
               } else {
-                assert.ok(Math.abs(state.roomTop-beforeRoomTop)<=1,'The room row moved.');
-                assert.equal(state.title,`${cases[2][1]} (${readings.queued_two.waiters.length})`);
-                assert.ok(state.waitTop<beforeWaitTop,'The separate title row remains.');
+                const freeShift=beforeText.free-afterText.free;
+                assert.ok(Math.abs(freeShift)<=1,
+                  `The Waiting title text moved ${freeShift}px relative to Free at ${width}px in ${theme} mode.`);
               }
-              await capture(`${version}-${theme}-queued`,'#walk');
+              const columnShift=beforeText.column-afterText.column;
+              assert.ok(Math.abs(columnShift)<=1,
+                `The Waiting title text moved ${columnShift}px relative to the first column at ${width}px in ${theme} mode.`);
+              if(state.beside) {
+                // The narrow table uses 0.78rem text. The title stays at 1rem.
+                assert.equal(afterText.column,width <= 560 ? -3 : -2);
+                assert.equal(state.aligned,true);
+                assert.ok(Math.abs(state.headerOffset)<=1,'The title and columns use different rows.');
+              }
+              if (comparisonImages) comparisons.push({theme,width,name:'queued_none',...state,beforeText,afterText});
+              if (width===1400) await capture(`after-${theme}-queued`,'#walk');
             }
           }
+          if (baselineMissingHeaderFree) console.log('The baseline has no Free label in the Waiting header.');
         }
         if (blocksComparison) {
           assert.ok(beforePage, 'The block comparison needs the previous page.');
@@ -7291,7 +7472,6 @@ try {
           await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1200,deviceScaleFactor:1,mobile:false});
           const owner={name:'hana nextest',showrunner:'hana',unit:'research',runner:'unit director',worker:'',detail:'research',
             pid:4242,need:16.3,since:fixtureTime-16*60,reason:'free memory',fits:false};
-          const priority="queue priority: research (the user's bump)";
           const note='Other programs have 9.8 GiB of memory in swap. It comes back into RAM when they run, so the queue holds RAM for it.';
           const oldRoom={rows:[{label:'free RAM',gib:28.4},{label:'− safety net',gib:3.0},
             {label:'− swap coming back',gib:9.8},{label:'− build reserved',gib:8.5},
@@ -7306,8 +7486,8 @@ try {
           const cloud=structuredClone(readings.cloud.waiters.find(row=>row.kind==='cloud')||readings.step_owners.waiters.find(row=>row.kind==='cloud'));
           Object.assign(cloud,{since:fixtureTime-3*60,name:'claude gate',unit:'builds',reason:'waits for a cloud slot: 9 of 9 in use',
             runs_on:'AWS (natedev only when AWS cannot start the gate)'});
-          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:oldRoom},behind,cloud]],
-            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:room},second,cloud]]];
+          const cases=[['before','before.html',[{...owner,runs_on:'natedev',head_room:oldRoom},behind,cloud]],
+            ['after','memory_live.html',[{...head,runs_on:'natedev',head_room:room},second,cloud]]];
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const [version,path,waiters] of cases) {
@@ -7389,7 +7569,6 @@ try {
         }
         if (beforePage && !queuedComparison && !consoleComparison && !ownersComparison && !blocksComparison && !identityComparison && !waitTipComparison && !macrouteComparison && !rowAskComparison) {
           const review = structuredClone(readings.spacing);
-          review.priority_text = "queue priority: port (the user's bump)";
           review.head_text = 'Head: need 1.9 GiB > room 0.0 GiB (free 8.5 GiB − safety 3.0 GiB − 6.0 GiB swapped outside builds) · cloud 2 of 9 slots';
           const local = review.walk.find(row => row.queued);
           local.machine = 'natedev';
@@ -7405,7 +7584,7 @@ try {
           review.waiters = [{...review.waiters[0],name:'CI doctests',unit:'',showrunner:'',
             ci_label:'hana CI · fixture-runner · doctests',detail:'',reason:'free memory',place:1,
             why:'only 0.0 GiB is free for builds. It starts when 1.9 GiB is free.',
-            head_text:review.head_text,priority_text:review.priority_text,first_in_line:true,
+            head_text:review.head_text,first_in_line:true,
             head_room:{unavailable:'',
               rows:[{label:'Queue cap',gib:0.0},{label:'− Builds',gib:0.0},{label:'− Build reserved',gib:0.0},
               {label:'= Free for builds',gib:0.0}],note:''}}];
@@ -7480,14 +7659,14 @@ try {
                   const layout = await evaluate(`(() => {
                     const walk=document.querySelector('#walk'),card=walk.closest('.card');
                     return {tables:walk.querySelectorAll('table').length,
-                      lists:card.querySelectorAll('#priority-line,#head-line,#wait-reasons').length,
+                      lists:card.querySelectorAll('#head-line,#wait-reasons').length,
                       layout:walk.classList.contains('beside')?'beside':'stacked',
                       head:tipText(proofTip('wait', 0),latest).join(' ')};
                   })()`);
                   assert.equal(layout.tables,1);
                   assert.equal(layout.lists,0);
                   assert.equal(layout.layout,'beside');
-                  for(const value of ['= Free for builds',review.priority_text,'Why it waits: '])
+                  for(const value of ['= Free for builds','Why it waits: '])
                     assert.equal(layout.head.split(value).length-1,1);
                   responsive.push({width,...layout});
                 }
@@ -7572,7 +7751,6 @@ try {
                 queued_builds_bytes:1.04*GIB,ci_bytes:1.04*GIB,
                 swap_covered_bytes:GIB,swap_target_bytes:2*GIB,swap_missing_bytes:GIB,build_covered_bytes:1.04*GIB,room_bytes:1.04*GIB},
                 swap:{...latest.swap,window_seconds:0},
-                unmatched_priority_entries:[{unit:'research'},{unit:'cables'}],
                 walk:[{key:'fractional-run',name:'Codex servers',group:'codex',used:0.4,parts:[
                   {who:'codex',pid:123,started_at:100,gib:0.2},{who:'codex',pid:456,started_at:100,gib:0.2}]}],
                 waiters:[{key:'fractional-wait',name:'fractional',first_in_line:true,need:1.06,free:1.04,head_room:{rows:[
@@ -7604,7 +7782,6 @@ try {
             const swap=amounts(review['swap-pool:outside']);
             assert.equal(swap['Swap coming back'],'1.0 GiB');
             assert.equal(swap.Target,'2.0 GiB');
-            assert.equal(amounts(review.walkhead).Priority,'research, cables');
             assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 123 · 2m'));
             assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 456 · 2m'));
             const reserveProof = await evaluate(`(() => {

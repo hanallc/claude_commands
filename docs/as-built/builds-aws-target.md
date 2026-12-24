@@ -143,6 +143,7 @@ It denies EC2 instance attribute and Spot request reads because those calls can 
 
 Sessions use `plan_credentials()` to decrypt the key without a prompt.
 If the agent is cold, run `github-warmup` in a terminal on natedev.
+If natedev cannot open the key for a different reason, the AWS page shows: `natedev could not open the key for AWS.`
 The approved removal command removes the IAM resources before it removes `plan.gpg`.
 It removes `plan.gpg` even if it cannot decode the file.
 It refuses if the decoded key belongs to a different AWS account.
@@ -293,6 +294,7 @@ It groups recovered reads into one recovery notice.
 A read stays failed until a good read clears it.
 Each failure notice gives the cause and the AWS error code or exception class.
 For a permission failure, the notice also gives the AWS action.
+If natedev cannot open a plan key that is not locked, the notice gives only this cause: `natedev could not open the key for AWS`.
 The default publisher records notices in private state.
 The hourly publisher, the console, and `publish --notice-route=live` use the live sender.
 The settings reader starts `publish --notice-route=private`.
@@ -863,7 +865,9 @@ Only the final log footer contains `Cloud gate: uploading` before the UTC timest
 If the listing misses the result, the worker requests it as soon as it reads that footer.
 If the result is still absent, the normal poll continues.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
-The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
+The controller decodes a Python gate result one row at a time and keeps only the fields that prove the result.
+The test outputs and the module records stay in `remote-result.json`; a damaged or incomplete row still refuses the whole result.
+The controller adds `result_received_at` to the end of the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
 The controller reports the write error when stderr is available.
 The receipt time bounds the PUT completion time from above and includes polling and download time.
@@ -884,6 +888,8 @@ Success writes `stage=bwrap ready` to the boot log.
 Failure reports that bwrap or unprivileged user namespaces do not work for `gate-trial`.
 The boot log and the boot error record include this reason.
 A failed check prevents the gate box from running tests.
+A new disk loads each block from its snapshot at the first read, and the first Chromium start of a run can be slow.
+The boot script does not read the Chromium files early, because that read delays the tests of each run by about 3.5 seconds.
 The production EXIT handler attempts to send any boot error before it requests poweroff.
 The handler requests poweroff and keeps the boot session exit status even if it cannot write the boot error record.
 Cloud gates and paired trials use this boot script.
@@ -929,15 +935,26 @@ The minute `buildlog sample` submits the AWS launch watch to the user service ma
 The watch reads complete rows from `cloud-gate-launches.jsonl` and `cpu-gate-trial-launches.jsonl` in the AWS build-targets state folder.
 The cloud gate also submits the watch after a refusal or a confirmed launch.
 On the first run, the watch saves the end of the last complete row and skips the rows already in the journal.
-It skips `launched`, `finished` and `expired` rows.
-It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
-The result, error code and reason identify a cause.
-The cloud gate saves error codes from brackets or known AWS code words.
+The watch counts refusals and fallbacks from both journals.
+It skips capacity, quota, price and daily limits, disabled cloud gates and empty GPU trial fallbacks.
+The watch skips a fallback that repeats the machine type, zone and refusal code.
 For AWS CLI errors, the watch uses the operation as the reason and omits details such as request IDs and encoded messages.
-The watch replaces quoted values in the reason with `<word>`.
+The watch removes the `TimeoutExpired: ` prefix.
+It uses an unknown code from `error_code` only when the reason is empty.
+For other faults, the watch groups reasons after it removes retry prefixes and replaces quoted values and counts.
+A cause needs no region or machine type.
 
-`aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
-The watch removes all pending notices from state that lacks `replay_after`.
+`aws-launch-causes.json` saves the journal positions, open causes, clear times and pending notices.
+A run that finds a field or a value form that its code does not know prints one line and changes nothing in this file.
+Code that changes the form keeps the file name.
+Each watch also makes alert 70 agree with this file.
+
+Branches without `OLD_PROBLEMS` in `launch_watch.py` still write `aws-launch-problems.json` and can send their own notice.
+The watch reads that old file once, while `aws-launch-causes.json` does not exist, under `aws-launch-problems.lock`.
+The aws unit removes the old file by hand after the showrunner approves the exact path.
+The removal waits until no such branch can start an AWS run.
+The same change removes `OLD_PROBLEMS` from the code.
+If a cause lacks a delivery field, the watch merges matching causes and preserves their counts, times, steps and first mark.
 The first run and the upgrade save the current time in `replay_after`.
 The watch checks the journal inode and size.
 It hashes up to 4096 bytes before the saved position.
@@ -946,25 +963,31 @@ On this read, the watch skips rows at or before `replay_after`.
 The journal is append-only. The watch assumes that older rows stay fixed.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
 The watch removes AWS identifiers before it saves the cause and its sample.
-Alert 70 tracks a streak for each region and instance type.
-Capacity, quota, and price refusals do not start a streak.
-The first other refusal in a streak queues one notice for the duty in `aws_target.notification_recipient` when the switch is on.
-A launch with `launch_confirmed` clears the matching streak. The Alerts page lists the open streaks in one row.
+Alert 70 queues one notice per open cause for the duty in `aws_target.notification_recipient`.
+When the switch is off, the watch records new causes without notices and cancels pending notices.
+Each cause without a notice gets one when it next occurs with alert 70 on.
+Each repeat increases the count. A successful launch leaves the cause open.
+The Alerts page shows one line per cause with a pending or accepted notice.
+Each line shows the cause, count, last time, delivery status and first eight characters of the key.
+The page shows the present name of the receiver and the last time in the time zone of the user.
+A sender writes each time in the text of an active alert with `active.time_mark`. The page changes the mark at each render.
+The page also changes each `staff:<id>` address to the present name, or to `Name unavailable` for a missing member.
 The default duty is `aws-notices`.
 If the duty has no holder, the watch sends the notice to the console owner when available.
 The notice omits the sample row.
-The service sends pending notices in order and uses `aws_target.notification_timeout_s`.
-The service checks that the streak is open and the notice token still matches before each send.
+The service uses the message send budget for each pending notice.
+The service checks that the cause is open and the notice token still matches before each send.
 The service releases the state lock before it sends the notice.
-The next watch retries failed sends.
-Repeats increase the count.
+The next watch retries failed sends with the same notice key.
 
-1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
-2. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --duplicate L<N>` to mark a duplicate.
-3. Run `scripts/lib/py scripts/aws_target/launch_problems.py clear <key>` to remove the cause.
+Use the full key or a unique prefix from the Alerts page.
 
-Only rows with a time later than the clear time can open a cleared cause.
-Causes stay open until someone clears them.
+1. Run `~/.claude/scripts/lib/py -m scripts.aws_target.launch_problems mark <key> --bug L<N>` to record a bug.
+2. Run `~/.claude/scripts/lib/py -m scripts.aws_target.launch_problems mark <key> --duplicate L<N>` to mark a duplicate.
+3. Run `~/.claude/scripts/lib/py -m scripts.aws_target.launch_problems clear <key>` after the fix.
+
+A clear removes the line from the Alerts page and cancels its pending notice.
+Only a row after the clear time can open the cause again and start a new notice.
 
 ### Compact ledger staging
 
@@ -990,6 +1013,8 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
+The reader selects the ended bookings since the first day without a complete bill.
+A cost floor above its bill adds only the bookings of its own period.
 The reader fetches ended bookings in groups.
 The pricing code selects launch terms in groups and applies bill corrections after the last group.
 It adds charges in the version 2 order to preserve the same Decimal rounding.
@@ -1264,7 +1289,7 @@ The monthly limit still counts the run.
 Only a production named in `outside_daily_limit_productions` of `config/merge_checkpoint.conf` can use it. With no key, no production can.
 Each use needs `--approved-by <production>`: the showrunner of the group's production approves it.
 The group record saves the words, the approver and the time of each use before the run starts.
-It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
+It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and after-merge gate of the run carries them.
 Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
 1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
@@ -1472,6 +1497,7 @@ Yesterday shows the highest daily limit from that day's `aws_target.conf` histor
 The month tile sums both amounts for all days of the UTC month and shows the total run count.
 The month breakdown shows the amount outside the daily limit in the warning color and includes it in Total.
 The monthly limit counts spend inside and outside the daily limit.
+Alert 21 on the Alerts page says until what time the daily or monthly limit applies.
 The run count includes each launch attempt once.
 Each tile with runs divides the unrounded total by its run count.
 The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
@@ -1750,6 +1776,9 @@ It keeps the newest launch in the window for each attempt.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
+The worker reads startup times, module times and run durations from the current build log index (`_gate_history`).
+During the rebuild after a schema change, it reads the newest older complete index with the same gate tables.
+With no such index, it has no known times.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
 The worker divides the sum of module times by the vCPU count to estimate the parallel work.
 The worker identifies full runs by the queue step (`test-all` or `test-nightly`).
@@ -1882,6 +1911,9 @@ The index selects recent rows by time and matches outcomes to launches by attemp
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
 A run keeps no row in memory for each past start. It keeps only the journal rows after the indexed end.
+After the launch, the run drops its ledger and journal reads and returns free memory to the system.
+The server that starts the runs imports no gate runner and no staff code. An alert imports the staff code when it needs it.
+Its close reads only the ended boxes that affect spending, not the full history.
 An index with the old layout fails the read, and the next ranking read rebuilds it from the journal.
 The index stores the file identity, end offset, and the offset and SHA-256 digest of the last complete indexed row.
 When the same file grows, the reader verifies that row before it decodes the new rows.

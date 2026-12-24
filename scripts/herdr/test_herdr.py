@@ -4525,6 +4525,21 @@ class LaunchDestinationTests(StaffTestCase):
                 self.assertEqual(errors.getvalue().splitlines(), [
                     "agent_scope: target.scope: stderr: refused the update"] if refused else [])
 
+    def test_a_staff_resume_uses_the_program_of_the_conversation(self) -> None:
+        member = fixture_member("showrunner", name="resume-family")
+        cases: tuple[tuple[member_launch.Family, list[str], str], ...] = (
+            ("claude", ["--resume", member.current_session], "claude"), ("codex", ["resume", member.current_session], "codex"),
+            ("claude", ["--session-id", member.current_session], "assigned"))
+        for family, arguments, expected in cases:
+            with (self.subTest(family=family, arguments=arguments),
+                  patch.object(member_launch, "configured_launch",
+                               side_effect=member_launch.LaunchConfigurationRefused("fixture")) as configured):
+                result = herdr.launch_prepared_agent("agents", herdr.NewTab("showrunners", member.name),
+                    herdr.PreparedAgentEnvironment(self.root, {}), family, arguments, herdr.NoOpeningPrompt(), 5000,
+                    agent=member.id)
+            self.assertEqual(result.outcome, herdr.AgentNotStarted("fixture"))
+            configured.assert_called_once_with(member.id, worker_family=family, resume_family=expected)
+
     def test_worker_launch_refuses_before_creating_a_pane_during_reboot(self) -> None:
         from scripts.herdr import test_worker_panes, worker_panes
 
@@ -5590,6 +5605,51 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), "herdr fixture:w1:p1: closure is pending; record retained\n")
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
+
+    def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
+        for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
+                             ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("arrow", "checkout → echo $"), ("continuation", "more #"),
+                             ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
+                             ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
+            with self.subTest(case=case), self.retained() as (client, path, entry):
+                listing = self.listing()
+                if case in ("agent", "program"):
+                    listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 123,
+                        "foreground_processes": [{"pid": 123, "name": "claude" if case == "agent" else "vim"}]}
+                if case == "exec":
+                    listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 998042,
+                        "foreground_processes": [{"pid": 998042, "name": "ssh", "argv": ["ssh", "host"]}]}
+                terminal = "old" if case == "replacement" else "term-one"
+                errors = io.StringIO()
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=screen) as read,
+                      patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
+                    if case == "unreadable":
+                        read.side_effect = herdr_types.HerdrFailure("screen unavailable")
+                    if case == "child":
+                        with patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("sleep",))):
+                            self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                    else:
+                        self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                close.assert_not_called()
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
+
+    def test_empty_prompt_closes_an_idle_shell(self) -> None:
+        for prompt in ("%", "natedev .claude%", "mac .claude%"):
+            with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
+                listing = self.listing()
+                def close(*arguments: str) -> str:
+                    self.assertEqual(arguments, ("pane", "close", "w1:p1"))
+                    listing["panes"] = []
+                    return ""
+
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=prompt),
+                      patch.object(client, "run", side_effect=close)):
+                    self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_close_refuses_proved_foreground_work_and_keeps_the_launch(self) -> None:
         with self.retained() as (client, path, entry):

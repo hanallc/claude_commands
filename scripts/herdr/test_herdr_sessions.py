@@ -17,17 +17,18 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from scripts.lib import autocompact, models_registry
+from scripts.lib import autocompact, models_registry, peer_reach
 from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.script_envelope import script_prompt
 
 from datetime import datetime, timezone
 from typing import TypedDict, cast, override
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr import herdr_sessions
 from scripts.herdr.test_herdr import codex_foreground_cases
+from scripts.mac_test.mac_ssh_test_support import answer
 from scripts.message import sessions, codex_daemon
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.herdr.fake_herdr import CommandResponse
@@ -526,20 +527,22 @@ class HerdrSessionsTests(unittest.TestCase):
 
     def test_remote_list_runs_the_hosts_cli_and_preserves_its_output(self) -> None:
         output = "writing\tstandalone\tmy conversation\nunit\tunit production/unit\tdirector\n"
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                ["ssh"], 0, output, "")) as remote:
+        with patch.object(subprocess, "run", return_value=answer(0, output)) as remote:
             self.assertEqual(self.call("list", "--on", "user@mac"), (0, output, ""))
-        remote.assert_called_once_with(
-            ["ssh", "user@mac", "~/.claude/scripts/lib/py", "~/.claude/scripts/herdr/herdr_sessions.py", "list"],
-            capture_output=True, text=True, check=False, timeout=15,
-        )
+        remote.assert_called_once_with(ANY, capture_output=True, text=True, check=False, timeout=15)
+        command = cast(list[str], remote.call_args.args[0])
+        self.assertEqual(command[:-1], ["ssh", "user@mac"])
+        self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py list", command[-1])
         self.assertEqual(self.commands(), [])
 
     def test_remote_list_failures_name_the_host_and_return_one_line(self) -> None:
-        for status, reason in ((255, "ssh: host unreachable\nConnection closed\n"),
-                               (1, "herdr_sessions: cannot read sessions\n"), (3, "")):
-            with (self.subTest(status=status), patch.object(subprocess, "run", return_value=
-                    subprocess.CompletedProcess(["ssh"], status, "partial output", reason))):
+        unreachable = "ssh: host unreachable\nConnection closed\n"
+        unread = "herdr_sessions: cannot read sessions\n"
+        for status, reason, reply in (
+                (255, unreachable, subprocess.CompletedProcess(["ssh"], 255, "partial output", unreachable)),
+                (255, peer_reach.NO_EXIT_CODE, subprocess.CompletedProcess(["ssh"], 0, "partial output", "")),
+                (1, unread, answer(1, "partial output", unread)), (3, "", answer(3, "partial output"))):
+            with self.subTest(status=status, reason=reason), patch.object(subprocess, "run", return_value=reply):
                 code, output, error = self.call("list", "--on", "mac")
             self.assertEqual((code, output), (1, ""))
             self.assertEqual(len(error.splitlines()), 1)
@@ -580,10 +583,10 @@ class HerdrSessionsTests(unittest.TestCase):
                 return fixture_run(command, capture_output=capture_output, text=True, check=check, timeout=timeout, env=env)
             self.assertTrue(text)
             self.assertGreater(timeout, herdr_sessions.SERVER_RESTORE_TIMEOUT_MS / 1000)
-            self.assertEqual(command, ["ssh", "user@mac", "~/.claude/scripts/lib/py",
-                "~/.claude/scripts/herdr/herdr_sessions.py", "focus", "'writing tools'"])
+            self.assertEqual(command[:-1], ["ssh", "user@mac"])
+            self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py focus 'writing tools'", command[-1])
             code, output, errors = self.call("focus", name)
-            return subprocess.CompletedProcess(command, code, output, errors)
+            return answer(code, output, errors)
 
         def attach(_binary: str, _arguments: list[str]) -> None:
             self.assertEqual(self.commands()[-3:], self.focused("w1:t1"))
@@ -602,15 +605,16 @@ class HerdrSessionsTests(unittest.TestCase):
 
     def test_remote_attach_stops_when_the_remote_reboot_lock_refuses_focus(self) -> None:
         diagnostic = "A reboot is running; wait for it to end.\n"
-        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 1, "", diagnostic)),
-              patch.object(os, "execvp") as execute):
-            self.assertEqual(self.call("attach-remote", "mac", "writing"),
-                             (1, "", f"herdr_sessions: mac: {diagnostic}"))
-        execute.assert_not_called()
+        for reply, reason in ((answer(1, "", diagnostic), diagnostic),
+                              (subprocess.CompletedProcess(["ssh"], 0, "agents\n", ""), peer_reach.NO_EXIT_CODE + "\n")):
+            with (self.subTest(reason=reason), patch.object(subprocess, "run", return_value=reply),
+                  patch.object(os, "execvp") as execute):
+                self.assertEqual(self.call("attach-remote", "mac", "writing"), (1, "", f"herdr_sessions: mac: {reason}"))
+            execute.assert_not_called()
         self.assertEqual(self.commands(), [])
 
     def test_remote_attach_exec_failure_names_its_host(self) -> None:
-        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, "agents\n", "")),
+        with (patch.object(subprocess, "run", return_value=answer(0, "agents\n")),
               patch.object(os, "execvp", side_effect=OSError("attach failed"))):
             self.assertEqual(self.call("attach-remote", "mac", "writing"),
                              (1, "", "herdr_sessions: mac: attach failed: attach failed\n"))
@@ -1126,6 +1130,19 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(start, ["--model", "opus", "--effort", "xhigh", "--resume",
                                  unit.current_session, "-n", "resume-window"])
 
+    def test_resume_keeps_a_claude_conversation_when_the_role_uses_codex(self) -> None:
+        unit = unit_membership("sdlc", "resume-family")
+        registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {"roles": {"unit": "codex:gpt-test:high"}})
+        saved = models_registry.LaunchSettings("claude", "opus", "xhigh", "")
+        self.destination()
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved)):
+            self.assertEqual(self.call("resume", "resume-family", "--session-id", unit.current_session,
+                                       "--cwd", str(self.root)), (0, ""))
+        start, = self.agent_starts()
+        self.assertEqual(start, ["--model", "opus", "--effort", "xhigh", "--resume",
+                                 unit.current_session, "-n", "resume-family"])
+
     def test_resume_refuses_an_unreadable_registry_even_with_a_saved_unit_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
@@ -1176,8 +1193,9 @@ class StandaloneLaunchTests(unittest.TestCase):
                              ("agents", marked.name, "claude", old, marked.name))
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertNotIn("--resume", agent_arguments)
-            self.assertNotIn("--remote-control", agent_arguments)
             self.assertEqual(agent_arguments[agent_arguments.index("-n") + 1], marked.name)
+            self.assertEqual(agent_arguments[agent_arguments.index("--remote-control") + 1], marked.name)
+            self.assertNotIn("old name", agent_arguments)
             self.assertIn(f"/showrunner:produce {document} resume", opening.text)
             self.assertIn(f"Take over session {old}.", opening.text)
             self.assertIn(str(transcript), opening.text)

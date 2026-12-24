@@ -824,12 +824,18 @@ curl() {
         self.assertIn('shell "$@"', script)
         self.assertIn("message='GateToolsUnavailable'", script)
 
-    def test_production_boot_stages_and_errors_with_local_stubs(self) -> None:
-        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
-                                    'source ready', 'tests start', 'result upload', 'overlap', 'overlap bwrap unavailable',
-                                    'overlap version start', 'overlap copy exited', 'overlap signal',
-                                    'overlap timing 503', 'saved guest', 'old summary',
-                                    'image tools', 'image bwrap unavailable', 'image overlap'))
+    def test_production_boot_early_errors_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable'))
+
+    def test_production_boot_later_stages_and_saved_files_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('source ready', 'tests start', 'result upload', 'saved guest', 'old summary'))
+
+    def test_production_boot_overlap_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('overlap', 'overlap bwrap unavailable', 'overlap version start',
+                                    'overlap copy exited', 'overlap signal', 'overlap timing 503'))
+
+    def test_production_boot_prepared_image_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('image tools', 'image bwrap unavailable', 'image overlap'))
 
     def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
         self.production_boot_stubs(('', 'final log upload'), compressed=True)

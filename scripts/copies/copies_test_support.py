@@ -81,6 +81,8 @@ def copies_environment(root: Path, *, repository: str = "",
         "HOME": str(root),
         "SCRATCH_ROOT": str(root / "scratch"), "SCRATCH_COPIES_ROOT": str(root / "copies"),
         "SCRATCH_HOLDS": str(root / "holds.json"),
+        # The borrower scan reads both session roots, so neither can be the live one.
+        "SESSION_TEMP_ROOT": str(root / "session"), "SESSION_FORMER_ROOT": str(root / "former-session"),
     }
 
 

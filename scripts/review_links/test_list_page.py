@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import tempfile
@@ -26,7 +25,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    delivery_state, family_move, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     repeat_rule, showrunners, staff, the_list, update_registration, workflow,
 )
 from scripts.agents.remote import local_machine
@@ -39,7 +38,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
@@ -54,6 +53,20 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_a_video_link_has_no_thumbnail(self) -> None:
+        root = self.root / "reviews"
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = image_store.register_file(video, image_store.images_root(root), "Movement", allow_video=True)
+        link = f"/console/images.html#image={record['id']}"
+        item = self.add("Check the video", evidence=link)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertIn(f'data-list-picture="{record["id"]}"', links)
+        self.assertIn(f'href="{link}"', links)
+        self.assertNotIn("<img", links)
+
     def test_item_log_shows_unit_values_as_owners(self) -> None:
         folder = list_records.folder(MORTY.id)
         other_unit = replace(OTHER, kind="unit")
@@ -725,12 +738,14 @@ class ListPageTests(ListPageFixture):
                 if words:
                     self.assertIn(words, cast(str, send.call_args_list[1].args[2]))
                 self.assertEqual(self.priority_number(item.producer), item.number)
-                log = list_records.load(MORTY.id, item.id).log
-                self.assertEqual(len(log), len(started.log) + int(bool(words)))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(len(saved.log), len(started.log))
                 if words:
-                    receipt = log[-1].what
-                    assert isinstance(receipt, list_records.PageFeedback)
-                    self.assertEqual((receipt.state, receipt.form_words), ("sent", words))
+                    # The words keep their place in the log. The sent start notice can come after them.
+                    prepared, = (notice for notice in the_list.feedback_requests(started).values() if notice.typed_words)
+                    receipt = the_list.feedback_requests(saved)[prepared.request]
+                    self.assertEqual((prepared.state, receipt.state, receipt.form_words), ("pending", "sent", words))
+                    self.assertIsInstance(receipt.delivered_at, datetime)
 
     def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
         root = self.root / "reviews"
@@ -1146,6 +1161,36 @@ class ListPageTests(ListPageFixture):
                 summary = list_page.review_summary(item, reviews, NOW)
                 self.assertIn(list_page.REVIEW_UNAVAILABLE, summary)
                 self.assertNotIn("Reviews done", summary)
+
+    def test_a_removed_proposal_counts_as_done(self) -> None:
+        removed = f"proposal/{self.root / 'removed proposal.md'}"
+        unknown = f"proposal/{self.root / 'no folder' / 'proposal.md'}"
+        item = self.add("Linked work")
+        closed = replace(item, state=list_records.ItemState.CLOSED)
+        for record, keys, expected in ((item, (removed,), "Reviews done — decide: close, keep or park"),
+                                       (closed, (removed,), "Reviews done"),
+                                       (closed, (removed, unknown), list_page.REVIEW_UNAVAILABLE)):
+            with self.subTest(expected=expected):
+                self.assertEqual(list_page.review_summary(replace(record, reviews=keys), {}, NOW), expected)
+
+    def test_closed_rows_wait_for_the_status_of_their_reviews(self) -> None:
+        root = self.root / "reviews"
+        expected: dict[str, tuple[str, str]] = {}
+        for key, status in ((f"proposal/{self.root / 'removed proposal.md'}", "Reviews done"),
+                            ("sdlc/C1", list_page.REVIEW_UNAVAILABLE)):
+            item = self.add("Closed work")
+            _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            expected[f"{MORTY.id}/{item.id}"] = (list_page.review_version(list_records.load(MORTY.id, item.id)), status)
+        rows = list_page.render_closed_rows(root).decode()
+        updates = list_page.render_closed_review_updates(root, staff.snapshot())
+        self.assertEqual(rows.count("Checking linked reviews…"), len(expected))
+        self.assertNotIn(f">{list_page.REVIEW_UNAVAILABLE}<", rows)
+        for key, (version, status) in expected.items():
+            with self.subTest(status=status):
+                self.assertIn(f'data-closed-review-version="{version}"', rows)
+                self.assertIn(f'<template data-list-review-key="{key}" data-list-review-version="{version}">'
+                              + f'<span data-list-review-summary>{status}</span></template>', updates)
 
     def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()
@@ -2290,6 +2335,127 @@ addEventListener('load',async()=>{
         self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
         self.assertNotIn("data-linked-items", hub_sequence.attrib)
 
+    def test_moved_investigations_keep_their_sources_and_use_the_studio_form(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        root = self.root / "reviews"
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        _ = settings_page.save_studio_closed(root, "on")
+        first = investigation.write_record(OWNER.id, "First study", "Which menu?", waiting_why="Check the size.")
+        second = investigation.write_record(OTHER.id, "Second study", "Which button?", waiting_why="Check the label.",
+                                             kind=investigation.InvestigationKind.BUG)
+        first_path = investigation.review_record_path(first.owner, first.id)
+        _ = investigation.review_action(first.owner, first.id, "read", "Keep this choice.",
+            path=investigation.InvestigationReviewCopy(first_path, first))
+        paths = (first_path, investigation.review_record_path(second.owner, second.id))
+        old = {path: path.read_bytes() for path in paths}
+        keys = tuple(map(investigation.investigation_record_key, (first, second)))
+        study = self.add("Study the menu", owner=DWIGHT.id, item_type=list_records.ItemType.INVESTIGATION,
+                         marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            report = list_records.ListReport(list_records.ReportKind.INVESTIGATION, keys[0], "Menu size report.")
+            the_list.save_item(store, replace(study, reviews=keys, report=report))
+        family = list_settings.Family.INVESTIGATIONS
+        plan = family_move.make_plan(family)
+        family_move.write_plan(plan)
+        family_move.missing_words(plan)[study.id].save()
+        # Another owner can have the same old number.
+        other = self.add("Other problem", state=list_records.ItemState.NEW, owner=OWNER.id, item_type=list_records.ItemType.BUG)
+        earlier = datetime(2026, 11, 1, 9, 20)
+        duplicate = replace(second, id=first.id, owner=MORTY.id,
+                            log=(review_events.ReviewLog(earlier, "nate", "Keep the menu."),))
+        key = investigation.investigation_record_key(duplicate)
+        bug = the_list.report_from_investigation(duplicate, list_records.ReportKind.BUG, key)
+        the_list.save_moved_investigations(MORTY.id, other.id, the_list.MovedInvestigations(
+            (bug,), {key: investigation.history_fields(duplicate, bug)}, ()))
+        list_settings.write_routes(folder, {family: list_settings.Route.MOVED})
+        investigation.record_review_log(second.owner, second.id, "Check the position.")
+        _ = investigation.answer(second.owner, second.id, "Use the top button.")
+        study = list_records.load(MORTY.id, study.id)
+        with patch.object(investigation, "read_review_record", side_effect=AssertionError("Read the old file")):
+            for search, found in ((first.id, {study.id, other.id}), (f"{OWNER.name}/{first.id}", {study.id}),
+                                  (f"{MORTY.name} {first.id}", {other.id}), (OWNER.name, {study.id, other.id}),
+                                  (study.id, {study.id})):
+                page = list_page.render(root, include_counts=False, rows_from=list_page.StudioRows.PUBLISHED,
+                                        query=urlencode({"q": search})).decode()
+                visible = {match[1] for match in re.finditer(r'<tbody data-list-item data-key="[^"]+/(L\d+)"([^>]*)>', page)
+                           if not match[2].endswith(" hidden")}
+                self.assertEqual(visible, found, search)
+            query = urlencode({"owner": OWNER.id, "type": "investigation"})
+            page = list_page.render(root, include_counts=False, query=query).decode()
+            self.assertIn('data-filter-value="investigation" aria-pressed="true" data-filter-count="0"', page)
+            query = urlencode({"type": "investigation", "owner": DWIGHT.id, "show": "needs-me"})
+            page = list_page.render(root, include_counts=False, query=query).decode()
+            self.assertRegex(page, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
+            self.assertRegex(page, r'data-filter-value="investigation"[^>]*data-filter-count="1"')
+            self.assertRegex(page, rf'data-key="{MORTY.id}/{study.id}"[^>]*data-needs-me="true"')
+            detail = self.render_sequence_detail(study)
+            self.assertIn('value="turn-into" data-target="Plan"', detail)
+            for words in ("Menu size report.", first.question, second.question, "Keep this choice.",
+                          "Check the position.", "Use the top button.", OWNER.name, OTHER.name):
+                self.assertIn(words, detail)
+            self.assertNotIn("original evidence is unavailable", detail)
+        if shutil.which("google-chrome"):
+            self.browser_row_expansion(r"""
+ const currentOwner=chip('owner','staff:'+CURRENT_ID);
+ currentOwner.click();
+ check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===BUG,'The owner selects only the bug.');
+ check(currentOwner.dataset.filterCount==='1','The owner counts only the bug.');
+ chip('owner','all').click();
+ const words=document.querySelector('#list-search');
+ words.value=SOURCE;
+ words.dispatchEvent(new Event('input'));
+ chip('show','needs-me').click();
+ check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===STUDY,'The source selects the study.');
+ words.value=OTHER_SOURCE;
+ words.dispatchEvent(new Event('input'));
+ chip('show','all').click();
+ check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===BUG,'The other owner selects the bug.');
+""".replace("CURRENT_ID", json.dumps(OWNER.id)).replace("OTHER_SOURCE", json.dumps(f"{MORTY.name}/{first.id}"))
+                .replace("SOURCE", json.dumps(f"{OWNER.name} {first.id}"))
+                .replace("STUDY", json.dumps(str(study.number))).replace("BUG", json.dumps(str(other.number))))
+        body = urlencode(self.fields(study, "turn-into", target="Plan"))
+        with self.studio_review_server() as origin:
+            results: list[list_records.ListItem] = []
+            for _ in range(2):
+                with closing(HTTPConnection(urlsplit(origin).netloc, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                    connection.connect()
+                    with connection.sock.dup() as stream:
+                        connection.request("POST", studio_page.PAGE_PATH, body, {
+                            "Origin": origin, "Accept": "application/json",
+                            "Content-Type": "application/x-www-form-urlencoded"})
+                        response = connection.getresponse()
+                        reply = response.read()
+                        self.assertEqual(response.status, 200, reply)
+                        # The server sends the notice after its reply. It closes the connection when the request ends.
+                        self.assertEqual(stream.recv(1), b"")
+                results.append(list_records.load(MORTY.id, study.id))
+            self.assertEqual(results[0], results[1])
+            self.assertIs(results[0].item_type, list_records.ItemType.PLAN)
+            self.assertEqual(results[0].record_details, study.record_details)
+        other = list_records.load(MORTY.id, other.id)
+        self.assertIn('value="add-to-queue"', self.render_sequence_detail(other))
+        queue = urlencode(self.fields(other, "add-to-queue"))
+        _ = list_page.save_action(root, queue)
+        queued = list_records.load(MORTY.id, other.id)
+        self.assertIs(queued.state, list_records.ItemState.QUEUED)
+        self.assertEqual(queued.record_details, other.record_details)
+        _ = list_page.save_action(root, queue)
+        self.assertEqual(list_records.load(MORTY.id, other.id), queued)
+        closed = the_list.close(MORTY.id, other.id, "Finished.", source="nate")
+        with patch.object(investigation, "read_review_record", side_effect=AssertionError("Read the old file")):
+            detail = self.render_sequence_detail(closed)
+            self.assertIn(f'datetime="{earlier.replace(tzinfo=user_zone()).isoformat()}"', detail)
+            self.assertIn(duplicate.question, detail)
+            self.assertIn(MORTY.name, detail)
+            query = urlencode({"q": f"{MORTY.name}/{first.id}", "show": "closed", "owner": OWNER.id, "type": "bug"})
+            page = list_page.render(root, include_counts=False, query=query, rows_from=list_page.StudioRows.PUBLISHED).decode()
+            self.assertRegex(page, r'data-filter-value="closed" aria-pressed="true" data-filter-count="1"')
+            self.assertRegex(page, r'data-filter-value="bug" aria-pressed="true" data-filter-count="1"')
+            self.assertIn(f'data-investigations="{MORTY.name}/{first.id.lower()}"', list_page.render_closed_rows(root).decode())
+        self.assertEqual({path: path.read_bytes() for path in old}, old)
+
     def test_detail_reads_only_the_linked_investigation(self) -> None:
         review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
         _ = investigation.write_record(OWNER.id, "Other work", "Read another check.", waiting_why="Work continues.")
@@ -2301,7 +2467,7 @@ addEventListener('load',async()=>{
         status = change_page.DeliveryStatus(root)
         reviews = list_page.linked_reviews(root, staff.snapshot(), {}, entry.item)
         self.assertIn(key, reviews)
-        with patch.object(secrets, "token_hex", return_value="a" * 32):
+        with patch.object(form_nonce, "take", return_value="a" * 32):
             expected = list_page.render_item_detail(root, entry, status=status, review_records=reviews)
             with patch.object(investigation, "read_review_record", wraps=investigation.read_review_record) as read:
                 actual = list_page.render_item_detail(root, entry, status=status, review_records={})

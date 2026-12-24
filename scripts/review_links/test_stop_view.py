@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
@@ -15,8 +16,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy.manifest import Store
 from scripts.list_stop import admission, backup, list_stop
-from scripts.production import list_records, list_settings, obsolete_records, record_store, staff, the_list, update_registration
-from scripts.review_links import change_page, list_page, question_record, review_items, review_page, review_submissions, send_hold, serve, studio_page
+from scripts.lib.user_zone import user_zone
+from scripts.production import change_review, list_records, list_settings, obsolete_records, record_store, staff, the_list, update_registration
+from scripts.review_links import change_page, for_you_page, list_page, question_record, review_actions, review_items, review_page, review_submissions, send_hold, serve, studio_page
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 
@@ -116,7 +118,7 @@ class StopViewTests(ReviewLinksServerFixture):
         self.assertEqual(list_stop.main(["release"]), 0)
         hold = str(result["hold"])
         _ = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
         self.check_pages("Final")
         folder = list_records.folder(self.keeper)
         self.assertIs(list_settings.read_routes(folder)[family], list_settings.Route.MOVED)
@@ -223,7 +225,7 @@ class StopViewTests(ReviewLinksServerFixture):
         self.assertEqual([entry.hold for entry in self.server.send_holds.sequence_unlinks()[self.live]], [hold])
         self.assertEqual(list_stop.main(["release"]), 0)
         _ = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
         self.assertEqual(list_records.load(self.keeper, source.id).related_to, ())
 
     def test_question_link_and_held_answer(self) -> None:
@@ -262,7 +264,8 @@ class StopViewTests(ReviewLinksServerFixture):
                 self.assertIn(b"Move the file", card.body)
                 snapshot = self.server.review_cache.get()
                 self.assertIn(key, snapshot.records)
-                self.assertIn(b"Move the file", self.request("/console/for-you.json").body)
+                self.assertEqual(json.loads(self.request("/console/for-you.json").body)["count"], 1)
+                self.assertIn(b"Move the file", self.request(for_you_page.PAGE_PATH).body)
                 body = case.refusal_answer(snapshot, key, "Keep it").encode()
                 _ = link.write_bytes(saved)
                 stop.start_check()
@@ -273,10 +276,79 @@ class StopViewTests(ReviewLinksServerFixture):
             self.assertEqual(list_stop.main(["release"]), 0)
             hold = str(result["hold"])
             _ = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
-            self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+            self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
             self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, "closed")
             self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(len(case.fixture.messages), 1)
+
+    def test_held_press_waits_for_the_page_build_after_the_release(self) -> None:
+        """The first build after a List stop can take longer than one send of the hold."""
+        case, _, row = self.filed_studio_team_question(changes=2)
+        _ = write_config_fixture(conf.path("list_stop"), (
+            f"drain_limit_seconds=2\nwait_poll_seconds=0.02\nbackup_folder={case.root.parent / 'backups'}\n"
+            f"store.list={record_store.state_root()}\n"))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.retry_seconds=1\n")
+        _ = conf.path("workflow").write_bytes((conf.repository_root() / "config/workflow.conf").read_bytes())
+        path, production = case.fixture.review_list, case.fixture.production
+        review, studio = "page-owner/C1", "page-owner/C2"
+        change_review.save_item_link(path, "C2", row.item.id, production)
+        _ = the_list.link(row.keeper, row.item.id, (studio,), source="test")
+
+        def build() -> review_page.ReviewSnapshotCache:
+            """Do the build of the snapshot worker, which this test does not start."""
+            cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+            self.addCleanup(cache.close)
+            return cache
+
+        words = "The page is empty."
+        old = build()
+        change = review_page.read_linked_changes(case.root, {studio}, staff.snapshot(), zone=user_zone())[studio]
+        target = review_actions.read_linked_change_target(f"{row.keeper}/{row.item.id}", change)
+        fields = review_page.linked_change_fields(change, target, old.get().browser)
+        forms = {review: (review_page.PAGE_PATH, case.card_body(old.get(), review, "not works", words)),
+                 studio: (list_page.STUDIO_CARD_PATH, urlencode({**fields, "outcome": "not works", "feedback": words}))}
+        holds = {key: send_hold.new_hold_id() for key in forms}
+        retained, refused = old.retained, threading.Semaphore(0)
+
+        def read() -> review_page.ReviewSnapshot:
+            try:
+                return retained()
+            except review_page.SnapshotNotReady:
+                refused.release()
+                raise
+
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", old),
+              patch.object(old, "retained", read),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
+              patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            with list_stop.list_stop("Presses") as stop:
+                stop.back_up()
+                self.addCleanup(backup.remove, stop.record.backup)
+                stop.start_change()
+                stop.start_check()
+                stop.switch()
+            for index, (key, (address, form)) in enumerate(forms.items()):
+                headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: holds[key],
+                           review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
+                status, body = self.post(address, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+                self.assertEqual(status, 202, body)
+            self.assertEqual(list_stop.main(["release"]), 0)
+            for key, hold in holds.items():
+                with self.subTest(key=key):
+                    self.assertTrue(self.server.send_holds.send_now(hold))
+                    for _ in range(2):
+                        self.assertTrue(refused.acquire(timeout=TEST_HANG_GUARD_SECS), "The hold did not send again.")
+                    sent.assert_not_called()
+                    with patch.object(self.server, "review_cache", build()):
+                        status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{hold}")
+                    self.assertEqual(status, 200, result)
+                    saved = review_page.read_linked_changes(case.root, {key}, staff.snapshot(), zone=user_zone())[key].source
+                    assert isinstance(saved, review_items.ChangeSource)
+                    self.assertEqual(change_review.current_verdict(saved.row).words, "not works: " + words)
+                    told = Counter(cast(str, call.args[0]) for call in sent.call_args_list)
+                    self.assertEqual(set(told.values()), {1})
+                    sent.reset_mock()
 
     def test_delivered_keeps_drafts_for_an_unreadable_record(self) -> None:
         self.prepare_item()

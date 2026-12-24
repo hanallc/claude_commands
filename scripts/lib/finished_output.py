@@ -866,16 +866,19 @@ def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        *,
                        check_use: Callable[[Path, removal_guard.RemovalGuard], str]) -> int | removal_guard.Kept:
     """Return the assessed size or the reason the folder stays."""
-    with guard.check(path) as checked, form_folder_locks(path) as lease:
-        checked.recheck()
-        kept = lease if isinstance(lease, str) else check_use(path, guard)
-        if kept:
-            return removal_guard.Kept(kept)
-        size = _folder_file_bytes(str(path))
-        stamp = removal_guard.fingerprint(path, checked)
-        if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_checked(checked, size, reason, stamp)
-        return size
+    with guard.check(path) as checked:
+        # The folder locks and the size each walk the whole folder, so look for Git work first (List 2901).
+        removal_guard.refuse_near_git(checked)
+        with form_folder_locks(path) as lease:
+            checked.recheck()
+            kept = lease if isinstance(lease, str) else check_use(path, guard)
+            if kept:
+                return removal_guard.Kept(kept)
+            size = _folder_file_bytes(str(path))
+            stamp = removal_guard.fingerprint(path, checked)
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_checked(checked, size, reason, stamp)
+            return size
 
 
 def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,

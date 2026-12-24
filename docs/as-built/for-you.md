@@ -24,6 +24,7 @@ scripts/lib/py -m scripts.for_you.action add \
 ```
 
 The add refuses tab directions in the command and sentences that fail the text check.
+The three sentences get one refusal by the model in total. After it, only the fixed text rules refuse a sentence.
 The Needs me row shows the three sentences above Clear.
 When the action names a tab, the row shows its name above the command.
 Older actions without the three sentences show their reason.
@@ -42,8 +43,10 @@ The console resolves a staff ID, a session ID or a unique name against staff rec
 - A unit request shows the unit, showrunner and producer. A worker request starts at its unit.
 
 The unit’s producer mapping takes priority over the showrunner’s mapping.
-For a service or an unknown requester, **Requester** shows the saved name or **Not recorded**.
+For a service or an unknown requester, **Asked by** shows the saved name or **Not recorded**.
 The **Item** number opens the linked Studio item in a dialog.
+Studio distinguishes a failed Go delivery from a message that the sender keeps for later delivery.
+Only a failed delivery shows “Not sent”.
 Studio Needs me shows open Go requests as Go rows. The sender line includes the mapped producer. The item link opens the request’s item.
 
 ### Filing an action
@@ -121,6 +124,7 @@ A missing marker or a pending repair makes the refusal count partial.
 Background repair retries pending work and checks for restored records and stale or missing entries.
 
 A pending answer restored while the server runs appears after the next background repair pass.
+A file change in the Review store starts this pass at the next five-second check.
 
 ### Unreadable refusal questions
 
@@ -172,15 +176,19 @@ The CLI provides no completion command.
 
 `scripts/review_links/for_you.py` returns a `ForYouSnapshot` with typed `ForYouRow` values.
 It groups rebuild needs into one row per machine.
-The status line on natedev starts the comparison refresh that Studio reads.
-Each rebuild card shows the reasons and each distinct requester.
+The status line on each machine refreshes the comparison cache for its local review server.
+Each Needs me row shows the distinct requesters and each distinct nonempty reason.
+If all reasons are empty, the row shows the comparison summary when available.
+The row shows the rebuild command, its location, Copy and Clear.
+Only a rebuild row has a Rebuild details link beside Clear.
+Use Tab to select the link and Enter to open Rebuilds in the outer console.
+The link keeps the row open.
 A comparison without a request shows **Found by the system check**.
 An old time without a UTC offset uses UTC.
-An old request with no reason shows `No reason given`.
+The Rebuilds page shows `No reason given` for a request without a reason.
 The card uses the oldest open request for its age.
 Without a request, the card uses the time when the system check first found the rebuild need.
 A new comparison card gets a new time.
-The card reports an unknown running revision when neither embedded metadata nor an active switch confirms it.
 The requests stay open until the background refresh or the clear command confirms completion.
 Completed requests appear on Rebuild details in order of completion, newest first.
 Staff names replace known staff IDs for display.
@@ -196,24 +204,35 @@ The cache records each machine's probe outcome, last running path, and last eval
 A cache without the per-machine fields adds no rebuilds and becomes due for refresh.
 Each evaluated path includes its revision.
 An older revision's path gives an unknown comparison and preserves any saved rebuild need.
-The card says `The running revision is unknown.` when it cannot identify the running revision.
 `UnavailableSource` identifies each failed source.
 `KnownOpenCount` counts each open machine row and each open agent action once.
 `UnavailableOpenCount` has no count.
 If the action store read fails and there is no saved action count, the server returns `available: false` and omits the count.
 
 The shell reads `/console/for-you.json` through the shared reader.
-The response contains the complete count and at most two open action entries.
+The response gives the Needs me count and identifies unavailable sources.
 The Studio menu entry and the phone header show one Needs me count (List 3193).
-The count adds `count`, `go_count` and `needs_me_count` from the response.
+See the Studio count rules in `review-links.md`.
 A row that stops work now leaves the count at the press, and stays out until a new read confirms the result.
 The collapsed desktop rail keeps the icon and badge.
-The response entries and the phone header link open the Studio at `#show=needs-me`.
-An old `?page=for-you` link opens the same place and keeps the saved locations of other pages.
+The phone header link opens the Studio at `#show=needs-me`.
+A `?page=for-you` link opens Needs me and keeps the saved locations of other pages.
+Links to individual action and rebuild cards open Needs me.
+Without a card key, a Review link with `type=for-you` opens Review with Type All and the requested state.
+The default state is Open.
 The Needs me rows that stop work now show each open action.
 Copy writes the command to the clipboard and leaves the action open.
-The group names unavailable sources and shows Retry.
-When the List item of a refusal question cannot be read, the group names the item and the damage.
+Unavailable sources names each source once and shows “At least one record could not be read.”
+The server logs the full reason on stderr.
+Long lines wrap at the row width. A complete read hides the notice.
+The group shows Retry when a read fails.
+If a store fails, Studio keeps its visible rows from that store and updates the other rows.
+If the staff read fails, Studio keeps its Go rows.
+The next successful read replaces the rows from that source.
+The group names each unreadable refusal item.
+The Go rows and the console count use the same List projections.
+For a missing projection, both read the full record. A damaged record leaves the other Go rows visible.
+A partial read keeps earlier Go rows. If the request has closed, Go reports that it sent nothing.
 The readable rows stay, and the count is partial.
 
 The shell uses `page_refresh_seconds` for timed reads.
@@ -228,4 +247,4 @@ Before the first count, the badge shows no number.
 An unknown comparison leaves each readable request and usable comparison in the count.
 A transport failure keeps the latest complete count and marks it stale.
 A zero count hides the badge.
-With no open action, the Needs me group of rows that stop work now does not show.
+Studio hides the empty group unless it shows a source failure, a notice or a delivery confirmation.

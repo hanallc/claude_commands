@@ -606,6 +606,8 @@ def _test_unit_legacy_keys(record: staff.StaffSnapshot, row: staff.StaffRow, par
 
 def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[str, ...]:
     """Return the named keys a staff row can own in this snapshot."""
+    if base_kind(row.kind) == "worker":
+        return (f"worker.{registry_rows.encode_component(row.id)}.model",)
     if base_kind(row.kind) == "unit":
         parent = _unit_parent(record, row)
         unique = len(_unit_namesakes(record, row, record.rows)) == 1
@@ -624,10 +626,10 @@ class _RegistryChanged(Exception):
     """The reservation checks apply to an earlier registry revision."""
 
 
-def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
-                               test_pins: frozenset[staff.StaffId], *,
-                               pilot_reserved: Callable[[registry_rows.RoleKey, str, staff.StaffSnapshot], bool]) -> None:
-    """Publish the removal of model rows whose test owners are absent."""
+def remove_retired_models(members: Sequence[staff.StaffRow] | None,
+                          test_pins: frozenset[staff.StaffId], *,
+                          pilot_reserved: Callable[[registry_rows.RoleKey, str, staff.StaffSnapshot], bool]) -> None:
+    """Publish the removal of model rows whose owners are absent."""
     from scripts.production import staff
 
     path = registry_path()
@@ -640,6 +642,9 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         head = _git(target.repository, "rev-parse", "HEAD") if isinstance(target, SharedRegistry) else ""
         return info.st_ino, info.st_ctime_ns, head
 
+    live_only = bool(members) and all(not is_test_kind(row.kind) for row in members or ())
+    live_rows: set[tuple[str, str]] = set()
+
     # A new pilot can reuse a named unit key.
     previous: dict[tuple[str, str], str] = {}
 
@@ -651,6 +656,18 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         enrolled_ids = {row.id for row in enrolled} | {row.current_session for row in enrolled}
         retired = () if members is None else tuple(
             row for row in members if is_test_kind(row.kind) and row.id not in enrolled_ids)
+        live_keys: set[str] = set()
+        if members:
+            live = tuple(row for row in members if row.id not in enrolled_ids
+                         and row.kind in ("producer", "unit", "showrunner", "worker"))
+            original = staff.StaffSnapshot((*enrolled, *live))
+            for member in live:
+                if member.kind == "unit" and (original.parent_of(member) is None or any(
+                        other.kind == "unit" and other.name == member.name and other.parent == member.parent
+                        for other in enrolled)):
+                    continue
+                live_keys.update(member_profile_keys(original, member))
+            live_keys.difference_update(ROLE_DEFAULT_KEYS)
         retired_names = {(base_kind(row.kind), name) for row in retired for name in row.current_and_former_names}
         if members is None:
             retired_names.update(("showrunner", name) for identity, receipt in record.retirement_cleanup.items()
@@ -670,7 +687,15 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             if address is None or address.setting != "model" or not address.components:
                 continue
             name = address.components[-1]
-            if address.role == "showrunner" and name.startswith(TEST_UNIT_PROFILE_SCOPE):
+            if address.encoded() in live_keys:
+                if address.role == "worker" or not any(
+                        base_kind(other.kind) == address.role and name in other.current_and_former_names
+                        and (len(address.components) == 1 or (parent := record.parent_of(other)) is None
+                             or address.components[0] in parent.current_and_former_names)
+                        for other in enrolled):
+                    live_rows.add(location)
+                    stale[location] = row.value
+            elif address.role == "showrunner" and name.startswith(TEST_UNIT_PROFILE_SCOPE):
                 identity = staff.StaffId(name.removeprefix(TEST_UNIT_PROFILE_SCOPE))
                 if identity not in enrolled_ids and (members is None or any(row.id == identity for row in retired)):
                     stale[location] = row.value
@@ -804,7 +829,10 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         confirmed_commit = ""
         # Include pending deletions from a previous cleanup.
         base = committed_text(original[2]) if shared_registry else ""
+        live_rows.clear()
         selected = candidates(before, authority, check_reservation, base=base)
+        if live_only and not selected:
+            return
         # A conditional save fetches main and retries selection after a fast-forward.
         if not selected and not shared_registry:
             latest = before
@@ -816,7 +844,8 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
         if shared_registry and os.environ.get("MODELS_CONFIG_PUBLISH") == "later":
             raise OSError("Set MODELS_CONFIG_PUBLISH=1 before you retry the cleanup")
         try:
-            saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
+            subject = "remove retired model rows" if live_rows else "remove retired test model rows"
+            saved = save_registry(path, before, remove(before, selected), subject,
                                   edit_latest=edit_latest, publish_conditionally=True, confirm_revision=confirm)
             check_publication(saved)
         except _RegistryChanged:
@@ -1050,18 +1079,47 @@ def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str,
     return _profile_keys(role, owner.name, owner.parent, owner.staff_id, owner.task or task, owner.unique_name)
 
 
+class MissingRoleModel(ValueError):
+    """The role has no model for the requested family."""
+
+
+ProfileFamily = Literal["claude", "codex", "assigned"]
+ProfileSettingsCache = dict[tuple[RoleProfile, str], LaunchSettings]
+
+
+def member_family(row: staff.StaffRow) -> ProfileFamily:
+    """Use the native owner, then the account home, then the assigned profile."""
+    from scripts.production import staff
+
+    if isinstance(row.ownership, staff.RecordedOwnership):
+        return row.ownership.family
+    if isinstance(row.home, staff.SessionHome):
+        from scripts.whoami import note_file
+
+        name = row.home.path.name
+        if name == ".claude":
+            return "claude"
+        if name == ".codex":
+            return "codex"
+        label = note_file.parse_account_label(name.removeprefix("."))
+        if isinstance(label, note_file.NumberedAccountLabel):
+            return label.tool
+    return "assigned"
+
+
 def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase, *,
-                          requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
+                          requested_family: ProfileFamily = "assigned",
+                          cache: ProfileSettingsCache | None = None) -> ResolvedProfile:
     """Resolve a profile with the owner's verified addresses and worker pass."""
     role = registry_rows.parse_role_key(owner.key).role
     keys = _owner_profile_keys(role, "", owner)
     _require_owned_profile_available(keys, owner)
-    return _resolve_profile_keys(keys, snapshot, requested_family=requested_family)
+    return _resolve_profile_keys(keys, snapshot, requested_family=requested_family, cache=cache)
 
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
                     snapshot: LaunchModelConfiguration | RegistryEditBase, *,
-                    kind: staff.Kind | None = None,
+                    kind: staff.Kind | None = None, profile_operation: str = "",
                     requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     """Resolve the selected role row against one snapshot."""
     role, task = _role_task(role, task)
@@ -1075,22 +1133,28 @@ def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
         member = record.by_id(staff.StaffId(staff_id))
         if member is not None and member.kind == kind:
             keys = (*showrunner_profile_read_keys(member.id, member_profile_keys(record, member)[0]), keys[-1])
-    _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None)
+    _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None,
+                               operation=profile_operation)
     return _resolve_profile_keys(keys, snapshot, requested_family=requested_family)
 
 
 def _resolve_profile_keys(keys: tuple[str, ...],
                           snapshot: LaunchModelConfiguration | RegistryEditBase, *,
-                          requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
+                          requested_family: ProfileFamily = "assigned",
+                          cache: ProfileSettingsCache | None = None) -> ResolvedProfile:
     launch_task = ROLE_READ_TASKS[keys[-1]]
     saved = _role_settings(snapshot)
     profile, key, _active_family = _select_role_profile(keys, saved, requested_family)
     if profile is None:
-        raise ValueError(f"{launch_task}: no configured {requested_family} model")
-    settings = _resolve_settings(
-        snapshot, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
-        [launch_task, profile.family, profile.model_pair(), key], key,
-        role_tier=_profile_launch_tier(saved, keys))
+        raise MissingRoleModel(f"{launch_task}: no configured {requested_family} model")
+    tier = _profile_launch_tier(saved, keys)
+    settings = cache.get((profile, tier)) if cache is not None else None
+    if settings is None:
+        settings = _resolve_settings(
+            snapshot, '_agents_resolve_pair "$2" "$3" "$4" "$5"',
+            [launch_task, profile.family, profile.model_pair(), key], key, role_tier=tier)
+        if cache is not None:
+            cache[profile, tier] = settings
     expanded = next((row.value for row in reversed(snapshot.rows)
                      if (row.section, row.key) == ("claude.families", profile.model)), settings.model)
     if profile.family != "claude":
@@ -1197,7 +1261,6 @@ def _shell_fields(fields: Mapping[str, str], arguments: Arguments, configuration
     return assignments
 
 
-
 class ProfileEditScope(NamedTuple):
     keys: tuple[str, ...]
     launch_tasks: tuple[str, ...]
@@ -1265,17 +1328,14 @@ def _owner_for_role_key(key: registry_rows.RoleKey) -> ProfileOwner:
     if key.components and (key.role == "unit" or key.role == "showrunner"
                            and key.components[0].startswith(TEST_UNIT_PROFILE_SCOPE)):
         member = _named_profile_member(key, record)
-        if member is None or not is_test_kind(member.kind):
-            raise ValueError(f"{encoded}: named {key.role} profiles require a test role")
+        if member is None:
+            raise ValueError(f"{encoded}: no unique {key.role} owns this profile")
         selector = member.id
     elif key.components:
         selector = key.components[0]
     else:
         raise ValueError(f"{encoded}: expected a default or named profile")
-    owner = resolve_profile_owner(key.role, selector, record)
-    if isinstance(owner, EnrolledProfileOwner) and not is_test_kind(owner.kind):
-        raise ValueError(f"{encoded}: named {key.role} profiles require a test role")
-    return owner
+    return resolve_profile_owner(key.role, selector, record)
 
 
 def _profile_preconditions(text: str, scope: ProfileEditScope) -> dict[tuple[str, str], str]:
@@ -1315,8 +1375,9 @@ def proposed_profile_configuration(edit: ConditionalProfileRows) -> LaunchModelC
     return LaunchModelConfiguration(base.path, text, registry_rows.configuration_rows(text), base.cli, base.frozen_catalog)
 
 
-def _profile_after_edit(edit: ConditionalProfileRows, keys: tuple[str, ...]) -> ResolvedProfile:
-    return _resolve_profile_keys(keys, proposed_profile_configuration(edit))
+def _profile_after_edit(edit: ConditionalProfileRows, keys: tuple[str, ...],
+                        requested_family: ProfileFamily = "assigned") -> ResolvedProfile:
+    return _resolve_profile_keys(keys, proposed_profile_configuration(edit), requested_family=requested_family)
 
 
 def prepare_unit_rekey(owner: ProspectiveUnitOwner,
@@ -1397,7 +1458,7 @@ def _require_owned_profile_available(keys: Sequence[str], owner: ProfileOwner) -
 def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
                          snapshot: LaunchModelConfiguration | RegistryEditBase,
                          replacement: RoleProfile | SelectProfileOverride | RemoveProfileOverride, *,
-                         write_key: str = "") -> ConditionalProfileEdit:
+                         write_key: str = "", requested_family: ProfileFamily = "assigned") -> ConditionalProfileEdit:
     """Prepare a row edit with its registry and ownership preconditions."""
     role, task = _role_task(role, task)
     keys = _owner_profile_keys(role, task, owner)
@@ -1431,7 +1492,7 @@ def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
     changes = (*changes, registry_rows.RowChange(section, stored_key, line))
     scope = ProfileEditScope(checks, (launch_task,), ())
     edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, changes)
-    return ConditionalProfileEdit(owner, key, edit, _profile_after_edit(edit, keys))
+    return ConditionalProfileEdit(owner, key, edit, _profile_after_edit(edit, keys, requested_family))
 
 
 def _require_profile_owner(expected: ProfileOwner, current: ProfileOwner | Callable[[], ProfileOwner]) -> None:
@@ -1525,12 +1586,18 @@ def apply_group_profile_edit(edit: ConditionalGroupProfileEdit) -> SavedRegistry
 
 
 def prepare_cast_profile(snapshot: LaunchModelConfiguration, row: registry_rows.RowChange) -> ConditionalProfileRows:
-    """Validate the observed producer profile against the launch catalog."""
+    """Validate the observed cast profile against the launch catalog."""
     address = registry_rows.parse_role_address(row.key)
     key = address.encoded()
-    scope = ProfileEditScope((key,), (ROLE_READ_TASKS["producer.model"],), ())
+    if address.role not in ("unit", "producer") or not address.components:
+        raise ValueError("A cast requires a named unit or producer.")
+    default = f"{address.role}.model"
+    scope = ProfileEditScope((key,), (ROLE_READ_TASKS[default],), ())
     edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, (row,))
-    _ = producer_launch_settings(name=address.components[0], configuration=proposed_profile_configuration(edit))
+    if address.role == "unit":
+        _ = _profile_after_edit(edit, (key, default))
+    else:
+        _ = producer_launch_settings(name=address.components[0], configuration=proposed_profile_configuration(edit))
     return edit
 
 
@@ -3047,7 +3114,17 @@ def main() -> int:
             owner = _owner_for_role_key(key)
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
-            edit = prepare_profile_edit(key.role, owner, "", base, parse_role_profile(arguments.value),
+            profile = parse_role_profile(arguments.value)
+            if isinstance(owner, EnrolledProfileOwner) and owner.kind == "worker":
+                from scripts.production import staff
+
+                member = staff.initial_snapshot().by_id(staff.StaffId(owner.staff_id))
+                family = member_family(member) if member is not None else "assigned"
+                if family == "assigned":
+                    family = resolve_owned_profile(owner, base).settings.kind
+                if profile.family != family:
+                    raise ValueError(f"{owner.name} must stay in the {family} family.")
+            edit = prepare_profile_edit(key.role, owner, "", base, profile,
                                         write_key=key.encoded())
             receipt = apply_profile_edit(edit, lambda: _owner_for_role_key(key))
             if receipt.publication == RegistryPublication.UNCONFIRMED:

@@ -13,6 +13,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue import admission_state, approved_moves, build_move, queue_snapshot
 from scripts.production import staff
 from scripts.build_queue.admission_test_support import AdmissionFixture, InjectedCrash
+from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.message import unit_labels
 
@@ -165,16 +166,15 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([move.id for move in self.applied().values()], ["first", "second"])
         self.assertEqual(approved_moves.action_status(self.fixture.state_dir), ())
 
-    def test_move_for_a_departed_run_keeps_the_refusal_after_restart(self) -> None:
+    def test_move_for_a_departed_run_has_no_notice_before_or_after_restart(self) -> None:
         request = self.waiter(200, "demo")
         _ = self.save_for(request, "gone")
         self.fixture.end_fixture_owner(200)
         _ = self.fixture.server.run_pass()
         self.assertEqual(self.applied(), {})
-        expected = (approved_moves.ActionNotApplied("gone", "demo", "actor", "the run left the queue"),)
-        self.assertEqual(approved_moves.action_status(self.fixture.state_dir), expected)
+        self.assertEqual(approved_moves.action_status(self.fixture.state_dir), ())
         self.fixture.restart()
-        self.assertEqual(approved_moves.action_status(self.fixture.state_dir), expected)
+        self.assertEqual(approved_moves.action_status(self.fixture.state_dir), ())
 
     def test_a_move_ends_when_its_run_leaves_the_queue(self) -> None:
         _ = self.waiter(100, "head")
@@ -228,10 +228,62 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(set(self.applied()), {"kept-id", self.key(worker)})
         self.assertEqual(self.refusals(), [])
 
+        with mock.patch.object(unit_labels, "unit_labels_for", return_value={}):
+            self.assertEqual(self.move_output("kept-session", "--grant", "missing")[0], 0)
+        _ = self.fixture.server.run_pass()
+        refused, = self.fixture.server.moves.refusals
+        self.assertEqual(refused.step_key, "kept-id")
+        self.fixture.server.held_places = ()
+        _ = self.fixture.server.run_pass()
+        self.assertEqual(self.refusals(), [])
+
     def test_move_requires_exactly_one_selector(self) -> None:
         for selectors in (("berth", "other"), ("two words",), ("--run", "1"), ("1", "--words", "a", "--grant", "g")):
             with self.subTest(selectors=selectors):
                 self.assertEqual(self.move_output(*selectors)[0], 3)
+        self.assertEqual(self.actions(), [])
+
+    def publish_gpu_floor_wait(self) -> tuple[wire.AdmitRequest, wire.AdmitRequest]:
+        floor = self.waiter(100, "gpu", session_id="shared-session")
+        ordinary = self.waiter(200, "ordinary", session_id="shared-session")
+        published = queue_snapshot.read_view_snapshot(self.fixture.state_dir)
+        reading = published.reading
+        floor_step, ordinary_step = reading.view.waiting
+        self.assertEqual((floor_step.pid, ordinary_step.pid), (floor.owner.pid, ordinary.owner.pid))
+        floor_step = replace(floor_step, reason=records.NeedsMemory())
+        ordinary_step = replace(ordinary_step, folder=floor_step.folder)
+        (floor_path, floor_row), (ordinary_path, ordinary_row) = reading.ordered
+        reading = replace(reading, view=replace(reading.view, waiting=(floor_step, ordinary_step)),
+                          ordered=[(floor_path, {**floor_row, "gpu_claim": "hana-gpu"}),
+                                   (ordinary_path, {**ordinary_row, "folder": floor_step.folder})])
+        queue_snapshot.write_view_snapshot(self.fixture.state_dir, published.written_at, published.fresh_until,
+                                          wire.encode_reply(wire.ViewReply(reading)).encode())
+        return floor, ordinary
+
+    def test_numeric_move_skips_the_gpu_floor_wait(self) -> None:
+        _, ordinary = self.publish_gpu_floor_wait()
+
+        self.assertEqual(self.move_output("1")[0], 0)
+        action, = self.actions()
+        self.assertEqual((action.action, action.unit), (approved_moves.MoveRun(self.key(ordinary), 1, WORDS, 1), "ordinary"))
+        self.assertEqual(self.move_output("2")[0], 3)
+        self.assertEqual(self.actions(), [action])
+
+    def test_named_move_refuses_a_gpu_floor_wait_before_a_later_match(self) -> None:
+        floor, _ = self.publish_gpu_floor_wait()
+        _ = conf.path("machines").write_text(
+            """aliases=worker-mac build-host
+worker-mac.platform=darwin
+worker-mac.hosts=worker-mac
+build-host.platform=linux
+build-host.hosts=build-host
+""", encoding="utf-8")
+        labels = {floor.identity.session_id: unit_labels.UnitLabels("shared-worker")}
+        with mock.patch.object(unit_labels, "unit_labels_for", return_value=labels):
+            for selector in (floor.identity.session_id, "shared-worker", floor.identity.folder, "tree-100", "recorded-gpu"):
+                with self.subTest(selector=selector):
+                    self.assertEqual(self.move_output(selector), (3,
+                        "build queue: the step waits for the build-host safety floor and has no place in line\n", ""))
         self.assertEqual(self.actions(), [])
 
     def test_selectors_record_the_selected_run_and_unit(self) -> None:
@@ -270,7 +322,7 @@ class QueueTests(unittest.TestCase):
     def test_move_uses_the_session_label_when_the_waiter_has_no_unit(self) -> None:
         waiter = self.waiter(100, "")
         session = waiter.identity.session_id
-        with mock.patch.object(memory_admit, "priority_labels",
+        with mock.patch.object(memory_admit, "session_units",
                                return_value={session: unit_labels.UnitLabels("worker", unit="roster-unit")}) as read:
             self.assertEqual(self.move_output("1")[0], 0)
         read.assert_called_once_with([session])
@@ -280,7 +332,7 @@ class QueueTests(unittest.TestCase):
     def test_waiter_with_no_session_or_unit_moves_to_the_head(self) -> None:
         _ = self.waiter(100, "head")
         _ = self.waiter(200, "", session_id="")
-        with mock.patch.object(memory_admit, "priority_labels") as read:
+        with mock.patch.object(memory_admit, "session_units") as read:
             self.assertEqual(self.move_output("2")[0], 0)
             read.assert_not_called()
             _ = self.fixture.server.run_pass()
@@ -307,7 +359,14 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([reason for _, reason in self.refusals()],
                          ["the grant has no moves left", "the grant does not name unit cables"])
         self.assertEqual(self.fixture.server.moves.grants[grant].used, 1)
+        def check_refused(key: str, reason: str) -> None:
+            before = self.actions()
+            self.assertEqual(self.move_output("revoke", key, "--words", "stop"), (3, f"build queue: {reason}\n", ""))
+            self.assertEqual(self.actions(), before)
+
+        check_refused("absent", "no grant absent")
         self.assertEqual(self.move_output("revoke", grant, "--words", "stop")[0], 0)
+        check_refused(grant, "the grant was revoked")
         self.assertEqual(self.move_output("grant", "natemerge-id", "--units", "cables", "--count", "5",
                                           "--words", "cables too")[0], 0)
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "merge-session"}):
@@ -317,6 +376,26 @@ class QueueTests(unittest.TestCase):
         self.fixture.restart()
         self.assertEqual(self.fixture.server.moves.grants[grant].used, 1)
         self.assertNotIsInstance(self.fixture.server.moves.grants[grant].revoked_at, approved_moves.NotRevoked)
+
+        check_refused(grant, "the grant was revoked")
+        status, output, _ = self.move_output("grant", "natemerge-id", "--units", "hana", "--count", "2")
+        self.assertEqual(status, 0)
+        pending = output.removeprefix("build queue: recorded ").strip()
+        self.assertEqual(self.move_output("revoke", pending, "--words", "stop")[0], 0)
+        check_refused(pending, "the grant was revoked")
+        _ = self.fixture.server.run_pass()
+        self.assertNotIsInstance(self.fixture.server.moves.grants[pending].revoked_at, approved_moves.NotRevoked)
+
+        before = self.refusals()
+        journal = self.fixture.state_dir / approved_moves.JOURNAL_NAME
+        with journal.open("a") as stream:
+            for key in ("absent", pending):
+                entry = approved_moves.PersonAction(f"end-{key}", approved_moves.RevokeGrant(key),
+                    "", "actor", "", self.fixture.clock.now(), "stop")
+                _ = stream.write(wire.encode_record(entry).rstrip() + "\n")
+        _ = self.fixture.server.run_pass()
+        self.assertEqual(self.fixture.server.moves.offset, journal.stat().st_size)
+        self.assertEqual(self.refusals(), before)
 
     def test_a_grant_needs_units_an_end_or_count_and_a_staff_agent(self) -> None:
         for arguments, text in (
@@ -343,6 +422,39 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.move_output("2"),
                          (2, "", "build queue: a numeric selector requires the published queue view\n"))
         self.assertEqual(self.actions(), [])
+
+    def test_named_move_requires_the_complete_view_when_the_snapshot_omits_a_floor_wait(self) -> None:
+        floor, _ = self.publish_gpu_floor_wait()
+        directory = self.fixture.state_dir
+        published = queue_snapshot.read_view_snapshot(directory)
+        snapshot = queue_snapshot.read_queue_snapshot(directory)
+        assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
+        queue_snapshot.write_queue_snapshot(directory, replace(snapshot.inputs, ordered=published.reading.ordered[1:]),
+                                            snapshot.policy)
+        view_path = directory / queue_snapshot.VIEW_NAME
+        view_path.unlink()
+        refused = (2, "", "build queue: a named selector requires the complete published queue view\n")
+        with mock.patch.object(unit_labels, "unit_labels_for", return_value={}):
+            for selector in (floor.identity.session_id, floor.identity.folder):
+                with self.subTest(view="missing", selector=selector):
+                    self.assertEqual(self.move_output(selector), refused)
+            _ = view_path.write_text("{", encoding="utf-8")
+            for selector in (floor.identity.session_id, floor.identity.folder):
+                with self.subTest(view="unreadable", selector=selector):
+                    self.assertEqual(self.move_output(selector), refused)
+        self.assertEqual(self.actions(), [])
+
+
+class ServiceQueryTests(unittest.TestCase):
+    def test_queue_read_returns_the_private_services_exact_reading(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            _ = fixture.server.handle_request(fixture.request())
+            reply = fixture.server.handle_request(wire.ViewRequest())[0]
+            assert isinstance(reply, wire.ViewReply)
+            with fixture.serving():
+                self.assertEqual(memory_admit.queue_read(), reply.reading)
 
 
 if __name__ == "__main__":

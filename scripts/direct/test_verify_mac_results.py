@@ -83,6 +83,42 @@ class VerifyMacResultsTests(VerifyMacOffloadFixture):
         self.assertEqual(record["mac"], "passed_filter")
         self.assertEqual(record["mac_s"], 3.25)
 
+    def test_a_saved_pass_answers_only_a_request_that_accepts_its_machine(self) -> None:
+        """List 6154: an AWS pass has the name of its target, so it never answers a Mac request."""
+        requests = {"usual": "", "producer natedev pin": "LOCAL_ONLY=1", "Linux output": "LOCAL_FACT=linux-only",
+                    "Mac": "MAC_ONLY=1"}
+        accepted = {
+            "natedev": ["usual", "producer natedev pin", "Linux output"],
+            "mac": ["usual", "Mac"],
+            "mac-linux": ["usual"],
+            "hana-gpu": ["usual"],
+            "cargo-aws": ["usual"],
+        }
+        lookups = "".join(
+            f'if ( {setting or ":"}; cache_lookup >/dev/null ); then echo "answers: {name}"; fi\n'
+            for name, setting in requests.items())
+        for target, expected in accepted.items():
+            with self.subTest(target=target):
+                for old in self.saved_results():
+                    old.unlink()
+                record = ('EXIT_STATUS=0; cache_record pass 1' if target == "natedev"
+                          else f'record_remote_pass "$RUN_LOG" 1 {target}')
+                result = self.call_mac_functions(f"""
+NO_CACHE=0 LOCAL_FACT="" VERIFY_PACKAGE=sample COMMAND_ARGS=()
+mkdir -p "$CACHE_DIR"
+set_verdict_keys
+RUN_LOG="$CACHE_DIR/run.log"
+echo "output of the run" > "$RUN_LOG"
+{record}
+{lookups}""")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                answers = [line.removeprefix("answers: ") for line in result.stdout.splitlines()
+                           if line.startswith("answers: ")]
+                self.assertEqual(answers, expected, result.stdout + result.stderr)
+                saved, = self.saved_results()
+                hosts = [line for line in saved.read_text().splitlines() if line.startswith("host=")]
+                self.assertEqual(hosts, [] if target == "natedev" else [f"host={target}"])
+
 
 if __name__ == "__main__":
     _ = unittest.main()

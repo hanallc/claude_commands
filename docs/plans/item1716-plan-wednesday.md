@@ -156,7 +156,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 #### As-built
 
 - `agents set-model astra-designer|astra-reviewer MODEL [EFFORT]` without preview options runs `_apply_default`, as on main: it saves the default, updates the live design sessions and prints each failure.
-- The parser accepts `--account` only with `--dry-run`; otherwise argparse gives the usage error `--account requires --dry-run`.
+- The parser accepts `--account` with `--dry-run`, with `--member` and a model, or with the `--request-id` and `--preview-id` of a saved move. Other uses give a usage error.
 - `models_registry.py role-store` writes only role default keys through `prepare_profile_edit` and `apply_profile_edit`. A named key fails the owner check (`profile owner does not own ...`).
 - `prepare_profile_edit` takes only a `ProducerProfile` replacement, and `apply_profile_edit` takes the owner value. The override removal types do not exist.
 
@@ -433,7 +433,7 @@ Phase 6 supplies the deployed role defaults and compatible reader. Its migration
 
 From a Mac fixture, keep a previously selected account logged in and cached. Change the authoritative selection or disconnect the authority before enrollment. Repeat after publication at retry. Require zero additional writes, enrollments or launches in either case. Restore the original selection and retry the same intent. Require one owner and one result.
 
-### Phase 8 — Recover from quota and account stops  · status: todo
+### Phase 8 — Recover from quota and account stops  · status: done
 
 **Depends on:** none
 **Waits for:** gomez phase 2 on `familyplan-worktree`.
@@ -478,13 +478,7 @@ The Linux quota stop reads the native session identity once per leader for the o
 
 **Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 6 policy. Keep both live producers in the expected counts and models at `scripts/accounts/test_status_board.py:288–292`. Change the default from Claude to Codex with both producers active. Require each producer once under its observed account before and after the change. Read the status and Models tables on each fixture job’s launch host. Swap hosts and families. Check local counts, models and names with a fresh, stale, unreadable or absent peer. A peer-only job adds zero displayed roles, counts or names. Test peer payloads through the decoder separately. Restart after either decoder revision changes and require the legacy format until both revisions are verified again. Read twice and require stable totals. End one job and require only its count to fall. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts scripts.accounts.test_status_board` and the affected gate.
 
-**Follow-up (Phase 8c, todo).** Protect admitted move claims on the Mac stop path. Phase 8b keeps main's Mac Codex stop without a staff ownership or move claim lookup (familyplan, 2026-12-08). The 8b closure review found three faults in the per-process check:
-
-1. A slow Mac recovery move can use up the shared identity deadline. The next leader is then killed without a check of its admitted claim (`scripts/production/codex_hard_stop.py:1252`).
-2. One identity read can use the rest of the Mac request lease, so the stop sends no signal where main sends some (`scripts/production/codex_hard_stop.py:565`).
-3. The login is read once per group of processes. With slow reads, fewer leaders get a signal than on main (`scripts/production/codex_hard_stop.py:1260`).
-
-The Mac stop must send main's signals, in main's order, under every identity read failure, before it withholds a signal for a claim.
+**Phase 8c: closed.** Its claim check merged to main as `57e0b37043`. nate then ordered the Mac stop removed. List 5793 (`96d626def8`) and List 5801 (`852f896a39`) removed it, with the claim check, and both are on main. At 0% weekly usage, natedev stops only its own sessions and the Mac stops none.
 
 ### Phase 9 — Make `/default_models` give one answer in both formats  · status: done
 

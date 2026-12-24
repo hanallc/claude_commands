@@ -18,6 +18,7 @@ import unittest
 from collections.abc import Buffer, Callable, Iterator
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from functools import partial
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPResponse
@@ -32,7 +33,7 @@ from scripts.production import list_design, list_records, list_settings, record_
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text
 from scripts.review_links.browser_test_support import (
-    PROBE_SAVE_NOTICE, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    PROBE_SAVE_NOTICE, Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
     shared_chrome,
 )
 from scripts.review_links.test_staff_names import without_role_colors
@@ -366,6 +367,26 @@ class ImagesTests(ImagesFixture):
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
+    def test_only_single_mockups_accept_videos(self) -> None:
+        for suffix in (".webm", ".mp4"):
+            video = self.temporary / ("demo" + suffix)
+            _ = video.write_bytes(b"video")
+            owner = self.owner_id()
+            with redirect_stdout(StringIO()):
+                self.assertEqual(images.main(["register", "--image", str(video), "--title", "Watch the wire",
+                                              "--owner", owner, "--phase", "example"]), 0)
+            self.assertTrue(list(images.images_root(self.root).glob("*/image" + suffix)))
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(self.shot, "Pair", owner, "Example", before=video)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(video, "Pair", owner, "Example", before=self.shot)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(self.shot, "Sequence", owner, "Example", sequence=((self.shot, "One"), (video, "Two")))
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(video, "Halves", owner, "Example", two_halves=True)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = image_store.register_change(video)
+
     def test_register_copies_the_image_into_a_folder_that_the_record_owns(self) -> None:
         record = self.register()
         folder = self.root / image_store.IMAGES_FOLDER / record["id"]
@@ -416,7 +437,20 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main([*command, "--title", caption]), 0)
         self.assertEqual([record["title"] for record in images.records(self.root)], [caption])
 
-    def test_register_refuses_the_wrong_item_and_the_brief_before_model_review(self) -> None:
+    def test_a_title_limit_refusal_is_the_one_refusal(self) -> None:
+        """List 2237: the title limit refusal also gives the review, and the next title that keeps the limit is stored."""
+        refused = review.QuestionReviewFailed("", ("Name the card.",))
+        with patch.object(review, "review_question", return_value=refused) as reader:
+            with self.assertRaises(ValueError) as error:
+                _ = images.register(self.shot, "Cards " + "x" * 400, self.owner_id(), "Change sdlc/C9")
+            self.assertIn("Put the details in --look-for lines.", str(error.exception))
+            self.assertIn("Name the card.", str(error.exception))
+            self.assertEqual(images.records(self.root), [])
+            record = images.register(self.shot, "The cards show both labels", self.owner_id(), "Change sdlc/C9")
+            reader.assert_called_once()
+        self.assertEqual(images.records(self.root), [record])
+
+    def test_register_refuses_the_wrong_item_and_the_brief_with_the_model_review(self) -> None:
         title = "Item 585 (no control clears top priority): On main shows a dash"
         with (patch.object(review, "review_question") as reader,
               patch.object(review, "rewrite_console_text") as rewrite,
@@ -425,7 +459,7 @@ class ImagesTests(ImagesFixture):
                                 review_brief={"changes": "A whole-item change has no merge."})
         for word in ("Item 585", "On main", "whole-item", "merge", "what Nate does and sees on the screen"):
             self.assertIn(word, str(error.exception))
-        reader.assert_not_called()
+        reader.assert_called_once()
         rewrite.assert_not_called()
         self.assertEqual(images.records(self.root), [])
 
@@ -3966,6 +4000,33 @@ class ImageSequenceTests(ImagesFixture):
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
 
 
+VIDEO_PROBE = """
+ const video = document.querySelector('video'), player = video.parentElement;
+ const button = player.querySelector('button'), bar = player.querySelector('input');
+ const once = (name, target = video) => new Promise((resolve, reject) => {
+   const timer = setTimeout(() => reject(Error('No ' + name + ': ' + player.innerText)), HANG_GUARD_MS);
+   target.addEventListener(name, () => { clearTimeout(timer); resolve(); }, {once:true});
+ });
+ const refresh = async () => {
+   const list = document.querySelector('[data-images]');
+   const changed = new Promise(resolve => {
+     const observer = new MutationObserver(() => {
+       if (!list.isConnected) { observer.disconnect(); resolve(); }
+     });
+     observer.observe(list.parentElement, {childList:true});
+   });
+   dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin, data:'console-shown'}));
+   await changed;
+ };
+ // The browser sets readyState before it sends the event that writes the length.
+ const loaded = async (target = video) => {
+   const length = target.parentElement.querySelector('time:last-child');
+   if (!target.error && (target.readyState < 2 || length.textContent === '0:00')) await once('loadeddata', target);
+ };
+ window.probe = {video, player, button, bar, once, refresh, loaded};
+""".replace("HANG_GUARD_MS", str(TEST_HANG_GUARD_SECS * 1000))
+
+
 class ImagesServerTests(ImagesFixture):
     port: int = 0
     holds: send_hold.Holds | None = None
@@ -4036,6 +4097,345 @@ class ImagesServerTests(ImagesFixture):
 
         _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
         return wait_for_delivery
+
+    def video_script(self, browser: Chrome, expression: str) -> object:
+        result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                 "returnByValue": True, "userGesture": True}, browser.session,
+                                 timeout=2 * TEST_HANG_GUARD_SECS)
+        self.assertNotIn("exceptionDetails", result, result)
+        return cast(dict[str, object], result["result"]).get("value")
+
+    def failed_video(self) -> tuple[Callable[[str], object], Callable[..., None]]:
+        """Show a video whose first load fails. The second function sets the blocked addresses."""
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = images.register(video, "Watch the signal", self.owner_id(), "Sample")
+        browser = shared_chrome(self)
+        run = partial(self.video_script, browser)
+
+        def block(*urls: str) -> None:
+            _ = browser.command("Network.setBlockedURLs", {"urls": list(urls)}, browser.session)
+
+        _ = browser.command("Network.enable", {}, browser.session)
+        self.addCleanup(block)
+        block("*" + images.image_path(record))
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={record['id']}")
+        self.assertEqual(run("(async () => {" + VIDEO_PROBE + """
+ if (!video.error) await once('error');
+ return [video.error.code, video.readyState, video.hidden, player.querySelector('p').hidden,
+         player.querySelector('time:last-child').textContent];
+})()"""), [4, 0, False, True, "0:00"])
+        return run, block
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mockups_refresh_keeps_a_video_that_starts(self) -> None:
+        run, block = self.failed_video()
+        self.assertEqual(run("""(async () => {
+ const {video, button, once, refresh} = probe, original = window.fetch;
+ const failed = once('error');
+ window.fetch = (url, options) => url !== video.src ? original(url, options) : new Promise(resolve => {
+   probe.answer = () => { window.fetch = original; resolve(new Response(null, {status:206})); };
+ });
+ button.click();
+ button.click();
+ const stopped = video.paused && !video.starting;
+ button.click();
+ await failed;
+ await refresh();
+ return [stopped, document.querySelector('video') === video];
+})()"""), [True, True])
+        block()
+        self.assertEqual(run("""(async () => {
+ const {video, once, answer} = probe;
+ const playing = once('playing');
+ answer();
+ await playing;
+ return [document.querySelector('video') === video, video.paused, video.starting];
+})()"""), [True, False, False])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mockups_video_loads_again_after_a_failed_first_load(self) -> None:
+        run, block = self.failed_video()
+        self.assertEqual(run("""(async () => {
+ const {video, refresh} = probe;
+ video.currentTime = 0.5;
+ await refresh();
+ const kept = [document.querySelector('video') === video, video.readyState, video.currentTime];
+ video.currentTime = 0;
+ return kept;
+})()"""), [True, 0, 0.5], "A failed player keeps the selected time.")
+        block()
+        self.assertEqual(run("""(async () => {
+ const {video, refresh, loaded} = probe;
+ await refresh();
+ const fresh = probe.fresh = document.querySelector('video'), player = fresh.parentElement;
+ if (fresh === video) return 'The failed player stays.';
+ await loaded(fresh);
+ return [fresh.error, fresh.hidden, player.querySelector('p').hidden,
+         player.querySelector('time:last-child').textContent, fresh.paused];
+})()"""), [None, False, True, "0:02", True])
+        self.assertEqual(run("""(async () => {
+ const {fresh, once, refresh} = probe;
+ Object.defineProperty(fresh, 'error', {value:{code:MediaError.MEDIA_ERR_NETWORK}, configurable:true});
+ fresh.dispatchEvent(new Event('error'));
+ await refresh();
+ delete fresh.error;
+ return document.querySelector('video') === fresh;
+})()"""), True, "A player with loaded data stays.")
+        self.assertEqual(run("""(async () => {
+ const {fresh, refresh, loaded} = probe, original = window.fetch;
+ const shown = new Promise(resolve => new MutationObserver((_, observer) => {
+   observer.disconnect(); resolve();
+ }).observe(fresh.parentElement.querySelector('p'), {attributes:true}));
+ window.fetch = async () => new Response(null, {status:404});
+ Object.defineProperty(fresh, 'error', {value:{code:MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED}, configurable:true});
+ fresh.dispatchEvent(new Event('error'));
+ await shown;
+ window.fetch = original;
+ await refresh();
+ const found = document.querySelector('video');
+ await loaded(found);
+ return [fresh.hidden, found === fresh, found.hidden, found.parentElement.querySelector('p').hidden];
+})()"""), [True, False, False, True], "A missing file loads again after it returns.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mockups_video_controls_and_refresh(self) -> None:
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = images.register(video, "Watch the signal", self.owner_id(), "Sample")
+        browser = shared_chrome(self)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={record['id']}")
+        run = partial(self.video_script, browser)
+
+        self.assertEqual(run("(async () => {" + VIDEO_PROBE + """
+ await loaded();
+ return [video.paused, video.currentTime, video.readyState >= 2, button.ariaLabel, bar.ariaLabel,
+         player.querySelector('time:last-child').textContent, !!document.querySelector('a[data-image-zoom]')];
+})()"""), [True, 0, True, "Play", "Video time", "0:02", False])
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ if (video.preload !== 'metadata') return 'preload';
+ Object.defineProperty(video, 'duration', {value:Infinity, configurable:true});
+ for (const ends of [[], [1], [1, 4]]) {
+   Object.defineProperty(video, 'seekable', {value:{length:ends.length, end:i=>ends[i]}, configurable:true});
+   video.dispatchEvent(new Event('progress'));
+   const last = ends.at(-1) || 0;
+   if (Number(bar.max) !== last || player.querySelector('time:last-child').textContent !== '0:0'+last) return 'length';
+ }
+ delete video.duration;
+ delete video.seekable;
+ video.dispatchEvent(new Event('durationchange'));
+ const seek = once('seeked');
+ bar.value = 0.5;
+ bar.dispatchEvent(new Event('input'));
+ await seek;
+ if (!video.paused || video.currentTime !== 0.5) return 'seek';
+ // At rate 0 the video plays and does not reach its end.
+ video.playbackRate = 0;
+ const playing = once('playing');
+ button.click();
+ await playing;
+ video.click();
+ const start = video.currentTime;
+ let reset = false;
+ video.addEventListener('emptied', () => reset = true);
+ await refresh();
+ return [document.querySelector('video') === video, !reset, video.currentTime >= start,
+         !video.paused, button.ariaLabel, player.matches(':popover-open')];
+})()"""), [True, True, True, True, "Pause", True])
+        for event in ("keyDown", "keyUp"):
+            _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Escape", "code": "Escape",
+                                "windowsVirtualKeyCode": 27}, browser.session)
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ if (player.matches(':popover-open') || video.paused) return 'Escape';
+ const paused = once('pause');
+ button.click();
+ await paused;
+ const place = video.currentTime;
+ await refresh();
+ if (!video.paused || video.currentTime !== place || button.ariaLabel !== 'Play') return 'pause';
+ video.click();
+ video.click();
+ const ended = once('ended'), playing = once('playing');
+ button.click();
+ await playing;
+ const moved = once('seeked');
+ bar.value = 1.9;
+ bar.dispatchEvent(new Event('input'));
+ await moved;
+ if (video.currentTime < 1.89 || video.paused || video.ended) return 'seek during play';
+ video.playbackRate = 1;
+ await ended;
+ if (button.ariaLabel !== 'Play') return 'end';
+ const replay = once('playing');
+ button.click();
+ await replay;
+ return [video.currentTime < 1, !player.matches(':popover-open'), button.ariaLabel];
+})()"""), [True, True, "Pause"])
+
+        self.assertEqual(run("""(async () => {
+ const {video} = probe;
+ const card = video.closest('article'), original = window.fetch;
+ const when = check => new Promise(resolve => {
+   const observer = new MutationObserver(() => {
+     if (check()) { observer.disconnect(); resolve(); }
+   });
+   observer.observe(document.body, {subtree:true, childList:true, attributes:true});
+ });
+ window.fetch = async (url, options) => {
+   if (String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
+   if (options?.method === 'POST') return Response.json({hold:'a'.repeat(24), seconds:30},
+       {status:202, headers:{'X-Send-Hold':'held'}});
+   return original(url, options);
+ };
+ const toast = when(() => document.querySelector('[data-send-undo] button'));
+ card.querySelector('button[value="approved"]').click();
+ const place = video.currentTime;
+ await toast;
+ if (!video.paused || card.getClientRects().length) return 'hidden';
+ const restored = when(() => !card.isConnected);
+ document.querySelector('[data-send-undo] button').click();
+ await restored;
+ window.fetch = original;
+ return [video.paused, video.currentTime === place, !!video.getClientRects().length];
+})()"""), [True, True, True])
+        self.assertEqual(run("""(async () => {
+ const {video, button, bar, player, refresh} = probe;
+ delete Element.prototype.moveBefore;
+ for (const key of ['popover','showPopover','hidePopover','togglePopover']) delete HTMLElement.prototype[key];
+ const matches = Element.prototype.matches;
+ Element.prototype.matches = function(selector) {
+   if (selector === ':popover-open') throw new SyntaxError(selector);
+   return matches.call(this, selector);
+ };
+ const errors = [];
+ window.addEventListener('error', event => errors.push(event.message));
+ video.click();
+ if (player.hasAttribute('popover')) return 'popover';
+ for (const field of [button, bar, video]) {
+   field.focus();
+   await refresh();
+   if (document.querySelectorAll('[data-images]').length !== 1) return 'duplicate lists';
+   if (!field.id.includes(field.closest('article').dataset.image) || document.activeElement !== field) return 'focus';
+   if (document.querySelectorAll('#'+field.id).length !== 1) return 'duplicate controls';
+ }
+ return errors;
+})()"""), [])
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ const text = player.querySelector('p'), original = window.fetch;
+ const fail = code => {
+   Object.defineProperty(video, 'error', {value:{code}, configurable:true});
+   video.dispatchEvent(new Event('error'));
+ };
+ probe.fail = fail;
+ video.playbackRate = video.defaultPlaybackRate = 0;
+ const seek = once('seeked');
+ bar.value = 0.5;
+ bar.dispatchEvent(new Event('input'));
+ await seek;
+ for (const code of [MediaError.MEDIA_ERR_NETWORK, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED]) {
+   if (video.paused) { const playing = once('playing'); button.click(); await playing; }
+   window.fetch = async () => { throw new TypeError('The server restarts.'); };
+   const paused = once('pause');
+   fail(code);
+   await paused;
+   window.fetch = original;
+   if (video.hidden || !text.hidden) return 'The text shows after a failed request: ' + code;
+   if (!video.paused || button.ariaLabel !== 'Play') return 'The player does not stop: ' + code;
+   const place = video.currentTime;
+   await refresh();
+   if (document.querySelector('video') !== video) return 'A refresh drops the place: ' + code;
+   const loaded = once('loadstart'), again = once('playing');
+   button.click();
+   delete video.error;
+   await loaded;
+   await again;
+   if (video.currentTime !== place) return 'Play starts again: ' + code;
+ }
+ return [video.hidden, text.hidden];
+})()"""), [False, True])
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, once, refresh, fail} = probe;
+ const text = player.querySelector('p'), original = window.fetch, source = video.src;
+ const textShown = () => new Promise(resolve => new MutationObserver((_, observer) => {
+   observer.disconnect(); resolve();
+ }).observe(text, {attributes:true}));
+ const play = async () => {
+   video.hidden = player.querySelector('.video-bar').hidden = !(text.hidden = true);
+   const playing = once('playing');
+   button.click();
+   await playing;
+ };
+ let loads = 0, read;
+ document.addEventListener('loadstart', () => loads++, true);
+ window.fetch = (url, options) => { read = [url, options.headers.Range]; return original(url, options); };
+ const loaded = once('loadedmetadata');
+ fail(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED);
+ await loaded;
+ delete video.error;
+ window.fetch = original;
+ if (read[0] !== source || read[1] !== 'bytes=0-0') return 'read';
+ if (video.hidden || !text.hidden) return 'The text shows after the server comes back';
+ const second = textShown();
+ fail(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED);
+ await second;
+ delete video.error;
+ await refresh();
+ await refresh();
+ if (document.querySelector('video') !== video || !video.hidden) return 'A refresh drops the text';
+ if (loads !== 1) return 'A failed file loads again: ' + loads;
+ for (const status of [404, 416]) {
+   await play();
+   window.fetch = async () => new Response(null, {status});
+   const missing = textShown();
+   fail(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED);
+   await missing;
+   delete video.error;
+   window.fetch = original;
+   if (!video.hidden || !video.paused || loads !== 1) return 'missing file: ' + status;
+ }
+ await play();
+ const again = once('loadstart'), playing = once('playing');
+ fail(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED);
+ await again;
+ delete video.error;
+ await playing;
+ if (video.hidden || loads !== 2) return 'Play permits one more load';
+ const list = document.querySelector('[data-images]'), seconds = list.dataset.requestTimeoutSeconds;
+ list.dataset.requestTimeoutSeconds = '0.05';
+ window.fetch = (_url, {signal}) => new Promise((_, reject) =>
+   signal.addEventListener('abort', () => reject(signal.reason)));
+ const paused = once('pause');
+ fail(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED);
+ await paused;
+ delete video.error;
+ window.fetch = original;
+ list.dataset.requestTimeoutSeconds = seconds;
+ if (video.hidden || !text.hidden) return 'time limit';
+ const unknown = textShown();
+ video.src = location.pathname;
+ await unknown;
+ if (!video.hidden || text.hidden) return 'unknown format';
+ const restored = once('loadeddata');
+ video.src = source;
+ await restored;
+ await play();
+ fail(MediaError.MEDIA_ERR_DECODE);
+ if (!video.hidden || text.hidden || !video.paused) return 'failure';
+ await refresh();
+ const feedback = document.querySelector('textarea');
+ feedback.value = 'Keep the signal.';
+ feedback.dispatchEvent(new Event('input', {bubbles:true}));
+ return [document.querySelector('video') === video, video.hidden, text.hidden];
+})()"""), [True, True, False])
+        images.delete(self.root, record["id"])
+        self.assertEqual(run("""(async () => {
+ const video = document.querySelector('video');
+ await probe.refresh();
+ const draft = document.querySelector('[data-image-draft]');
+ return [document.querySelector('[data-linked-picture] video') === video, !!draft.querySelector('video'),
+         draft.querySelector('textarea').value, document.querySelectorAll('video').length];
+})()"""), [True, False, "Keep the signal.", 1])
 
     def test_held_approval_replies_before_a_slow_recipient_and_deduplicates_replays(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
@@ -5503,7 +5903,7 @@ async function pasteImage(id, png, scenario) {
                                     (35, 5, 75), (75, 6, 155), (155, 7, 315),
                                     (315, 8, 615), (614, 8, 615), (615, 9, 915)):
                 clock.return_value = now
-                images.recover_answers(self.root, retries, maintenance)
+                self.assertFalse(images.recover_answers(self.root, retries, maintenance))
                 self.assertEqual(send.call_count, calls)
                 self.assertEqual(retries[address].due, due)
         self.assertFalse(first_index.exists())

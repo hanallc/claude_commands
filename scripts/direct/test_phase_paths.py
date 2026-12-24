@@ -92,6 +92,9 @@ class WorkFolderTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = phase_paths.phase_directory(self.run_folder, "/")
 
+    def test_the_run_folder_gives_itself(self) -> None:
+        self.assertEqual(phase_paths.run_directory(self.run_folder), self.run_folder)
+
     def test_a_unit_named_phases_has_its_own_run_folder(self) -> None:
         unit = self.unit.with_name(phase_paths.PHASES_DIR)
         for name in ("L2899", "L2899/reviewer"):
