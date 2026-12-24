@@ -504,12 +504,15 @@ class ListPageDeliveryTests(ListPageFixture):
             self.studio_review_check(r"""
  const detail=await openRow(row(2));
  detail.querySelector('[data-list-linked-card]').click();
- const overlay=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
- const form=()=>recordDetails(overlay).querySelector('[data-studio-question-card] [data-review-form]');
+ const overlay=()=>dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const form=()=>overlay() && recordDetails(overlay())?.querySelector('[data-studio-question-card] [data-review-form]');
  await until(form);
  const original=form(),words=original.elements.feedback;
  words.value='Does this layout fit on a phone?';words.dispatchEvent(new Event('input'));
  original.querySelector('[value="question"]').click();
+ await until(()=>!dialog.open);
+ await openRow(row(2));
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
  await until(()=>form() && form()!==original);
  const status=form().querySelector('[data-send-status]');
  check(dialog.open && status.hidden,'The new form shows no delivery failure.');
@@ -1785,7 +1788,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const missing=snapshot.cloneNode(true);
  item(missing).remove();
  applyListSnapshot(missing);
- check(recordIsOpen(item(document)),'The refresh keeps the row until the server confirms its words.');
+ check(item(document) && recordIsOpen(item(document))===(action==='tell'),
+  'The refresh keeps the row until the server confirms its words.');
  const replacement=snapshot.cloneNode(true);
  item(replacement).dataset.detailRevision='replacement';
  if(readonly) item(replacement).querySelector('[data-feedback-form]').remove();
@@ -1856,8 +1860,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def check_studio_saved_actions(self, item: list_records.ListItem) -> None:
         steps = r'''
- const view=document.querySelector('[data-record-inline-view]');
- const detail=()=>view.querySelector('[data-record-inline-detail]');
+ const detail=()=>document.querySelector('[data-record-inline-view] [data-record-inline-detail]');
  const list=()=>document.querySelector('[data-list]');
  const refresh=async()=>{
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
@@ -1883,6 +1886,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const result={item_state:'Working',unread:'false',detail_revision:'saved',delivery_pending:true,delivery:'fixture-delivery'};
  if(!ask) result.detail_html=body(savedBody);
  finishPost(result);await flush();
+ if(ask) await openItem();
  check(detail().textContent.includes(savedBody),'The confirmed save appears immediately.');
  const shown=list(),reads=pageReads;
  refreshMarkup=fresh('during','Delivery in progress.');

@@ -89,7 +89,7 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
            text: Callable[[str], str]) -> tuple[str, str]:
     href = page_frame.list_item_fragment(keeper, item.number, only_item=True)
     number = item_links.studio_dialog_link(href, f"#{item.number}", style=' class="list-number-reference"')
-    question = item_links.studio_dialog_link(href, "Ask a question")
+    question = item_links.studio_dialog_link(href, "Ask a question", style=item_links.ASK_LINK)
     rows: list[str] = []
     times: list[float] = []
     for wait in decisions(keeper, item, names):

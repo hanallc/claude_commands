@@ -9105,6 +9105,69 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(self.command(*args), (1, "", f"the_list: no List folder for keeper {missing}\n"))
                 self.assertFalse(list_records.folder(missing).parent.exists())
 
+    def test_a_question_of_nate_takes_only_older_requests_out_of_needs_me(self) -> None:
+        def at(minutes: int) -> datetime:
+            return START + timedelta(minutes=minutes)
+
+        def ask_for(kind: list_records.AskKind, item: list_records.ListItem, minutes: int) -> None:
+            with patch.object(the_list, "now", return_value=at(minutes)):
+                _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what="Publish the report.",
+                                     why="The meeting needs it.", config=False, requester=MORTY.id, source="morty")
+
+        def shown(item: list_records.ListItem) -> tuple[bool, int, int]:
+            """Read the place in Needs me, its asks and its Go rows from the full record and from its published row."""
+            full = list_records.load(MORTY.id, item.id)
+            rows = the_list.display_projected_list_records(
+                lambda row: row.studio.display,
+                lambda _keeper, _item, _row: self.fail("The published row must be current."), only_keeper=MORTY.id)
+            published, = (row for row in rows if row.id == item.id)
+            self.assertTrue(published.display_only)
+            members = staff.snapshot()
+            results = {(the_list.needs_nate(row, members, parked=False, asked_after_park=False),
+                        len(the_list.needs_me_asks(row, members)), len(the_list.go_requests(row, members)))
+                       for row in (full, published)}
+            result, = results
+            return result
+
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        marked = frozenset({list_records.ItemMark.NEEDS_ME})
+        for name, kind, marks, before in (
+            ("approval", list_records.AskKind.APPROVAL, list_records.NO_ITEM_MARKS, (True, 1, 0)),
+            ("Go", list_records.AskKind.GO, list_records.NO_ITEM_MARKS, (False, 0, 1)),
+            ("mark", None, marked, (True, 0, 0)),
+            ("mark and Go", list_records.AskKind.GO, marked, (True, 0, 1)),
+        ):
+            with self.subTest(name):
+                with patch.object(the_list, "now", return_value=START):
+                    item = self.add(changes={"state": list_records.ItemState.WORKING})
+                    if marks:
+                        _ = the_list.update(MORTY.id, item.id, {"marks": marks, "needs_me_sentence": "Read the report."},
+                                            source="morty")
+                if kind is not None:
+                    ask_for(kind, item, 1)
+                self.assertEqual(shown(item), before)
+                with patch.object(the_list, "now", return_value=at(2)):
+                    _ = list_question_delivery.ask_question(
+                        MORTY.id, item.id, list_records.PageRequest(f"ask-{item.id}", "question", "Which report?"), status)
+                self.assertEqual(shown(item), (False, 0, 0))
+                asked = list_records.load(MORTY.id, item.id)
+                self.assertEqual((len(the_list.answerable_asks(asked, staff.snapshot())), asked.marks),
+                                 (0 if kind is None else 1, marks))
+                # A request that opens after his question shows at once.
+                ask_for(list_records.AskKind.APPROVAL, item, 3)
+                later = 1 if kind is list_records.AskKind.GO else 0
+                self.assertEqual(shown(item), (True, 1 + (kind is list_records.AskKind.APPROVAL), later))
+                with patch.object(the_list, "now", return_value=at(4)):
+                    _ = list_question_delivery.ask_question(
+                        MORTY.id, item.id, list_records.PageRequest(f"again-{item.id}", "question", "Which part?"), status)
+                self.assertEqual(shown(item), (False, 0, 0))
+                with patch.object(the_list, "now", return_value=at(5)):
+                    for question in ("Q1", "Q2"):
+                        code, _, error = self.command("answer", item.id, "--question", question, "--text", "The first one.")
+                        self.assertEqual((code, error), (0, ""))
+                self.assertEqual(shown(item)[1:], (1 + (kind is list_records.AskKind.APPROVAL), later))
+                self.assertTrue(shown(item)[0])
+
     def test_page_mark_read_keeps_a_waiting_item_with_an_open_question(self) -> None:
         item = self.add(changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
         status = change_page.DeliveryStatus(self.root / "reviews")

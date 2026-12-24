@@ -458,7 +458,7 @@ def has_question_to_me(entry: ListRecord, *, parked: bool, chip: ListChip, open_
         return False
     if chip is ListChip.QUESTION or has_work_question(entry):
         return True
-    if conversation_membership(entry.item) is not None or not the_list.has_open_question_to_nate(entry.item):
+    if conversation_membership(entry.item) is not None or not the_list.question_needs_nate(entry.item):
         return False
     return (chip is ListChip.NEEDS_ME and open_ask) or (chip is ListChip.ANSWERED and (open_ask or not parked))
 
@@ -2374,7 +2374,9 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
     noted = unapplied_saves.lost_goes(entry.keeper, entry.item.id) if given else set[str]()
     boxes = [box for ask in given if ask.ask_id not in noted and (box := given_go_html(entry.item, ask, names))]
     row_id = entry.key.replace("/", "-")
-    for ask in the_list.needs_me_asks(entry.item, names.members):
+    for ask in the_list.answerable_asks(entry.item, names.members):
+        if ask.kind is list_records.AskKind.GO:
+            continue
         member = names.members.by_id(ask.target)
         assert member is not None
         recipients = choice_recipients(entry.item, ask.target) if ask.kind is list_records.AskKind.CHOICE else (member.id,)
@@ -3594,7 +3596,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     reply = item_reply(item, parked=parked, unread_reply=False,
                        open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
                        open_ask=bool(the_list.needs_me_asks(item, names.members)),
-                       agent_question=the_list.has_open_question_to_nate(item))
+                       agent_question=the_list.question_needs_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
             + needs_me + done + report + report_evidence + asks
@@ -4019,7 +4021,7 @@ def plan_item_cells(row: the_list.ListProjection, today: datetime, members: staf
     reply = item_reply(item, parked=plan_panel.parked(item, row.studio.facts, today), unread_reply=row.summary.has_unread_reply,
                        open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
                        open_ask=bool(the_list.needs_me_asks(item, members)),
-                       agent_question=the_list.has_open_question_to_nate(item), open_followup=row.studio.facts["followup"])
+                       agent_question=the_list.question_needs_nate(item), open_followup=row.studio.facts["followup"])
     badge = item_state_badges(item, reply.state_pill, show_saved_answer=False, definition=definition)
     return plan_panel.cells(row.summary, badge, item_link_target(row.summary.keeper, row.summary).fragment())
 
@@ -4810,7 +4812,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     replies = unread_item_replies(item, changes)
     asked_after_park = parked and the_list.asked_after_park(item)
     open_ask = bool(the_list.needs_me_asks(item, members))
-    agent_question = the_list.has_open_question_to_nate(item)
+    agent_question = the_list.question_needs_nate(item)
     unread_reply = bool(replies)
     reply = item_reply(item, parked=parked and not asked_after_park, unread_reply=unread_reply,
                        open_question=open_question, open_ask=open_ask, agent_question=agent_question)
@@ -6419,7 +6421,8 @@ def save_go_no(root: Path, body: str, *, replay: bool = False, token_checked: bo
         for ask in item.asks:
             if ask.ask_id == ask_id and isinstance(ask.status, list_records.GoClosedNo):
                 return GoNo(keeper, item, ask)
-    if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
+    if not any(ask.ask_id == ask_id and ask.kind is list_records.AskKind.GO
+               for ask in the_list.answerable_asks(item, staff.snapshot())):
         raise the_list.ActionChanged("This request is no longer open.")
     closed = the_list.close_go_no(keeper, identity, ask_id, source="nate")
     unapplied_saves.clear(root, keeper, identity, ask_id)
@@ -7745,7 +7748,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         asked_after_park = parked and row_facts["asked_after_park"]
         needs_me = the_list.needs_nate(entry.item, members, parked=parked, asked_after_park=asked_after_park)
         open_ask = bool(the_list.needs_me_asks(entry.item, members))
-        agent_question = the_list.has_open_question_to_nate(entry.item)
+        agent_question = the_list.question_needs_nate(entry.item)
         open_followup = row_facts["followup"]
         answered_to_nate = the_list.answered_question_to_nate(entry.item)
         unread_reply = bool(replies)
@@ -8081,6 +8084,23 @@ min-height:0;border:0}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;
 max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{flex:1;height:0}
+[data-list-review-dialog][data-ask-box][open]{display:grid;grid-template-columns:1fr auto auto;gap:12px;align-items:center;
+width:min(560px,calc(100% - 24px));height:fit-content;margin:0;padding:16px;border:1px solid var(--line);border-radius:12px}
+[data-ask-box] .list-review-heading,[data-ask-box] [data-list-linked-overlay],
+[data-ask-box] [data-list-linked-overlay] :has([data-ask-keep]){display:contents!important}
+[data-ask-box] [data-list-linked-overlay] :not(:has([data-ask-keep]),[data-ask-keep],[data-ask-keep] *,
+[data-ask-keep]~:is(.paste-image-previews,.paste-image-status,.paste-image-errors),
+[data-ask-keep]~:is(.paste-image-previews,.paste-image-status,.paste-image-errors) *){display:none!important}
+[data-list-review-dialog][data-ask-box] .list-review-heading h2{position:static;order:0;grid-column:1/-1;width:auto;height:auto;margin:0;overflow:visible;clip:auto;clip-path:none;white-space:normal;
+font-size:14px;line-height:20px;font-weight:600;color:var(--ink-2)}
+[data-list-review-dialog][data-ask-box] textarea[data-ask-keep]{order:1;grid-column:1/-1;box-sizing:border-box;width:100%;min-height:96px;margin:0;padding:12px 14px;
+border:1px solid #4a4944;border-radius:8px;background:var(--bg);color:var(--ink)}
+[data-ask-box] [data-ask-keep]~:is(.paste-image-previews,.paste-image-status,.paste-image-errors){order:2;grid-column:1/-1;margin:0}
+[data-ask-box] [data-send-status][data-ask-keep]{order:3;margin:0}
+[data-ask-box] .list-review-close{order:4;grid-column:2}
+[data-ask-box] button[data-ask-keep]{order:5;grid-column:3;margin:0}
+[data-list-review-dialog][data-ask-box] :is(.list-review-close,button[data-ask-keep]){min-height:36px;padding:4px 14px;font-size:14px;line-height:20px}
+[data-ask-box=loading]::before{content:'Loading the item…';color:var(--ink-2)}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
@@ -10954,18 +10974,31 @@ function bindStudioQuestion(item,card,form,view){
   const key=item.dataset.key;
   const draftKey=reviewFormKey(form);
   const submittedDraft=rememberReviewDraft(form,true);
-  const closes=action==='answer';
+  const asks=action==='question',closes=action==='answer' || asks;
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
   const preview=closes && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{undoPressed(){
+   if(!asks) return;
+   stops.askEnded(key,false);
+   preview?.restore();
+   tableView.applyAction();
+   return ()=>{stops.ask(key);preview?.hide();};
+  }});
   tableView.startAction(resultItem,{questionKey});
-  let saved=false;
+  let saved=false,failure='';
   startListSave();
   showNotice('');
+  if(asks){
+   // The item closes at the press. Its row shows the result of the save.
+   stops.ask(key);
+   (preview ?? hold).hide();
+   view.closeCard(key);
+   focusAfterAsk(key);
+  }
   const refuse=async reason=>{
-   const message=reason;
+   const message=failure=reason;
    tableView.showActionResult(resultItem,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
-   if(view!==tableView){
+   if(view!==tableView && !asks){
     showNotice(message);
     await refreshRefusedListOverlay(item,view,{questionKey});
    }
@@ -10985,13 +11018,13 @@ function bindStudioQuestion(item,card,form,view){
    },
    saved:()=>closes ? undefined : loadStudioQuestion(item,card,view),
    refused:()=>{},
-   failed:refuse,unconfirmed:showNotice,
+   failed:refuse,unconfirmed:asks ? refuse : showNotice,
    undone:message=>{
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
    recover:async reason=>{
-    if(view===tableView) await loadStudioQuestion(item,card,view);
+    if(view===tableView && !asks) await loadStudioQuestion(item,card,view);
     await refuse(reason);
    },
    finished:()=>{
@@ -11001,11 +11034,12 @@ function bindStudioQuestion(item,card,form,view){
     else if(closes && !preview) holdCard(resultItem).hide();
     saving--;
     view.preserveRecordRowTop(()=>{
-     if(saved && closes){
+     if(saved && closes && !asks){
       view.closeCard(key,{focusShow:true});
-     }else if(!saved && form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
+     }else if(!saved && (asks || form.isConnected)){setCardSubmitting(form,false);form.syncSendLabels();}
      view.applyAction();
     });
+    if(asks) void stops.askEnded(key,saved,failure);
     refreshAfterListSave(saved);
    },
   });
@@ -11107,8 +11141,11 @@ const waitsHeading=()=>content.querySelector('[data-waits-heading]');
 const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  openItem:link=>{
   const key=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
-  if(key) void showListCard(key,link.textContent,{key,restore:()=>link.focus({preventScroll:true})},{readMissing:true});
+  if(!key) return;
+  const ask=link.hasAttribute('data-list-ask') ? {link,question:link.closest('[data-action]').dataset.action} : undefined;
+  void showListCard(key,link.textContent,{key,restore:()=>link.focus({preventScroll:true})},{readMissing:true,ask});
  },
+ itemKey:key=>resolveListKey(content,key),
  itemRoot:()=>listOverlay,dialog:()=>reviewDialog,seconds:()=>content.dataset.refreshSeconds,
  // A Studio card host shows one item, so it reads no rows.
  enabled:!window.frameElement?.hasAttribute('data-studio-card-host'),
@@ -12219,6 +12256,16 @@ function bindFeedbackForm(form,view=tableView){
     retiredDraft=true;
     if(clearWords) persistDraft();
    };
+   startListSave();
+   if(asksQuestion){
+    // The item closes at the press. Its row shows the result of the save.
+    const row=view===tableView ? item : rowIn(content,key);
+    view.closeCard(key);
+    if(row){
+     if(row!==item){item=row;confirmed=confirmation();}
+     if(view!==tableView){view=tableView;view.closeCard(key);}
+    }
+   }
    const request=view.startItemRequest(key);
    latestListRequests.set(key,request);
    const latestRequest=()=>latestListRequests.get(key)===request;
@@ -12230,7 +12277,6 @@ function bindFeedbackForm(form,view=tableView){
     if(tableRow && tableView.actionNotice(tableRow)===previousReport.message)
      tableView.showActionResult(tableRow,undefined,'Item '+tableRow.dataset.number,{kind:'success',message:''});
    }
-   startListSave();
 ''', WorkPreview(r'''   let planReleased=false,planReads=0;
    const pendingPlan=async result=>{
     if(!result.plan_pending){
@@ -12259,7 +12305,7 @@ function bindFeedbackForm(form,view=tableView){
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
    let refreshRefusal=false;
    let refreshListToken=false;
-   let repairDelivered=false,pendingRepairDelivery;
+   let repairDelivered=false,pendingRepairDelivery,askFailure='';
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const unparking=action==='unpark';
@@ -12291,7 +12337,7 @@ function bindFeedbackForm(form,view=tableView){
    const chips=action==='choose-mockup' ? form.querySelectorAll('.mockup-setting button') : [];
    for(const chip of chips) chip.setAttribute('aria-pressed',String(chip===submitter));
 '''), r'''   const startSubmission=()=>{
-    ''', WorkPreview(r'''if(action!=='approve-plan') '''), r'''setCardSubmitting(form,true,recordDetails(item));
+    ''', WorkPreview(r'''if(action!=='approve-plan') '''), r'''setCardSubmitting(form,true,asksQuestion ? form : recordDetails(item));
     if(closesItem) closingListForms.add(form);
     else if(changesPriority) priority=beginPrioritySave(item,action);
     else syncPriorityButton(item,form);
@@ -12322,8 +12368,10 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    // An answer to a request in Needs me leaves the list. Other words keep the item in its place.
+   // All shows each item, so a question keeps its item there.
    const keepChoiceDraft=action==='tell' && recordDetails(item).querySelector('.list-ask [name="answer"]');
-   const staysInPlace=keepChoiceDraft || (action==='tell' || asksQuestion) && !['needs-me','question'].includes(listRowChip(item.dataset));
+   const staysInPlace=keepChoiceDraft || (action==='tell' || asksQuestion) && !['needs-me','question'].includes(listRowChip(item.dataset)) ||
+    asksQuestion && view===tableView && closedRowsSelection?.active.show==='all';
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
 ''', WorkPreview(r'''   if(action==='approve-plan'){
     if(view===tableView) keepInShow(item);
@@ -12355,6 +12403,15 @@ function bindFeedbackForm(form,view=tableView){
     view.applyAction();
    };
    const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!unparking && !rejectsRepair && !staysInPlace,undoPressed(){
+    if(asksQuestion){
+     stops.askEnded(key,false);
+     if(staysInPlace) restoreAnswering();
+     else view.applyAction();
+     return ()=>{
+      stops.ask(key);
+      if(staysInPlace) showAnswering();
+     };
+    }
     if(staysInPlace){restoreAnswering();return showAnswering;}
     if(rejectsRepair){
      if(stateBeforeRepair!==undefined) showListState(item,stateBeforeRepair);
@@ -12377,6 +12434,12 @@ function bindFeedbackForm(form,view=tableView){
     };
    }});
    if(action==='schedule' || usesWords || carriesActionWords) bindPictures(hold,pictures);
+   if(asksQuestion){
+    stops.ask(key);
+    if(staysInPlace) showAnswering();
+    else hold.hide();
+    focusAfterAsk(key);
+   }
    let questionIcon,hidUnread=false;
    const previewSave=stored=>{
     if(!stored) return;
@@ -12663,6 +12726,8 @@ function bindFeedbackForm(form,view=tableView){
      view.preserveRecordRowTop(()=>{
       const currentForm=reopened && recordDetails(view.openItem)?.querySelector('[data-feedback-form]');
       (currentForm?.applySavedState ?? applySavedState)(result,{metadataOnly:!reopened});
+      // The item closed at the press. Its next opening shows the saved question.
+      if(asksQuestion && !reopened) presentListDetail(item,result,view);
       showSavedActionResult(result);
      });
      return;
@@ -12720,6 +12785,7 @@ function bindFeedbackForm(form,view=tableView){
     refreshListToken=refused && error.message===listTokenRefusal;
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
     const undone=error instanceof SendUndone;
+    if(!undone) askFailure=error.message;
     const unknownRead=questionRead && !saved && !refused && !undone;
     if(!latestRequest()){
      if(unknownRead) reportReadFailure(error);
@@ -12810,7 +12876,7 @@ function bindFeedbackForm(form,view=tableView){
      if(restore) restoreLink?.();
      if(!confirmedByReadback){
       refreshRefusal=refused && !undone;
-      if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
+      if(!stale && !asksQuestion && (refused || hidUnread) && !view.opened.size) view.openCard(key);
       const refusedWords=data.get('words') || data.get('schedule_words');
       if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim() ||
        error.message===''' + json.dumps(the_list.QUESTION_CHANGED_REFUSAL) + r'''){
@@ -12830,6 +12896,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    finally{
     if(hold.restore()) view.applyAction();
+    if(asksQuestion) void stops.askEnded(key,saved && !notApplied,askFailure);
     const submitted=drafts.get(key);
     if(submitted?.stamp===stampAtSubmit){
      if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
@@ -14295,6 +14362,7 @@ function pushOverlay(){
  overlayURL=location.href;
 }
 function showListReviewDialog(){
+ endAskBox();
  if(reviewDialog.open) return;
  pushOverlay();
  restoreDialogHost=fitReviewDialog();
@@ -14302,6 +14370,7 @@ function showListReviewDialog(){
  syncReviewOpen();syncReviewFullscreen();
 }
 function closeListReviewDialog(){
+ endAskBox();
  // An immediate replacement keeps the entry and its new frame navigation.
  if(overlayURL) queueMicrotask(()=>{
   if(reviewDialog.open || !overlayURL) return;
@@ -14626,7 +14695,71 @@ async function readListRow(key,signal=listRequestSignal()){
  return rowIn(list,key);
 }
 
-async function showListCard(key,label,returnFocus,{readMissing=false,answer}={}){
+// The question box is the item dialog with only the words and the question button of the item.
+let askBox=null;
+function startAskBox({link,question}){
+ const row=link.closest('.wait-item,[data-action]') ?? link;
+ const {left,bottom}=link.getBoundingClientRect(),{top}=row.getBoundingClientRect();
+ // The heading names the item, because the box covers other rows.
+ reviewTitle.textContent=row.querySelector('h2')?.textContent.trim() || reviewTitle.textContent;
+ askBox={left,top,bottom,question,form:null,observer:new MutationObserver(drawAskBox)};
+ reviewDialog.dataset.askBox='loading';
+ reviewClose.textContent='Cancel';
+ askBox.observer.observe(listOverlay,{childList:true,subtree:true,attributes:true,attributeFilter:['data-loaded']});
+ placeAskBox();
+}
+function placeAskBox(){
+ const place=(start,size,space)=>Math.max(12,Math.min(start,space-size-12))+'px';
+ reviewDialog.style.left=place(askBox.left,reviewDialog.offsetWidth,innerWidth);
+ const height=reviewDialog.offsetHeight,below=askBox.bottom+8,above=askBox.top-height-8;
+ // The box opens above its row if the space below the link is too small.
+ reviewDialog.style.top=place(below+height+12>innerHeight && above>=12 ? above : below,height,innerHeight);
+}
+function askForm(detail,question){
+ const asks=form=>form?.querySelector('button[value="question"]') ? form : null;
+ const card=question ? detail.querySelector('[data-studio-question-card="'+CSS.escape(question)+'"]') : null;
+ return asks(card?.querySelector('[data-review-form]')) ?? asks(detail.querySelector('[data-feedback-form]')) ??
+  asks([...detail.querySelectorAll('[data-studio-question-card] [data-review-form]')].find(asks));
+}
+function drawAskBox(){
+ if(!askBox || askBox.form?.isConnected) return;
+ const item=activeListCard()?.item;
+ if(!item) return;
+ const detail=recordDetails(item),form=askForm(detail,askBox.question);
+ if(!form){
+  if(detail.querySelector('[data-list-loading]:not(.record-row-status),[data-loaded="loading"]')) return;
+  // Without a question form, the item shows in full.
+  endAskBox();
+  return;
+ }
+ askBox.form=form;
+ const words=form.elements.words ?? form.elements.feedback;
+ const editor=form.querySelector('[data-refusal-editor]');
+ if(editor) editor.hidden=false;
+ const status=form.querySelector('[data-send-status]') ?? form.closest('[data-studio-question-card]')?.querySelector('[data-send-status]');
+ for(const part of [words,form.querySelector('button[value="question"]'),status]) part?.setAttribute('data-ask-keep','');
+ reviewDialog.dataset.askBox='ready';
+ placeAskBox();
+ words.focus({preventScroll:true});
+}
+function endAskBox(){
+ if(!askBox) return;
+ askBox.observer.disconnect();
+ askBox=null;
+ delete reviewDialog.dataset.askBox;
+ reviewDialog.style.left=reviewDialog.style.top='';
+ for(const part of listOverlay.querySelectorAll('[data-ask-keep]')) part.removeAttribute('data-ask-keep');
+ reviewClose.textContent='Close';
+}
+/** Move the focus from a question that left to its item, or to the next item. */
+function focusAfterAsk(key){
+ const active=document.activeElement;
+ if(!listOwnsFocus() || activeDialogCard || active!==document.body && active.getClientRects().length) return;
+ const row=rowIn(content,key);
+ if(row && !row.hidden) visibleRowControl(row)?.focus({preventScroll:true});
+ else focusAfterQuestion(row);
+}
+async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}={}){
  const previous=activeDialogCard,previousReview=activeReview();
  if(previousReview?.frame.hasAttribute('data-saving')) return;
  const removePreviousReview=()=>{
@@ -14654,6 +14787,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer}={})
  reviewTitle.textContent=label;
  reviewClose.disabled=false;
  showListReviewDialog();
+ if(ask) startAskBox(ask);
  reviewClose.focus({preventScroll:true});
  if(!source && (readMissing || closedKeys.has(resolveListKey(content,key)))){
   const status=document.createElement('p');
@@ -14697,7 +14831,9 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer}={})
    const form=question.querySelector('[data-review-form]');
    if(question.dataset.loaded==='ready' && form) bindStudioQuestion(item,question,form,card.view);
   }
+  drawAskBox();
  }else{
+  endAskBox();
   const notice=document.createElement('p');
   notice.role='status';
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
@@ -15498,7 +15634,8 @@ document.addEventListener('click',event=>{
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
   if(key){
    event.preventDefault();
-   void showListCard(key,link.textContent,reviewLinkFocus(link));
+   void showListCard(key,link.textContent,reviewLinkFocus(link),
+    {ask:link.hasAttribute('data-list-ask') ? {link,question:''} : undefined});
   }
   return;
  }

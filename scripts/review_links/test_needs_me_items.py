@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import runpy
 from contextlib import redirect_stderr, redirect_stdout
 import re
@@ -14,9 +15,12 @@ from typing import cast
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode
 
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_destination, list_exchange, list_records, list_settings, staff, the_list
 from scripts.review_links import change_page, go_ledger, list_page, needs_me_items, staff_names
 from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.list_page_test_support import DWIGHT, ListPageFixture, MORTY, NOW, OTHER, OWNER
 
 
@@ -1497,6 +1501,86 @@ window.reloadRetries=async row=>{
  const order=[...document.querySelectorAll('.list-table tbody[data-list-item]:not([hidden])')].map(r=>r.dataset.number).join();
  check(order===window.firstOrder,'Restore All after the refresh. '+order+' vs '+window.firstOrder);
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the way of a question from its row.")
+    def test_question_leaves_needs_me_until_its_answer(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions")}))
+        items = {number: self.add(title, number=number) for number, title in ((1, "Publish the report"), (2, "Start the report"))}
+        with patch.object(the_list, "now", return_value=NOW-timedelta(days=1)):
+            _ = self.request(1)
+            _ = the_list.add_ask(MORTY.id, "L2", kind=list_records.AskKind.GO, target=OWNER.id, what="Start the report.",
+                                 why="The meeting needs it.", config=False, requester=MORTY.id, source=MORTY.name)
+        helpers = r"""
+ window.shown=node=>Boolean(node?.getClientRects().length);
+ window.needsMeCount=()=>Number(document.querySelector('#filter-show-needs-me').dataset.filterCount);
+ window.place=NUMBER===1 ? ()=>row(1).querySelector('.wait-item') :
+  ()=>document.querySelector('[data-stops-now] article:has([data-go-box-form])');
+ window.askLink=()=>[...place()?.querySelectorAll('a') ?? []].find(link=>link.textContent==='Ask a question');
+ window.askWords=()=>dialog.querySelector('textarea:is([name=words],[name=feedback])');
+ window.boxReady=()=>dialog.open && shown(askWords()) && document.activeElement===askWords() &&
+  document.querySelector('#list-review-title').offsetHeight>1;
+ window.undoButton=()=>document.querySelector('[data-send-undo] button');
+ window.sendQuestion=()=>[...dialog.querySelectorAll('button')].find(button=>shown(button) && button.textContent==='Ask question').click();
+ document.querySelector('#filter-show-needs-me').click();
+"""
+        open_box = "askLink().scrollIntoView({block:'center'});window.linkArea=askLink().getBoundingClientRect();window.rowTop=askLink().closest('.wait-item,[data-action]').getBoundingClientRect().top;askLink().click();"
+        leaves = r"""
+ sendQuestion();
+ check(!dialog.open,'The press closes the box.');
+ check(!shown(place()),'The press takes the row away.');
+ check(needsMeCount()===START-1,'The press changes the count: '+needsMeCount());
+"""
+        # A read that started before the answer can still run. Ask again until the answer shows.
+        refresh = r"""
+ setInterval(()=>{
+  dispatchEvent(new Event('focus'));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ },500);
+"""
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
+            for number, item in items.items():
+                with self.subTest(number=number):
+                    _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(helpers.replace("NUMBER", str(number)))
+                    self.studio_wait("shown(askLink())")
+                    start = self.studio_evaluate("needsMeCount()")
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady()")
+                    self.studio_review_check(r"""
+ const visible=dialog.innerText.trim().split(/\s*\n\s*/).join();
+ check(visible===['Publish the report','Start the report.'][NUMBER-1]+',Cancel,Ask question','Show only the question box: '+visible);
+ const area=dialog.getBoundingClientRect();
+ const gap=Math.min(Math.abs(area.top-linkArea.bottom),Math.abs(rowTop-area.bottom));
+ check(gap<24 && area.height<260,'Show the box at its row: '+JSON.stringify([linkArea,rowTop,area]));
+ askWords().value='Which totals?';askWords().dispatchEvent(new Event('input',{bubbles:true}));
+ askWords().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ check(!dialog.open && shown(place()),'Escape closes the box and keeps the row.');
+ check(document.activeElement===askLink(),'Escape returns the focus to the button.');
+""".replace("NUMBER", str(number)))
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady() && askWords().value==='Which totals?'")
+                    self.studio_review_check(leaves.replace("START", str(start)))
+                    self.studio_wait("undoButton()")
+                    self.studio_review_check("undoButton().click();")
+                    self.studio_wait(f"shown(place()) && needsMeCount()==={start} && !document.querySelector('[data-send-undo]')")
+                    self.assertEqual(list_records.load(MORTY.id, item.id).questions, ())
+                    _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+                    self.studio_review_check(open_box)
+                    self.studio_wait("boxReady() && askWords().value==='Which totals?'")
+                    self.studio_review_check(leaves.replace("START", str(start)))
+                    self.studio_wait("!document.sendActive() && !document.querySelector('[data-send-undo]')")
+                    asked, = list_records.load(MORTY.id, item.id).questions
+                    self.assertEqual((asked.words, asked.answer), ("Which totals?", None))
+                    self.assertEqual(len(the_list.open_asks(list_records.load(MORTY.id, item.id))), 1)
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(helpers.replace("NUMBER", str(number)))
+                    self.assertEqual(self.studio_evaluate("[needsMeCount(),shown(place())]"), [cast(int, start)-1, False])
+                    self.answer_studio_question(item)
+                    self.studio_review_check(refresh)
+                    self.studio_wait(f"shown(place()) && needsMeCount()==={start}")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks simultaneous approvals.")
     def test_approval_forms_share_pending_and_saved_answers(self) -> None:

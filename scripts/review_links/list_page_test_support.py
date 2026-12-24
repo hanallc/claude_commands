@@ -3326,6 +3326,13 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   return {id:request.get('request'),token:request.get('token')};
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
+ // A question closes the item at the press, so a later step opens it again.
+ const openItem=async()=>{
+  const current=document.querySelector('[data-number="OPEN_NUMBER"]');
+  if(!recordIsOpen(current)) current.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(current).querySelector('[data-feedback-form]'));
+  return form=recordDetails(current).querySelector('[data-feedback-form]');
+ };
  const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
  // The page gets a reply after the outbox reads all its bytes.
  const flush=async()=>{

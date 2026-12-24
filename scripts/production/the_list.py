@@ -1753,6 +1753,7 @@ class _SavedListProjection(TypedDict):
 
 
 _LIST_PROJECTION_VERSION = 11
+_TEAM_TURN = "nate_waits_for_team"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1811,14 +1812,15 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             pending = False
             allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
             older = data["version"] != _LIST_PROJECTION_VERSION
-            if not allowed or older or tuple(data["stamp"]) != stamp:
+            turn_known = _TEAM_TURN in data["studio_fields"] or not _question_of_nate_waits(data["studio_fields"])
+            if not allowed or older or not turn_known or tuple(data["stamp"]) != stamp:
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
                 revision = hashlib.sha256(content).hexdigest()
                 # A saved unread mark must agree with the Studio unread time.
                 unread = data["fields"]["unread_since"]
-                if (allowed and revision == data["studio_facts"]["revision"]
+                if (allowed and turn_known and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
                         and (not older or (_no_work_facts(data["version"], data["fields"]["kind"], content)
@@ -1954,6 +1956,11 @@ def _cache_projection(path: Path, index_stamp: record_store.FileStamp,
         _trim_projections(limit)
 
 
+def _question_of_nate_waits(fields: Mapping[str, str]) -> bool:
+    """Tell if a published row has a question that a producer or a unit must answer."""
+    return "questions" in fields or fields.get("conversation_turn", "") not in ("", *list_exchange.ConversationTurn)
+
+
 def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListItem:
     fields = {**data["fields"], **data["studio_fields"]}
     fields.update(next_step_length=str(len(data["studio_next_step"])), latest_status_length="0",
@@ -1972,7 +1979,8 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
                     list_exchange.ConversationTurn(turn) if turn in list_exchange.ConversationTurn else staff.StaffId(turn), ())
                     if direction and turn else None)
     return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
-                   marks=read_marks(cast(object, json.loads(fields["marks"]))))
+                   marks=read_marks(cast(object, json.loads(fields["marks"]))),
+                   published_team_turn=cast(bool, json.loads(fields[_TEAM_TURN])) if _TEAM_TURN in fields else None)
 
 
 
@@ -2125,6 +2133,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
     if item.conversation is not None:
         fields["conversation_origin"] = item.conversation.origin
         fields["conversation_turn"] = item.conversation.turn
+    if _question_of_nate_waits(fields):
+        fields[_TEAM_TURN] = json.dumps(nate_waits_for_team(item))
     return fields
 
 
@@ -12573,6 +12583,64 @@ def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[
         yield partial(_staff_question_followup_refusal, item, keeper)
 
 
+def _marked_for_nate(item: ListItem) -> bool:
+    """The mark of a question item stays while its unit answers nate, so the turn of the conversation decides."""
+    return ItemMark.NEEDS_ME in item.marks and (
+        item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY)
+
+
+def _mark_request_time(item: ListItem) -> Timestamp:
+    """Find the latest start of the Needs me mark or of its sentence."""
+    latest: Timestamp = NoTimestamp.UNSET
+    marked = False
+    for event in item.log:
+        if not isinstance(event.what, FieldChange):
+            continue
+        fields = event.what.fields
+        if "marks" in fields:
+            active = ItemMark.NEEDS_ME in fields["marks"]
+            if active and not marked:
+                latest = event.time
+            marked = active
+        if fields.get("needs_me_sentence"):
+            latest = event.time
+    return latest
+
+
+def nate_waits_for_team(item: ListItem) -> bool:
+    """Tell if nate's open question is newer than each ask, mark and question that waits for him.
+
+    Needs me, its Go rows and all its counts use this rule. A request after his question shows at once.
+    A request with no recorded time also shows.
+    """
+    if item.published_team_turn is not None:
+        return item.published_team_turn
+    asked = [moment for question in item.questions
+             if question.answer is None and (moment := _stored_moment(question.asked_at)) is not None]
+    if item.conversation is not None and item.conversation.turn is not list_exchange.ConversationTurn.CLOSED:
+        asked += [message.time for message in item.conversation.waiting() if isinstance(message.time, datetime)]
+    exchanges = displayed_exchanges(item)
+    asked += [exchange.asked_at for exchange in exchanges
+              if exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+              and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN and isinstance(exchange.asked_at, datetime)]
+    if not asked:
+        return False
+    requests: list[Timestamp | list_exchange.TimeNotRecorded] = [ask.opened for ask in open_asks(item)]
+    if _marked_for_nate(item):
+        requests.append(_mark_request_time(item))
+    if has_open_question_to_nate(item):
+        requests += [exchange.asked_at for exchange in exchanges
+                     if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                     and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN]
+    newest = max(asked)
+    return all(isinstance(moment, datetime) and moment < newest for moment in requests)
+
+
+def question_needs_nate(item: ListItem) -> bool:
+    """Tell if an agent's question waits for nate and he waits for no answer to a later question."""
+    return has_open_question_to_nate(item) and not nate_waits_for_team(item)
+
+
 def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
     """Find the asks nate can answer on an open item with a staff target for each ask."""
     if item.state is ItemState.CLOSED:
@@ -12581,24 +12649,24 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 
 
 def go_requests(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open Go requests that nate can answer. Needs me shows them as rows that stop work now."""
+    """Find the open Go requests that wait for nate now. Needs me shows them as rows that stop work now."""
+    if nate_waits_for_team(item):
+        return ()
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is AskKind.GO)
 
 
 def needs_me_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open asks that nate can answer and that are not Go requests. These make an item Needs me."""
+    """Find the open asks that wait for nate now and that are not Go requests. These make an item Needs me."""
+    if nate_waits_for_team(item):
+        return ()
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is not AskKind.GO)
 
 
 def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, asked_after_park: bool) -> bool:
     """Use the published parking history and the current question turn for the Needs me filter."""
-    if item.state is ItemState.CLOSED or (parked and not asked_after_park):
+    if item.state is ItemState.CLOSED or (parked and not asked_after_park) or nate_waits_for_team(item):
         return False
-    if needs_me_asks(item, members):
-        return True
-    # The mark of a question item stays while its unit answers nate, so the turn of the conversation decides.
-    marked = ItemMark.NEEDS_ME in item.marks
-    if marked and (item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY):
+    if needs_me_asks(item, members) or _marked_for_nate(item):
         return True
     if item.conversation is not None:
         return item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS
