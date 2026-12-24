@@ -7,27 +7,29 @@ import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 from threading import Barrier, Event
 from typing import cast, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, role_map, test_accounts
-from scripts.agents import detached_runs, member_launch, restart, set_model, stop_results, stop_resume, worker_switch
+from scripts.agents import detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, pane_reader, pass_notices, turn_end, worker_panes
 from scripts.lib import models_registry
+from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import switch_queue
 from scripts.production import staff, worker, worker_admission
-from scripts.whoami import note_file
+from scripts.whoami import note_file, quota_state
 
 
 class WorkerSwitchCommandTests(unittest.TestCase):
@@ -316,6 +318,63 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertIn(f"To finish it, run `agents {command}", result.stderr)
             self.assertIn(f"The account move could not finish it: {reason}", result.stderr)
         self.assertEqual((moves.read_member_move_claims(source.id), len(self.fixture.world.requests)), (claims, launches))
+
+    def check_resume(self, family: staff.NativeFamily, at: str, *, paused: bool = False) -> None:
+        """Resume a worker by name after its change stopped, and prove that it runs the same task."""
+        source = self.worker("codex" if family == "claude" else "claude")
+        line = progress_history.dispatch_delivery(worker_panes.worker_pass(source, self.fixture.run_dir)).line
+        _ = (self.fixture.root / "conf/machines.conf").write_text(TEST_CONFIG_DEFAULTS["machines.conf"])
+        with self.connected(source):
+            self.stop_switch(source, family, at)
+            if paused:
+                _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
+            output, errors = StringIO(), StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                code = shutdown.main(["resume", source.name])
+        current = self.current(source)
+        self.assertEqual(code, 0, errors.getvalue())
+        self.assertNotIn(source.name, errors.getvalue())
+        self.assertIn(f"{current.current_session}: {family.capitalize()} is up on ", output.getvalue())
+        self.assertEqual(models_registry.member_family(current), family)
+        self.assertFalse(moves.has_open_family_switch(source.id))
+        self.assertIsInstance(current.paused, staff.Active)
+        passed = self.task(current)
+        self.assertEqual((passed["instance_id"], passed["status"], passed["submitted_worker_thread"]),
+                         (f"dispatch-{source.name}", "active", current.current_session))
+        self.assertEqual(sum(prompt.count(line) for prompt in self.prompts), 1, self.prompts)
+
+    def test_a_resume_finishes_a_stopped_switch_to_codex(self) -> None:
+        self.check_resume("codex", "_reserve_profile_destination")
+
+    def test_a_resume_finishes_a_switch_to_codex_that_stopped_at_its_prompt(self) -> None:
+        self.check_resume("codex", "prompt")
+
+    def test_a_resume_finishes_a_stopped_switch_to_claude(self) -> None:
+        self.check_resume("claude", "_reserve_profile_destination")
+
+    def test_a_resume_ends_the_pause_and_the_switch_to_codex(self) -> None:
+        self.check_resume("codex", "_reserve_profile_destination", paused=True)
+
+    def test_a_resume_ends_the_pause_and_the_switch_to_claude(self) -> None:
+        self.check_resume("claude", "_reserve_profile_destination", paused=True)
+
+    def test_a_restore_keeps_a_switch_open_for_a_paused_worker_and_in_no_worker_mode(self) -> None:
+        source = self.worker("claude")
+        assert isinstance(source.parent, staff.ReportsTo)
+        with self.connected(source):
+            self.stop_switch(source, "codex", "_reserve_profile_destination")
+            launches = len(self.fixture.world.requests)
+            output, errors = StringIO(), StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                with patch.object(quota_state, "no_worker_mode", return_value=True):
+                    held = worker.restore(source.parent.id)
+                _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
+                paused = worker.restore(source.parent.id)
+        self.assertEqual((held, paused), (worker.ExitCode.OK, worker.ExitCode.REFUSED), errors.getvalue())
+        self.assertIn(f"{source.name}: not resumed: no-worker mode", output.getvalue())
+        self.assertIn(f"{source.name}: The worker is paused. Run `agents resume {source.name}`", errors.getvalue())
+        self.assertTrue(moves.has_open_family_switch(source.id))
+        self.assertEqual((len(self.fixture.world.requests), self.prompts), (launches, []))
 
     def test_the_done_of_the_new_session_counts_once(self) -> None:
         source = self.worker("claude")

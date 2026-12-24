@@ -876,6 +876,16 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 
 A retry of the assignment ignores a saved model of the other program.
 A paused worker does not start. If it has an open task, `worker.py restore` or `agents resume` does this change when the worker starts again.
+`agents resume <worker>` first ends the pause of the worker.
+
+If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript.
+It does this for an open pane also, because the new session can wait there for its task.
+The command prints the new session, its program, its account and its pane.
+These cases keep the change open:
+
+- The worker is paused. A restore that is not `agents resume <worker>` refuses and names that command.
+- No-worker mode is on and the new program is Codex.
+- A hold on worker starts applies.
 
 ## Producer launch and admission
 

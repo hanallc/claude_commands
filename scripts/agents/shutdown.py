@@ -679,6 +679,9 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
         return _resume_on(row, machine, options)
     from scripts.production import worker
 
+    if isinstance(row.paused, staff.Paused):
+        # A paused worker gets no task, so the pause ends before the worker starts.
+        _ = staff.resume(str(row.id))
     code = worker.restore(parent.id, only=frozenset({row.id}))
     if code == worker.ExitCode.OK:
         print(f"{row.name}: restored under {parent.name}")

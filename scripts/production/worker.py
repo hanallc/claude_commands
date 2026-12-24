@@ -43,7 +43,7 @@ from typing import Literal, Protocol, TextIO, cast, final
 from scripts.agents.detached_run_record import stop_committed
 from scripts.agents import detached_runs, pane_record, remote, shutdown_record, stop_results, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
-from scripts.accounts import accounts, session_state
+from scripts.accounts import accounts, moves, session_state
 from scripts.direct import phase_paths, progress_history, recorder_state
 from scripts.herdr import worker_panes
 from scripts.herdr.worker_panes import (
@@ -4024,6 +4024,30 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         report_restored(row)
         return True
 
+    def change_program(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
+                       record: staff.StaffSnapshot, hold: worker_panes.WorkerLockHold) -> bool:
+        """Start or finish a saved change between Claude and Codex. Return false for a worker that has none."""
+        nonlocal changed
+        row = state.row
+        switched = _program_switch().resume_worker_program(row, record, hold)
+        if isinstance(switched, stop_results.ResumeFailed):
+            failed(row, switched.reason)
+        elif isinstance(switched, stop_results.SessionNotFound):
+            failed(row, f"{switched.name} has no session")
+        elif isinstance(switched, stop_results.ClaudeUp):
+            if isinstance(started_panes, dict):
+                started_panes[row.id] = switched.pane_id
+            changed = True
+            worker_panes.wake_worker_results(hold, row.id)
+            if mode is RestoreMode.DIRECT and row.id in restart_targets:
+                shutdown_record.remove_started([str(row.id)])
+            report_restored(row)
+            if report is None:
+                print(stop_results.claude_up_line(switched))
+        else:
+            return False
+        return True
+
     with progress_history.dispatch_reads(record, observed.runs):
         for previous in states:
             began = time.monotonic()
@@ -4071,6 +4095,23 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed_scan(state)
                         continue
+                    if moves.has_open_family_switch(current.id):
+                        # The switch journal, not the old session, says which step comes next.
+                        if isinstance(current.paused, staff.Paused):
+                            failed(current, f"The worker is paused. Run `agents resume {name}`", ExitCode.REFUSED)
+                            continue
+                        launch_kind = partial(worker_panes.resume_launch_kind, worker_panes.dispatch_role(current), current)
+                        if workers_held and launch_kind() == "codex":
+                            if report is not None:
+                                report.skipped[current.id] = "No-worker mode keeps this worker stopped"
+                            else:
+                                print(f"{name}: not resumed: no-worker mode")
+                            continue
+                        if held := worker_panes.start_hold(launch_kind, launch_account):
+                            failed(current, held.refusal(), ExitCode.REFUSED)
+                            continue
+                        if change_program(state, current_record, hold):
+                            continue
                     plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
                         if (isinstance(state, worker_panes.ClosedWorker) and not passed
@@ -4239,21 +4280,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             reason = held.refusal()
                             failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
                             continue
-                        switched = _program_switch().resume_worker_program(state.row, current_record, hold)
-                        if isinstance(switched, stop_results.ResumeFailed):
-                            failed(state.row, switched.reason)
-                            continue
-                        if isinstance(switched, stop_results.SessionNotFound):
-                            failed(state.row, f"{switched.name} has no session")
-                            continue
-                        if isinstance(switched, stop_results.ClaudeUp):
-                            if isinstance(started_panes, dict):
-                                started_panes[state.row.id] = switched.pane_id
-                            changed = True
-                            worker_panes.wake_worker_results(hold, state.row.id)
-                            if mode is RestoreMode.DIRECT and state.row.id in restart_targets:
-                                shutdown_record.remove_started([str(state.row.id)])
-                            report_restored(state.row)
+                        if change_program(state, current_record, hold):
                             continue
                         before = rows_before_launch()
                         result = worker_panes.start_or_resume(parent, worker_name, role,
