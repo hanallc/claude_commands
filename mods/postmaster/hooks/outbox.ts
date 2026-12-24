@@ -1,31 +1,33 @@
 import { BATCH, PATHS, POLL_MS, VERSION, isEntryId, isFieldlessOutcome, isOutboxClaim, isOutboxEntry } from "./protocol";
 import type { Heartbeat, Outbox, OutboxClaim, OutboxEntry, OutboxResult, PostmasterCalls, Replies, RouteToken } from "./protocol";
 
+/** The calls that write one error report. */
+type ErrorCalls = Pick<PostmasterCalls, "env" | "now"> & { fs: Pick<PostmasterCalls["fs"], "write"> };
 type EntryRead = { status: "valid"; entry: OutboxEntry } | { status: "unreadable" };
 type PendingResult = { path: string; result: OutboxResult };
 type RouteWithdrawal = { kind: "awaiting durable write"; token: RouteToken } | { kind: "durable" };
 
 let errorCount = 0;
 
-function errorText(error: unknown): string {
+export function errorText(error: unknown): string {
   if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") return error.message;
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function stateDirectory(calls: PostmasterCalls): Promise<string> {
+export async function stateDirectory(calls: Pick<PostmasterCalls, "env">): Promise<string> {
   const xdg = await calls.env.get("XDG_STATE_HOME");
   const root = typeof xdg === "string" && xdg !== "" ? xdg : `${await calls.env.get("HOME")}/.local/state`;
   if (!root.startsWith("/")) throw new Error("No absolute home or XDG_STATE_HOME is available");
   return `${root.replace(/\/$/, "")}/message/postmaster`;
 }
 
-async function writeError(calls: PostmasterCalls, directory: string, error: unknown): Promise<void> {
+async function writeError(calls: ErrorCalls, directory: string, error: unknown): Promise<void> {
   const at_ms = calls.now();
   const n = ++errorCount;
   await calls.fs.write(`${directory}/${PATHS.errors}/${at_ms}-${n}.json`, JSON.stringify({ at_ms, error: errorText(error) })).catch(() => {});
 }
 
-export async function reportOutboxError(calls: PostmasterCalls, error: unknown): Promise<void> {
+export async function reportOutboxError(calls: ErrorCalls, error: unknown): Promise<void> {
   try { await writeError(calls, await stateDirectory(calls), error); }
   catch { /* Without a state directory there is no permitted error path. */ }
 }

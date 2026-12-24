@@ -424,7 +424,7 @@ Postmaster is a local Claude Code mod in `mods/postmaster/`, loaded directly wit
 The mod folder holds `.claude-plugin/plugin.json`, `hooks/`, `tests/`, and `tsconfig.json`.
 The manifest names the mod `postmaster` and has no marketplace field.
 `hooks/hooks.json` loads `register.ts`.
-`register.ts` alone calls the engine through `$`.
+In the loaded mod, `register.ts` alone calls the engine through `$`.
 `callsFor($)` supplies `env.get`, `fs.read`, `fs.write`, `fs.exists`, `fs.list`, `session.id`, and `session.send`.
 It reads the literal environment names `HOME` and `XDG_STATE_HOME`.
 It also supplies `Date.now` and a timer that uses `globalThis.setInterval`.
@@ -432,6 +432,22 @@ It also supplies `Date.now` and a timer that uses `globalThis.setInterval`.
 The tests supply their own calls.
 `protocol.ts` defines the JSON types, validators, `VERSION`, and `PATHS`.
 It sets `POLL_MS` to 500, `BATCH` to 20, and `REPLY_WINDOW_MS` to 30 minutes.
+
+**Courier module (off)**
+
+`hooks/courier.ts` is not loaded: `hooks.json` and `register.ts` do not name it.
+`registerCourier(program)` returns the `register` of a session that sends the pending requests of cargo-courier.
+The present `listen` of cargo-courier refuses this command, because it still needs `--generation`. Phase 7 of the plan of hermes brings the form that the lines below describe.
+
+- At `session.start` it starts `<program> listen --session <id>` with `$.process.open`. `$.process.spawn` is not usable, because its input is `/dev/null` and `listen` ends with its input.
+- A clear, a resume or a branch gives the process another session ID, and no `session.start` fires. The module reads the ID again after `session.load`.
+- The same session ID starts nothing more. A new session ID closes a running `listen` and then starts a new one.
+- `listen` reads the holder of `claude-delivery` from the staff record and uses the generation of that row. If the row does not have this session yet, `listen` ends with an error, and the module starts it again after its wait.
+- Each stdout line names the socket of one request. The module fetches the request one time and sends it one time with `$.session.send`. Requests run side by side.
+- The sender decides the result. The module writes no receipt and tries no request again.
+- When `listen` ends or cannot start, the module starts it again after 1 s. Each further wait doubles, to at most 60 s. A run of 60 s sets the wait to 1 s again.
+- Errors go to `errors/` with the start `courier: `. Each error text of `listen`, and its end, gives one report until a run of 60 s. Another text between them does not repeat the first one. After 100 texts the module forgets them. No report holds the text of a message.
+- `callsFor($)` in `courier.ts` supplies the engine calls of this module. Its waits use `$.clock.after`.
 
 **Files and formats**
 
@@ -446,7 +462,7 @@ Each record is one JSON file. The engine refuses reads and writes over 4 MiB, so
 | `delivered/<at_ms>-<n>.json` | `{route, socket, sender, reply_to_session_id, session_id, at_ms}`; `route` is `open` or `withdrawn`; names one delivery route |
 | `replies/<at_ms>-<n>.json` | `{at_ms, socket, name, session_id, senders, body, targets}`; replying identity, distinct original sender names in first-route order, body and intended destination ids. Written once, before the first forward |
 | `forwards/<at_ms>-<n>.json` | `{forwarded}`; confirmed forward destination ids for the reply of the same name. Written once, after the last forward; it exists only when forwarding is done |
-| `errors/<at_ms>-<n>.json` | `{at_ms, error}`; file/start/poll errors, including failed durable route withdrawal |
+| `errors/<at_ms>-<n>.json` | `{at_ms, error}`; file/start/poll errors, including failed durable route withdrawal. The Courier module also writes its reports here. |
 
 The client resolves the original sender by its current name.
 One live match gives `ReplyToSession(session_id)`. All other results give `ReplyUnroutable()`.
@@ -936,7 +952,7 @@ Release recalculates the priority of a kept decision.
 - `scripts/message/codex_daemon.py` — daemon reader and `queue`
 - `scripts/message/send.py` — one recipient, any address, either machine, the user; tagged outbox text and route log fields
 - `scripts/message/postmaster.py` — outbox client, named attempt/reply/recipient states, cleanup and status
-- `mods/postmaster/hooks/{protocol,outbox,replies,register}.ts` — JSON validators, polling, reply routes and shared hook startup; `mods/postmaster/.claude-plugin/plugin.json`, `hooks/hooks.json`, `tsconfig.json` — manifest, module list, strict type check
+- `mods/postmaster/hooks/{protocol,outbox,replies,register}.ts` — JSON validators, polling, reply routes and shared hook startup; `courier.ts` — the Courier module, not loaded; `mods/postmaster/.claude-plugin/plugin.json`, `hooks/hooks.json`, `tsconfig.json` — manifest, module list, strict type check
 - `scripts/production/broadcast.py` — groups on both machines
 - `scripts/message/top_level.py` — top-level Claude sessions here
 - `scripts/notify/user_action.py`, `scripts/notify/pushover.py` — the message-to-user gate; `scripts/notify/review.py` — the clarity review
@@ -1020,7 +1036,7 @@ Release recalculates the priority of a kept decision.
 
 **Postmaster**
 - Strict checks from the repo root: `command claude plugin validate --strict mods/postmaster`, `command claude plugin test mods/postmaster`, and `nix shell nixpkgs#typescript --command tsc --noEmit -p mods/postmaster` (natedev has no `tsc`, `node` or `bun` on `PATH`). Repeat validation and the kit after a Claude Code update. The bare `claude` name is a shell alias, so commands and launches spell `command claude`.
-- The validator accepts only direct `$.noun.method(...)` call sites and literal `$.env.get` names, and refuses `import()` and a re-exported `register`; the mod imports only its own files with import declarations. A new engine call goes into `callsFor($)` in `register.ts`, never into `outbox.ts` or `replies.ts`.
+- The validator accepts only direct `$.noun.method(...)` call sites and literal `$.env.get` names, and refuses `import()` and a re-exported `register`; the mod imports only its own files with import declarations. A new engine call goes into `callsFor($)` in `register.ts`, never into `outbox.ts` or `replies.ts`. The calls of the Courier module go into `callsFor($)` in `courier.ts`.
 - Engine-generated `mods/postmaster/.claude-plugin/types/` stays ignored; it supplies `Register`, the hook and call types and the worker globals, so the mod uses ES2023 without `DOM`. The engine writes it only when a live session loads the folder; in a fresh checkout `tsc` reports `TS2307` for `claude-code` until then.
 - `--plugin-dir` reloads the folder when its files change. A pull on main replaces the worker 19–23 s after `register.ts` changes. The shutdown pane record retains each plugin directory as an absolute path. Account moves and pane restores pass those directories to Claude again. Old records without those directories need a manual launch with the plugin flag. A stopped postmaster needs a manual start.
 - The cloud gate provides Node.js without the Claude mod runner. The Python gate runs the receipt fixture from `outbox.test.ts` with Node.js. The fixture calls the real mod and writes its receipt to a temporary file. Python checks the receipt with `is_outbox_result` and `receipt_matches_recipient`. The Python fakes use the same receipt as their template.
