@@ -2775,7 +2775,7 @@ window.fetch=async(_path,options={})=>{
             root = self.root / "reviews"
             with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                   patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
-                  serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
+                  started_review_server(("127.0.0.1", 0), root) as server):
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 thread.start()
                 try:
