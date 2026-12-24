@@ -2486,6 +2486,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(serve, "builds_operator", return_value=False) as operator,
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideTreeEmpty()),
               patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.QUEUED),
               patch.object(actions, "options", wraps=actions.options) as options,
@@ -2609,6 +2611,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(fcntl, "flock", wraps=fcntl.flock) as lock,
               patch.object(kill_action, "stop_outside_tree",
                            return_value=kill_action.OutsideProcessSurvived(run.row_pid)) as stop):
