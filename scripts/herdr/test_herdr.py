@@ -873,6 +873,10 @@ class NativePaneSessionTests(StaffTestCase):
                 evidence = pane_reader.pane_foreground(place, {**info, "foreground_processes": processes})
                 self.assertIsInstance(evidence, pane_reader.UnknownPaneOwner)
             self.assertEqual(pane_reader.pane_foreground(place, named_shell), pane_reader.ObservedEmpty(place, shell))
+            foreground_test_support.write_argv(proc, shell, [
+                "bash", "-p", "/fixture/relaunch_wait.sh", "python3", "/fixture/relaunch.py", "run", "--", "claude"])
+            waiting = pane_reader.pane_foreground(place, {**info, "foreground_processes": [{**process, "name": "bash"}]})
+            self.assertIsInstance(waiting, pane_reader.PaneWithNonAgentForeground, "A waiting relaunch holds its pane.")
             (proc / str(shell) / "cmdline").unlink()
             self.assertEqual(pane_reader.pane_foreground(place, named_shell), pane_reader.ObservedEmpty(place, shell))
 
@@ -2325,6 +2329,8 @@ class PromptSubmissionTests(unittest.TestCase):
 
         for label, program, script_path, command, parent, recipient, accepted in (
             ("approved script", "python3", script, "run", leader, agent, True),
+            ("waiting shell", "bash", script, "run", leader, agent, True),
+            ("waiting shell of another package", "bash", other_script, "run", leader, agent, False),
             ("other script", "python3", other_script, "run", leader, agent, False),
             ("parent generation changes", "python3", script, "run", leader, agent, False),
             ("child generation changes", "python3", script, "run", leader, agent, False),
@@ -2346,7 +2352,8 @@ class PromptSubmissionTests(unittest.TestCase):
                 _ = parent_stat.write_text(stat_line(leader, program, 23455, 100))
                 parent_exe.unlink(missing_ok=True)
                 parent_exe.symlink_to(self.root / "bin" / program)
-                _ = parent_cmdline.write_bytes(os.fsencode(f"{program}\0{script_path}\0{command}\0"))
+                wait = f"bash\0-p\0{script_path.with_name('relaunch_wait.sh')}\0python3" if program == "bash" else program
+                _ = parent_cmdline.write_bytes(os.fsencode(f"{wait}\0{script_path}\0{command}\0"))
                 command_reads = 0
 
                 def read_command(path: Path) -> bytes:

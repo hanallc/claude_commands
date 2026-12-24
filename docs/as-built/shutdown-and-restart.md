@@ -1450,6 +1450,7 @@ A change in the recipient does not cancel a matching turn.
 Herdr requires one registered foreground agent and a recorded recipient for the same process.
 The registered agent must lead the foreground group or be a Claude child of the group leader.
 Herdr accepts the child only when its direct parent runs the package's resolved `scripts/lib/relaunch.py` with the `run` argument.
+The parent is Python, or the Bash of `scripts/lib/relaunch_wait.sh` with that same command after it (`scripts/lib/relaunch_command.py`).
 Herdr reads the live child and parent identities before and after it reads the parent command.
 Herdr reads the parent command again and refuses input if either identity or the command changes.
 Herdr limits the slash-command record lock to the remaining launch time.

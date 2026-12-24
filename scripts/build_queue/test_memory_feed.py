@@ -255,9 +255,10 @@ class MemoryFeedTests(MemoryFeedFixture):
         write_scope(scope, members=(8100, 8101, 8102, 8103, 8104, 8105, 8107))
         inputs = captured_reading().explanation.decided_from
         with mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)):
-            for script in ("relaunch.py", "start_session.py"):
-                with self.subTest(script=script):
-                    _ = (self.root / "proc/8100/cmdline").write_text(f"/bin/python3\0/fixture/{script}\0")
+            for command in ("/bin/python3\0/fixture/relaunch.py", "/bin/python3\0/fixture/start_session.py",
+                            "bash\0-p\0/fixture/relaunch_wait.sh\0/bin/python3\0/fixture/relaunch.py\0run"):
+                with self.subTest(command=command):
+                    _ = (self.root / "proc/8100/cmdline").write_text(f"{command}\0")
                     row, = memory_feed.outside_queue_processes(inputs, owners)
                     self.assertEqual((row["pid"], row["command"], row["cpu_seconds"]), (8102, "gate.py", 136.0))
 
