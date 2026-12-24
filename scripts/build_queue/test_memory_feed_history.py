@@ -4016,6 +4016,13 @@ class MemoryFeedTests(MemoryFeedFixture):
         write_scope(builds / "verify.scope", members=(101, 102), anonymous=20 * 1024)
         self.assertEqual(self.tool_split(102), memory_feed.BuildToolRam(0, 0, 0, waiting_runs=20 * 1024))
 
+    def test_the_wait_of_a_session_is_no_verify_shell(self) -> None:
+        relaunch = "/fixture/relaunch.py run -- claude /fixture/verify.sh"
+        _ = self.tool_process(101, f"bash -p /fixture/relaunch_wait.sh /bin/python3 {relaunch}", 10, children=(102,))
+        _ = self.tool_process(102, "python3 local_release_wait.py", 10, parent=101)
+        with mock.patch.object(memory_feed, "PROC", self.root / "proc"):
+            self.assertEqual(memory_feed.ToolProcessReader().verify_chain(102), [])
+
     def test_waiting_tools_skip_unrelated_processes_and_cgroup_subtrees(self) -> None:
         builds = self.root / "builds.slice"
         shell = self.tool_process(101, "bash /fixture/verify.sh test", 10, children=(102,))

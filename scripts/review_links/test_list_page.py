@@ -2008,8 +2008,14 @@ if(example.filterOn){
                    change_browser.SCRIPT, for_you_page.STOPS_SCRIPT, new_item_dialog.SCRIPT, images.SCRIPT,
                    accounts_page.SCRIPT, alerts_page.SCRIPT, settings_page.SCRIPT, setting_controls.SCRIPT,
                    pause_actions.SCRIPT, page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT)
+        # List 6217 repairs this line of a scheduled account move. That repair also removes this permit.
+        account_move = (" return (move.state==='pending' ? 'Pending: ' : move.when ? 'Not saved: ' : move.target.remove_override ? "
+                        "'Not removed: ' : 'Not moved: ')+(move.reason || 'The move result is unavailable.');")
+        self.assertEqual(accounts_page.SCRIPT.splitlines().count(account_move), 1)
         for script in scripts:
             for line in script.splitlines():
+                if script is accounts_page.SCRIPT and line == account_move:
+                    continue
                 self.assertNotIn("Not saved", line)
                 self.assertNotIn("The save can still finish.", line)
 
