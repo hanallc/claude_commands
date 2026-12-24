@@ -31,6 +31,12 @@ Retirement of a row with unknown duties requires a copy that recognizes those du
 An exit keeps the duties on their current row. An exited row cannot receive duties.
 `staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. A duty in `SHOWRUNNER_DUTIES` allows only a showrunner.
 
+`DELIVERY_FAMILY` names the family of each delivery duty. `staff.can_take_duty` and `staff.move_duty` allow only a unit that runs on that family.
+`models_registry.member_family` gives the family of the unit. An unknown family is refused. One unit cannot hold both delivery duties.
+The JSON row of a holder has the integer `delivery_generation`. The staff writer sets it in the same transaction as each staff edit.
+The first holder gets 1. The number grows by 1 when the duty moves, or when the session, family, account home, machine or exit state of the holder changes.
+Other changes keep the number. A row without a delivery duty has no `delivery_generation`.
+
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
 Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
 The fallback message names the missing duty and gives the `agents duty move` command.
@@ -69,6 +75,8 @@ Review retries if neither recipient can receive the alert.
 | `no-worker-mode-notices` | `accounts.conf` `no_worker_mode_fyi` |
 | `go-copies` | Copies of List Go messages |
 | `change-record-alerts` | Reserved for change record alerts |
+| `claude-delivery` | The unit that delivers urgent messages to Claude sessions (List 6211). No program reads it before the Rust route is on. |
+| `codex-delivery` | The unit that delivers urgent messages to Codex sessions (List 6211). No program reads it before the Rust route is on. |
 | `build-reading-alerts` | The build queue alert for an unreadable memory reading |
 
 `Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
