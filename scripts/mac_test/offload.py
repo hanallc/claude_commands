@@ -393,20 +393,6 @@ def holder_from_value(value: str) -> MacHolder:
 
 
 @dataclass(frozen=True)
-class PassedOnTarget:
-    """The remote step passed with this duration and build target directory."""
-    seconds: float
-    build_target_directory: str = ""
-
-
-@dataclass(frozen=True)
-class FailedOnTarget:
-    """The remote step failed with this exit status and duration."""
-    status: int
-    seconds: float
-
-
-@dataclass(frozen=True)
 class UnclaimedMacRun:
     """The runner must acquire capacity before execution."""
 
@@ -443,7 +429,7 @@ class AttemptEvidence:
 
 
 MacOffloadResult = (
-    PassedOnMac | FailedOnMac | PassedOnTarget | FailedOnTarget | NoTestMatchedOnMac | LostMacRun | DeclinedMacRun
+    PassedOnMac | FailedOnMac | NoTestMatchedOnMac | LostMacRun | DeclinedMacRun
     | BusyMacDecline
 )
 
@@ -1120,7 +1106,6 @@ class OffloadRequest:
     verb: MacVerb = "nextest"
     source: MacSource = RepositoryWorkingTree()
     target: str = ""
-    slot: int = 1
     admission: UnclaimedMacRun | MacClaimFromWait = UnclaimedMacRun()
     environment: tuple[tuple[str, str], ...] = ()
     fetch: FetchFolder | NoFetch = NO_FETCH
@@ -1200,8 +1185,6 @@ class MacHostProbeSnapshot:
 @dataclass(frozen=True)
 class FreshMacClaim:
     """New capacity with no remote job started under it."""
-
-    slot: int = 1
 
 
 class LegacyWaitClaimReleased:
@@ -1471,14 +1454,6 @@ NO_MIRROR_BUSY_REFUSAL = NoMirrorBusyRefusal()
 @dataclass(frozen=True)
 class LegacyMirrorBusyRefusal:
     """A busy diagnostic gives no proof of who started or holds the work."""
-
-
-@dataclass(frozen=True)
-class UnresolvedSlotStartup:
-    """No code makes this value.
-
-    A build_targets process that started before the update still reads the name when it imports this module late.
-    """
 
 
 @dataclass(frozen=True)
@@ -2086,7 +2061,7 @@ def write_result(
     label = machine_label(target)
     linux = (isinstance(destination, ResultFile) and bool(target)
              and not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target).platform))
-    if isinstance(result, (PassedOnMac, PassedOnTarget)):
+    if isinstance(result, PassedOnMac):
         mac = "passed"
         reason = ""
         status = 0
@@ -2095,7 +2070,7 @@ def write_result(
         reason = "no_tests"
         status = 75
         print(f"mac_test: no test matched on the {label}; running on natedev instead")
-    elif isinstance(result, (FailedOnMac, FailedOnTarget)):
+    elif isinstance(result, FailedOnMac):
         mac = "failed"
         reason = ""
         status = result.status
@@ -2153,7 +2128,7 @@ def write_result(
         details = ""
         if isinstance(result, MacRunOutage):
             details += f"outage=MAC_STATUS_MISSING\noutage_since={result.outage_since}\n"
-        if isinstance(result, (PassedOnMac, PassedOnTarget)) and result.build_target_directory:
+        if isinstance(result, PassedOnMac) and result.build_target_directory:
             details += f'build_target_directory={result.build_target_directory}\n'
         _ = destination.path.write_text(
             f"{prefix}\nreason={reason}\nseconds={result.seconds:.6f}\n" + holder_line + details
@@ -3049,9 +3024,8 @@ def probe_mac(
     config: OffloadConfig | eligibility.SshProbeSettings,
     repository: KnownRepository,
     target: str = "mac",
-    slot: int = 1,
 ) -> ProbeResult:
-    del repository, slot  # A live program can pass both by position.
+    del repository  # A live program can pass it by position.
 
     def succeeded(probe: ProbeSnapshot) -> ProbeSnapshot:
         record_reachable(target, probe_started_ns=probe_started_ns)
@@ -3860,13 +3834,12 @@ def report_fix(result: FixResult) -> None:
         print(line)
 
 
-def mirror_selector_script(scope: folder_record.MirrorScope, target: str = "mac", slot: int = 1, *,
+def mirror_selector_script(scope: folder_record.MirrorScope, target: str = "mac", *,
                            mirror_root: MacMirrorRoot | None = None) -> str:
     """Define select_leftovers for the user's processes that use the checkout.
 
     Restrict each repository to its mirror. Use brackets around the first character to exclude the pattern assignment.
     """
-    del slot  # A live program can pass it by position.
     fixed = offload_fixed_folder.get()
     if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
         raise ValueError(eligibility.LINUX_SSH_OFFLOAD_REFUSED)
@@ -3973,12 +3946,11 @@ class LeftoverCheckMode(Enum):
     STOP_FENCE_GROUPS = "stop-fence-groups"
 
 
-def leftover_check_script(repository: folder_record.MirrorScope, target: str = "mac", slot: int = 1, *,
+def leftover_check_script(repository: folder_record.MirrorScope, target: str = "mac", *,
                           mode: LeftoverCheckMode, fence: Path | None = None,
                           mirror_root: MacMirrorRoot | None = None,
                           saved_folder: folder_record.SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
                           identity: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY) -> str:
-    del slot  # A live program can pass it by position.
     checks = ""
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = folder_record.SavedOffloadFolder(fence.with_suffix(".folder"))
@@ -4107,13 +4079,12 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
 
 
 def check_leftovers(config: SshConnectionSettings, host: str, repository: folder_record.MirrorScope,
-                   target: str = "mac", slot: int = 1, *,
+                   target: str = "mac", *,
                    saved_folder: folder_record.SavedOffloadFolder | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
                    fence_setup: str = "", observe: bool = False,
                    identity: claim_state.ClaimIdentity | claim_state.NoClaimIdentity = claim_state.NO_CLAIM_IDENTITY,
                    ) -> folder_record.LeftoverCheckResult:
     """End and count one mirror's work on its recorded host."""
-    del slot  # A live program can pass it by position.
     mode = LeftoverCheckMode.OBSERVE if observe else LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
     script = leftover_check_script(repository, target, mode=mode, saved_folder=saved_folder, identity=identity)
     return read_leftovers(config, host, fence_setup + script, target).result
@@ -5423,8 +5394,8 @@ def persist_attempt(request: OffloadRequest, result: MacOffloadResult,
     first = os.environ.get("BUILDLOG_MEM_WAIT_FIRST_FILE", "")
     if first and Path(first).is_file():
         queued = Path(first).read_text().strip()
-    outcome = ("passed" if isinstance(result, (PassedOnMac, PassedOnTarget)) else "failed"
-               if isinstance(result, (FailedOnMac, FailedOnTarget)) else "lost"
+    outcome = ("passed" if isinstance(result, PassedOnMac) else "failed"
+               if isinstance(result, FailedOnMac) else "lost"
                if isinstance(result, LostMacRun) else "no_tests"
                if isinstance(result, NoTestMatchedOnMac) else "declined")
     attempt: MeasuredSshAttempt = {
@@ -5529,9 +5500,9 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
             refusal_settings=refusal_settings))
         return
     outcome: placement.AttemptOutcome
-    if isinstance(result, (PassedOnMac, PassedOnTarget)):
+    if isinstance(result, PassedOnMac):
         outcome = placement.AttemptCompleted(0)
-    elif isinstance(result, (FailedOnMac, FailedOnTarget)):
+    elif isinstance(result, FailedOnMac):
         outcome = placement.AttemptCompleted(result.status)
     elif isinstance(result, NoTestMatchedOnMac):
         outcome = placement.AttemptDeclined("no_tests")
