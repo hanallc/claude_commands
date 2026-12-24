@@ -471,8 +471,10 @@ class NextMovesTests(unittest.TestCase):
               patch.object(accounts, "profile_account_capacity", side_effect=[
                   accounts.ProfileAccountCapacity("", ()), accounts.ProfileAccountCapacity(ready.label, (ready,))]),
               patch.object(accounts, "preview_move", side_effect=staff.StaffSlotBusy("Fixture row is busy."))):
-            self.assertEqual(self.run_profile_queue(NOW), ["unit: codex2: no capacity for sol"])
-            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="codex2: no capacity for sol"),))
+            reason = ("codex2: no capacity for sol. To see the accounts, run `agents status`. "
+                      + "Then move again with a different account.")
+            self.assertEqual(self.run_profile_queue(NOW), [f"unit: {reason}"])
+            self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason=reason),))
             self.assertEqual(self.run_profile_queue(NOW), ["unit: Fixture row is busy."])
             self.assertEqual(next_moves.read_profile_next_moves(), (replace(entry, reason="Fixture row is busy."),))
 

@@ -10170,6 +10170,9 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
 
 def codex_batch_queue_received(target: CodexBatchQueueTarget, *, timeout: float) -> codex_daemon.BatchReceipt:
     """Read the saved daemon, or the thread transcript when no daemon holds the thread."""
+    if switched_input_key(target["message_id"]) in read_key_states():
+        # A profile switch moved the group from this queue to the queue of the member.
+        return codex_daemon.BatchReceipt.RECEIVED
     if "socket" in target:
         socket_path = Path(target["socket"])
     else:
@@ -10394,6 +10397,8 @@ def _once_uses_staff_receipt(options: Options) -> bool:
     try:
         ownership = _staff_delivery_owner(options, staff.snapshot())
     except staff.StaffUnreadable:
+        return False
+    if isinstance(ownership, staff.OwnerFenced) and not is_test_kind(ownership.owner.row.kind):
         return False
     return isinstance(ownership, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved))
 
@@ -11258,12 +11263,15 @@ def _staff_delivery_owner(options: Options, membership: staff.StaffSnapshot
     elif options.to.startswith(STAFF_PREFIX):
         row = membership.by_id(staff.StaffId(options.to.removeprefix(STAFF_PREFIX)))
     else:
-        if not any(is_test_kind(member.kind) for member in membership.rows):
+        if not any(is_test_kind(member.kind) or isinstance(staff.resolve_owner(membership, member.id), staff.OwnerFenced)
+                   for member in membership.rows):
             return NoStaffRecipient()
         row = resolve_staff_recipient(options.to, membership)
-    if isinstance(row, staff.StaffRow) and is_test_kind(row.kind):
-        return staff.resolve_owner(membership, row.id)
-    return NoStaffRecipient()
+    if not isinstance(row, staff.StaffRow):
+        return NoStaffRecipient()
+    ownership = staff.resolve_owner(membership, row.id)
+    # A live row names its old session while a switch fences it. Keep the message for the new session.
+    return ownership if is_test_kind(row.kind) or isinstance(ownership, staff.OwnerFenced) else NoStaffRecipient()
 
 
 def _resolve_owner_route(owner: staff.StaffOwner, scope: RecipientResolutionScope,
@@ -14048,10 +14056,13 @@ def record_notice_failure(key: str) -> int:
         return state["notice_failures"]
 
 
-def save_kept_arrival(entry: QueuedMessage, arrival: codex_daemon.Arrival) -> None:
+def save_kept_arrival(entry: QueuedMessage | None, result: Result) -> None:
+    """Save the warning of a sent message before its acceptance. Then a stop cannot lose the warning."""
+    if entry is None or result.outcome != "sent" or not result.arrival_warning:
+        return
     if receipt := entry.get("kept_receipt"):
         with key_states(require_readable=True) as states:
-            states.setdefault(receipt, {"last": {}})["arrival"] = codex_daemon.encode_arrival(arrival)
+            states.setdefault(receipt, {"last": {}})["arrival"] = codex_daemon.encode_arrival(result.arrival)
 
 
 def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str) -> int:
@@ -15479,6 +15490,15 @@ def ordinary_review(options: Options) -> bool:
     return options.review_delivery and not options.once_per_key and options.kept_entry is None
 
 
+def _with_unread_header(message: Message, entry: QueuedMessage | None) -> Message:
+    """Give a message that the previous session did not read its original header."""
+    if not entry or "unread_header" not in entry:
+        return message
+    header, _, original_id = entry["unread_header"].partition(" · Delivery ID: ")
+    return replace(message, sent_header=header, delivery_id=original_id,
+                   kept_batch_text=message.kept_batch_text or message.text.endswith(f"Batch receipt: {original_id}"))
+
+
 def _send_review_text(options: Options, text: str, membership: staff.StaffSnapshot,
                       delivery_access: ExitStack, notices: ExitStack,
                       owner: staff.StaffOwner | UnqualifiedStaffLookup, urgent_wait: UrgentWait) -> Result:
@@ -15527,10 +15547,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                       relay_sender_stamp=resolved.relay_stamp,
                       kept_batch_text=options.kept_batch_text, socket_reply=raw_socket or options.socket_reply,
                       result_context=options.result_context)
-    if options.kept_entry and "unread_header" in options.kept_entry:
-        header, _, original_id = options.kept_entry["unread_header"].partition(" · Delivery ID: ")
-        message = replace(message, sent_header=header, delivery_id=original_id,
-                          kept_batch_text=message.text.endswith(f"Batch receipt: {original_id}"))
+    message = _with_unread_header(message, options.kept_entry)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, resolved.registry, resolved.running)
@@ -16347,9 +16364,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
 
     urgent_wait.before_delivery = False
     result = new_message_result if new_message_result is not None else deliver()
-    if options.kept_entry is not None and result.outcome == "sent" and result.arrival_warning:
-        # Save this before the acceptance. Then a stop cannot lose the sender's warning.
-        save_kept_arrival(options.kept_entry, result.arrival)
+    save_kept_arrival(options.kept_entry, result)
     if (guard_attempt is not None and guarded.copies and not guarded.held and not submitted_copy
             and result.outcome not in ("sent", "pending")
             and not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed))):
@@ -17298,19 +17313,72 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[s
         rows = _read_queue_rows(path)
         saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
         for message in messages:
-            header = f"{message.sent_header} · Delivery ID: {message.delivery_id}"
-            if header in saved:
-                continue
-            at = now()
-            entry = _queue_entry(message, "Unread in the previous session.", at)
-            entry["stable_recipient"] = owner
-            entry["kept_after_busy"] = True
-            entry["kept_id"] = uuid.uuid4().hex
-            entry["unread_header"] = header
-            entry["kept_notice_at"] = at.timestamp() + delay
-            rows.append(_new_queue_row(entry))
+            header = unread_header(message)
+            if header not in saved:
+                rows.append(_unread_row(message, owner, header, delay))
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_queue(path, rows)
+    _ = review_hold.request_kept_delivery(identity)
+
+
+def unread_header(message: Message) -> str:
+    return f"{message.sent_header} · Delivery ID: {message.delivery_id}"
+
+
+def _unread_row(message: Message, owner: str, header: str, delay: float) -> ReadableQueueRow:
+    at = now()
+    entry = _queue_entry(message, "Unread in the previous session.", at)
+    entry["stable_recipient"] = owner
+    entry["kept_after_busy"] = True
+    entry["kept_id"] = uuid.uuid4().hex
+    entry["unread_header"] = header
+    entry["kept_notice_at"] = at.timestamp() + delay
+    return _new_queue_row(entry)
+
+
+def switched_input_key(message_id: str) -> str:
+    return "switched-input:" + message_id
+
+
+def _switched_message(message_id: str, text: str, owner: str, membership: staff.StaffSnapshot) -> Message:
+    """Take the generated header from the queued text. The next delivery writes it again."""
+    header = PEER_HEADER.match(text)
+    stamp: SenderStamp = UnavailableSender()
+    if header:
+        with suppress(ValueError):
+            stamp = read_sender_stamp(header[2])
+    row = _relay_sender_row(stamp, membership)
+    native = sender_native_id(stamp)
+    sender = (header[3] if header and header[3] else row.name if isinstance(row, staff.StaffRow)
+              else "send.py" if native == "unavailable" else native)
+    body = header[1] + text[header.end():] if header else text
+    return Message(owner, sender, body.partition("\n")[0], body, None, sender, stamp=stamp,
+                   sent_header=(header[4] or "") if header else "", delivery_id=text_hash(message_id)[:32],
+                   kept_batch_text=True)
+
+
+def keep_switched_inputs(identity: staff.StaffId, inputs: Iterable[tuple[str, str]]) -> None:
+    """Keep each message ID once for the member. The saved key also settles the receipt of the sender."""
+    owner = staff_queue_key(identity)
+    membership = staff.snapshot()
+    path = queue_path(owner)
+    delay = conf.read("send").number("session_batch_minutes") * 60
+    with locked():
+        rows = _read_queue_rows(path)
+        saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
+        states = read_key_states(require_readable=True)
+        for message_id, text in inputs:
+            state = states.setdefault(switched_input_key(message_id), {"last": {}})
+            if owner in state["last"]:
+                continue
+            message = _switched_message(message_id, text, owner, membership)
+            header = unread_header(message)
+            if header not in saved:
+                rows.append(_unread_row(message, owner, header, delay))
+            state["last"][owner] = now().isoformat()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_queue(path, rows)
+        write_key_states(states)
     _ = review_hold.request_kept_delivery(identity)
 
 
