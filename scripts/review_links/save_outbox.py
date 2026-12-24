@@ -136,17 +136,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
  function lastPress(){
-  let last;
+  // Only the open page keeps a press that the browser cannot store.
+  const presses=[...active.values()].filter(entry=>!entry.stored && !entry.confirmed && !canceled.has(entry));
   try{
-   for(const key of Object.keys(localStorage)){
-    if(!key.startsWith(prefix)) continue;
-    const entry=read(key);
-    if(!entry?.stored || entry.final || !entry.pressedAt) continue;
-    if(!last || entry.pressedAt>last.pressedAt ||
-       entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
-   }
+   presses.push(...Object.keys(localStorage).filter(key=>key.startsWith(prefix)).map(read).filter(entry=>entry?.stored));
   }catch{}
-  return last;
+  return presses.filter(entry=>entry.pressedAt && !entry.final)
+   .sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
  function returnPictures(entry){
   returns.get(entry)?.();
@@ -189,6 +185,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  // Give each attempt a new deadline. A signal from the caller applies only to the first attempt.
  async function exchange(entry,url,options,stage,initialSignal){
+  const left=frameSignals.get(entry);
+  // The browser completes a keepalive request after its frame closes, but its answer never arrives here.
+  const closedFrame=options.keepalive && left && new Promise((_,reject)=>left.addEventListener('abort',()=>reject(left.reason),{once:true}));
+  if(closedFrame) closedFrame.catch(()=>{});
   for(let attempt=0;;attempt++){
    if(stage==='post' && canceled.has(entry)){
     remove(entry);
@@ -196,11 +196,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
+   const keepalive=!attempt && Boolean(options.keepalive);
+   const answered=answer=>keepalive && closedFrame ? Promise.race([answer,closedFrame]) : answer;
    try{
     const timeout=AbortSignal.timeout(entry.timeout);
-    const ends=[!attempt && initialSignal,!frame?.aborted && frame].filter(Boolean);
+    const ends=[!attempt && initialSignal,!keepalive && !frame?.aborted && frame].filter(Boolean);
     signal=ends.length ? AbortSignal.any([...ends,timeout]) : timeout;
-    const response=await sender(entry).fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
+    const response=await answered(sender(entry).fetch(url,{...options,signal,keepalive}));
     const state=response.headers.get('X-Send-Hold');
     const outcome=response.headers.get('X-Send-Hold-Outcome');
     if(stage==='confirm'){
@@ -211,12 +213,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
       continue;
      }
     }else{
-     if(stage==='picture' && response.status>=400 && response.status<500){
-      failed(entry);
-      return response;
-     }
      // Fetch can resolve before the last byte arrives.
-     const body=await response.clone().text();
+     const body=await answered(response.clone().text());
      const json=stage==='picture' || state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
      const reply=json && response.status!==204 ? JSON.parse(body) : null;
      code=reply?.code;
@@ -254,7 +252,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     }
    }catch{
     // A page that closes stops its request. This is not a failed send, so it gives no outage time.
-    closed=signal?.aborted && signal.reason?.name==='AbortError';
+    closed=signal?.aborted && signal.reason?.name==='AbortError' || keepalive && Boolean(frame?.aborted);
    }
    if(stage!=='picture' && !closed) failed(entry,code);
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
@@ -289,7 +287,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    for(const row of batch.rows) writes.set(row,keepPicture(row,batch.pictures[row.number-1]).catch(()=>{}));
   }
   entry.stored=existing!==unavailable && write(entry);
-  if(entry.stored) changed();
+  changed();
   if(slot && replace){
    for(const older of active.values()){
     if(older!==entry && older.slot===slot && !older.sent && (!older.stored || entry.stored && read(older.key)!==unavailable)){
@@ -380,7 +378,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return response;
  }
  async function result(entry,onPending){
-  let missing=0;
+  let missing=0,pending=0;
   for(;;){
    const headers=onPending ? {[requestHeader]:entry.hold} : {};
    const response=await exchange(entry,base+entry.hold,{cache:'no-store',headers},'result');
@@ -404,6 +402,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
    if(response.headers.get('X-Send-Hold')!=='pending') return finish(entry,response);
    if(onPending && await onPending(response)) onPending=null;
+   // The server can answer at once while a delivery waits.
+   await retryAfter(Math.min(250*2**Math.min(pending++,2),delays[0]));
   }
  }
  async function deliver(entry,options,onHeld,onPending){
@@ -455,6 +455,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    }
   }
   return promise.then(response=>{
+   changed();
    const copy=response.clone();
    if(entry.failedAt!==undefined) retried.add(copy);
    return copy;

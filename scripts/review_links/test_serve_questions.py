@@ -690,7 +690,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         wire = Mock(side_effect=[stopped, sent, stopped, stopped, stopped, sent])
         with (patch.object(staff, "snapshot", return_value=members),
               patch("scripts.message.send.review_copies", return_value=0),
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+              patch("scripts.message.session_send.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
             for count in range(1, 5):
                 self.server.resend_list_words()
@@ -744,7 +744,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(staff, "authority_snapshot", return_value=members),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+              patch("scripts.message.session_send.subprocess", Mock(run=wire))):
             for step in range(5):
                 self.server.resend_list_words()
                 notice = the_list.feedback_requests(list_records.load(morty.id, item.id))[request]
@@ -906,7 +906,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             send.write_key_states(keys)
             held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting", "")
             wire = Mock(return_value=held)
-            with (patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire)),
+            with (patch("scripts.message.session_send.subprocess", Mock(run=wire)),
                   patch.object(worker_admission, "transcript_record", wraps=worker_admission.transcript_record) as decode):
                 # The first round learns the keys. Each later start replaces the key file.
                 self.server.resend_list_words()
@@ -963,7 +963,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 return scan(source, receipts, previous, matches, checkpoint)
 
             with (patch.object(waiting_notice, "scan", side_effect=hold), ThreadPoolExecutor(1) as pool,
-                  patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+                  patch("scripts.message.session_send.subprocess", Mock(run=wire))):
                 timer = pool.submit(self.server.resend_list_words)
                 try:
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))

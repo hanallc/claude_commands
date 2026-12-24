@@ -2862,7 +2862,7 @@ addEventListener('DOMContentLoaded', async () => {
         _, _, request = self.page_bug_fixture()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nnew_item.max_images=0\n")
         picture = new_item_dialog.PastedImage("image/png", PNG)
-        large = self.new_item_body(replace(request, images=(picture,))) + b" " * the_list.LIST_POST_MAX_BYTES
+        large = self.new_item_body(replace(request, images=(picture,))) + b" " * serve.FALLBACK_SAVE_BYTES
         code, marker, result = self.held_http("POST", review_page.NEW_ITEM_PATH, large,
                                                headers={send_hold.HOLD_HEADER: "1"})
         self.assertEqual((code, marker), (202, "held"), result)

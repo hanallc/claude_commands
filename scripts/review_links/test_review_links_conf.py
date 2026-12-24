@@ -167,7 +167,7 @@ class ReviewLinksConfTest(unittest.TestCase):
         # Each scan branch loses at least one of these keys when it stops working.
         for key in ("server_port", "accounts_page_seconds", "tailscale_timeout_seconds", "card_fade_in_ms",
                     "later_morning", "later_week_time", "page_delivery_window_seconds", "operator_login",
-                    "kill.request_bytes", "undo_seconds.remove", "save.result_keep_days", "save.retry_seconds",
+                    "page_request_timeout_seconds", "undo_seconds.remove", "save.result_keep_days", "save.retry_seconds",
                     "save.failed_alert_minutes", "save.receipt_alert_minutes",
                     "console_down.after_seconds", "console_down.ask_minutes",
                     "console_down.no_answer_seconds", "console_down.alert_after_seconds"):
