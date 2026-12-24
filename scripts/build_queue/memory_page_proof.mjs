@@ -1193,16 +1193,7 @@ try {
     message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
   // A test run row on AWS and on the mac-linux guest: Kill stops its copies.py run (List 1010).
-  const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
-    .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
-      recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
-  if (killEveryRow) {
-    for (const row of readings.remote_verify_kill.walk.filter(row => row.kill_ref)) {
-      const pid = row.machine === 'mac' ? 101 : 102;
-      everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid, started_by:row.unit,
-        recipient_name:row.unit, step:'verify.sh', message:killMessage('verify.sh', pid)};
-    }
-  }
+  const everyRowOffers = {};
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -2159,11 +2150,10 @@ try {
           break browserProof;
         }
         if (killEveryRow) {
-          const reading = readings.verify_calls;
-          const local = reading.walk.find(row => row.queued && row.verify);
-          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
-          const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
-          const guest = readings.guest_gate.walk.find(row => row.guest_run);
+          const reading = readings.kill_running;
+          const local = reading.walk.find(row => row.queued);
+          const aws = reading.walk.find(row => row.scaler_run);
+          const guest = reading.walk.find(row => row.guest_unconfirmed);
           const remote = readings.remote_verify_kill;
           const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
           const mac = remote.walk.find(row => row.kind === 'mac-build');
@@ -2171,37 +2161,90 @@ try {
           const ciMac = readings.step_ci.walk.find(row => row.kind === 'mac-build' && row.ci_label);
           assert.ok(local && aws && guest && gpu && mac && ciLinux && ciMac, 'The fixture needs each run type.');
           const rows = [
-            {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
-            {...aws, key:'every-aws', machine_name:aws.machine, kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
-            // The feed names a guest row by its job, never "gate" (List 834).
-            {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
-              name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
-              name_parts:[{kind:'text',text:'queue: test all'}]},
+            {...local, key:'every-verify', started_at:fixtureTime - 660},
+            {...aws, key:'every-aws', started_at:fixtureTime - 180},
+            {...guest, key:'every-guest', started_at:fixtureTime - 120},
             {...gpu, key:'every-gpu', machine_name:'g6.2xlarge', started_at:fixtureTime - 100},
             {...mac, key:'every-mac', started_at:fixtureTime - 60},
             {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55},
             {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45},
           ];
-          // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
-          const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
+          const below = readings.outside_gate.outside_queue.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
-          const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
+          assert.equal(below.kill_ref, aws.kill_ref);
+          for (const row of [ciLinux, ciMac]) assert.equal(row.kill_ref, undefined);
+          for (const row of [local, aws, guest, gpu, mac]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
+            everyRowOffers[row.kill_ref] = {...killOffer, step:row.title.step};
+          }
+          const outsideBelow = {...below, kill_ref:'f'.repeat(64)};
+          everyRowOffers[outsideBelow.kill_ref] = killOffer;
           servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
-            staff_names:{...real.staff_names, ...reading.staff_names, ...remote.staff_names}};
+            staff_names:{...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
-          const result = await evaluate(`(async () => {
+          const readControls = () => evaluate(`(async () => {
             await refreshKill();
             return [...[...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
               row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]),
               ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
                 'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
+          const result = await readControls();
           assert.deepEqual(result, [
             ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
             ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
             ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
             ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
+          const target = await evaluate(`(() => {
+            const control = document.querySelector('#outside-queue .kill-run');
+            control.focus();
+            const tip = document.querySelector('#kill-tip:not([hidden]) .copy-pid').previousElementSibling.textContent;
+            control.click();
+            const dialog = document.querySelector('#kill-dialog[open] #kill-pid').textContent.split(' ')[0];
+            return {tip, dialog};
+          })()`);
+          assert.equal(target.dialog, String(everyRowOffers[outsideBelow.kill_ref].pid));
+          assert.equal(target.tip, target.dialog, 'The Kill tooltip and confirmation must show the same PID.');
+          const direct = readings.cloud.walk.find(row => row.kind === 'cloud');
+          const placed = readings.mac_plain.walk.find(row => row.kind === 'mac-build');
+          const unplaced = readings.mac_unplaced.walk.find(row => row.kind === 'mac-build');
+          const unknown = readings.outside_unknown.outside_queue.find(row => !row.owner && row.pid !== below.pid);
+          assert.ok(unplaced && unknown, 'The fixture needs an unplaced Mac run and an outside command without a caller.');
+          assert.equal(direct.kill_ref, undefined);
+          assert.equal(unplaced.kill_ref, undefined);
+          assert.equal(readings.macroute_running.walk.find(row => row.kind === 'mac-build').kill_ref, undefined);
+          for (const row of [placed, unknown]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
+            everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid:row.pid, started_by:row.ci_label || 'Unknown',
+              recipient_name:'', step:row.command || row.title.step, message:''};
+          }
+          servedReading = {...servedReading, walk:[...rows, {...direct, key:'every-cloud', started_at:fixtureTime - 35},
+            {...placed, key:'every-placed', started_at:fixtureTime - 30},
+            {...unplaced, key:'every-unplaced', started_at:fixtureTime - 20}],
+            outside_queue:[below, unknown]};
+          await navigate('memory_live.html');
+          const withOffers = await readControls();
+          assert.equal(withOffers.length, servedReading.walk.length + servedReading.outside_queue.length);
+          for (const [name, button] of withOffers) {
+            const available = !['row:every-ci-linux', 'row:every-ci-mac', 'row:every-unplaced', 'row:every-cloud'].includes(name);
+            assert.equal(button, available ? 'Kill this run' : null, name);
+          }
+          const titles = await evaluate(`[...document.querySelectorAll('#walk tr[data-tip^="row:every-"] .kill')]
+            .filter(cell => !cell.querySelector('.kill-run')).map(cell => cell.title)`);
+          assert.deepEqual(titles, Array(4).fill('Kill is not available for this run yet'));
+          assert.equal(await evaluate(`(() => {
+            document.querySelector('#walk tr[data-tip="row:every-placed"] .kill-run').click();
+            const hidden = document.querySelector('#kill-dialog').open &&
+              getComputedStyle(document.querySelector('#kill-words')).display === 'none';
+            document.querySelector('#kill-cancel').click();
+            return hidden;
+          })()`), true);
+          killResults = [{...killedResult, reference:placed.kill_ref, stop:'Stop unconfirmed', reason:'Stop failed'}];
+          assert.deepEqual(await readControls(), withOffers);
+          assert.match(await evaluate(`document.querySelector('#walk tr[data-tip="row:every-placed"]').textContent`), /Stop failed/);
+          killResults = [];
+          await readControls();
           if (comparison) {
             const clip = await evaluate(`(() => {
               const top = document.querySelector('#walk').getBoundingClientRect();
@@ -2214,7 +2257,7 @@ try {
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
           }
-          console.log(JSON.stringify({pass:true, rows:result}));
+          console.log(JSON.stringify({pass:true, rows:result, withOffers}));
           break browserProof;
         }
         if (killVerifyShot) {
@@ -2796,13 +2839,16 @@ try {
             const outside = await evaluate(`(async () => {
               await refreshKill();
               const control = document.querySelector('[data-kill-ref="${outsideRef}"] .kill-run');
+              control.focus();
+              const pid = document.querySelector('#kill-tip:not([hidden]) dd span')?.textContent;
+              const copy = !!document.querySelector('#kill-tip .copy-pid svg');
               control.click();
               const dialog = document.querySelector('#kill-dialog');
               const box = dialog.getBoundingClientRect();
               const table = document.querySelector('#outside-queue table').getBoundingClientRect();
               const unit = dialog.querySelector('#kill-name strong [data-color-text="role.unit-director"]');
               return {icons:document.querySelectorAll('#outside-queue .kill-run').length, icon:control.innerHTML,
-                pid:control.closest('.outside-pid')?.firstChild.textContent,
+                pid, copy, last:control.closest('td') === control.closest('tr').lastElementChild,
                 label:control.getAttribute('aria-label'), fields:[...dialog.querySelectorAll('dd')].map(field => field.textContent),
                 unit:unit?.textContent, unitWeight:unit ? getComputedStyle(unit).fontWeight : '',
                 labels:[...dialog.querySelectorAll('dt')].map(label => label.textContent),
@@ -2811,7 +2857,7 @@ try {
                 belowTable:box.top >= table.bottom, fits:box.top >= 0 && box.bottom <= innerHeight,
                 preview:document.querySelector('#kill-message').textContent, submit:document.querySelector('#kill-submit').textContent};
             })()`);
-            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',label:'Kill this run',
+            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',copy:true,last:true,label:'Kill this run',
               fields:['queue · gate.py','8102 and its child processes','5m','test, a worker of queue'],
               unit:'queue',unitWeight:'700',
               labels:['Run','Pid','Age','Started by'],warning:killWarning(outsideRow.owner),wordsLabel:killWordsLabel,
@@ -2904,7 +2950,7 @@ try {
               const rows = latest.outside_queue.map(row => ({...row,kill_ref:undefined}));
               renderReading({...latest,outside_queue:rows});
               const row = document.querySelector('.outside-queue-row');
-              return {label:row.querySelector('.outside-pid').title, icon:!!row.querySelector('.kill-run')};
+              return {label:row.querySelector('td.kill').title, icon:!!row.querySelector('.kill-run')};
             })()`);
             assert.deepEqual(unavailable,{label:'Kill is not available for this run yet',icon:false});
             console.log(JSON.stringify({pass:true,proof:'Kill control'}));
@@ -2923,10 +2969,11 @@ try {
                 && limits.nextElementSibling === targets && targets.nextElementSibling === memory,
               followsRunning:section.previousElementSibling?.matches('.running-card'),
               nextCard:section.nextElementSibling?.id,
-              headers:Array.from(section.querySelectorAll('thead th:not(.row-action)'), cell => cell.textContent),
+              headers:Array.from(section.querySelectorAll('thead th:not(.row-action, .kill)'), cell => cell.textContent),
+              pids:Array.from(section.querySelectorAll('.outside-queue-row > .row-action + .kill:last-child'), cell => cell.dataset.pid ?? '—'),
               actions:section.querySelectorAll('.outside-queue-row > .row-action > .row-add').length,
               rows:Array.from(section.querySelectorAll('.outside-queue-row'), row => ({
-                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action)'), cell => cell.textContent),
+                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action, .kill)'), cell => cell.textContent),
                 color:row.querySelector('[data-color-text]')?.getAttribute('data-color-text'),
               })),
               emptyText:section.querySelector('#outside-queue-rows').textContent,
@@ -2939,7 +2986,7 @@ try {
           };
           servedReading = readings.outside_first;
           await navigate('memory_live.html');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[4]), ['—', '—']);
+          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[3]), ['—', '—']);
           servedReading = readings.outside_queue;
           await navigate('memory_live.html', false);
           const result = await inspectOutside();
@@ -2949,12 +2996,13 @@ try {
             'Build limits must follow the pressure pill and precede Target availability and memory.');
           assert.equal(result.followsRunning, true, 'Tests outside the queue must follow Running.');
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
-          assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.headers, ['Command', 'Owner', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.pids, ['8112', '8102']);
           assert.equal(result.actions, result.rows.length, 'List 595: each run outside the queue has a New item button.');
           assert.deepEqual(result.rows, [
-            {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
+            {cells:['verify_cache_test.py', 'builds', '5m', '25%', '153 s'],
               color:'role.showrunner'},
-            {cells:['gate.py', 'queue · test', '8102', '5m', '75%', '139 s'],
+            {cells:['gate.py', 'queue · test', '5m', '75%', '139 s'],
               color:'role.unit-director'},
           ]);
           assert.equal(await evaluate(`(() => {
@@ -2972,7 +3020,7 @@ try {
           servedReading = {...readings.outside_queue, outside_queue:readings.outside_queue.outside_queue
             .filter(row => row.pid !== 8102)};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[2]), ['8112']);
+          assert.deepEqual((await inspectOutside()).pids, ['8112']);
           servedReading = readings.outside_empty;
           await evaluate('pageRefresh.refresh(true)');
           const empty = await inspectOutside();
@@ -2984,8 +3032,10 @@ try {
             {command:'missing_pid.py', owner:'builds', cpu_seconds:139},
           ]};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells.slice(2)),
-            [['8112', '—', '—', '153 s'], ['—', '—', '—', '139 s']]);
+          const older = await inspectOutside();
+          assert.deepEqual(older.pids, ['8112', '—']);
+          assert.deepEqual(older.rows.map(row => row.cells.slice(2)),
+            [['—', '—', '153 s'], ['—', '—', '139 s']]);
           if (outsideQueueProof) {
             if (beforePage) {
               servedReading = readings.outside_queue;
@@ -4823,14 +4873,16 @@ try {
             .find(button => button.textContent.trim() === 'Hana check and lint');
           hana.click();
           const box = pane.getBoundingClientRect();
-          return {text:pane.innerText, counts:[23,22,21].map(day =>
+          const idle = [...detail.querySelectorAll('.aws-run-scroll tbody tr')]
+            .find(row => row.cells[0].textContent === 'Hana machine with no run');
+          return {text:pane.innerText, idleTime:idle.cells[idle.cells.length - 2].textContent, counts:[23,22,21].map(day =>
             [...row('2026-11-' + day).cells].slice(1,3).map(cell => cell.textContent.trim())),
             clip:{x:0,y:Math.floor(box.top+scrollY)-16,width:innerWidth,height:Math.ceil(box.height)+32,scale:1}};
         })()`);
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m 52s/);
+        assert.equal(shown.idleTime, '2h 22m');
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -4870,7 +4922,7 @@ try {
             const groupTime = hanaCells[2].textContent;
             const hanaRuns = day.runs_list.filter(run => run.kind === 'hana');
             const expectedGroupTime = hanaRuns.length
-              ? awsRunTime(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
+              ? completedDuration(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
             const perRun = hanaCells[4].textContent;
             const totalTime = detail.querySelector('.aws-total-row').cells[2].textContent;
             hana.click();
@@ -4882,7 +4934,7 @@ try {
             pane.scrollIntoView({block:'start'});
             return {group:hana.textContent.trim(), runs:rows.length - idle.length, expectedRuns:day.hana.runs,
               groupTime, expectedGroupTime, perRun, totalTime, idleTimes:idle.map(row => row.cells[row.cells.length - 2].textContent),
-              expectedIdleTime:day.hana.idle_seconds == null ? '—' : awsRunTime(day.hana.idle_seconds),
+              expectedIdleTime:day.hana.idle_seconds == null ? '—' : completedDuration(day.hana.idle_seconds),
               idleRows:idle.length, expectedIdleRows:Number(awsCents(day.hana.idle_usd) !== 0), dayCents, totals,
               csvHeader:csv[0], csvRows:csv.length - 2,
               recordedRuns:new Set(ids).size, hasRunIds:ids.every(Boolean)};
@@ -5032,12 +5084,12 @@ try {
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
         assert.deepEqual([result.count,result.missing,result.runCount,result.rawRows], [18,'no record',84,196]);
         assert.deepEqual(result.zero, ['$0.00','Billed, not final']);
-        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m 34s','~$0.02']);
+        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m','~$0.02']);
         assert.equal(result.hanaTime, '21s');
         assert.equal(result.hanaPerRun, '—');
-        assert.equal(result.totalTime, '29h 39m 45s');
-        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m 55s']);
-        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m 55s'));
+        assert.equal(result.totalTime, '1d 5h');
+        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m']);
+        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m'));
         assert.deepEqual(result.regions, ['us-east-1','us-west-2']);
         assert.deepEqual(result.machines, ['c7i.8xlarge','m7a.8xlarge']);
         assert.deepEqual(result.units, ['report','Unit not recorded']);
