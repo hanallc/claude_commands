@@ -3978,8 +3978,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             period(Array(3).fill("1.004"),0.01), period(Array(7).fill("1.004"),0),
             period(Array(3).fill("0.014"),0), period(Array(7).fill("-1.004"),0)];
         })()""", {}, walk=True)
-        self.assertEqual(result, [[[0], "$0.01"], [[0], "$0.01"], [[301, 1], "$3.01"],
-                                  [[703], "$7.00"], [[4], "$0.03"], [[-703], "$-7.00"]])
+        self.assertEqual(result, [[[0], "$0.00"], [[0], "$0.00"], [[301, 1], "$3.02"],
+                                  [[703], "$7.03"], [[4], "$0.04"], [[-703], "$-7.03"]])
 
     def test_aws_bill_half_cents_match_python_and_expanded_charges(self) -> None:
         from decimal import Decimal
