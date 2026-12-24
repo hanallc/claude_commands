@@ -17,6 +17,7 @@ import math
 import re
 import subprocess
 
+from scripts.aws_target.box_log import SPOT_NOTICE_PREFIX as SPOT_NOTICE_PREFIX
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
@@ -1346,11 +1347,6 @@ END {
     median = (mhz[int((n+1)/2)] + mhz[int(n/2)+1]) / 2
     printf "min=%.3f median=%.3f", mhz[1], median
 }'''
-
-
-# AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
-# so natedev starts the next box before AWS ends this one.
-SPOT_NOTICE_PREFIX = 'Spot notice: '
 
 
 def spot_notice_read() -> str:
