@@ -16,7 +16,7 @@ from typing import cast, override
 
 from scripts.buildlog import launches
 from scripts.buildlog.test_index import Record, point_root_at
-from scripts.lib import test_hang_guard
+from scripts.lib import conf, test_hang_guard
 
 CLI = Path(__file__).with_name("cli.py")
 ENDED = "2026-10-02T16:40:18+00:00"
@@ -97,8 +97,13 @@ class LaunchTests(unittest.TestCase):
             str(self.worktree),
         ], check=True)
         (self.worktree / "crates" / "app").mkdir(parents=True)
+        # The report reads the account settings from the home folder and not from CONF_DIR.
+        home = base / "home"
+        (home / ".claude").mkdir(parents=True)
+        (home / ".claude/config").symlink_to(conf.directory())
         self.environment = {
             **os.environ,
+            "HOME": str(home),
             "BUILDLOG_DIR": str(self.root),
             "BUILDLOG_TRANSCRIPTS": str(transcripts),
         }
