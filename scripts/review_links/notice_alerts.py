@@ -58,17 +58,6 @@ def read(path: Path) -> Group:
     return Group(secrets.token_hex(16), "")
 
 
-def former_owner_received(key: str, person: staff.StaffId) -> bool:
-    """A receipt can arrive after the recipient leaves the staff."""
-    timer = unrouted_alert.timer_round.get()
-    try:
-        if timer and not change_page.retry_requested():
-            return timer.former.arrived(key, person)
-        return send.review_arrived(send.saved_review_receipts(send.read_key_states(require_readable=True), key, person))
-    except (OSError, ValueError, RuntimeError):
-        return False
-
-
 _reported: set[Path] = set()
 
 
@@ -199,7 +188,7 @@ def clear_sender_alert(path: Path, group: Group, key: str, person: staff.StaffId
 def start_group(key: str, person: staff.StaffId, members: staff.StaffSnapshot) -> None:
     """Start the group of a retry or a new session before its send, so the send can give the new alert."""
     path = group_path(key, person)
-    retry = change_page.retry_requested()
+    retry = unrouted_alert.retry_requested()
     if not retry and not path.exists():
         return
     row = members.by_id(person)
