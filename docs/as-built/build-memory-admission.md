@@ -4101,6 +4101,8 @@ It reads seven days of journal records for each new service. It reads retained s
 Its default is 300 seconds. A timed-out refresh shows an error in the card.
 If the next refresh is due, it starts when the feed receives the previous result.
 The background task updates the marks for both time windows. The live memory refresh does not wait for it.
+Run times and the time to fix show no seconds from one minute up: 30s, 16m, 1h 10m, 2d 3h (List 882).
+The AWS costs card uses the same form.
 
 A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
 The route accepts same-origin GET requests on the Tailscale address.
