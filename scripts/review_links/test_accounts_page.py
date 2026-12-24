@@ -7043,7 +7043,7 @@ const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 let submitReply, failSubmit='', runs=[];
 const queuedProfiles=[];
-let loseSchedule=false, updateRoleDefault=false, previewFields={};
+let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={};
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
 function getRows({scope,target}){
@@ -7062,6 +7062,7 @@ function getRows({scope,target}){
   desired_profile:target.profile,actual_account:'',desired_account:target.account,eligible:true,reason:'',revision:'fixture-revision'}];
 }
 window.fetch=async(path,options)=>{
+ if(path.endsWith('/confirm')) return Response.json({});
  if(path===location.pathname+'?view=move-data'){
   if(moveDataGate) await moveDataGate;
   if(failMoveData instanceof Error || failMoveData instanceof DOMException) throw failMoveData;
@@ -7083,8 +7084,12 @@ window.fetch=async(path,options)=>{
  }
  submits.push(request);
  if(request.when){
-  if(loseSchedule){loseSchedule=false;throw new Error('Fixture connection closed.');}
-  return reply({state:'scheduled'});
+  if(loseSchedule){loseSchedule=false;return Response.json({state:'unknown',reason:'The queue is locked.'},{status:503});}
+  if(refuseSchedule){
+   const reason=refuseSchedule;refuseSchedule='';
+   return Response.json({state:'refused',reason},{status:409});
+  }
+  return Response.json({state:'scheduled'});
  }
  if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
  if(submitReply){const response=submitReply;submitReply=null;return response;}
@@ -7336,16 +7341,24 @@ window.fetch=async(path,options)=>{
   const percent=field('[name=percent]');percent.value='7';percent.dispatchEvent(new Event('input',{bubbles:true}));await flush();
   check(hint()==='Save sets producers to opus · high and restarts 2 sessions on claude1 when claude3 has 7% left of all models.',
    'Say which percent starts the move.');
-  loseSchedule=true;field('[data-move-submit]').click();
+  refuseSchedule='The account is full.';field('[data-move-submit]').click();
   const mark=()=>roleRow('producer').querySelector('[data-move-member-mark]');
   check(!dialog.open && mark()?.textContent==='Saving' && !accountPosts.length,'A timed save closes the window at the press.');
   await flush();await flush();
-  check(mark()?.textContent==='Not saved: The server did not answer. Try again.','The row shows a lost timed save.');
+  check(mark()?.textContent==='Not saved: The account is full.','The row shows a refused timed save.');
   mark().click();await flush();
   check(dialog.open && field('[name=target][value=claude1]').checked && field('[name=when][value=percent]').checked &&
    percent.value==='7','The failure opens the same choices.');
-  field('[data-move-submit]').click();await flush();await flush();
-  const timed=submits.at(-1);
+  loseSchedule=true;field('[data-move-submit]').click();
+  const timed=submits.at(-1), wrong=[];
+  const watch=new MutationObserver(()=>{if(/Not saved|Try again/.test(document.body.innerText)) wrong.push(mark()?.textContent);});
+  watch.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true});
+  await flush();await refreshMoves();
+  check(!loseSchedule && mark()?.textContent==='Saving','A timed save that waits keeps its mark.');
+  while(mark()) await flush();
+  watch.disconnect();
+  check(!wrong.length && submits.at(-1)!==timed && JSON.stringify(submits.at(-1))===JSON.stringify(timed),
+   'The page repeats the same timed save and shows no failure.');
   check(!dialog.open && !mark() && timed.target.profile==='claude:opus:high' && timed.target.account==='claude1' &&
    JSON.stringify(timed.when)==='{"source":"claude3","percent":7,"measure":"all-models"}','Save the timed move of the role.');
   members.find(member=>member.id==='producer-2').override=true;
@@ -8108,12 +8121,12 @@ window.fetch=async(path,options)=>{
   field('[name=target][value=codex1]').click();
   field('[name=when][value=percent]').click();await flush();
   check(field('[data-move-source]').textContent==='claude1','Use the selected group account instead of the member pin.');
-  loseSchedule=true;field('[data-move-submit]').click();await flush();
+  refuseSchedule='The account is full.';field('[data-move-submit]').click();await flush();
   const saved=submits.at(-1);
   await flush();
   const lost=document.querySelector('[data-pilot-role=unit] [data-move-member-mark]');
   check(!dialog.open && saved.request_id.startsWith('timed-') && lost?.textContent.startsWith('Not saved: '),
-   'The row shows a lost timed save.');
+   'The row shows a refused timed save.');
   lost.click();await flush();
   check(dialog.open && field('[name=when][value=percent]').checked,'The failure opens the same time.');
   field('[data-move-submit]').click();

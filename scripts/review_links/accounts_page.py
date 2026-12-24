@@ -3491,7 +3491,10 @@ const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveFo
 const movePercent=moveForm.elements.namedItem('percent');
 const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
 async function requestMove(action,fields){
- const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+ // The browser keeps a scheduled save and repeats it until the server answers.
+ const send=fields.when ? heldFetch.setting : fetch;
+ const response=await send(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  ...(fields.when && {itemName:'Accounts',buttonName:'Save'}),
   headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
  let result;
  try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
@@ -3524,6 +3527,7 @@ new ResizeObserver(updateMoveScrollCue).observe(movePreviewRows);
 const moveRequests=new Map();
 // A move of this page, until the server names it.
 const pressedMoves=new Map();
+const scheduledMoveWaits=()=>[...pressedMoves.values()].some(move=>move.when && !move.answered);
 const moveReceiptKey=receipt=>JSON.stringify([receipt.operation_id,receipt.member_id]);
 const moveReceipts=new Map();
 let moveDraft=null, movePreviewRequest=0;
@@ -3793,7 +3797,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const page = new DOMParser().parseFromString(markup, 'text/html');
   const fresh = page.querySelector('[data-accounts]');
   if (request !== newestRequest || !current()) return;
-  const newer = reloadForNewScript(page, () => Boolean(hold()));
+  const newer = reloadForNewScript(page, () => Boolean(hold()) || scheduledMoveWaits());
   if (newer || hold()) return newer;
   if (!fresh) throw new Error('The page has no accounts.');
   const top = scrollY;
@@ -4855,8 +4859,6 @@ async function refreshMoveReceipts(version){
   }
   for(const [key,move] of pressedMoves){
    if(!move.answered) continue;
-   // An unreadable queue does not show if the server saved a timed move.
-   if(move.when && move.lost && !queued_profiles) continue;
    const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id) ||
     move.when && moveEndpoint.queued_profiles.some(({id})=>id===move.request_id);
    if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
@@ -5267,8 +5269,7 @@ async function startMove(draft,when){
  closeMoveDialog();renderMemberProfiles();
  runningMove(moveScopeKey(scope))?.focus({preventScroll:true});
  try{
-  const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
-  if(when && result.state!=='scheduled') throw new Error('The schedule result is unavailable.');
+  await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when && {when})});
  }catch(error){
   if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;}
   // The server can have this request. The next read of the moves shows if it does.
