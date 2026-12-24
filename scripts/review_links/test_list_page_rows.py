@@ -361,6 +361,7 @@ class ListPageTests(ListPageFixture):
                          changes={"state": list_records.ItemState.WORKING,
                                   "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
         self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ show('needs-me');
  const words=form.elements.words;
  words.value='Use the short menu.';
  words.dispatchEvent(new Event('input',{bubbles:true}));

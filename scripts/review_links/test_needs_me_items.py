@@ -16,6 +16,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode
 
 from scripts.lib import conf
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_destination, list_exchange, list_records, list_settings, staff, the_list
 from scripts.review_links import change_page, go_ledger, list_page, needs_me_items, staff_names
@@ -1506,6 +1507,7 @@ window.reloadRetries=async row=>{
     def test_question_leaves_needs_me_until_its_answer(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions")}))
+        _ = self.enterContext(fsync_skipped())
         items = {number: self.add(title, number=number) for number, title in ((1, "Publish the report"), (2, "Start the report"))}
         with patch.object(the_list, "now", return_value=NOW-timedelta(days=1)):
             _ = self.request(1)
@@ -1553,8 +1555,9 @@ window.reloadRetries=async row=>{
                     _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
                     self.open_studio_review_fixture(origin)
                     self.studio_review_check(helpers.replace("NUMBER", str(number)))
-                    self.studio_wait("shown(askLink())")
-                    start = self.studio_evaluate("needsMeCount()")
+                    start = len(items)
+                    # The Go row and its count arrive in a later read.
+                    self.studio_wait(f"shown(askLink()) && needsMeCount()==={start}")
                     self.studio_review_check(open_box)
                     self.studio_wait("boxReady()")
                     self.studio_review_check(r"""
@@ -1590,7 +1593,7 @@ window.reloadRetries=async row=>{
                     self.assertEqual(len(the_list.open_asks(list_records.load(MORTY.id, item.id))), 1)
                     self.open_studio_review_fixture(origin)
                     self.studio_review_check(helpers.replace("NUMBER", str(number)))
-                    self.assertEqual(self.studio_evaluate("[needsMeCount(),shown(place())]"), [cast(int, start)-1, False])
+                    self.assertEqual(self.studio_evaluate("[needsMeCount(),shown(place())]"), [start-1, False])
                     self.answer_studio_question(item)
                     self.studio_review_check(refresh)
                     self.studio_wait(f"shown(place()) && needsMeCount()==={start}")

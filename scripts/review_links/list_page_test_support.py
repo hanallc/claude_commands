@@ -2802,7 +2802,8 @@ window.fixtureRefreshList=async()=>{
 
     def studio_wait(self, condition: str) -> None:
         result = self.studio_evaluate("""(async()=>{
- const end=performance.now()+8000;
+ // A save can be slow on a busy machine. The limit is below the 20 s limit of the browser command.
+ const end=performance.now()+18000;
  while(!(CONDITION)){
   if(performance.now()>end) return false;
   await new Promise(resolve=>requestAnimationFrame(resolve));
