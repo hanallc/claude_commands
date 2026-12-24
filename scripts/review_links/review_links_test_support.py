@@ -60,7 +60,7 @@ from scripts.review_links.browser_test_support import (
     firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
     USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import (
     MODEL_CONFIG_FIXTURE, write_accounts_console_config, write_model_config_fixture,
 )
@@ -2783,7 +2783,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return lambda path, headers, data: replay(path, {
                 name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
         with (patch.object(send_hold, "replay_to", replay_from_the_new_port),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions")):
+              ReviewLinksTestServer(("127.0.0.1", 0), self.root) as restarted):
             answering = threading.Thread(target=restarted.serve_forever, daemon=True)
             answering.start()
             try:

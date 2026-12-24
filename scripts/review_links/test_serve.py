@@ -46,7 +46,7 @@ from scripts.agents import remote
 from scripts.build_queue import kill_action, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
@@ -4500,7 +4500,7 @@ class ServerStartupTests(unittest.TestCase):
         item = the_list.add(keeper, "Private List item", owner=list_records.UnassignedOwner.NATE,
                             source="morty", changes={})
         self.enterContext(contextlib.chdir(store))
-        server = self.enterContext(serve.ReviewLinksServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
+        server = self.enterContext(ReviewLinksTestServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
         server.verified_tailscale_address = "127.0.0.1"
         port = server.server_port
         studio_started = threading.Event()
