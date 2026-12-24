@@ -7679,6 +7679,43 @@ with open(sys.argv[1], "a") as log:
         self.assertIn("In the queue of the new process", lost.text)
         self.assertEqual(damage, [])
 
+    def test_received_prints_a_read_message_again_by_sender_and_time(self) -> None:
+        session = str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+
+        def wire(body: str) -> str:
+            return f'<cross-session-message from-name="relay/x">\n{body}\n</cross-session-message>'
+
+        def single(name: str, at: str, text: str) -> str:
+            return wire(f"{text}\nSender native id: unavailable\nShown sender: {name}\nSent: {at} +07\nBody of {text}")
+
+        group = wire("Grouped messages\nSender native id: unavailable\nShown sender: send.py\nSent: 13:21 +07\n\n"
+                     + "1. familyplan · showrunner\n   Sent: 13:06 +07\n   From familyplan\n\n"
+                     + "2. simone\n   Sent: 13:13 +07\n   From simone")
+        first = single("simone", "13:06", "Six points")
+        write_text_atomic(source, "".join(json.dumps(row | {"timestamp": f"2026-12-2{day}T06:06:30.000Z"}) + "\n"
+                                          for day, row in enumerate((
+            {"type": "queue-operation", "operation": "enqueue", "content": single("simone", "13:06", "Not read")},
+            {"type": "attachment", "attachment": {"type": "queued_command", "prompt": first}},
+            {"type": "user", "message": {"content": first}},
+            {"type": "user", "message": {"content": single("simone-style", "13:06", "Other sender")}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": group}]}}))))
+        for name, at, expected, day in (
+                ("Simone", "13:06", "Body of Six points", "Dec 21, 2026, 06:06 UTC"),
+                ("simone", "13:13", "From simone", "Dec 24, 2026, 06:06 UTC"),
+                ("familyplan", "13:06", "From familyplan", "Dec 24, 2026, 06:06 UTC"),
+                ("simone", "13:21", "", "read no message")):
+            with (self.subTest(name=name, at=at),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session, "USER_ZONE": "UTC"}),
+                  redirect_stdout(io.StringIO()) as output):
+                code = send.main(["received", name, at])
+            self.assertEqual(code, 0 if expected else send.EXIT["failed"])
+            text = output.getvalue()
+            self.assertIn(expected, text)
+            self.assertIn(day, text)
+            self.assertEqual(text.count("Sent: "), int(bool(expected)))
+
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")

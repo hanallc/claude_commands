@@ -895,6 +895,7 @@ small .aws-point { cursor: help; }
 .aws-group-detail .aws-run-scroll { padding: 0 12px 0 8px; background: var(--hover); }
 .aws-table .aws-hint { display: block; }
 .aws-table .aws-total-row td { font-weight: 700; border-bottom: 0; }
+.aws-table .aws-estimate-row td { border-bottom: 0; }
 .aws-more { margin-top: 8px; font: inherit; font-size: 0.86rem; font-weight: 600; color: var(--ink-2); background: transparent;
   border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
 .aws-kept { margin-top: 14px; }
@@ -2055,8 +2056,8 @@ function completedDuration(seconds) {
 
 function awsTable(headers, rows, numeric) {
   const cell = (tag, value, index) => `<${tag}${tag === "th" ? ' scope="col"' : ""}${numeric.includes(index) ? ' class="num"' : ""}>${value}</${tag}>`;
-  const body = rows.map(({values, total, group, detail}) => {
-    const attrs = total ? ' class="aws-total-row"' : group == null ? "" : ` data-aws-group="${esc(group)}"`;
+  const body = rows.map(({values, total, estimate, group, detail}) => {
+    const attrs = total ? ' class="aws-total-row"' : estimate ? ' class="aws-estimate-row aws-dim"' : group == null ? "" : ` data-aws-group="${esc(group)}"`;
     return `<tr${attrs}>${values.map((value, index) => cell("td", value, index)).join("")}</tr>${detail ?
       `<tr class="aws-group-detail"><td colspan="${headers.length}">${detail}</td></tr>` : ""}`;
   }).join("");
@@ -2114,9 +2115,9 @@ function awsBillGroups(bills) {
 function awsBillCategories(bills, openGroups, periodDays = 0, history = null) {
   if (!bills.length) return `<p class="aws-note">AWS has no amount for this ${periodDays ? "period" : "day"} yet.</p>`;
   const groups = awsBillGroups(bills);
-  const total = history?.cents ?? bills.reduce((sum, bill) => sum + awsBillCents([bill.amount_usd]), 0);
   const amount = cents => awsMoney(cents === 0 ? 0 : cents);
-  const saved = awsBillSum(groups.flatMap(group => group.amounts));
+  const charges = groups.flatMap(group => group.amounts);
+  const saved = awsBillSum(charges), total = awsBillCents(charges);
   const share = amounts => {
     if (!saved.sum) return "—";
     const {sum, unit} = awsBillSum(amounts);
@@ -2131,8 +2132,9 @@ function awsBillCategories(bills, openGroups, periodDays = 0, history = null) {
         ({values:[esc(part.name), esc(part.location), amount(part.cents)]})), [2]) : "";
     return {group:key, values:[awsGroupToggle(key, name, open), amount(cents), share(amounts)], detail:children};
   });
-  const shown = history?.cents != null ? awsAmount(history) : amount(total);
-  rows.push({total:true, values:["Total", shown, total ? "100%" : "—"]});
+  rows.push({total:true, values:["Total", amount(total), saved.sum ? "100%" : "—"]});
+  const unbilled = history && awsEstimated(history) ? history.cents - total : 0;
+  if (unbilled > 0) rows.push({estimate:true, values:["Not in the AWS bill yet, estimate", awsMoney(unbilled, true), ""]});
   const note = periodDays ? `Amounts from the AWS bill. A new kind of charge gets its own row.${
     bills.length < periodDays ? ` ${bills.length} of ${periodDays} days billed.` : ""}` : "";
   const state = !periodDays && bills[0].state === "billed" ? awsState("billed") : "";

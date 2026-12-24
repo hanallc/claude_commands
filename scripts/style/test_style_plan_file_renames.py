@@ -23,6 +23,7 @@ from scripts.style import rules
 from scripts.style import style_ledger
 
 from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
+from scripts.style.test_approved_renames import LOCALS_IN_OTHER_FUNCTIONS, OTHER_USES_OF_THE_NEW_NAME
 
 
 @final
@@ -45,6 +46,48 @@ class StylePlanTests(StylePlanFixture):
         self.compare_rename_gate(ticket, 0)
         handle = self.repo / "crates/alpha/src/ledger/handle.rs"
         _ = handle.write_text(handle.read_text().replace("pub fn take(", "pub fn changed("))
+        self.compare_rename_gate(ticket, 1)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_new_local_names_that_other_functions_use_match(self) -> None:
+        """Both writers give the same answer for each place that already holds the new local name."""
+        target = "\nfn f() {\n let old = 1;\n consume(old);\n}\n"
+        enclosing = "fn g() { let fresh = 2; fn f() {\n let old = 1;\n consume(old); } }\n"
+        other_old = "fn g() { let fresh = 2; let old = 3; }" + target
+        cases = [(header + target, (header + target).replace("old", "fresh"), 3, header in LOCALS_IN_OTHER_FUNCTIONS)
+                 for header in (*LOCALS_IN_OTHER_FUNCTIONS, *OTHER_USES_OF_THE_NEW_NAME)]
+        cases += [(enclosing, enclosing.replace("old", "fresh"), 2, False),
+                  (other_old, other_old.replace("old = 1", "fresh = 1"), 3, False),
+                  # The rename is complete. The edit of the other function is a question for the proof of the whole file.
+                  (other_old, other_old.replace("old", "fresh"), 3, True)]
+        renames: dict[str, tuple[approved_renames.BindingRename, ...]] = {}
+        for number, (source, _, line, _) in enumerate(cases):
+            path = f"crates/alpha/src/case_{number}.rs"
+            self.write(path, source)
+            renames[path] = (approved_renames.BindingRename(line, source.splitlines()[line - 1], "old", "fresh"),)
+        self.commit_to_every_checkout()
+        for path, (_, edited, _, _) in zip(renames, cases, strict=True):
+            self.write(path, edited)
+        with mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON):
+            expected = style_plan.binding_worktree_checks(self.repo, renames, "")
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
+            answers = style_plan.binding_worktree_checks(self.repo, renames, "")
+        for path, (source, _, _, applied) in zip(renames, cases, strict=True):
+            with self.subTest(source=source):
+                check, = expected[path].values()
+                self.assertEqual(isinstance(check, approved_renames.AppliedInCode), applied, check)
+                self.assertEqual(answers[path], expected[path])
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_item_rename_in_a_renamed_file_matches(self) -> None:
+        ticket = self.file_rename_ticket(pairs=(("lock::LockError", "lock::LockFailure"),))
+        self.renamed_ledger(error="LockFailure")
+        self.compare_rename_gate(ticket, 1)
+        renamed = self.repo / "crates/alpha/src/ledger/mutation_lock.rs"
+        _ = renamed.write_text(renamed.read_text().replace("LockError", "LockFailure"))
+        self.compare_rename_gate(ticket, 0)
+        _ = renamed.write_text(renamed.read_text() + "pub struct Other;\n")
         self.compare_rename_gate(ticket, 1)
 
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
