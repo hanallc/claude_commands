@@ -7,7 +7,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -29,6 +29,7 @@ from scripts.message import switch_queue
 from scripts.production import staff, worker, worker_admission
 from scripts.review_links import console
 from scripts.review_links.accounts_move_test_support import program_move, save_program_move
+from scripts.whoami import note_file
 
 
 class WorkerSwitchCommandTests(unittest.TestCase):
@@ -247,6 +248,18 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(self.current(source).current_session, source.current_session)
         self.assertIn(f"worker.{source.id}=codex:gpt-test:high", self.registry.read_text())
 
+    def change_start(self, row: staff.StaffRow, name: str, target: moves.ProfileMoveTarget) -> object:
+        """Read when the Accounts page says that this change starts."""
+        ready = accounts.PickReason(target.account or "claude1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        capacity = accounts.ProfileAccountCapacity(ready.label, (ready,))
+        chosen = {key: value for key, value in (("profile", target.model), ("account", target.account)) if value}
+        with patch.object(accounts, "profile_account_capacity", return_value=capacity):
+            reply = console.accounts_move(console.accounts_move_request({
+                "action": "preview", "scope": {"group": "workers", "member": row.id}, "target": chosen, "request_id": name}))
+        [member] = cast(list[dict[str, object]], reply["members"])
+        self.assertTrue(member["eligible"], member)
+        return member["change_start"]
+
     def test_the_accounts_preview_tells_only_a_change_that_waits_for_the_next_task(self) -> None:
         row = self.worker("claude", open_task=False)
         world = self.fixture.world
@@ -255,15 +268,9 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         account = moves.ProfileMoveTarget("", "", "claude2")
 
         def waits(name: str, target: moves.ProfileMoveTarget) -> bool:
-            ready = accounts.PickReason(target.account or "claude1", accounts.NoWindow(), accounts.NoWindow(), "ready")
-            capacity = accounts.ProfileAccountCapacity(ready.label, (ready,))
-            chosen = {key: value for key, value in (("profile", target.model), ("account", target.account)) if value}
-            with patch.object(accounts, "profile_account_capacity", return_value=capacity):
-                reply = console.accounts_move(console.accounts_move_request({
-                    "action": "preview", "scope": {"group": "workers", "member": row.id}, "target": chosen, "request_id": name}))
-            [member] = cast(list[dict[str, object]], reply["members"])
-            self.assertTrue(member["eligible"], member)
-            return member.get("next_task", False) is True
+            start = self.change_start(row, name, target)
+            self.assertIn(start, (console.ChangeStart.NOW, console.ChangeStart.NEXT_TASK))
+            return start == console.ChangeStart.NEXT_TASK
 
         with self.connected(row):
             self.assertTrue(waits("program", program))
@@ -275,6 +282,26 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertTrue(waits("closed-effort", effort))
             _ = self.fixture.dispatch(row, status="active")
             self.assertFalse(waits("open-task", program))
+
+    def test_the_accounts_preview_gives_no_start_for_a_worker_that_it_cannot_read(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with self.connected(row), patch.object(worker_switch, "saves_setting_only", side_effect=OSError("Fixture run.")):
+            start = self.change_start(row, "unread", moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1"))
+        self.assertEqual(start, console.ChangeStart.NOT_KNOWN)
+
+    def test_the_accounts_preview_promises_no_next_task_during_an_open_move(self) -> None:
+        row = self.worker("claude", open_task=False)
+        program = moves.ProfileMoveTarget("codex:gpt-test:high", "", "codex1")
+        account = moves.ProfileMoveTarget("", "", "claude2")
+        request = moves.MemberMoveRequest("older-operation", "fixture-revision", "codex1", moves.ProfileFamilyMove.SWITCH)
+        with self.connected(row):
+            self.assertEqual(self.change_start(row, "no-claim", program), console.ChangeStart.NEXT_TASK)
+            _ = moves.queue_member_move(row.id, request)
+            claim = moves.admit_member_move(row.id, request, "fixture-revision", previous=moves.NoAdmittedMemberMove.NONE,
+                                            source_account="claude1")
+            self.assertIsInstance(claim, moves.MemberMoveClaim)
+            self.assertEqual(self.change_start(row, "open-claim", program), console.ChangeStart.NOT_KNOWN)
+            self.assertEqual(self.change_start(row, "open-claim-account", account), console.ChangeStart.NOT_KNOWN)
 
     @contextmanager
     def new_split(self) -> Generator[list[herdr.SplitPane]]:
@@ -292,26 +319,99 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         with patch.object(herdr, "open_split", side_effect=open_split):
             yield splits
 
-    def save_account(self, row: staff.StaffRow, account: str, request: str) -> None:
-        """Save only an account for a worker without a task, as the page does."""
+    def submit_account(self, row: staff.StaffRow, account: str, request: str) -> dict[str, object]:
+        """Submit only an account for a worker without a task, as the page does."""
         ready = accounts.PickReason(account, accounts.NoWindow(), accounts.NoWindow(), "ready")
         move = {"scope": {"group": "workers", "member": row.id}, "target": {"account": account}, "request_id": request}
         with patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(account, (ready,))):
             preview = console.accounts_move(console.accounts_move_request({**move, "action": "preview"}))
             [shown] = cast(list[dict[str, object]], preview["members"])
-            self.assertEqual((shown["eligible"], shown.get("next_task")), (True, True), shown)
+            self.assertEqual((shown["eligible"], shown["change_start"]), (True, console.ChangeStart.NEXT_TASK), shown)
             reply = console.accounts_move(console.accounts_move_request(
                 {**move, "action": "submit", "preview_id": preview["preview_id"]}))
         [saved] = cast(list[dict[str, object]], reply["members"])
+        return saved
+
+    def save_account(self, row: staff.StaffRow, account: str, request: str) -> None:
+        saved = self.submit_account(row, account, request)
         self.assertEqual((saved["state"], saved["reason"]), ("saved", ""), saved)
+
+    def close_pane(self, row: staff.StaffRow) -> None:
+        world = self.fixture.world
+        [pane] = [name for name, place in world.locations.items() if place["label"] == row.name]
+        world.end_agent(pane)
+        _ = world.locations.pop(pane)
+
+    @contextmanager
+    def after_admission(self, action: Callable[[], object]) -> Generator[None]:
+        """Run the action one time, after the save has its claim and its pin and before it takes the worker lock again."""
+        pin = moves.pin_member
+        actions = [action]
+
+        def pin_and_act(member: staff.StaffId, group: role_map.Role, target: str, *, test_member: bool,
+                        expected_revision: str) -> bool:
+            pinned = pin(member, group, target, test_member=test_member, expected_revision=expected_revision)
+            if actions:
+                _ = actions.pop()()
+            return pinned
+
+        with patch.object(moves, "pin_member", side_effect=pin_and_act):
+            yield
+        self.assertEqual(actions, [], "The save did not reach its pin.")
+
+    def assert_account_saved(self, row: staff.StaffRow, account: str) -> None:
+        """The account is pinned, no claim stays and no pane opened."""
+        self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        self.assertEqual(moves.member_pin(row.id, moves.member_group(row), test_member=False),
+                         note_file.NumberedAccountLabel("claude", int(account.removeprefix("claude"))))
+        self.assertEqual((self.fixture.world.stops, self.fixture.world.requests, self.prompts), ([], [], []))
+
+    def test_an_account_save_that_an_assignment_interrupts_opens_no_pane(self) -> None:
+        row = self.worker("claude", open_task=False)
+        with self.connected(row), self.new_split() as splits, ExitStack() as assignment:
+            self.close_pane(row)
+
+            def hold_worker() -> None:
+                hold = assignment.enter_context(worker_panes.worker_lock(self.fixture.owner.id, staff.WorkerName.parse(row.name)))
+                self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+
+            with self.after_admission(hold_worker):
+                interrupted = self.submit_account(row, "claude2", "interrupted")
+            assignment.close()
+            self.assertIn("dispatch lock is held", str(interrupted["reason"]))
+            self.assert_account_saved(row, "claude2")
+            self.save_account(row, "claude2", "retry")
+            self.assert_account_saved(row, "claude2")
+            moved = self.fixture.move("claude2")
+            self.assertEqual(moved.returncode, 0, moved.stderr)
+            self.assert_account_saved(row, "claude2")
+        self.assertEqual(splits, [])
+
+    def test_an_account_save_leaves_a_worker_that_got_a_task_during_the_save(self) -> None:
+        row = self.worker("claude", open_task=False)
+        world = self.fixture.world
+
+        def assign() -> None:
+            opened = worker_panes.start_or_resume(self.fixture.owner.id, staff.WorkerName.parse(row.name), "impl")
+            self.assertIsInstance(opened, worker_panes.OpenWorker, opened)
+            self.fixture.dispatch(self.current(row))
+
+        with self.connected(row), self.new_split() as splits:
+            self.close_pane(row)
+            with self.after_admission(assign):
+                saved = self.submit_account(row, "claude2", "assigned")
+        self.assertEqual((saved["state"], saved["reason"]), ("proved", ""), saved)
+        self.assertEqual((len(splits), world.stops, len(world.requests)), (1, [], 1))
+        self.assertEqual(world.requests[0][2]["CLAUDE_CONFIG_DIR"], str(self.fixture.account_home("claude2")))
+        self.assertEqual(self.prompts, [], "The worker already has its task.")
+        self.assertEqual(self.task(row)["status"], "active")
+        self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
     def test_an_account_alone_waits_for_the_next_task_of_a_worker_without_a_pane(self) -> None:
         row = self.worker("claude", open_task=False)
         world = self.fixture.world
         with self.connected(row):
-            [pane] = [name for name, place in world.locations.items() if place["label"] == row.name]
-            world.end_agent(pane)
-            _ = world.locations.pop(pane)
+            self.close_pane(row)
             for request, account in (("first", "claude2"), ("back", "claude1"), ("again", "claude2")):
                 self.save_account(row, account, request)
         self.assertEqual((world.stops, world.requests, self.prompts), ([], [], []))

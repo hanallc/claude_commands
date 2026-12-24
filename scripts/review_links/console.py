@@ -206,10 +206,19 @@ def _same_profile(left: moves.PreviewProfile, right: moves.PreviewProfile) -> bo
             and session_footer.claude_model_key(left["model"]) == session_footer.claude_model_key(right["model"]))
 
 
+class ChangeStart(StrEnum):
+    """When a saved change starts on a session."""
+
+    NOW = "now"
+    NEXT_TASK = "next task"
+    NOT_KNOWN = "not known"
+
+
 def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", admitted: bool = False,
                         request_id: str = "", target: moves.ProfileMoveTarget | None = None,
                         preview: moves.ModelPreview | None = None,
-                        scope: moves.ProfileMoveScope | None = None, next_task: bool = False) -> dict[str, object]:
+                        scope: moves.ProfileMoveScope | None = None,
+                        change_start: ChangeStart = ChangeStart.NOT_KNOWN) -> dict[str, object]:
     """Give the form the requested values and the native evidence separately."""
     result_rows: list[dict[str, object]] = []
     preview_id = moves.profile_preview_digest(report["preview_id"])
@@ -237,9 +246,9 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
             eligible=item["eligible"], reason=item["reason"], source=report["source"], revision=expected_revision)
         if profile_key:
             row.update(profile_key=profile_key, next_job=True)
-        if next_task:
-            row["next_task"] = True
-        if admitted:
+        if not admitted:
+            row["change_start"] = change_start
+        else:
             status = item["status"]
             observed = item.get("observed_profile")
             observed_account = item.get("observed_account", "")
@@ -335,17 +344,24 @@ def _save_next_job(request: AccountsMoveSubmission, report: moves.ModelPreview, 
         return report
 
 
-def _changes_at_next_task(request: AccountsMoveRequest, report: moves.ModelPreview) -> bool:
-    """A worker whose runs or pane cannot be read gives no promise about its next task."""
+def _change_start(request: AccountsMoveRequest, report: moves.ModelPreview) -> ChangeStart:
+    """Read when the change of one member starts. An open move or a worker that cannot be read gives no promise."""
     record = staff.initial_snapshot()
     row = record.by_id(staff.StaffId(request.scope.member))
     members = report.get("members", [])
     if row is None or len(members) != 1:
-        return False
+        return ChangeStart.NOT_KNOWN
+    [member] = members
+    account = request.target.account
+    program_change = member["actual_profile"]["family"] != member["profile"]["family"]
+    account_change = bool(account) and account != member.get("actual_account")
     try:
-        return pane_moves.changes_at_next_task(row, record, members[0], request.target.account)
+        if (program_change or account_change) and pane_moves.open_move_blocks(row, program_change=program_change):
+            return ChangeStart.NOT_KNOWN
+        waits = pane_moves.changes_at_next_task(row, record, member, account)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError):
-        return False
+        return ChangeStart.NOT_KNOWN
+    return ChangeStart.NEXT_TASK if waits else ChangeStart.NOW
 
 
 def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
@@ -354,7 +370,7 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
             models_registry.preview_snapshot().path):
         raise ValueError("Use the configured pilot registry to move test members of a role.")
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
-    next_task = False
+    change_start = ChangeStart.NOT_KNOWN
     if saved is not None and saved.result:
         report = _move_report(saved)
         _verify_move_family(request, report)
@@ -383,12 +399,12 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                     raise ValueError(report["reason"])
                 report = _save_next_job(request, report, retry=saved is not None)
             elif request.scope.member and not request.profile_key:
-                next_task = _changes_at_next_task(request, report)
+                change_start = _change_start(request, report)
     saved = saved_accounts_move(request) if isinstance(request, AccountsMoveSubmission) else None
     return accounts_move_reply(report, profile_key=request.profile_key, admitted=isinstance(request, AccountsMoveSubmission),
                                request_id=request.request_id, target=request.target,
                                preview=_read_move_report(saved.preview) if saved is not None else None, scope=request.scope,
-                               next_task=next_task)
+                               change_start=change_start)
 
 
 def pending_accounts_move(request: AccountsMoveRequest, reason: str) -> dict[str, object] | None:

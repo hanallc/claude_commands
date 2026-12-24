@@ -185,8 +185,6 @@ The start fills `profile_commit` in the launch intent from the publication recei
 `add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
 Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
 
-The default editors refuse Codex for the `unit` and `showrunner` roles (`set_model._refuse_codex_production`, `models_config.sh`).
-
 ### Codex start of a unit or showrunner
 
 A Codex conversation has no session ID until its first turn.

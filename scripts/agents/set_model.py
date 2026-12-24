@@ -1359,12 +1359,12 @@ def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMembe
 def _switch_role_worker(switch: Callable[[staff.StaffRow], ProfileMemberResult], results: Mapping[str, ProfileMemberResult],
                         operation: str, row: staff.StaffRow) -> ProfileMemberResult:
     """Change the program of one worker, unless its task ended before the change started."""
-    from scripts.agents import stop_resume, worker_switch
+    from scripts.accounts import pane_moves
+    from scripts.agents import stop_resume
 
     result = results[row.id]
     try:
-        if (isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
-                and worker_switch.saves_setting_only(row, staff.authority_snapshot())
+        if (pane_moves.program_changes_at_next_task(row, staff.authority_snapshot())
                 and not stop_resume.profile_switch_is_terminal(row, operation)):
             result["status"], result["reason"] = "scheduled", ""
             return result
@@ -2060,7 +2060,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                           save_idle_account_move: Callable[[staff.StaffId], None]
                           ) -> ProfileMemberResult | StagedProfileMember:
     from scripts.accounts import pane_moves
-    from scripts.agents import stop_results, stop_resume, worker_switch
+    from scripts.agents import stop_results, stop_resume
 
     result = expected.copy()
     result["operation_id"] = operation.id
@@ -2079,8 +2079,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                            and target.account == expected.get("actual_account"))
     program_changes = before.kind != settings.kind
     saves_only = isinstance(row.paused, staff.Paused) or (
-        program_changes and isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
-        and worker_switch.saves_setting_only(row, prepared.record))
+        program_changes and pane_moves.program_changes_at_next_task(row, prepared.record))
     if saves_only and program_changes:
         try:
             saves_only = not stop_resume.profile_switch_is_terminal(row, operation.id)
