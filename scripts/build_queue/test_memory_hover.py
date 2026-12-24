@@ -24,7 +24,7 @@ from typing import TypedDict, cast
 from scripts.accounts import account_colors
 from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
-from scripts.build_queue import scheduled_runs, test_memory_feed
+from scripts.build_queue import queue_snapshot, scheduled_runs, test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
@@ -32,7 +32,7 @@ from scripts.lib import test_hang_guard
 from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
-from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
+from scripts.review_links.browser_test_support import chrome_page_dom, firefox_probe_results, shared_chrome
 from scripts.review_links import new_item_dialog
 from scripts.production import staff
 from scripts.review_links import staff_names
@@ -307,6 +307,122 @@ class MemoryHoverTests(unittest.TestCase):
                                               "runner": "linus", "units": 2, "since": 100, "pending": 5, **group}}
         return cast(list[object], self.page_expression(
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
+
+    def queue_move_page(self, script: str) -> bytes:
+        """Return a page with the queue move functions, the reload check and the shared save functions."""
+        html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        start = html.index("const queueMovePath =")
+        moves = html[start:html.index("const mergeGroupDialog =", start)]
+        start = html.index("const pageVersion =")
+        reload = html[start:html.index("const pageRefresh=", start)]
+        return ("""<!doctype html><meta name="builds-page-version" content="v1"><body>
+<div id="queue-feedback" hidden><span id="queue-status"></span></div><script>"""
+                + page_frame.HELD_SEND_SCRIPT + "\n(async()=>{\n" + moves + reload + """
+ const $=id=>document.getElementById(id), latest=null, failures=[];
+ let refreshes=0;
+ const pageRefresh={refresh:()=>refreshes++};
+ const unconfirmed='The queue could not confirm the move.', line=()=>$('queue-status').textContent;
+ const check=(pass,problem)=>{ if(!pass) failures.push(problem); };
+ const busy=()=>Response.json({reason:'The queue is busy.'},{status:503});
+ const access={token:'fixture',reply_seconds:30,repeat_seconds:0.001};
+ const moveOf=digit=>({id:digit.repeat(32),rowId:'build',access,answeredAt:0});
+""" + script + "\n})();\n</script>").encode()
+
+    def test_queue_move_repeats_and_shows_the_waiting_line(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch;
+ for(const later of ['','Undo not available']){
+  const move=moveOf('a'), ids=[];
+  let reading,finish;
+  const pending=new Promise(resolve=>reading=resolve);
+  queueMoves=[move];
+  refreshes=0;
+  window.fetch=async(path,options)=>{
+   ids.push(JSON.parse(options.body).request_id);
+   if(ids.length===1) return busy();
+   if(ids.length===2) throw new TypeError('No reply.');
+   if(ids.length===3) return new Response('');
+   return new Promise(resolve=>{finish=resolve;reading();});
+  };
+  const sent=sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  await pending;
+  check(queueMoves[0]===move && !move.answeredAt && !refreshes,'The page must keep the move while it waits.');
+  check(line()===unconfirmed && !$('queue-feedback').hidden,'The page must show the waiting line.');
+  queueMessage('');
+  check(line()===unconfirmed,'A new action must keep the waiting line.');
+  if(later) queueMessage(later,true);
+  finish(Response.json({answered_at:123}));
+  await sent;
+  check(ids.length===4 && new Set(ids).size===1,'Each repeat must use the same request ID.');
+  check(move.answeredAt===123 && refreshes===1,'The page must refresh after the move.');
+  check(line()===later && $('queue-feedback').hidden===!later,'The end of the wait must remove only its own line.');
+  queueMessage('');
+ }
+ const refused=moveOf('b');
+ let requests=0;
+ queueMoves=[refused];
+ window.fetch=async()=>++requests===1 ? busy() : Response.json({reason:'That step left the queue.'},{status:409});
+ await sendQueueMove(refused,'1',{kind:'QueueMoveRequest'});
+ check(line()==='That step left the queue.' && !queueMoves.length,'A refusal must replace the waiting line.');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_the_page_does_not_reload_before_each_queue_move_has_its_answer(self) -> None:
+        probe = self.queue_move_page("""
+ const realFetch=window.fetch, consoleHidden=()=>false, paused=false;
+ let reloads=0;
+ const location={pathname:'/memory_live.html',reload:()=>reloads++};
+ const answers=[], sent=[0,1].map(()=>Promise.withResolvers());
+ window.fetch=(path,options)=>options.method==='HEAD'
+  ? Promise.resolve(new Response(null,{headers:{'X-Builds-Page-Version':'v2'}}))
+  : new Promise(resolve=>{answers.push(resolve);sent[answers.length-1].resolve();});
+ const first=moveOf('a'), second=moveOf('b');
+ queueMoves=[first,second];
+ const sends=sendQueueMove(first,'1',{kind:'QueueMoveRequest'})
+  .then(()=>sendQueueMove(second,'1',{kind:'QueueUndoRequest',move_request_id:first.id}));
+ for(const request of sent){
+  await request.promise;
+  await reloadWhenPageChanges();
+  check(!line() && !reloads,'The page must not reload while a move has no answer.');
+  answers.at(-1)(Response.json({answered_at:123}));
+ }
+ await sends;
+ await reloadWhenPageChanges();
+ check(reloads===1,'The page must reload after the last answer.');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
+
+    def test_a_new_page_does_not_send_the_waiting_move_of_a_closed_page(self) -> None:
+        probe = self.queue_move_page("""
+ if(location.pathname==='/old' || location.pathname==='/new'){
+  const old=location.pathname==='/old', move=moveOf(old ? 'a' : 'b');
+  window.fetch=async(path,options)=>{
+   parent.sent(JSON.parse(options.body).request_id,line());
+   return old ? busy() : Response.json({answered_at:123});
+  };
+  await sendQueueMove(move,'1',{kind:'QueueMoveRequest'});
+  parent.finished();
+  return;
+ }
+ const open=path=>{const frame=document.createElement('iframe');frame.src=path;document.body.append(frame);return frame;};
+ const ids=[];
+ let repeated,lastLine;
+ const waiting=new Promise(resolve=>repeated=resolve), complete=new Promise(resolve=>window.finished=resolve);
+ window.sent=(id,shown)=>{ids.push(id);lastLine=shown;if(ids.length===2) repeated();};
+ const closed=open('/old');
+ await waiting;
+ check(ids[0]===ids[1] && lastLine===unconfirmed,'The open page must repeat its move.');
+ check(localStorage.length===0,'The page must not store the move.');
+ closed.remove();
+ ids.length=0;
+ open('/new');
+ await complete;
+ check(ids.join()==='b'.repeat(32),'The new page must send only its own move.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+""")
+        self.assertEqual(firefox_probe_results(probe), [[]])
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")
@@ -922,6 +1038,31 @@ class MemoryHoverTests(unittest.TestCase):
         cells = table.findall(".//td[@class='machine-label']/span")
         self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "mac", "mac-linux"])
 
+    def test_running_regions_show_the_reported_region_or_configured_place(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        registry = fixture.root / "build_targets.conf"
+        _ = write_config_fixture(registry, "place.natedev=Richmond\nplace.mac=Portland\n")
+        published = test_memory_feed.fixture_published_view(test_memory_feed.reservation_reading())
+        with (mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+              mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published)):
+            local = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+            _ = registry.write_text(registry.read_text().replace("place.natedev=Richmond\n", ""))
+            unconfigured = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+        native = next(row for row in fixture.handler_mac_page()["walk"] if row.get("kind") == "mac-build")
+        guest = next(row for row in fixture.guest_gate_page()["walk"] if row.get("guest_run"))
+        aws_page, _with_job = fixture.unitless_gpu_and_scaler_pages()
+        scaler = next(row for row in aws_page["walk"] if row.get("machine") == "claude-aws")
+        gpu = next(row for row in aws_page["walk"] if row.get("machine") == "hana-gpu")
+        reading = {"total": 64, "read_at": 200, "walk": snapshot_codec.snapshot_value(
+            [scaler, gpu, local, native, guest, {**unconfigured, "key": "unconfigured-local"}])}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = table.findall(".//td[@class='machine-region']")
+        self.assertEqual(["".join(cell.itertext()) for cell in cells],
+                         ["eu-south-2", "—", "Richmond", "Portland", "Portland", "—"])
+
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
             ("native Mac", {"kind": "mac-build", "machine": "mac"}),
@@ -1015,7 +1156,7 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"]),
             (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Step", "Machine"]),
         ):
             headers = root.findall(selector)
@@ -1082,19 +1223,22 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(len(set(forms.values())), len(forms))
         rendered = self.page_expression(
             'data.states.flatMap(state => data.names.map(name => machineIcon(name, state))).join("")',
-            {"states": ["run", "dim"], "names": list(forms)}, walk=True)
+            {"states": ["run", "dim", "off"], "names": list(forms)}, walk=True)
         icons = ElementTree.fromstring(f"<root>{rendered}</root>")
-        self.assertEqual(len(icons), 2 * len(forms))
-        for index, state in enumerate(("run", "dim")):
+        self.assertEqual(len(icons), 3 * len(forms))
+        for index, state in enumerate(("run", "dim", "off")):
             for offset, (name, (symbol, badge_symbol, emoji_badge)) in enumerate(forms.items()):
                 with self.subTest(name=name, state=state):
                     icon = icons[index * len(forms) + offset]
                     self.assertEqual(icon.get("class"), f"machine machine-icon {state}")
                     self.assertEqual(icon.get("data-machine"), name)
-                    self.assertEqual(icon.get("aria-label"), name)
+                    self.assertEqual(icon.get("aria-label"), f"{name} (not available)" if state == "off" else name)
                     self.assertEqual(icon.get("role"), "img")
                     self.assertEqual(icon.get("data-badge"), emoji_badge)
                     expected: list[tuple[str | None, list[str | None]]] = [(None, [symbol])]
+                    # The badge comes last, so it stays on top of the off mark.
+                    if state == "off":
+                        expected.append(("machine-off", []))
                     if badge_symbol is not None:
                         expected.append(("machine-badge", [badge_symbol]))
                     self.assertEqual([(svg.get("class"), [use.get("href") for use in svg.findall("use")])
@@ -1692,7 +1836,10 @@ document.querySelector('#result').textContent = JSON.stringify({
 const reading = __READING__;
 renderWalk(reading);
 renderOutsideQueue(reading);
+const table = document.querySelector('#outside-queue-rows table');
 document.querySelector('#result').textContent = JSON.stringify([
+  [...table.tHead.rows[0].cells].map(cell => cell.textContent),
+  [...table.tBodies[0].rows[0].cells].slice(-2).map(cell => cell.className),
   [...document.querySelectorAll('#walk .row-add, #outside-queue-rows .row-add')].map(button => button.ariaLabel),
   ['held:4242-99', 'outside:4321:7'].map(key => buildStepEvidence(
     key, reading, actionRow(key, reading), [], tooltipRows(key, reading), __LIMITS__).evidence.title)]);
@@ -1706,7 +1853,9 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(cast(list[list[str]], json.loads(html.unescape(output))),
-                         [["New item for queue kept place", "New item for cargo test"],
+                         [["Command", "Owner", "Age", "Current CPU", "CPU total", "", ""],
+                          ["row-action", "kill"],
+                          ["New item for queue kept place", "New item for cargo test"],
                           ["queue kept place", "cargo test"]])
 
     def test_new_item_evidence_uses_the_readings_memory_and_tooltip(self) -> None:
@@ -1818,6 +1967,14 @@ document.querySelector('#result').textContent = JSON.stringify([
             self.assertEqual(title, "Running, in start order (1)")
             rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
             self.assertEqual([row.get("data-tip") for row in rows], ["row:fixture-run-1"])
+        for machine_filter, expected in (("mac", ["wait:fixture-wait-0"]), ("natedev", ["wait:fixture-wait-1"])):
+            with self.subTest(off_machine_filter=machine_filter):
+                waiters = [{"name": name, "need": 1, "since": 120, "targets": [], "off_targets": [machine]}
+                           for name, machine in (("mac nextest", "mac"), ("hana nextest", "natedev"))]
+                filtered = self.page_expression(f"(machineFilter = '{machine_filter}', renderWalk(data), $('walk').innerHTML)",
+                                                {**data, "walk": [], "waiters": waiters}, walk=True)
+                rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
+                self.assertEqual([tip for row in rows if (tip := row.get("data-tip"))], expected)
         gib = 1024 ** 3
         for pool, expected in (({"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 12 * gib, "paused": True},
                                 [("Total", "31"), ("Available", "4")]),
@@ -2416,7 +2573,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") not in ("row-action", "kill")]
                 self.assertEqual([header_name(cell) for cell in headers],
-                                 ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"])
+                                 ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
@@ -3676,7 +3833,7 @@ document.querySelector('#result').textContent = JSON.stringify(
 
     def test_a_hidden_console_frame_reads_nothing_until_the_console_shows_it(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const calls = [];
 const listeners = [];
@@ -3712,7 +3869,7 @@ process.stdout.write(JSON.stringify([loaded, foreign, calls.length, calls.slice(
 
     def test_page_reload_compares_the_loaded_page_on_start_and_on_visibility(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         javascript = """
 const [initial, shown] = JSON.parse(process.argv[1]);
 let stamp = initial, reloads = 0;
@@ -3758,7 +3915,7 @@ void check();
     def test_space_pauses_every_read_and_space_again_resumes(self) -> None:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertIn('<div class="paused-badge" id="paused" role="status" hidden>', html)
-        loop = html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
+        loop = "const queueMoveWaits = () => false;\n" + html[(start := html.index("const consoleHidden =")):html.index("</script>", start)]
         text_fields = html[html.index("const textFieldTypes ="):html.index("function captureReportView(")]
         javascript = """
 const calls = [];
@@ -3978,8 +4135,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             period(Array(3).fill("1.004"),0.01), period(Array(7).fill("1.004"),0),
             period(Array(3).fill("0.014"),0), period(Array(7).fill("-1.004"),0)];
         })()""", {}, walk=True)
-        self.assertEqual(result, [[[0], "$0.01"], [[0], "$0.01"], [[301, 1], "$3.01"],
-                                  [[703], "$7.00"], [[4], "$0.03"], [[-703], "$-7.00"]])
+        self.assertEqual(result, [[[0], "$0.00"], [[0], "$0.00"], [[301, 1], "$3.02"],
+                                  [[703], "$7.03"], [[4], "$0.04"], [[-703], "$-7.03"]])
 
     def test_aws_bill_half_cents_match_python_and_expanded_charges(self) -> None:
         from decimal import Decimal
@@ -4005,20 +4162,25 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                 })()""", {"bill": day, "count": count}, walk=True)
                 self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
 
-    def test_aws_bill_shares_use_saved_charges_and_keep_the_history_estimate(self) -> None:
-        day, month = cast(list[str], self.page_expression("""(() => {
+    def test_aws_bill_total_is_the_row_sum_and_the_estimate_has_its_own_line(self) -> None:
+        low, day, month = cast(list[str], self.page_expression("""(() => {
           const bill = {state:"final", amount_usd:"12.00", categories:[{name:"Disks", detail:"charge",
             parts:[{name:"EBS:Disk", location:"us-east-1", amount_usd:"12.00"}]}]};
-          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"4.00"};
-          const days = [day, {...day, day:"2026-11-02", amount_usd:"12.00"}];
-          return [awsDayRuns(day, {groupBy:"bill", openGroups:new Set()}, bill),
+          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"12.18"};
+          const days = [day, {...day, day:"2026-11-02", amount_usd:"4.00"}];
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayRuns({...day, amount_usd:"4.00"}, view, bill), awsDayRuns(day, view, bill),
             awsPeriodDetail(awsPeriods("month", days)[0], {[day.day]:bill}, awsNewPeriodView())];
         })()""", {}, walk=True, history=True))
-        for table, total in ((day, "~$4.00"), (month, "~$16.00")):
+        for table, estimate in ((low, None), (day, "~$0.18"), (month, "~$4.18")):
             self.assertIn('Disks</button></td><td class="num">$12.00</td><td class="num">100.0%</td>', table)
-            self.assertIn(f'Total</td><td class="num">{total}</td>', table)
+            self.assertIn('Total</td><td class="num">$12.00</td><td class="num">100%</td>', table)
+            if estimate is None:
+                self.assertNotIn("Not in the AWS bill yet", table)
+            else:
+                self.assertIn(f'Not in the AWS bill yet, estimate</td><td class="num">{estimate}</td>', table)
 
-    def test_aws_bill_small_charges_keep_the_history_total(self) -> None:
+    def test_aws_bill_small_charges_add_up_to_the_total(self) -> None:
         result = self.page_expression("""(() => {
           const categories = ["Machines","Disks"].map(name => ({name, detail:"charge",
             parts:[{name, location:"here", amount_usd:"0.004"}]}));
@@ -4031,7 +4193,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         cents, html = cast(tuple[list[int], str], result)
         self.assertEqual(cents, [11, 11])
         self.assertEqual(html.count("$0.11"), 4)
-        self.assertIn('Total</td><td class="num">$0.28', html)
+        self.assertIn('Total</td><td class="num">$0.22', html)
+        self.assertNotIn("Not in the AWS bill yet", html)
         self.assertNotIn("adjustment", html)
 
     def test_aws_bill_unknown_charges_expand_separately(self) -> None:
@@ -4076,12 +4239,14 @@ document.querySelector('#result').textContent = JSON.stringify(results);
               awsPeriodDetail(awsPeriods(period, data.days)[0], data.bill_days, awsNewPeriodView()))];
         })()""", aws_cost_fixture(), walk=True, history=True))
         self.assertIn("Billed, not final", day)
-        self.assertIn('Total</td><td class="num">~$2.53', day)
+        self.assertIn('Total</td><td class="num">$2.53', day)
+        self.assertNotIn("Not in the AWS bill yet", day)
         self.assertNotIn("no amount", day)
         for detail, bars in ((week, 7), (month, 30), (year, 12)):
             self.assertEqual(detail.count('class="aws-bill-slot"'), bars)
             self.assertIn("Bill categories", detail)
-            self.assertIn('Total</td><td class="num">~$', detail)
+            self.assertIn('Total</td><td class="num">$5.59', detail)
+            self.assertIn('Not in the AWS bill yet, estimate</td><td class="num">~$', detail)
         self.assertIn("2026-11-17 · $2.53", week)
         self.assertIn("November 2026 · $5.59", year)
 
@@ -4094,16 +4259,18 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             + " awsDayDetail(data.days[16], data.price_day), awsDayDetail(data.days[17], data.price_day)]",
             aws_cost_fixture(), walk=True))
         for words in ("Hana check and lint", "integrate", "For one run", "Run time", "Group by", "Download CSV",
-                      "us-east-1", "c7i.8xlarge", "Spot", "9m 34s", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
+                      "us-east-1", "c7i.8xlarge", "Spot", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
             self.assertIn(words, estimate)
+        self.assertIn('test nightly</button></td><td class="num">1</td><td class="num">9m</td>', estimate)
         self.assertIn("<td class=\"num\">~$1.52</td><td class=\"num\">~$0.018</td>", estimate)
         self.assertIn('Hana check and lint</button></td><td class="num">7</td><td class="num">21s</td>'
                       + '<td class="num">~$0.78</td><td class="num">—</td>', estimate)
-        self.assertRegex(estimate, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
-        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">29h 39m 45s</td>')
+        self.assertRegex(estimate, r'Hana machine with no run</td>(?:<td></td>)*<td class="num">2h 22m</td><td class="num">~\$0\.30</td>')
+        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">1d 5h</td>')
         self.assertIn('Unit not recorded</button><span class="aws-dim aws-hint">Run records before this release have no unit.',
                       units)
-        self.assertRegex(units, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
+        self.assertIn('Hana machine with no run</td><td class="num">—</td><td class="num">2h 22m</td>'
+                      + '<td class="num">~$0.30</td>', units)
         self.assertRegex(units, r'Costs with no run.*<td class="num">~\$1\.27</td>')
         self.assertIn("Job not recorded", billed)
         self.assertNotIn("Our estimate before the AWS amount", billed)
@@ -4160,7 +4327,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             "<td>Hana machine with no run</td>" + cells, detail)) else None for detail in details]
         group = [re.findall(r"<td[^>]*>([^<]*)</td>", match[1])[1] if (match := re.search(
             "Hana check and lint</button></td>" + cells, detail)) else None for detail in details]
-        self.assertEqual(idle, ["2h 22m 55s", "—", "58m 41s"])
+        self.assertEqual(idle, ["2h 22m", "—", "58m"])
         # A group with no run has no run time, as other groups with no run.
         self.assertEqual(group, ["21s", "—", "—"])
 
@@ -4308,7 +4475,7 @@ function fitLabels() {}
 """
         if queue_move:
             start = html.index("const queueMovePath =")
-            functions += html[start:html.index('$("queue-action").addEventListener', start)]
+            functions += html[start:html.index("const mergeGroupDialog =", start)]
             constants += """
 const document = {activeElement:null};
 function beginCapUpdate() { return null; }
@@ -4377,6 +4544,21 @@ renderWalk = reading => { painted = reading; };
                           (value.text for value in tooltip.findall("dd")), strict=True))
         self.assertEqual(labels["Waits for"], "build space")
         self.assertEqual(labels["Reason"], reason)
+
+    def test_a_row_with_only_off_machines_shows_no_reason_line(self) -> None:
+        reason = "natedev: the target is off"
+        for wait in (admission_records.BuildSpaceLow(8, 10), admission_records.BehindHead("first", 1, "head-session")):
+            for off_targets in ([], ["natedev"]):
+                with self.subTest(wait=wait, off_targets=off_targets):
+                    row = {"name": "fixture", "need": 1, "since": 100, "why": memory_feed.wait_why(wait), "reason": reason,
+                           "because": reason, "show_reason": True, "targets": [], "off_targets": off_targets}
+                    chart, tip = cast(list[str], self.page_expression(
+                        "(renderWalk(data), [$('walk').innerHTML, tipText('wait:fixture-wait-0', data).join(' ')])",
+                        {"read_at": 200, "waiters": [row, {**row, "order_note": "Newest eligible copy starts first"}]}, walk=True))
+                    self.assertEqual(chart.count("the target is off"), 0 if off_targets else 2)
+                    # The order note is not a reason line, so it stays.
+                    self.assertIn("Newest eligible copy starts first", chart)
+                    self.assertIn("the target is off", tip)
 
     def test_gpu_floor_wait_shows_its_reason_without_a_place(self) -> None:
         reason = "memory safety floor (3.0 GiB)"

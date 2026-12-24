@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.list_stop import admission, list_stop
-from scripts.production import investigation, issues
+from scripts.production import change_move, investigation, issues
 from scripts.production import list_exchange, list_records, list_settings, obsolete_records, staff, the_list, update_registration
 from scripts.production import efficiency_move, proposal_issue, proposal_move
 from scripts.production.list_destination import ListDestination
@@ -61,6 +61,11 @@ class PlannedRecord(TypedDict):
     state: NotRequired[str]
 
 
+class LogAddition(TypedDict):
+    count: int
+    digest: str
+
+
 @dataclass(frozen=True)
 class Plan:
     """The old records of a family at the time of the move."""
@@ -68,6 +73,11 @@ class Plan:
     keeper: staff.StaffId
     records: tuple[PlannedRecord, ...]
     writes: tuple[str, ...] = ()
+    delivered: tuple[str, ...] = ()
+    logs: dict[str, LogAddition] = field(default_factory=dict)
+    history: dict[str, str] = field(default_factory=dict)
+    slots: dict[str, str] = field(default_factory=dict)
+    pictures: dict[str, str] = field(default_factory=dict)
     checksums: dict[str, str] = field(default_factory=dict)
 
     def moved(self) -> tuple[PlannedRecord, ...]:
@@ -103,6 +113,11 @@ class _PlanFile(TypedDict):
     keeper: str
     records: list[PlannedRecord]
     writes: list[str]
+    delivered: NotRequired[list[str]]
+    logs: NotRequired[dict[str, LogAddition]]
+    history: NotRequired[dict[str, str]]
+    slots: NotRequired[dict[str, str]]
+    pictures: NotRequired[dict[str, str]]
     family: str
 
 
@@ -156,6 +171,9 @@ class ItemWrite:
     save: Callable[[], None]
     summary: str
     paths: tuple[Path, ...] = ()
+    delivers: bool = False
+    history: str = ""
+    log: LogAddition = field(default_factory=lambda: LogAddition(count=0, digest=sha256().hexdigest()))
 
 
 @final
@@ -204,16 +222,33 @@ class FamilyMove:
         def pending(plan: Plan) -> dict[str, ItemWrite]:
             members = staff.snapshot()
             found: dict[str, History] = {}
+            items: dict[str, list_records.ListItem] = {}
             for planned in plan.moved():
-                if planned["item"] == efficiency_move.NEW:
+                identity = planned["item"]
+                if identity == efficiency_move.NEW:
                     continue
-                item = (plan.items[planned["item"]] if isinstance(plan, PreparedItems)
-                        else list_records.load(plan.keeper, planned["item"]))
+                if identity not in items:
+                    items[identity] = (plan.items[identity] if isinstance(plan, PreparedItems)
+                                       else list_records.load(plan.keeper, identity))
+                item = items[identity]
                 missing = difference(plan, planned, item, members, item).missing
                 if not isinstance(missing, HistoryComplete):
                     found[item.id] = join(found[item.id], missing) if item.id in found else missing
-            return {identity: ItemWrite(partial(save, plan.keeper, identity, words), describe(words), paths(words))
-                    for identity, words in found.items()}
+            writes: dict[str, ItemWrite] = {}
+            for identity, words in found.items():
+                write = ItemWrite(partial(save, plan.keeper, identity, words), describe(words), paths(words))
+                if isinstance(words, change_move.ChangeHistory):
+                    item = items[identity]
+                    result = change_move.apply(item, words, the_list.now())
+                    delivers = result.state != item.state
+                    entries = result.log[len(item.log):]
+                    if delivers:
+                        entries = entries[:-1]
+                    digest = sha256(the_list.moved_log_lines(entries).encode()).hexdigest()
+                    write = replace(write, delivers=delivers, log=LogAddition(count=len(entries), digest=digest),
+                                    history=change_move.history_digest(item, result), paths=_question_locks(item))
+                writes[identity] = write
+            return writes
 
         self.inspect = inspect
         self.pending = pending
@@ -227,13 +262,21 @@ def _read_map(family: Family, path: Path) -> Plan:
     saved = cast(_PlanFile, json.loads(path.read_text(encoding="utf-8")))
     if saved["family"] != family:
         raise MoveFault(f"{path} is a map for {saved['family']}. Expected {family}.")
-    plan = Plan(family, staff.StaffId(saved["keeper"]), tuple(saved["records"]), tuple(saved["writes"]), saved.get("checksums", {}))
+    plan = Plan(family, staff.StaffId(saved["keeper"]), tuple(saved["records"]), tuple(saved["writes"]),
+                tuple(saved.get("delivered", ())), saved.get("logs", {}), saved.get("history", {}),
+                saved.get("slots", {}), saved.get("pictures", {}), saved.get("checksums", {}))
     _unique(plan.records)
     return plan
 
 
 def read_plan(family: Family) -> Plan:
     return _read_map(family, plan_path(family))
+
+
+def planned_items(family: Family) -> dict[str, tuple[str, str]]:
+    """Index each old key of the saved map by its keeper and item, including stored rows."""
+    plan = read_plan(family)
+    return {row["key"]: (plan.keeper, row["item"]) for row in plan.records}
 
 
 def _private_file(path: Path, value: object) -> None:
@@ -244,6 +287,9 @@ def _private_file(path: Path, value: object) -> None:
 def write_map(plan: Plan, path: Path) -> None:
     saved: _PlanFile = {"family": plan.family, "keeper": plan.keeper, "records": list(plan.records),
                         "writes": list(plan.writes)}
+    if plan.family is Family.CHANGES:
+        saved.update(delivered=list(plan.delivered), logs=plan.logs, history=plan.history,
+                     slots=plan.slots, pictures=plan.pictures)
     if plan.checksums:
         saved["checksums"] = plan.checksums
     if FAMILY_MOVES[plan.family].grouped:
@@ -261,11 +307,25 @@ def _unique(records: tuple[PlannedRecord, ...]) -> None:
         raise MoveFault("Repeated source keys: " + ", ".join(duplicates))
 
 
+def _digest_changes(name: str, approved: dict[str, str], current: dict[str, str]) -> Iterable[str]:
+    for key in sorted(approved.keys() | current.keys()):
+        if approved.get(key) != current.get(key):
+            yield f"{key}: {name} changed: {approved.get(key)} -> {current.get(key)}"
+
+
 def _differences(approved: Plan, current: Plan) -> Iterable[str]:
     if approved.checksums != current.checksums:
         yield "The ledger or the review file changed."
     if approved.keeper != current.keeper:
         yield f"keeper: {approved.keeper} -> {current.keeper}"
+    if approved.delivered != current.delivered:
+        yield "delivered: the list of Tasks changed"
+    for identity in sorted(approved.logs.keys() | current.logs.keys()):
+        if approved.logs.get(identity) != current.logs.get(identity):
+            yield f"{identity}: planned log additions changed"
+    yield from _digest_changes("planned history", approved.history, current.history)
+    yield from _digest_changes("delivery slots", approved.slots, current.slots)
+    yield from _digest_changes("picture files", approved.pictures, current.pictures)
     old = {row["key"]: row for row in approved.records}
     new = {row["key"]: row for row in current.records}
     for key in sorted(old.keys() - new.keys()):
@@ -286,6 +346,7 @@ def _question_digest(_: str, path: Path) -> str:
     return sha256(path.read_bytes()).hexdigest()
 
 
+@list_records.held_list_items()
 def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     """Find each old record and its item. An open record with no item stops the move."""
     known = obsolete_records.old_records()
@@ -295,6 +356,7 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     members = staff.snapshot()
     records: list[PlannedRecord] = []
     lost: list[str] = []
+    holders = change_move.link_holders(known.rows.values()) if family is Family.CHANGES else {}
     items: dict[str, list_records.ListItem] = {}
     steps = FAMILY_MOVES[family]
     checksums = steps.checksums()
@@ -309,6 +371,8 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
                 item = efficiency_move.NEW
         elif not known.sources[key].stored:
             lost.append(f"{key}: no destination")
+        if key in holders and holders[key] != item:
+            lost.append(f"{key}: ambiguous link. The old form opens {holders[key]} but the map names {item}.")
         planned = PlannedRecord(key=key, path=str(path), digest=steps.digest(key, path), item=item, open=is_open,
                                 group="stored" if item == STORED else "history")
         if steps.ledger_groups:
@@ -355,18 +419,26 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     _unique(plan.records)
     if steps.grouped:
         plan = PreparedItems(family, keeper.id, plan.records, checksums=checksums, items=items)
-    for planned in plan.moved():
-        identity = planned["item"]
-        if identity == efficiency_move.NEW:
-            continue
-        inspected = plan.items[identity] if isinstance(plan, PreparedItems) else known.rows[identity].item
-        if isinstance(steps.inspect(plan, planned, inspected, members, inspected).link, Path):
-            planned["group"] = "registered"
+    if family is not Family.CHANGES:
+        for planned in plan.moved():
+            identity = planned["item"]
+            if identity == efficiency_move.NEW:
+                continue
+            inspected = plan.items[identity] if isinstance(plan, PreparedItems) else known.rows[identity].item
+            if isinstance(steps.inspect(plan, planned, inspected, members, inspected).link, Path):
+                planned["group"] = "registered"
     writes = steps.pending(plan)
     destinations = set(writes)
     if any(row["item"] == efficiency_move.NEW for row in records):
         destinations.add(efficiency_move.NEW)
-    return Plan(family, plan.keeper, plan.records, tuple(sorted(destinations)), checksums), writes
+    plan = Plan(family, plan.keeper, plan.records, tuple(sorted(destinations)), checksums=checksums)
+    if family is Family.CHANGES:
+        plan = replace(plan, delivered=tuple(key for key in plan.writes if writes[key].delivers),
+                       logs={key: writes[key].log for key in plan.writes},
+                       history={key: writes[key].history for key in plan.writes},
+                       slots={row["key"]: change_move.slot_digest(row["key"], Path(row["path"])) for row in records},
+                       pictures=change_move.picture_digests())
+    return plan, writes
 
 
 def make_plan(family: Family) -> Plan:
@@ -559,6 +631,38 @@ def _change_question_history(keeper: staff.StaffId, identity: str) -> None:
     store.write(identity, {**fields, "filed_exchanges": "[]"}, body)
 
 
+def _read_change(context: MoveContext) -> change_move.ChangeHistory:
+    row = context.planned
+    return change_move.read(row["key"], Path(row["path"]), context.item, context.members)
+
+
+def _compare_change(context: MoveContext, history: change_move.ChangeHistory) -> Comparison[change_move.ChangeHistory]:
+    missing = change_move.missing(context.item, history)
+    return Comparison(HistoryComplete.MATCH if isinstance(missing, change_move.HistoryPresent) else missing)
+
+
+def _verify_change(context: MoveContext, original: list_records.ListItem) -> HistoryCheck:
+    row = context.planned
+    change_move.verify(row["key"], Path(row["path"]), context.item, original, context.members, grouped=True)
+    return HistoryCheck(True, NoRegistration.UNREGISTERED)
+
+
+def _save_change(keeper: staff.StaffId, identity: str, history: change_move.ChangeHistory) -> None:
+    change_move.save(keeper, identity, history, the_list.now())
+
+
+def _change_row(planned: PlannedRecord) -> None:
+    change_move.change_source(Path(planned["path"]), planned["key"])
+
+
+def _question_locks(item: list_records.ListItem) -> tuple[Path, ...]:
+    """Name the lock that a save takes for an item with a registered question."""
+    if not item.question_registration:
+        return ()
+    owner = update_registration.read_question_metadata(item.id, item.question_registration).owner
+    return (update_registration.outstanding_path_for_owner(owner).with_suffix(".lock"),)
+
+
 def investigation_answers(owners: set[staff.StaffId]) -> Iterator[investigation.MovedAnswer]:
     """The map records visibility at the move. The item records which replies remain unread."""
     plan = read_plan(Family.INVESTIGATIONS)
@@ -725,6 +829,11 @@ def _question_paths(history: the_list.MovedQuestion) -> tuple[Path, ...]:
 
 
 FAMILY_MOVES = {
+    Family.CHANGES: FamilyMove(
+        moved_fields=change_move.MOVED_FIELDS, records=lambda _: change_move.records(), digest=change_move.digest,
+        read=_read_change, compare=_compare_change, verify=_verify_change, join=change_move.join, save=_save_change,
+        describe=lambda history: f"{len(history.changes)} changes",
+        change_source=_change_row, change_history=change_move.change_history),
     Family.EFFICIENCY: FamilyMove(
         moved_fields=efficiency_move.MOVED_FIELDS, ledger_groups=efficiency_move.group, sends=efficiency_move.saved_sends,
         records=lambda _: efficiency_move.records(), digest=efficiency_move.digest, checksums=efficiency_move.checksums,
@@ -852,15 +961,28 @@ def _inventory_check(plan: Plan, before: Inventory, after: Inventory) -> CheckLi
     expected = _expected_answer_logs(plan, before) if plan.family is Family.INVESTIGATIONS else {}
     for identity in sorted(before.keys() ^ after.keys()):
         faults.append(f"{identity}: {'added' if identity in after else 'missing'}")
+    writes = set(plan.writes)
     for identity in sorted(before.keys() & after.keys()):
         old, new = expected.get(identity, before[identity]), after[identity]
         fields = old.keys() | new.keys()
-        if identity in plan.writes:
+        if identity in writes:
             if plan.family is Family.QUESTIONS and not any(
                     row["item"] == identity and row["group"] == "registered" for row in plan.records):
                 fields.discard("filed_exchanges")
             else:
                 fields -= FAMILY_MOVES[plan.family].moved_fields
+                if plan.family is Family.CHANGES:
+                    delivered = identity in plan.delivered
+                    if delivered:
+                        if new.get("marks", "[]") != "[]" or new.get("needs_me_sentence"):
+                            faults.append(f"{identity}: delivery kept marks")
+                    else:
+                        fields.update(("marks", "needs_me_sentence"))
+                        fields.update(("state", "eta", "eta_kind", "next_step_length"))
+                    addition = plan.logs.get(identity)
+                    if not addition or not change_move.body_matches(old, new, delivered, addition["count"], addition["digest"]):
+                        faults.append(f"{identity}: changed $body")
+                    fields.discard("$body")
         changed = sorted(name for name in fields if old.get(name) != new.get(name))
         if changed:
             faults.append(f"{identity}: changed {', '.join(changed)}")
@@ -921,21 +1043,48 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
         for number in (state_root() / "list-question-links").glob("*/Q*"):
             if number.is_file() and number.read_text().strip() in mapped - destinations:
                 link_faults.append(f"{number} names an item without a registration.")
-    current = Counter(key for key, _, _ in FAMILY_MOVES[family].records(known))
+    sources = tuple(FAMILY_MOVES[family].records(known))
+    current = Counter(key for key, _, _ in sources)
+    locations = {key: (path, is_open) for key, path, is_open in sources}
     expected_keys = Counter(row["key"] for row in plan.records)
     for key in (current - expected_keys).elements():
         source_faults.append(f"{key}: added or repeated source")
+    originals: dict[str, list_records.ListItem] = {}
+    holders = change_move.link_holders(known.rows.values()) if family is Family.CHANGES else {}
+    changes: dict[str, set[str]] = {}
+    released = False
+    if family is Family.CHANGES and list_settings.is_moved(family):
+        active_stop = admission.read()
+        released = not (active_stop and active_stop.name == f"move of the {family}"
+                        and active_stop.state is not admission.StopState.RELEASED)
+        if released:
+            released_changes: dict[str, change_move.ReleasedChange] = {}
+            for record in plan.records:
+                source = known.sources.get(record["key"])
+                released_changes[record["key"]] = change_move.ReleasedChange(
+                    Path(record["path"]), record["item"], bool(source), bool(source and source.stored))
+            change_move.verify_released(plan.keeper, released_changes, plan.writes, known.rows, known.targets,
+                                        before, report_path(family), members, destination_faults, history_faults, route_faults)
     for planned in plan.records:
         path = Path(planned["path"])
         if not path.is_file() or planned["key"] not in current:
             source_faults.append(f"{planned['key']}: the old file is absent")
+        elif family is Family.CHANGES and locations[planned["key"]] != (path, planned["open"]):
+            source_faults.append(f"{planned['key']}: the table or review state changed")
         elif FAMILY_MOVES[family].digest(planned["key"], path) != planned["digest"]:
             source_faults.append(f"{planned['key']}: the old file changed")
+        if released:
+            continue
         target = known.targets.get(planned["key"])
         opened = target.item.id if target else STORED
+        if (holder := holders.get(planned["key"])) and holder != opened:
+            route_faults.append(f"{planned['key']}: ambiguous link. The old form opens {holder} but the map names {opened}.")
         if opened != planned["item"] or target and target.keeper != plan.keeper:
             route_faults.append(f"{planned['key']}: opens {opened or 'no item'}, not {planned['item'] or 'the stored record'}")
         if planned["item"] == STORED:
+            source = known.sources.get(planned["key"])
+            if family is Family.CHANGES and (not source or not source.stored):
+                route_faults.append(f"{planned['key']}: no stored source")
             continue
         row = known.rows.get(planned["item"])
         if row is None:
@@ -946,8 +1095,12 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
             if not saved or "$body" not in saved:
                 history_faults.append(f"{planned['key']}: {row.item.id} has no original inventory entry")
                 continue
-            fields = {name: value for name, value in saved.items() if not name.startswith("$")}
-            original = list_records.read_item(store, row.item.id, fields, saved["$body"])
+            if row.item.id not in originals:
+                fields = {name: value for name, value in saved.items() if not name.startswith("$")}
+                originals[row.item.id] = list_records.read_item(store, row.item.id, fields, saved["$body"])
+            original = originals[row.item.id]
+            if family is Family.CHANGES:
+                changes.setdefault(row.item.id, set()).add(planned["key"])
             try:
                 comparison = FAMILY_MOVES[family].inspect(plan, planned, row.item, members, original, checking=True)
             except (OSError, ValueError, update_registration.RegistrationFailure) as error:
@@ -960,8 +1113,17 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
                 expected = f"{plan.keeper}/{planned['item']}.md"
                 if not link.is_file() or link.read_bytes().strip() != expected.encode():
                     link_faults.append(f"{planned['key']}: {link} must name {expected}")
+    for identity, keys in changes.items():
+        try:
+            change_move.verify_item(known.rows[identity].item, originals[identity], keys, identity in plan.delivered)
+        except list_records.ListError as error:
+            history_faults.append(str(error))
     stop = admission.read()
     stopped = stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED
+    if stopped and family is Family.CHANGES:
+        slots = {key: change_move.slot_digest(key, path) for key, path, _ in sources}
+        source_faults.extend(_digest_changes("delivery slots", plan.slots, slots))
+        source_faults.extend(_digest_changes("picture files", plan.pictures, change_move.picture_digests()))
     active = list_settings.active_keeper()
     if active is None or active.id != plan.keeper:
         route_faults.append("The active keeper differs from the map.")
@@ -1101,6 +1263,7 @@ def release(family: Family) -> bool:
         if not route_matches(plan):
             print(f"FAIL the active List does not use the moved route for {family}")
             return False
+        change_move.mark_seen(plan.keeper, plan.delivered)
         stop.release()
     print(f"PASS released {family} with the moved route")
     return True
@@ -1118,6 +1281,9 @@ def show_plan(family: Family) -> None:
     plan, writes = _prepare(family)
     items = Counter(planned["item"] for planned in plan.moved())
     print(f"{len(plan.records)} old records, {len(plan.moved())} with an item, {len(items)} items")
+    if family is Family.CHANGES:
+        print(f"{len(plan.writes)} writes, {len(plan.delivered)} Delivered, {len(plan.records) - len(plan.moved())} stored")
+        print(change_move.picture_summary())
     if FAMILY_MOVES[family].grouped:
         print(json.dumps(group_counts(plan), ensure_ascii=False, indent=2))
     for identity, record in writes.items():

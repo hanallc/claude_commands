@@ -23,7 +23,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -734,21 +734,41 @@ def read_only_uri(root: Path) -> str:
     return read_only_path_uri(read_path_in(root))
 
 
-def open_selected(select: Callable[[], Path]) -> sqlite3.Connection:
-    """Open the selected index. The new index can replace an older one before the open, so select one more time."""
-    path = select()
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """Return the device and inode of a file, or None while it is missing."""
     try:
-        return sqlite3.connect(read_only_path_uri(path), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
-    except sqlite3.OperationalError:
-        if path.exists():
-            raise
-        return sqlite3.connect(read_only_path_uri(select()), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+        found = path.stat()
+    except FileNotFoundError:
+        return None
+    return found.st_dev, found.st_ino
 
 
-@contextmanager
-def update_lock() -> Generator[None]:
-    with update_lock_in(store.root()):
-        yield
+def open_selected(select: Callable[[], Path]) -> sqlite3.Connection:
+    """Open the selected index. A new index can replace it during the open, so select again then.
+
+    SQLite opens the write-ahead log by its name at the first read. That read is here, before the last check of
+    the file, so a replacement before it cannot join an old file with the log of the new one.
+    """
+    missing: Path | None = None
+    while True:
+        path = select()
+        before = _file_identity(path)
+        if before is None and path != missing:
+            missing = path
+            continue
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(read_only_path_uri(path), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+            connection.execute("PRAGMA schema_version").close()
+        except sqlite3.Error:
+            if connection is not None:
+                connection.close()
+            if _file_identity(path) == before:
+                raise
+            continue
+        if _file_identity(path) == before:
+            return connection
+        connection.close()
 
 
 @contextmanager
@@ -802,9 +822,13 @@ def create_schema(connection: sqlite3.Connection) -> None:
 
 def remove_index(path: Path) -> None:
     """Remove the SQLite sidecars before the index file."""
+    _remove_sidecars(path)
+    path.unlink(missing_ok=True)
+
+
+def _remove_sidecars(path: Path) -> None:
     for suffix in INDEX_SIDECAR_SUFFIXES:
         Path(str(path) + suffix).unlink(missing_ok=True)
-    path.unlink(missing_ok=True)
 
 
 def _restore_indexes(connection: sqlite3.Connection, statements: Sequence[str]) -> None:
@@ -1410,7 +1434,10 @@ def cleanup_unused_indexes(root: Path, current: Path) -> None:
             if name.endswith(suffix):
                 name = name.removesuffix(suffix)
                 break
-        if name != current.name and INDEX_PATTERN.fullmatch(name.removesuffix(STAGING_SUFFIX)):
+        if name == current.name + STAGING_SUFFIX:
+            # `reindex` builds this file while updates continue in the current index.
+            _remove_stopped_build(path.with_name(name))
+        elif name != current.name and INDEX_PATTERN.fullmatch(name.removesuffix(STAGING_SUFFIX)):
             if path.name.endswith(BUILD_LOCK_SUFFIX):
                 path.unlink(missing_ok=True)
             else:
@@ -1440,18 +1467,25 @@ def resolve_mac_repositories(connection: sqlite3.Connection, touched_calls: set[
 def _remove_unfinished_builds(root: Path, current: Path) -> None:
     """Remove the file of each stopped build of another schema. A live build holds its lock and keeps its file."""
     for staging in root.glob(f"{INDEX_PREFIX}-*{INDEX_SUFFIX}{STAGING_SUFFIX}"):
-        name = staging.name.removesuffix(STAGING_SUFFIX)
-        if name == current.name:
-            continue
-        # The lock file stays for a build that waits for it. The next complete update removes it.
-        descriptor = os.open(staging.with_name(name + BUILD_LOCK_SUFFIX), os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if staging.name.removesuffix(STAGING_SUFFIX) != current.name:
+            _remove_stopped_build(staging)
+
+
+def _remove_stopped_build(staging: Path) -> None:
+    """Remove a staging file, unless a live build holds its lock."""
+    # The lock file stays for a build that waits for it. The next complete update removes one of another schema.
+    lock = staging.with_name(staging.name.removesuffix(STAGING_SUFFIX) + BUILD_LOCK_SUFFIX)
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = os.fstat(descriptor)
+        # A build can end and remove the lock file before the lock here. Then another build can hold a new one.
+        if _file_identity(lock) == (held.st_dev, held.st_ino):
             remove_index(staging)
-        except BlockingIOError:
-            continue
-        finally:
-            os.close(descriptor)
+    except BlockingIOError:
+        return
+    finally:
+        os.close(descriptor)
 
 
 def _sync_folder(folder: Path) -> None:
@@ -1462,58 +1496,78 @@ def _sync_folder(folder: Path) -> None:
         os.close(descriptor)
 
 
+@contextmanager
+def _build_lock(current: Path) -> Generator[Path]:
+    """Hold the lock of the one build of this index file."""
+    lock = current.with_name(current.name + BUILD_LOCK_SUFFIX)
+    while True:
+        descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            held = os.fstat(descriptor)
+            # A build that ended can remove the file while this caller waits. A removed file locks nothing.
+            if _file_identity(lock) == (held.st_dev, held.st_ino):
+                yield lock
+                return
+        finally:
+            os.close(descriptor)
+
+
+@contextmanager
+def _staged_index(root: Path, current: Path) -> Generator[tuple[Path, int]]:
+    """Build a complete index in the staging file, under its build lock; yields the file and the lines read.
+
+    The staging file has no write-ahead log, so the build needs no more disk than the new index.
+    The file is on the disk before the caller moves it. A stopped build starts again from the first line.
+    """
+    staging = current.with_name(current.name + STAGING_SUFFIX)
+    remove_index(staging)
+    _remove_unfinished_builds(root, current)
+    try:
+        lines = 0
+        with closing(open_for_update(staging, staging=True)) as connection:
+            touched_calls: set[str] = set()
+            verified_read_sets: VerifiedReadSets = {}
+            for path in sorted(root.glob("*/*.jsonl")):
+                _ = connection.execute("BEGIN IMMEDIATE")
+                lines += read_file(connection, path, path.relative_to(root).as_posix(), None, touched_calls,
+                                   verified_read_sets)
+                _ = connection.execute("COMMIT")
+            _ = connection.execute("BEGIN IMMEDIATE")
+            if touched_calls:
+                resolve_mac_repositories(connection, touched_calls)
+            _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?)", (str(root),))
+            _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('updated_at', ?)",
+                                   (str(time.time()),))
+            _ = connection.execute("COMMIT")
+            # Readers open the new file in the mode of each later update.
+            _set_journal(connection, "wal")
+        _remove_sidecars(staging)
+        with staging.open("rb") as built:
+            os.fsync(built.fileno())
+        yield staging, lines
+    except BaseException:
+        remove_index(staging)
+        raise
+
+
 def build_missing_in(root: Path, current: Path) -> int:
     """Build a missing index in a staging file, then move it in complete; returns the lines read.
 
     The build holds only its own lock, so updates of another schema never wait for it.
     No reader opens the file before its last line is in and its completion time is set.
-    The staging file has no write-ahead log, so the build needs no more disk than the new index.
-    The file is on the disk before the move. A stopped build starts again from the first line.
     """
     if current.exists():
         return 0
-    lock = current.with_name(current.name + BUILD_LOCK_SUFFIX)
-    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    with _build_lock(current) as lock:
         if current.exists():
             return 0
-        staging = current.with_name(current.name + STAGING_SUFFIX)
-        remove_index(staging)
-        _remove_unfinished_builds(root, current)
-        try:
-            lines = 0
-            with closing(open_for_update(staging, staging=True)) as connection:
-                touched_calls: set[str] = set()
-                verified_read_sets: VerifiedReadSets = {}
-                for path in sorted(root.glob("*/*.jsonl")):
-                    _ = connection.execute("BEGIN IMMEDIATE")
-                    lines += read_file(connection, path, path.relative_to(root).as_posix(), None, touched_calls,
-                                       verified_read_sets)
-                    _ = connection.execute("COMMIT")
-                _ = connection.execute("BEGIN IMMEDIATE")
-                if touched_calls:
-                    resolve_mac_repositories(connection, touched_calls)
-                _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?)", (str(root),))
-                _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('updated_at', ?)",
-                                       (str(time.time()),))
-                _ = connection.execute("COMMIT")
-                # Readers open the new file in the mode of each later update.
-                _set_journal(connection, "wal")
-            for suffix in INDEX_SIDECAR_SUFFIXES:
-                Path(str(staging) + suffix).unlink(missing_ok=True)
-            with staging.open("rb") as built:
-                os.fsync(built.fileno())
+        with _staged_index(root, current) as (staging, lines):
             os.replace(staging, current)
             _sync_folder(root)
-        except BaseException:
-            remove_index(staging)
-            raise
         # A waiter on this lock finds the index; a later caller finds it before the lock.
         lock.unlink()
         return lines
-    finally:
-        os.close(descriptor)
 
 
 def update() -> int:
@@ -1668,7 +1722,7 @@ def update_in(root: Path, *, build: bool = True) -> int:
         if build:
             lines += build_missing_in(root, index_path_in(root))
         with update_lock_in(root):
-            # `reindex` can remove the index before this caller gets the lock.
+            # A person or a cleanup can remove the index before this caller gets the lock.
             if index_path_in(root).exists():
                 return lines + _update_present_in(root, requested)
         if not build:
@@ -1727,9 +1781,34 @@ def _update_present_in(root: Path, requested: int) -> int:
 
 
 def reindex() -> int:
-    with update_lock():
-        remove_index(index_path())
-    return update()
+    """Build a new index from the first line, then replace the current one; returns the lines read.
+
+    Readers and updates use the current index until the new one is complete.
+    """
+    root = store.root()
+    if not may_write(root):
+        return 0
+    root.mkdir(parents=True, exist_ok=True)
+    current = index_path_in(root)
+    # The lock file stays: a second `reindex` can wait for it.
+    with _build_lock(current), _staged_index(root, current) as (staging, lines), update_lock_in(root):
+        _finish_log(current)
+        # No completed read counts for the new file until the update below ends, so a waiting update reads its lines.
+        counts = read_counts_in(root)
+        record_read_counts(root, ReadCounts(staging.name, counts.started, 0))
+        _remove_sidecars(current)
+        os.replace(staging, current)
+        _sync_folder(root)
+        # The lines that arrived during the build are only in the old index.
+        return lines + _update_present_in(root, counts.done)
+
+
+def _finish_log(current: Path) -> None:
+    """Move the write-ahead log into the index file, so a reader needs no log when the replacement removes it."""
+    if not current.exists():
+        return
+    with suppress(sqlite3.DatabaseError), closing(sqlite3.connect(current, timeout=BUSY_TIMEOUT_MS / 1000)) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").close()
 
 
 def read_only() -> sqlite3.Connection:

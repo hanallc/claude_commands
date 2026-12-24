@@ -811,6 +811,10 @@ A static Python graph selects a test module under five rules:
 5. The test or its test-support module uses `module_budget.loaded_modules`, and a script that it directly imports names a changed Python module by its dotted name.
    A changed package file counts when the script names a module of the package.
 
+A change to a file in `TEST_RUNNER_FILES` (`scripts/lib/python_startup/sitecustomize.py`) selects each test module.
+The test runner or the Python startup loads these files in the test processes.
+`affected_report.py` shows this reason as `test runner file`.
+
 The third rule follows imports only through `*_test_support.py` modules.
 A whole path token matches any changed file, including a repository-root file.
 A base name token also matches when the source shares the file's folder or contains that folder's name as a token.
@@ -1178,10 +1182,12 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A later `package_root.py` run inside an import selects the checkout only and starts no folder.
   `gate.py --affected` uses the gate parent for its outer run.
   A direct test in a modeled checkout keeps each `r*` run folder in `test-runs` in its build output.
+  The checkout is the one that holds the test script, also in another repository. Without such a script, the working folder selects it.
   Worktree and main checkouts use their `target` link to the build output.
   On natedev, a modeled `~/.claude` uses `/build/claude/main/test-runs`.
+  When a cleanup removed the output of a main checkout, the run makes the folder again.
   Numbered copies use their own `target` folder.
-  A checkout without a model output uses `$TMPDIR/test-runs`.
+  A checkout without a model output uses `$TMPDIR/test-runs`. The run stops when that folder is in a session, unit or shared test root.
   A nested legacy run uses the parent of the current run folder.
   A gate job without `MERGE_GATE_MODULE_DIR` keeps the timed runner folders in its `TMPDIR`.
   A direct timed runner selects the output from the checkout that contains `start_dir`.
@@ -1197,6 +1203,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   SIGTERM and SIGKILL leave recorded residue until the next sweep observes a free lock.
   No signal handler runs cleanup.
 - Each test module gets a fresh `BUILDLOG_DIR` inside its temp root, so its log rows cannot reach the real build log.
+- Each test module reads the settings of the tested checkout: the gate sets `CONF_DIR` to its `config` folder. A `CONF_DIR` from the caller stays in force.
 - Each test module starts with tripwires for `cargo`, `rustc`, `rustdoc`, `rustup` and `cargo-nextest` first on PATH: any call, including lookup commands, exits 99 and fails the module with the tool and arguments; a module can put its own stubs first. Each module also gets a private `BUILDLOG_LIVE_MEMORY_TRIPWIRE` record path: a recorded read of `/proc/meminfo` or `/proc/pressure/memory` fails the module with `a test read live memory`, the path and the arguments, even if its tests pass. Neither kind of tripwire failure runs again, including after a signal during a natedev hold. An incomplete or invalid memory record also fails the module and prints `a test read live memory (unreadable record):` with the raw line. The types job gets no live memory tripwire.
 - Exit 5 with `Ran 0 tests` and `NO TESTS RAN` counts as a pass: Python 3.13's exit for a helper module with no tests.
 - The daily run starts the basedpyright jobs (`types`).
@@ -1810,7 +1817,7 @@ The `ci_points` fake `gh` uses the `GH_STUB` shell and jq fixture in `test_ci_po
 
 **`scripts/production/test_add_showrunner.py`** keeps its launch, account, trust and registry cases in one module, sharing `add_showrunner_test_support.py`. Each class builds an account/tool seed once and restores private files and symlinks at the same paths before each case. Synchronous commands run the real parser and handlers through `invoke_cli`; the fixture's herdr/systemd, registry and message scripts run in process with their recorded arguments and file effects intact. Git and the fake herdr agent-start command remain subprocesses. One complete launch case and the unset poll-default check retain their Python subprocess boundaries. Registry retries use a controlled clock, recording the requested interval; dummy session processes block on a pipe until cleanup, instead of expiring after 60 seconds.
 
-Doc verification runs in `test_verify_doc.py` (workspace flags and judged trees), `test_verify_doc_checkout.py` (checkout and target reuse), `test_verify_doc_recovery.py` (missing or damaged indexes), `test_verify_doc_records.py` (edit detection and durable records), and `test_verify_doc_mac.py` (held-Mac routing). `verify_doc_test_support.py` builds one Git/tool seed per class and restores private copies at the same paths; standalone dev-feature consumers keep their own temporary fixture. The real Python shim uses a seeded interpreter cache, and trivial rustc/refusal tools use shell stubs. The real Bash verification and Cargo-recording processes remain because these cases prove their environment, exit status and file effects across process boundaries. There are no fixture sleeps or admission-budget waits; explicit mtimes prove checkout reuse, and the named 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs. All original test bodies and assertions are retained.
+Doc verification runs in `test_verify_doc.py` (workspace flags and judged trees), `test_verify_doc_checkout.py` (checkout and target reuse), `test_verify_doc_recovery.py` (missing or damaged indexes), `test_verify_doc_records.py` (edit detection and durable records), and `test_verify_doc_mac.py` (held-Mac routing). `verify_doc_test_support.py` builds one Git/tool seed per class and restores private copies at the same paths; standalone dev-feature consumers keep their own temporary fixture. The seed copies only the programs in `verify_doc_helper_files.txt` and the files that they import. A test that reads or runs another helper file fails with the name of the file. The real Python shim uses a seeded interpreter cache, and trivial rustc/refusal tools use shell stubs. The real Bash verification and Cargo-recording processes remain because these cases prove their environment, exit status and file effects across process boundaries. There are no fixture sleeps or admission-budget waits; explicit mtimes prove checkout reuse, and the named 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs. All original test bodies and assertions are retained.
 
 Final gate records run in `test_verify_final_pass.py` and its compiler, script, unstaged, staged, untracked, failure, edit, commit, and record subject modules. `verify_final_pass_test_support.py` builds one real Git fixture per class and restores each case at the same path, with the real Python shim's interpreter cache seeded. The tests retain Bash verification, Git, Cargo stand-ins, and read-only queries across their process boundaries. They cover clean proofs, changed compilers/scripts, dirty trees, tool failures, concurrent edits, and record pruning; all original assertions remain. Fixture memory admits immediately, there are no fixed sleeps, and command completion uses a named 600-second hang guard in `scripts/lib/test_hang_guard.py`.
 

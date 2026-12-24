@@ -2890,6 +2890,19 @@ elif sys.argv[1] == 'over':
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
             self.assertEqual(worker_lifecycle.read_json_object(path).get("status"), "finished")
 
+    def test_the_stop_of_a_command_that_is_gone_ends_at_once(self) -> None:
+        command = subprocess.Popen(["true"])
+        identity = process_start.process_start(command.pid)
+        self.assertEqual(command.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        assert isinstance(identity, (process_start.Started, process_start.Zombie))
+        path = self.record(["true"])
+        self.update_record(path, command_pid=command.pid, command_group=command.pid, command_started=identity.start)
+        retried = AssertionError("the stop tried again for a command that is gone")
+        with patch.object(time, "sleep", side_effect=retried):
+            self.assertEqual(detached_runs.main(["stop-waiter-command", str(path)]), 0)
+        # The command can also end between TERM and KILL.
+        self.assertEqual(detached_runs.main(["escalate-stop", str(path), str(command.pid)]), 0)
+
     def test_explicit_group_stop_finishes_with_its_saved_status_and_reason(self) -> None:
         path = self.record(["fixture command"])
         self.update_record(path, command_pid=DEAD_PID, command_group=DEAD_PID, command_started="original")

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from functools import cached_property
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -25,10 +26,12 @@ from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records, execution_identity, machine_pin_client, named_machines, placement
 from scripts.build_queue import queue_place
+from scripts.build_queue.admission_records import GIB
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
-from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac,
-                                                        placement_request, publish_candidate)
+from scripts.build_queue.placement_test_support import (PlacementFixture, assignment_for, authorize_mac, local_candidate,
+                                                        mac_linux_candidate, mac_linux_fixture, placement_request,
+                                                        publish_candidate)
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
@@ -1050,6 +1053,128 @@ class MachinePermissionTests(unittest.TestCase):
             _ = self.case.fixture.server.handle_request(self.case.fixture.request(), service.Connection(peer))
         self.assertIn(service.permission_key(str(self.showrunner.id), "mac"), self.case.fixture.server.machine_permissions,
                       "an admission with no run identity leaves the permission for the run")
+
+    def test_a_gate_or_hand_command_goes_elsewhere_while_the_permitted_machine_is_closed(self) -> None:
+        # List 2754: a gate of verify waited without end for natedev, whose claude_commands lane is 0.
+        fixture = cast(PlacementFixture, self.case.fixture)
+        _ = mac_linux_fixture(fixture)
+        registry, server = fixture.root / "build_targets.conf", fixture.server
+        both = (mac_linux_candidate(), local_candidate(fixture))
+        gate, step = self.case.request(), self.case.request(names=None)
+        hand_made = replace(step, constraints=replace(step.constraints, command_kind=placement.HAND_MADE_KIND))
+        lane, switch = "lanes.natedev.claude_commands", "enabled.mac-linux"
+        # A run that is in line at a grant does not take it, so each send is a new run.
+        runs = (wire.RunIdentity(step.owner.pid + offset, step.owner.start_time) for offset in itertools.count(1))
+        for name, kind, machine, closed, opened in (
+                ("a gate and a lane of 0", gate, "natedev", f"{lane}=0\n", f"{lane}=1\n"),
+                ("a gate and a machine that is off", gate, "mac-linux", f"{switch}=off\n", f"{switch}=on\n"),
+                ("a hand command", hand_made, "mac-linux", f"{switch}=off\n", f"{switch}=on\n")):
+            with self.subTest(name):
+                _ = write_config_fixture(registry, f"{lane}=1\nlanes.mac-linux.claude_commands=1\n")
+                asked = self.permitted_ask(kind, both, machine, next(runs))
+                key = service.permission_key(str(self.showrunner.id), machine)
+                _ = write_config_fixture(registry, closed)
+                _ = self.send(asked)
+                sent = server.placement_requests[asked.episode].constraints
+                self.assertEqual((sent.candidates, sent.selection), (both, asked.constraints.selection))
+                self.assertNotIn(asked.episode, server.pinned_episodes)
+                self.assertEqual((server.machine_permissions[key].pinned, server.machine_permissions[key].run),
+                                 (wire.NO_RUN, wire.NO_RUN), "the permission stays for the next run")
+                _ = write_config_fixture(registry, opened)
+                later = replace(asked, episode=uuid.uuid4().hex, run=next(runs))
+                _ = self.send(later)
+                self.assertEqual(server.placement_requests[later.episode].constraints.selection, placement.PinnedHost(machine))
+                permission = server.machine_permissions.pop(key)
+                self.assertIn(later.run, (permission.pinned, permission.run), "the next run that fits gets the permission")
+        with self.subTest("a verify step keeps the machine that verify.sh reads"):
+            asked = self.permitted_ask(step, both, "mac-linux", next(runs))
+            _ = write_config_fixture(registry, f"{switch}=off\n")
+            _ = self.send(asked)
+            self.assertIn(asked.episode, server.pinned_episodes)
+
+    def test_a_waiting_gate_or_hand_command_leaves_a_permitted_machine_that_closes(self) -> None:
+        # List 2754: a gate that already waited with a pin stayed in the line of the machine that closed.
+        fixture = cast(PlacementFixture, self.case.fixture)
+        _ = mac_linux_fixture(fixture)
+        registry, server = fixture.root / "build_targets.conf", fixture.server
+        both = (mac_linux_candidate(), local_candidate(fixture))
+        gate, step = self.case.request(), self.case.request(names=None)
+        hand_made = replace(step, constraints=replace(step.constraints, command_kind=placement.HAND_MADE_KIND))
+        lane, switch = "lanes.natedev.claude_commands", "enabled.mac-linux"
+        opened = f"{lane}=1\nlanes.mac-linux.claude_commands=1\n{switch}=on\n"
+        runs = (wire.RunIdentity(step.owner.pid + offset, step.owner.start_time) for offset in itertools.count(1))
+
+        def place_of(asked: wire.PlacementRequest) -> str:
+            return next(place.move_id for place in server.places.values() if place.episode == asked.episode)
+
+        def sent_pinned(kind: wire.PlacementRequest, machine: str) -> tuple[wire.PlacementRequest, str]:
+            _ = write_config_fixture(registry, opened)
+            server.machine_permissions.clear()
+            run = next(runs)
+            # Each run has its own arrival time, so each run has its own place.
+            asked = replace(self.permitted_ask(kind, both, machine, run), since=kind.since + run.pid - step.owner.pid)
+            _ = self.send(asked)
+            self.assertEqual(server.placement_requests[asked.episode].constraints.selection, placement.PinnedHost(machine))
+            return asked, place_of(asked)
+
+        with self.subTest("a run that has its place on the machine is not touched"):
+            asked, _ = sent_pinned(gate, "natedev")
+            self.assertIn(asked.episode, server.current_assignments)
+            _ = write_config_fixture(registry, f"{lane}=0\n")
+            _ = self.send(asked)
+            self.assertEqual(server.placement_requests[asked.episode].constraints.selection, placement.PinnedHost("natedev"))
+        # With another run active and little memory, a run for natedev waits.
+        _ = fixture.readings.host_path.write_text(f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {GIB // 1024} kB\n")
+        for name, kind, machine, closed in (
+                ("a gate and a lane of 0", gate, "natedev", f"{lane}=0\n"),
+                ("a gate and a machine that is off", gate, "mac-linux", f"{switch}=off\n"),
+                ("a hand command", hand_made, "mac-linux", f"{switch}=off\n")):
+            with self.subTest(name):
+                asked, place = sent_pinned(kind, machine)
+                self.assertNotIn(asked.episode, server.current_assignments, "the run waits")
+                key = service.permission_key(str(self.showrunner.id), machine)
+                _ = write_config_fixture(registry, closed)
+                _ = self.send(asked)
+                kept = server.placement_requests[asked.episode]
+                self.assertEqual((kept.constraints.candidates, kept.constraints.selection),
+                                 (both, asked.constraints.selection))
+                self.assertEqual(place_of(asked), place, "the run keeps its place")
+                self.assertNotIn(asked.episode, server.pinned_episodes)
+                self.assertEqual((server.machine_permissions[key].pinned, server.machine_permissions[key].run),
+                                 (wire.NO_RUN, wire.NO_RUN), "the permission is free for the next run")
+                reply, = self.case.replies(asked)
+                self.assertIsInstance(reply, wire.PlacementWait, "the run still waits")
+                self.assertEqual(server.placement_requests[asked.episode].constraints, kept.constraints)
+                # The machine opens again, and the client sends a new estimate time.
+                _ = write_config_fixture(registry, opened)
+                _ = self.send(replace(asked, profile=replace(asked.profile, estimated_at=asked.profile.estimated_at + 1)))
+                self.assertNotIn(asked.episode, server.pinned_episodes)
+                self.assertEqual(server.machine_permissions[key].pinned, wire.NO_RUN, "the run takes no permission again")
+        with self.subTest("the permission stays with a run while another request of the run has the pin"):
+            asked, _ = sent_pinned(gate, "mac-linux")
+            other = replace(asked, episode=uuid.uuid4().hex, since=asked.since + 0.5)
+            _ = self.send(other)
+            permission, = server.machine_permissions.values()
+            self.assertEqual(permission.pinned, asked.run)
+            _ = write_config_fixture(registry, f"{switch}=off\n")
+            _ = self.send(asked)
+            self.assertEqual(list(server.machine_permissions.values()), [permission])
+            _ = self.send(other)
+            permission, = server.machine_permissions.values()
+            self.assertEqual(permission.pinned, wire.NO_RUN)
+        with self.subTest("a verify step keeps the machine that verify.sh reads"):
+            asked, _ = sent_pinned(step, "mac-linux")
+            _ = write_config_fixture(registry, f"{switch}=off\n")
+            _ = self.send(asked)
+            self.assertIn(asked.episode, server.pinned_episodes)
+
+    def permitted_ask(self, kind: wire.PlacementRequest, candidates: tuple[placement.PlacementCandidate, ...],
+                      machine: str, run: wire.RunIdentity) -> wire.PlacementRequest:
+        """Permit the machine for the next run, then make a claude_commands request of this kind."""
+        _ = self.allow(machine=machine, words="a proof of List 2754")
+        self.as_showrunner()
+        return replace(kind, episode=uuid.uuid4().hex, run=run, profile=replace(kind.profile, repo="claude_commands"),
+                       constraints=replace(kind.constraints, candidates=candidates))
 
     def test_an_unused_permission_ends_at_its_time(self) -> None:
         _ = self.allow()

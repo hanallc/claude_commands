@@ -15,7 +15,7 @@ from scripts.accounts.accounts import SessionMoveOutcome
 from scripts.herdr import herdr, herdr_types, worker_panes
 from scripts.direct import progress_history, recorder_state
 from scripts.lib import unit_runs
-from scripts.lib.resume_message import AccountMove, BusyPass, NO_OWN_PASS, resume_message
+from scripts.lib.resume_message import AccountMove, BusyPass, NO_ACCOUNT_MOVE, NO_OWN_PASS, resume_message
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.message import session_records
 from scripts.production import development_roles, session_staff, staff, worker_admission
@@ -35,6 +35,7 @@ class WorkerMove:
     run: Path
     client: herdr.Herdr
     operation: str = ""
+    restart: bool = False
 
     @property
     def account_role(self) -> role_map.Role:
@@ -49,6 +50,7 @@ class WorkerResume:
     role: staff.WorkerRole
     source: str
     policy: worker_panes.LaunchPolicy
+    source_policy: worker_panes.LaunchPolicy
     close_check: worker_panes.CloseAllowed | worker_panes.Kept = worker_panes.CloseAllowed()
     detached_context: str = ""
 
@@ -94,14 +96,16 @@ def _source_account(row: staff.StaffRow) -> str:
 
 
 def _own_policy(move: WorkerMove, role: staff.WorkerRole) -> worker_panes.LaunchPolicy:
-    """Keep the worker's launch settings across the move."""
+    """Keep the worker's launch settings across the move. A restart takes the settings of its role."""
+    family = "codex" if move.family == "codex" else "claude" if move.family == "claude" else "assigned"
+    if move.restart:
+        return worker_panes.launch_policy(role, family, member=move.row)
     passed = worker_panes.worker_pass(move.row, move.run)
     if progress_history.parked_worker_pass(passed):
         saved = worker_panes.parked_launch_policy(move.row, passed)
         if isinstance(saved, progress_history.ParkedLaunchUnavailable):
             raise ValueError(saved.value)
         return saved
-    family = "codex" if move.family == "codex" else "claude" if move.family == "claude" else "assigned"
     policy = worker_panes.launch_policy(role, family, member=move.row)
     try:
         kind, _, arguments = restart.session_launch(str(move.row.current_session), move.row.name)
@@ -190,7 +194,8 @@ def _continue_pass(move: WorkerMove, opened: worker_panes.OpenWorker, source: st
         if passed.get("status") == "active" and not detached and _waits_after_a_reply(move, opened):
             return True
         own = BusyPass(str(passed["instance_id"])) if passed.get("status") in ("active", "refused") else NO_OWN_PASS
-        prompt = resume_message(move.why, move=AccountMove(source, target), own_pass=own, detached=detached)
+        moved = NO_ACCOUNT_MOVE if source == target else AccountMove(source, target)
+        prompt = resume_message(move.why, move=moved, own_pass=own, detached=detached)
         if isinstance(claim, moves.MemberMoveClaim):
             content = prompt.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
             prompt = script_prompt(f"{content}\nAccount move ID: {claim.request.operation}")
@@ -283,19 +288,20 @@ def _resume_destination(move: WorkerMove, decision: WorkerResume, hold: worker_p
             policy = _own_policy(move, role)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             failure = accounts.SessionMoveRefused(member, f"anomaly: worker launch settings are unreadable: {error}")
-            return WorkerMoveNeedsRollback(move, claim, source, role, decision.policy, failure, common)
+            return WorkerMoveNeedsRollback(move, claim, source, role, decision.source_policy, failure, common)
     with moves.use_move_launch_account(member, move.account_role, move.target):
         result = worker_panes.start_or_resume(move.parent, staff.WorkerName.parse(move.row.name), role,
                     account=worker_panes.DestinationWorkerAccount(move.target), lock=hold, policy=policy)
     if isinstance(result, worker_panes.OpenWorker):
         elapsed_seconds = time.monotonic() - began
         if not _continue_pass(move, result, source, move.target, decision.detached_context, claim=claim):
-            return accounts.SessionMoveRefused(member, "continuation unconfirmed")
+            return accounts.SessionMoveRefused(member, accounts.UnconfirmedMove.CONTINUATION)
         _confirm(move, common)
         if not claim.authority_generation:
             _ = moves.finish_member_move(member, claim)
         return stop_results.ClaudeUp(move.row.id, result.pane, move.target, elapsed_seconds=elapsed_seconds)
-    return WorkerMoveNeedsRollback(move, claim, source, role, policy, _failed(move.row, result), common)
+    rollback_policy = decision.source_policy if move.restart else policy
+    return WorkerMoveNeedsRollback(move, claim, source, role, rollback_policy, _failed(move.row, result), common)
 
 
 def _is_idle(state: worker_panes.WorkerPane,
@@ -351,6 +357,13 @@ def select_workers(rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot
     return accounts.WorkerMoveSelection((*busy, *active, *other), tuple(empty))
 
 
+def _restarted(move: WorkerMove) -> bool:
+    """This restart already opened the worker: the claim of its operation keeps the continuation."""
+    claim = moves.read_member_move_claims(move.row.id).admitted
+    return (isinstance(claim, moves.MemberMoveClaim) and move.operation == claim.request.operation
+            and isinstance(claim.continuation, moves.WorkerContinuationIntent))
+
+
 def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse =
                    worker_panes.WorkerLockAtUse.ACQUIRE
                    ) -> WorkerResume | accounts.IdleWorkerPaneClose | accounts.SessionMoveRefused | stop_results.ClaudeUp:
@@ -374,7 +387,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
             reason = running.reason if isinstance(running, stop_results.ResumeFailed) else "live worker account is unproved"
             return accounts.SessionMoveRefused(move.row.id, f"anomaly: {reason}")
         source = running.account
-        if source == move.target:
+        if source == move.target and (not move.restart or _restarted(move)):
             return replace(running, session_id=move.row.id)
     else:
         source = _source_account(move.row)
@@ -393,9 +406,10 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         return accounts.SessionMoveRefused(move.row.id, role.reason)
     try:
         policy = _own_policy(move, role)
+        source_policy = _own_policy(replace(move, restart=False), role) if move.restart else policy
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return accounts.SessionMoveRefused(move.row.id, f"anomaly: worker launch settings are unreadable: {error}")
-    return WorkerResume(state, role, source, policy, close_check, detached)
+    return WorkerResume(state, role, source, policy, source_policy, close_check, detached)
 
 
 @dataclass(frozen=True)
@@ -435,7 +449,7 @@ def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_rene
                 if isinstance(prepared, moves.NoAdmittedMemberMove):
                     claim_renewals.enter_context(moves.keep_member_move_claim_fresh(move.row.id, claim))
                 if not _continue_pass(move, opened, claim.source_account, move.target, claim=claim):
-                    return accounts.SessionMoveRefused(move.row.id, "continuation unconfirmed")
+                    return accounts.SessionMoveRefused(move.row.id, accounts.UnconfirmedMove.CONTINUATION)
                 if not claim.authority_generation:
                     _ = moves.finish_member_move(move.row.id, claim)
         _confirm_pending(move)
@@ -521,7 +535,7 @@ def _finish_worker_authority(move: WorkerMove, result: SessionMoveOutcome) -> Se
         return result
     account = result.account if isinstance(result, stop_results.ClaudeUp) else move.target
     if not finish_worker_authority_claim(move.row.id, account, operation=move.operation):
-        return accounts.SessionMoveRefused(move.row.id, "move completion unconfirmed")
+        return accounts.SessionMoveRefused(move.row.id, accounts.UnconfirmedMove.COMPLETION)
     return result
 
 
@@ -536,20 +550,21 @@ def run_for_worker(row: staff.StaffRow, record: staff.StaffSnapshot) -> Path:
 
 
 def _worker_move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                 why: str, run: Path) -> WorkerMove | accounts.SessionMoveRefused:
+                 why: str, run: Path, *, restart: bool = False) -> WorkerMove | accounts.SessionMoveRefused:
     if not row.current_session:
         return accounts.SessionMoveRefused(row.id, "nothing to move", 0)
     parent = record.parent_of(row)
     if parent is None:
         return accounts.SessionMoveRefused(row.id, "worker parent is unavailable")
     return WorkerMove(row, parent.id, session_staff.worker_family(record, row.id), target, why, run,
-                      herdr.Herdr(herdr.shared_session()))
+                      herdr.Herdr(herdr.shared_session()), restart=restart)
 
 
 def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
-                   why: str, run: Path) -> WorkerResume | accounts.IdleWorkerPaneClose | accounts.SessionMoveRefused | stop_results.ClaudeUp:
+                   why: str, run: Path, *, restart: bool = False
+                   ) -> WorkerResume | accounts.IdleWorkerPaneClose | accounts.SessionMoveRefused | stop_results.ClaudeUp:
     """Read a worker's move decision without stopping or resuming it."""
-    move = _worker_move(row, record, target, why, run)
+    move = _worker_move(row, record, target, why, run, restart=restart)
     if isinstance(move, accounts.SessionMoveRefused):
         return move
     if development_roles.is_test_kind(row.kind):
@@ -561,7 +576,8 @@ def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str
 
 
 def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, why: str, run: Path, *,
-                operation: str = "") -> SessionMoveOutcome:
+                operation: str = "", restart: bool = False) -> SessionMoveOutcome:
+    """Move a worker. With restart, a worker in work on the target account starts again with its role settings."""
     if row.is_document_worker:
         active = staff.resolve_document_job(record, row.current_session)
         if not isinstance(active, staff.ActiveDocumentJob) or active.owner.staff_id != row.id:
@@ -577,7 +593,7 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             return accounts.SessionMoveRefused(row.id, str(error))
         return stop_results.ClaudeUp(row.id, moved.pane, target)
-    move = _worker_move(row, record, target, why, run)
+    move = _worker_move(row, record, target, why, run, restart=restart)
     if isinstance(move, accounts.SessionMoveRefused):
         return move
     if operation:

@@ -159,6 +159,8 @@ class UnitCast(NamedTuple):
     path: Path
     saved: dict[str, object]
     home: Path
+    terminal: str
+    close_source: Callable[[str], None]
 
 
 type LaunchSource = OrdinaryLaunch | UnitCast
@@ -1889,9 +1891,14 @@ def launch_session(
     else:
         environment.update(named_account_environment(selected.dir))
     if owner is None:
-        owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+        record = staff.initial_snapshot()
+        owner = record.by_id(staff.StaffId(request.unit_id))
+        if owner is None and isinstance(request.session, ResumedSession) and not test_role:
+            owner = record.by_current_session(request.session.session_id)
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
-                  member_launch.configured_launch(owner.id) if owner is not None and development_roles.base_kind(owner.kind) == "unit"
+                  member_launch.configured_launch(
+                      owner.id, resume_family="claude" if isinstance(request.session, ResumedSession) else "assigned")
+                  if owner is not None and development_roles.base_kind(owner.kind) == "unit"
                   else member_launch.director_launch("unit", test_role=test_role))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
@@ -2114,6 +2121,7 @@ def _finish_cast(request: UnitLaunchConfiguration, source: UnitCast) -> int:
     request.opening.unlink(missing_ok=True)
     record(request)
     _clear_unit_intent(request.production, request.unit_id)
+    source.close_source(pane)
     source.path.unlink()
     print(f"Unit {request.unit_id} under {request.production.name}, tab {request.unit_id}, pane {pane}")
     print(f"Same conversation {request.session.session_id}, folder {request.session_cwd}, worktree {request.worktree}")
@@ -3231,7 +3239,8 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     "identity": native, "folder": str(launch.session_cwd), "showrunner": production.name,
                     "unit": unit, "unit_type": launch.unit_type, "plan": str(explicit_plan or ""),
                     "kind": source_cast.settings.kind, "model": model, "effort": effort,
-                    "tab": source_cast.tab, "pane": source_cast.pane, "home": str(source_cast.home),
+                    "tab": source_cast.tab, "pane": source_cast.pane, "terminal": source_cast.terminal,
+                    "home": str(source_cast.home),
                     "account": source_cast.account, "intent_id": intent_id})
                 _ = source_cast.save_profile(cast_edit)
             if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):

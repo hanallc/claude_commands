@@ -33,7 +33,7 @@ from scripts.production.staff_test_support import (  # noqa: E402
     fixture_runtime_id, fixture_unit_location, isolated_staff_file, showrunner_relationship,
 )
 from scripts.hooks import berth_edit_check
-from scripts.lib import berth_board, berth_bound, copy_record
+from scripts.lib import berth_board, berth_bound, copy_record, hook_limit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib.test_berth_board import envelope as board_envelope
@@ -51,6 +51,8 @@ import json, os, sys, time
 if os.environ.get("FAKE_BERTH_WAITS") == sys.argv[1]:
     time.sleep(600)
 call = {"argv": sys.argv[1:], "cwd": os.getcwd(), "session": os.environ.get("CARGO_BERTH_SESSION_ID")}
+if os.environ.get("CARGO_BERTH_NO_REMOTE_READ") != "1":
+    call["remote_read"] = True
 if sys.argv[1] == "hook":
     call["payload_session"] = json.loads(sys.stdin.read())["session_id"]
 with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
@@ -161,6 +163,18 @@ class HookParent:
         code, output, errors = cast(tuple[int, str, str], json.loads(self.channel.readline()))
         return subprocess.CompletedProcess(command, code, output, errors)
 
+
+# This cargo-berth takes the claim of KILL_LEDGER and KILL_BOARD at KILL_VERB, and then it waits until a signal ends it.
+KILLED_BERTH = '''#!__PYTHON__
+import os, shutil, sys, time
+if sys.argv[1] == os.environ.get("KILL_VERB"):
+    with open(os.environ["KILL_PID"], "w") as pid:
+        pid.write(str(os.getpid()))
+    shutil.copytree(os.environ["KILL_LEDGER"], os.environ["KILL_LEDGER_TO"], dirs_exist_ok=True)
+    os.replace(os.environ["KILL_BOARD"], os.environ["FAKE_BERTH_ANSWER"] + ".board")
+    time.sleep(600)
+os.execv(os.path.join(os.path.dirname(__file__), "answering-berth"), ["cargo-berth", *sys.argv[1:]])
+'''
 
 BERTH = HookParent(str(HOOK), str(SHELL_HOOK), "scripts.hooks.berth_edit_check")
 
@@ -554,10 +568,10 @@ class BerthHookTests(unittest.TestCase):
                    "tool_target_is_remote": remote}
         return BERTH.call(SHELL_HOOK, payload, self.environment, Path.cwd(), real=real)
 
-    def hook_answer(self, text: str, *, stop: bool) -> None:
+    def hook_answer(self, text: str, *, stop: bool, **verdict: list[str]) -> None:
         """cargo-berth's PostToolUse hook answers with this notice and stop verdict."""
         self.hook_reply({"continue": True, "systemMessage": text, "hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "additionalContext": text, "berth": {"stop": stop}}})
+            "hookEventName": "PostToolUse", "additionalContext": text, "berth": {"stop": stop, **verdict}}})
 
     def hook_reply(self, value: dict[str, object]) -> None:
         _ = (self.root / "answer.json.hook").write_text(json.dumps(value))
@@ -693,15 +707,105 @@ class BerthHookTests(unittest.TestCase):
                 self.forget_checked_files()
                 _ = self.state(AWAITING)
 
-    def shell_hook_here(self, seconds: float = berth_bound.SHELL_HOOK_SECONDS) -> dict[str, object]:
+    def shell_hook_here(self, seconds: float = berth_bound.BERTH_HOOK_SECONDS) -> dict[str, object]:
         """Run the hook in this process, with this limit of Codex."""
         decide = cast(Callable[[str], int], runpy.run_path(str(SHELL_HOOK))["decide"])
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(output), \
-                mock.patch.object(berth_bound, "SHELL_HOOK_SECONDS", seconds):
+                mock.patch.object(berth_bound, "BERTH_HOOK_SECONDS", seconds):
             self.assertEqual(decide(json.dumps(
                 {"tool_name": "Bash", "session_id": "codex-thread-1", "cwd": str(self.repo)})), 0)
         return cast(dict[str, object], json.loads(output.getvalue() or "{}"))
+
+    def edit_hook_here(self, seconds: float) -> str:
+        """Run the edit hook in this process, with this limit of Codex. Return its reason for a refusal."""
+        decide = cast(Callable[[str], int], runpy.run_path(str(HOOK))["decide"])
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(output), \
+                mock.patch.object(berth_bound, "BERTH_HOOK_SECONDS", seconds):
+            self.assertEqual(decide(json.dumps({"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {
+                "command": patch_text("*** Update File: src/lib.rs")}})), 0)
+        answer = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))["hookSpecificOutput"]
+        self.assertEqual((answer["hookEventName"], answer["permissionDecision"]), ("PreToolUse", "deny"))
+        return answer["permissionDecisionReason"]
+
+    def test_no_cargo_berth_command_of_a_hook_makes_a_network_read(self) -> None:
+        # List 5687: a later cargo-berth reads the remote repository in board, claim and release without this variable.
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
+        # An answer with no stop field makes the shell hook check each changed file.
+        self.hook_reply({"continue": True})
+        edit = {"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {
+            "command": patch_text("*** Update File: src/lib.rs")}}
+        shell = {"tool_name": "Bash", "session_id": "codex-thread-1", "cwd": str(self.repo)}
+        for script, payload, expected in ((HOOK, edit, {"claim", "check"}), (SHELL_HOOK, shell, {"hook", "board", "claim", "check"})):
+            with self.subTest(script=script.name):
+                before, verbs = len(self.berth_calls()), set[str]()
+                for explicit in (True, False):
+                    _ = self.state(AWAITING)
+                    self.forget_checked_files()
+                    main = cast(Callable[[], int], runpy.run_path(str(script))["main"])
+                    with (mock.patch.dict(os.environ, self.environment, clear=True), mock.patch("sys.argv", [str(script)]),
+                          mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(io.StringIO()),
+                          mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=explicit),
+                          # The age of the test process is not the age of a hook process.
+                          mock.patch.object(hook_limit, "process_age", return_value=0)):
+                        self.assertEqual(main(), 0)
+                for call in self.berth_calls()[before:]:
+                    verbs.add(cast(list[str], call["argv"])[0])
+                    self.assertNotIn("remote_read", call)
+                self.assertLessEqual(expected, verbs)
+
+    def test_the_edit_hook_refuses_before_codex_allows_the_edit(self) -> None:
+        # List 6170: Codex allows an edit when its hook does not end in time.
+        self.environment["FAKE_BERTH_WAITS"] = "check"
+        self.assertIn("did not finish in 1 seconds, so this edit was not made", self.edit_hook_here(seconds=6))
+        self.assertEqual(self.state(), AWAITING)
+        del self.environment["FAKE_BERTH_WAITS"]
+        again = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+        self.assertEqual(self.state()["kind"], "active")
+
+    def test_the_same_edit_records_the_claim_that_the_time_limit_left_unrecorded(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
+        with (mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True),
+              mock.patch.object(phase_reservation, "_record_own_acquisition_locked", wait_for_the_limit)):
+            self.assertIn("did not finish", self.edit_hook_here(seconds=8))
+        self.assertEqual(self.state(), AWAITING)
+        self.hold_phase()
+        again = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+        self.assertEqual(cast(dict[str, str], self.state()["active_phase_reservation"])["reservation_id"], RESERVATION)
+
+    def test_the_time_limit_ends_cargo_berth_and_the_same_edit_records_its_claim(self) -> None:
+        # List 6170: the time limit ends cargo-berth just after it took the claim.
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        board = Path(self.environment["FAKE_BERTH_ANSWER"] + ".board")
+        fake, answering = self.bin_dir / "cargo-berth", self.bin_dir / "answering-berth"
+        _ = fake.rename(answering)
+        _ = fake.write_text(KILLED_BERTH.replace("__PYTHON__", sys.executable))
+        fake.chmod(0o755)
+        for verb in ("claim", "check"):
+            with self.subTest(verb=verb):
+                _ = self.state(AWAITING)
+                self.hold_phase()
+                saved, saved_board, pid = (self.root / f"{name}-{verb}" for name in ("ledger", "board", "pid"))
+                _ = ledger.rename(saved)
+                _ = board.rename(saved_board)
+                self.environment |= {"KILL_VERB": verb, "KILL_PID": str(pid), "KILL_LEDGER": str(saved),
+                                     "KILL_LEDGER_TO": str(ledger), "KILL_BOARD": str(saved_board)}
+                with mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=verb == "claim"):
+                    self.assertIn("did not finish", self.edit_hook_here(seconds=10))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid.read_text()), 0)
+                self.assertEqual(self.state(), AWAITING)
+                del self.environment["KILL_VERB"]
+                again = self.hook(patch_text("*** Update File: src/lib.rs"))
+                self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+                self.assertEqual(self.state()["kind"], "active")
 
     def test_the_hook_ends_before_codex_ends_it(self) -> None:
         # List 6006: each step can wait. The hook says so, records nothing, and the next command checks the file.
@@ -883,6 +987,47 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual((output["continue"], output["decision"]), (False, "block"))
                 self.assertIn(text, str(output["stopReason"]))
 
+    def test_the_stop_causes_of_cargo_berth_decide_the_stop(self) -> None:
+        # List 6143: the hook reads the causes and not the text.
+        added = "cargo-berth added src/free.rs to reservation own-1"
+        for causes in (["incursion"], ["scope_overlap"], ["incursion", "scope_overlap"]):
+            for text in (added, "a new form of the overlap line"):
+                with self.subTest(causes=causes, text=text):
+                    self.hook_answer(text, stop=True, stop_causes=causes)
+                    self.assert_overlap_notice(text)
+        for causes in ([], ["incursion_unverified"], ["incursion", "attribution_required"], ["a_new_cause"]):
+            with self.subTest(causes=causes):
+                self.hook_answer(incursion("src/lib.rs"), stop=True, stop_causes=causes)
+                output = cast(dict[str, object], json.loads(self.shell_hook().stdout))
+                self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+
+    def test_a_file_that_another_unit_takes_later_gives_a_notice(self) -> None:
+        # List 6143: this hook checked the file before, and no command writes it again.
+        new = self.checked_file()
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                self.quiet_answer(new)
+                self.assert_overlap_notice(f"{new}: held by /tmp/worker")
+        line = "cargo-berth added src/free.rs to reservation own-1"
+        self.hook_answer(line, stop=False, foreign_held_files=[new])
+        for text in (line, f"{new}: held by /tmp/worker"):
+            self.assert_overlap_notice(text)
+
+    def test_a_clear_check_ends_the_checks_until_another_unit_takes_the_file_again(self) -> None:
+        new = self.checked_file()
+        own = json.dumps(self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")).replace("product-1", "own-1")
+        board = board_envelope()
+        self.board_entries(board).extend(self.board_entries(cast(dict[str, object], json.loads(own))))
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board))
+        self.answer(envelope("clear", acquisition=acquired()))
+        hook, check = ["hook", "post-tool-use"], [["board", "--json"], ["check", new, "--json"]]
+        for held, calls in (([new], check), ([new], []), ([], []), ([], []), ([new], check), ([new], [])):
+            with self.subTest(held=held, calls=calls):
+                self.quiet_answer(*held)
+                before = len(self.berth_calls())
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual([call["argv"] for call in self.berth_calls()][before:], [hook, *calls])
+
     def test_a_refusal_keeps_the_overlap_report_of_cargo_berth(self) -> None:
         # List 6006: the command also changed a file that no files list has.
         self.open_second_phase()
@@ -913,15 +1058,16 @@ class BerthHookTests(unittest.TestCase):
 
         new = self.checked_file()
         write, timer = atomic_file.write_text_atomic, signal.setitimer
-        waits = [True]
+        writes: list[Path] = []
 
         def write_late(path: Path, text: str) -> None:
-            if waits.pop() if waits else False:
+            writes.append(path)
+            if len(writes) == 1:
                 wait_for_the_limit()
             write(path, text)
 
-        def end_at_once(which: int, seconds: float) -> tuple[float, float]:
-            return timer(which, min(seconds, 0.000001))
+        def end_at_once(which: int, seconds: float, interval: float = 0) -> tuple[float, float]:
+            return timer(which, min(seconds, 0.000001), interval)
 
         fault = RuntimeError("the recorder state is old")
         unknown = f"{incursion(new)}\nNEW CAUSE: reservation own-1 has a new fault."
@@ -937,7 +1083,7 @@ class BerthHookTests(unittest.TestCase):
                     self.assertEqual(self.shell_hook().stdout, "")
                     self.other_unit_holds(Path("/tmp/worker"))
                     self.hook_answer(text, stop=True)
-                    waits[:] = [True]
+                    writes.clear()
                     with change:
                         answer = self.shell_hook_here(seconds=6)
                     if text == unknown:
@@ -947,8 +1093,25 @@ class BerthHookTests(unittest.TestCase):
                         self.assertEqual(answer.keys(), {"systemMessage", "hookSpecificOutput"})
                         self.assertIn(text, str(answer["systemMessage"]))
                         self.assertIn(told, str(answer["systemMessage"]))
-                    self.assert_next_command_names(new)
+                    if name == "the write of the record":
+                        # List 6006: the hook does not start the write again. It could wait after the end of the limit.
+                        self.assertEqual(len(writes), 1)
+                    # The record can still have the file, but cargo-berth names it in the next answer.
+                    self.quiet_answer(new)
+                    self.assert_overlap_notice(f"{new}: held by /tmp/worker")
                     self.hook_answer(text, stop=True)
+
+    def test_a_stop_says_that_the_clear_of_the_record_did_not_end(self) -> None:
+        from scripts.lib import atomic_file
+
+        _ = self.checked_file()
+        cause = "DRIFT ATTRIBUTION REQUIRED: src/lib.rs needs one of two reservations."
+        self.hook_answer(cause, stop=True, stop_causes=["attribution_required"])
+        with mock.patch.object(atomic_file, "write_text_atomic", wait_for_the_limit):
+            answer = self.shell_hook_here(seconds=6)
+        self.assertEqual((answer["continue"], answer["decision"]), (False, "block"))
+        for text in (cause, "did not finish in 1 seconds. The next shell command can skip a file"):
+            self.assertIn(text, str(answer["stopReason"]))
 
     def test_a_fault_in_the_check_reaches_the_worker(self) -> None:
         # List 6006: check_edit can raise OldRecorderState. The hook ended with a traceback and no answer.
@@ -1102,11 +1265,13 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(self.shell_hook().stdout, "")
         self.assertEqual([call["argv"] for call in self.berth_calls()][calls:], [["hook", "post-tool-use"]])
 
-    def quiet_answer(self) -> None:
-        """The real answer without its message: a newer cargo-berth has nothing new to report."""
+    def quiet_answer(self, *held: str) -> None:
+        """The real answer without its message: a newer cargo-berth has nothing new to report. Another unit protects `held`."""
         answer = cast(dict[str, object], json.loads(ENGINE_ANSWER.read_text()))
         del answer["systemMessage"]
-        del cast(dict[str, object], answer["hookSpecificOutput"])["additionalContext"]
+        detail = cast(dict[str, object], answer["hookSpecificOutput"])
+        del detail["additionalContext"]
+        cast(dict[str, object], detail["berth"])["foreign_held_files"] = list(held)
         self.hook_reply(answer)
 
     def test_the_real_answer_of_cargo_berth_reaches_the_worker_as_context(self) -> None:
@@ -1705,7 +1870,8 @@ class BerthHookTests(unittest.TestCase):
         code, written = self.backstop()
         self.assertEqual(code, 0)
         self.assertIn(f"Active, reservation {RESERVATION}", written)
-        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/added.rs", "--json"],
+        # List 5687: only a hook turns off the network read.
+        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/added.rs", "--json"], "remote_read": True,
                                                "cwd": str(self.repo), "session": work_name.legacy_work_name(DIRECTOR, "15")}])
         self.assertEqual(cast(dict[str, str], self.state()["active_phase_reservation"])["phase"], "15")
 

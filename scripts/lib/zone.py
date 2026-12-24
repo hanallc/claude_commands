@@ -140,12 +140,17 @@ def broadcast(text: str, *, here: bool) -> tuple[bool, str]:
 
 
 def broadcast_on_mac(text: str) -> tuple[bool, str]:
-    done = _ssh('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/broadcast.py" --here '
-                + f"--from {SENDER} --all {shlex.quote(text)}")
+    from scripts.mac_test import mac_transport
+
+    work = ('"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/broadcast.py" --here '
+            + f"--from {SENDER} --all {shlex.quote(text)}")
+    done = mac_transport.run_mac_command((), work, lambda argv: _ssh(argv[-1]))
     if isinstance(done, str):
         return False, f"not sent: {done}"
     delivered, summary = _counted(done.stdout)
-    return delivered and done.returncode == 0, summary
+    if delivered and (not isinstance(done, mac_transport.MacCommandExited) or done.status):
+        return False, f"{summary}; broadcast.py: {mac_transport.failure_line(done)}"
+    return delivered, summary
 
 
 def notice(zone: str, before: str) -> str:

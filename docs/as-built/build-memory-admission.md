@@ -885,7 +885,7 @@ A kept claim has the kept mark, a filled square (`.build-limit-mark.kept`), in p
 
 A waiting step's hover puts each field on its own line: the wait time, the reason, and `Runs on`.
 `Runs on` is one line that names the targets that can take the step now.
-A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
+A local wait can list both natedev and the Mac, either machine alone, or neither machine.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
 A waiting row with several candidates shows why each machine must wait.
 The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
@@ -1070,6 +1070,7 @@ Native Mac and mac-linux each allow one claim per repository across all its chec
 Mac Linux claims use a separate file in the Mac claim directory.
 Adoption and cleanup can still use saved numbered claim files.
 The Mac resolves the repository before it takes the claim lock.
+A stop signal ends the wait of a queued Mac command for this lock (`mac_run.repository_claim`). The claim itself completes before the signal acts.
 The key follows local clone origins to the upstream repository. Git alternates supply objects only.
 The Mac runner reads the step history key from the submitting checkout. This read includes Git worktree URL rewrites.
 The Mac runner uses the shared origin to find the mirror and set the claim key.
@@ -1731,6 +1732,10 @@ The hook runs before each attempt and after a grant. An exception after a grant 
 Without a scope, it raises `QueuePlaceRefused` before the fork.
 Only `BUILDLOG_SCOPE=0` enables process-tree sampling for tests.
 `finish()` rereads `cgroup.procs` until empty before release. It sends TERM, then uses `cgroup.kill` after `program_stop_seconds`.
+After the kill, it waits for the same time. Then it prints the processes that still run (`ProgramStillRuns`).
+The place is then released with the status that the holder has, and the queue counts the memory of that scope as unowned memory.
+The wait for the program leader and the wait for the memory sampler have the same limit.
+The record of a program that still runs stays, and `cleanup_program_starts` tries again at a later start.
 The scoped wrapper requires a published sidecar and a live holder before program execution.
 A place that holds a reservation gives `--scope-start` the word `--reserved` (`program_start.ScopeReservation.HELD`).
 For such a place, the scoped wrapper exports `BUILDLOG_STEP_SCOPE`, the published scope folder, before program execution.
@@ -1742,6 +1747,8 @@ No reservation pays for its scope, so its flycheck compilers stay in the global 
 `test_queue_place.test_editor_server_starts_while_builds_wait` proves that the editor server gets no value.
 `QueuePlace.popen` installs no signal handler.
 It masks TERM, INT, and HUP until program publication and the `on_started` callback finish.
+A masked signal that the holder does not ignore gives the program `program_stop_seconds` to publish. Then `popen` stops the program, and the signal ends the holder.
+Without a signal, the wait for publication has no time limit.
 It then restores the caller's previous signal mask.
 The program wrapper unblocks these signals before exec.
 The program wrapper atomically publishes a `ProgramStart` record before execution.
@@ -1768,7 +1775,8 @@ The table includes tests that run through `cargo-tile-real`.
 The table excludes `gate.py --promote-only`.
 It scans agent and detached scopes and excludes session launchers, agents, bare shells, and queued work.
 It also excludes commands with waiting or admitted descendants in a separate scope.
-The table shows Command, Owner, Pid, Age, Current CPU, and CPU total.
+The table shows Command, Owner, Age, Current CPU, and CPU total, then the Kill control at the row end (List 1076).
+The tip of Kill shows the PID with a copy icon.
 An empty table shows “No test runs outside the queue now.”
 Each outside row, each kept place and the Mac offline row has a **New item for <name>** button, as a queue row has. The new item carries the row fields as evidence (List 595).
 
@@ -1951,6 +1959,7 @@ The queue gives an admit only the local machine and the route that an `AdmitRequ
 After admission, a scoped place replaces its Python holder with Bash (`QueuePlace.wait_in_shell`, List 2710).
 The holder keeps its pid, its start time and its `queue_place.py` command line: it runs `bash -s -- queue_place.py -- <cargo> <arguments>` with `BASH_ENV` naming `queue_place_wait.sh`.
 Bash starts cargo, waits for its ownership record and waits for its end.
+After a stop signal, Bash waits `program_stop_seconds` for the ownership record and then ends the place.
 A second Bash process samples anon plus shmem of the scope into the peak `.max` and near-peak `.wave` files.
 Each keeps to `config/waits.conf` `wait_memory_limit_kb`.
 At the end Bash runs `queue_place.py --shell-wait-end`, which stops the scope, releases the place with cargo's status and removes the place folder.
@@ -2153,6 +2162,18 @@ It skips a paused sync and never waits for the sync lock.
 It uses the configured connection, reach, and rsync timeouts.
 A failed exchange prints one line and preserves the step result for the caller.
 The hourly task can retry the exchange.
+
+The push to a peer sends only the new rows of a month file (`<host>/<YYYY-MM>.jsonl`, `<host>/samples-<YYYY-MM>.jsonl` and the `ci/` month files).
+`copied_ends.py` runs on the peer in the reach command. It prints the size of each copy and the bytes at its two ends.
+Natedev sends new rows with `rsync --append` only when all of these conditions are true:
+
+- the peer copy ends with a whole row and is shorter than the source;
+- the source holds the same bytes at the two ends of that part;
+- the source has the inode that the last complete exchange saved in `sent_files` of the peer status.
+
+Each other changed file gets a full rsync copy, so a rewritten source or a damaged, missing or cut copy is replaced.
+A stopped append leaves source rows and at most one unfinished row, which readers skip. The next exchange then sends the full file.
+A change inside an old part that keeps the inode and the two ends is not found; no writer makes such a change.
 
 `buildlog sync pause <why>` writes `<root>/sync_paused.json` `{since, why}`; `resume` removes it. `sync()` holds an flock on `<root>/sync.lock` for its whole run; paused, it contacts nothing, prints `buildlog sync: paused since <time> (<why>); buildlog sync resume ends it`, returns 0 and leaves `sync.json` alone. `pause` takes the same lock (printing `buildlog sync: waiting for the running sync to finish`), so once it returns nothing contacts the Mac. `hourly` still polls CI while paused. `read_pause -> SyncPaused(since, why) | SyncRunning()`; `read_status -> SyncStatus(at, peer, ok, last_good: LastSynced | NeverSynced) | NeverSynced`. The reach check runs `mkdir -p <REMOTE_ROOT>; echo "rc=$?"` and judges the printed `rc=`; nonzero or missing (`reported rc=<n>` / `no rc= line in command output`) writes `sync.json` `ok: false` and exits 1. ssh exit 255 is a peer that did not answer (one line, exit 0). `rsync` keeps its exit-status checks.
 
@@ -2819,6 +2840,11 @@ Without the session root, the hook writes nothing.
 With the session root, the hook exports `/tmp/claude/session/<session id>` for Bash tools on a raw start.
 A folder setup error prints one line and Claude starts without a prepared folder.
 If another process holds the publication name, that line prints only when the launch fails.
+The message relay, the headless message and command checks, and the login probe start short helper sessions.
+`session_folder.helper_launch` gives each one a private `TMPDIR` and removes it after the call.
+Claude Code on the Mac does not use `TMPDIR` for its own files, so the login probe also sets `CLAUDE_CODE_TMPDIR` to that folder.
+A helper session takes no folder name, lock or index link in the session root, so a held name does not affect it.
+It has `CLAUDE_HELPER_SESSION=1`, so `accounts.py exec` and the SessionStart hook make no session folder for it.
 A new worker keeps its launch ID in the folder record if the name is held when staff publishes the worker's ID.
 A run and `verify.sh --session-dir` use the run's own `tmp` folder.
 The sweep lists eligible temporary entries after four idle hours.
@@ -3057,6 +3083,7 @@ If the server saved **Stopped**, it resumes only pending delivery.
 The server retains a verified handle for two `page_refresh_seconds` intervals.
 If the live row disappears, the retained handle can report an already ended run.
 The Tests outside the queue table offers **Kill this run** for local commands with a verified starter and stop path.
+A row with no known starter also offers Kill. Kill then sends one TERM to the PID of the row after a check of its start time, and it sends no message.
 A row below a test run with a stop route uses the Kill reference of that test run row (List 1010).
 Both rows then show one Kill action, and Kill takes the test run route above.
 The ancestor must match the `copies.py` run by PID and start time.
@@ -3098,6 +3125,10 @@ The page checks results at `page_refresh_seconds` intervals.
 The result stays visible outside the table when the row leaves.
 The page shows finished results for two refresh intervals.
 The Kill cell shows the unavailable tip when the server has no verified stop route.
+A Mac row of a placed run offers Kill when it is not a CI, Verify or merge test row.
+The server checks the PID, the start time and the owner on the Mac over SSH, then sends one TERM to that process.
+The row shows **Stopping** until the process ends. After `program_stop_seconds` with a live process, it shows the reason and offers Kill again.
+A Mac row keeps no message, because it has no registered starter.
 CI rows need a GitHub job cancellation route.
 The targeted gate cleanup reaps module leaders and has no confirmation for all descendants.
 
@@ -3454,7 +3485,7 @@ Rows without a unit show their plain name and leave the small text and `Step` em
 The small text is empty when the showrunner is the same name as the unit.
 `Step` shows the step only when the feed's `title.unit` names a unit. When the step text is the unit, the feed sends an empty `title.unit`, so `Step` stays empty and the unit does not show twice.
 `queueRowLabels` gives the row start, the small text, the `Step` cell and the step command from one place.
-For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `vCPU`, `CPU`, and `Tokens`, then the Kill control at the row end (List 1076).
+For running rows, the table shows `Stage`, `Done`, `Dur`, `Step`, `Machine`, `Region`, `Machine`, `Cost`, `vCPU` and `CPU`, then the Kill control at the row end (List 1076).
 The table has no `Verify` column (List 1093).
 The `Machine` header shows a server icon. Its `title` and `aria-label` are `Machine` (List 1080).
 The `Machine` icons of running and waiting rows have the same box: a 7% ink background and a 16% ink ring.
@@ -3462,12 +3493,15 @@ In a running row, the `Stage` value uses the stage color: blue for `building` an
 The `Done` value goes from 30% of the stage color at 0% done to the full stage color at 100% done.
 The `Dur` value is green under 20 minutes, yellow from 20 to 40 minutes and red from 40 minutes. The red is full at 60 minutes or more.
 `runningRowLook` sets these colors as `data-stage`, `--done-mix` and `--dur-h`, `--dur-s` and `--dur-l`. Light mode makes `Dur` darker by `--dur-shift`.
-The waiting table uses `#` and `Waiting`, and omits `vCPU`, `CPU` and `Tokens` (List 1060).
-The headers and values for `Done`, `Dur`, `vCPU`, `CPU`, and `Tokens` align to the right.
+The waiting table uses `#` and `Waiting`, and omits `Region`, `Cost`, `vCPU` and `CPU` (List 1060).
+The headers and values for `Done`, `Dur`, `Cost`, `vCPU` and `CPU` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
-The waiting `Machine` cell spans the running `Machine`, `vCPU`, `CPU` and `Tokens` columns and holds every target icon.
+The waiting `Machine` cell spans the running `Machine`, `Region`, `Cost`, `vCPU` and `CPU` columns and holds every target icon.
 The first running `Machine` cell shows the target icon.
-The second shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
+`Region` shows the AWS region of the run, and `—` when no record has it (List 2402).
+A natedev row shows the place from `place.natedev`, and a `mac` or `mac-linux` row shows the place from `place.mac`.
+Both keys are in `config/build_targets.conf`.
+The second `Machine` cell shows the target name, including `mac` and `mac-linux`, or the AWS instance type.
 The row tooltip uses `mac` and `mac-linux` in `Runs on`.
 Build limits uses these names in its headings and tooltips.
 `CPU` shows the row's percent of its whole machine's CPU (List 1024, Nate approved 2026-12-01).
@@ -3522,7 +3556,17 @@ The AWS progress record has no working path.
 The CI summary and hand-made Mac Linux runs have no `Folder` field.
 The hover shows the machines that the step named under `Targets`, as the Machine column icons.
 A waiting row's `Machine` cell shows one icon at half opacity for each machine that can take the step, in the feed's order.
-A waiting CI step has one target: the host machine, where the CI runners run (`memory_feed.ci_target_notes`). The running CI row shows the same machine.
+The feed checks the current switches and the last probe results on each page read.
+A machine that is off or does not answer has no queue place for the step. It has no icon while another machine can take the step.
+When each machine of the step is off or does not answer, the cell shows each of them in a red circle with a line (nate, 2026-12-23, List 2918).
+The same rule applies to a kept place and to an AWS launch that waits for a slot.
+The feed sends these machines in `off_targets` of the row. The row has no reason line for them, and its hover gives the reason.
+A machine that a fixed reason excludes, such as the repository, is not in `off_targets`.
+A busy machine, a full machine, or a machine on hold stays in the list.
+A machine that waits for an earlier run stays in the list.
+The feed omits a machine during retry backoff after a failed probe. An unreadable backoff record alone does not exclude a machine.
+If no machine can take the step for another reason, the cell shows a dash. The reason names the machine and the cause.
+A waiting CI step can use only the host where the CI runners run.
 Hover a target in the Machine cell to see `Runs on`, `Place`, and `Waiting for`.
 Each line shows the target icon, the place in that target's queue, and the current wait.
 The feed counts placement waits in admission order for each target.
@@ -3556,6 +3600,9 @@ Waiting step names wrap inside that width.
 A hyphenated word stays together and ends in an ellipsis if it exceeds the available width.
 The row tooltip shows the full name.
 A legend under the table shows each target icon with its name.
+The legend shows each machine that is off or does not answer in the same red circle. The page draws it again on each reading from `off_targets` of the feed.
+That list has the machines from the switches, the last probes and the `off_targets` of each row, so the legend agrees with the rows.
+The `aws` icon has the circle when each gate scaler is off.
 AWS uses a cloud icon. The `claude-aws` icon adds a Linux badge.
 The machine colors apply to SVG symbols and to machine names outside the tooltip.
 Emoji use their own colors.
@@ -3736,6 +3783,7 @@ Free swap is not room: zram swap uses RAM, and on 2026-12-10 swap ran out before
 `HeadExplanation` retains that cause for the view and release advice.
 The formatters read the captured cause and room without a second room calculation.
 The first waiting row on the Builds page shows its reason below its label.
+A row that shows its machines in red circles has no reason below its label. Its hover gives the reason.
 The caller and the Builds page describe a wait behind a step as “behind {step}, which waits for {reason}”.
 The text uses the same reason as the blocking row.
 A confirmed move publishes the new order and place numbers at once when the published view matches the queue revision before the move.
@@ -3796,7 +3844,7 @@ For the kept Hana CPU box, the feed reads the type from the setup record for the
 The Machine cell shows `—` when these records give no type.
 
 The hand command runs the same `gpu_setup` check before its preparation.
-Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
+Its folder is the exported trial source under `<build root>/claude/.aws`.
 Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.
 Without such a peak, it uses `program_first_peak_gib.test-affected` (4 GiB) as its first need.
 The row carries no verify call, so it holds no verify place and no `claude_commands` test place.
@@ -4080,7 +4128,13 @@ A move sends the drop target.
 A drop above the first shown row uses the head anchor, ahead of unnamed and absent waits.
 Other drops use their neighbor in the full order.
 An Undo request identifies the move to restore. The service reads the saved anchor from the replay ledger.
-The page shows a move at once.
+The page shows and sends a move of a wait or a kept place at once.
+Each move on this page has its own fading message with the old and new places.
+The message offers **Undo** for the console Undo time. Zero seconds hides the message.
+**Undo** shows the row at its old place at once.
+The page sends the Undo request only after the service confirms the move.
+If the service refuses Undo, the page removes the preview and shows “Undo not available”.
+If the move fails, the page closes its message and cancels any pending Undo for that move.
 It sends moves to the service in the order the person made them.
 A drag can start while an earlier move is still sending.
 The move answer carries `answered_at`, the time the page server got the answer.
@@ -4110,6 +4164,8 @@ It reads seven days of journal records for each new service. It reads retained s
 Its default is 300 seconds. A timed-out refresh shows an error in the card.
 If the next refresh is due, it starts when the feed receives the previous result.
 The background task updates the marks for both time windows. The live memory refresh does not wait for it.
+Run times and the time to fix show no seconds from one minute up: 30s, 16m, 1h 10m, 2d 3h (List 882).
+The AWS costs card uses the same form.
 
 A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
 The route accepts same-origin GET requests on the Tailscale address.

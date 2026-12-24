@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import shlex
-from collections.abc import Generator
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -79,6 +79,17 @@ class NoLiveConversation(ValueError):
     """The selector has no live match."""
 
 
+def _live_choices(panes: Sequence[pane_reader.PaneIdentity], titles: Mapping[object, object], form: str) -> str:
+    """Give the current tab name and session ID of each conversation without a staff row."""
+    record = staff.initial_snapshot()
+    choices = [f"tab {titles.get(pane.get('tab_id', '')) or pane.get('label') or pane['pane_id']}, "
+               + f"session {pane['session_id']}: agents cast {pane['session_id']} {form}"
+               for pane in panes if pane["session_id"] and record.by_member_reference(pane["session_id"]) is None]
+    if not choices:
+        return "Run agents status."
+    return "Give the current tab name, or the session ID and NAME.\n" + "\n".join(choices)
+
+
 def resolve(client: herdr.Herdr, session: str, by_id: bool, form: str = "producer NAME") -> tuple[str, str, str]:
     panes = client.panes()
     titles = {tab["tab_id"]: tab.get("label") for tab in client.listed("tab")}
@@ -94,7 +105,7 @@ def resolve(client: herdr.Herdr, session: str, by_id: bool, form: str = "produce
             if not by_id or identity == session:
                 matches.append((pane["pane_id"], identity, str(title)))
     if not matches:
-        raise NoLiveConversation(f"{session}: no live conversation. Run agents status.")
+        raise NoLiveConversation(f"{session}: no live conversation. {_live_choices(panes, titles, form)}")
     if len(matches) > 1:
         choices = "\n".join(f"pane {pane}, session {identity}: agents cast {identity} {form}"
                             for pane, identity, _ in matches)
@@ -226,8 +237,8 @@ def _report_interruption(journal: Path, name: str, folder: Path) -> Generator[No
         raise ValueError(f"{error} Remaining records include {', '.join(remaining)}.{advice}") from error
 
 
-def _close_source(client: herdr.Herdr, target: Target, producer_pane: str) -> None:
-    if not target.terminal or not producer_pane or target.pane == producer_pane:
+def _close_source(client: herdr.Herdr, target: Target, destination: str) -> None:
+    if not target.terminal or not destination or target.pane == destination:
         return
     try:
         if not client.close_tab_confirmed(target.pane, terminal=target.terminal):
@@ -342,8 +353,11 @@ def unit(session: str, name: str, showrunner: str, plan: str | None, unit_type: 
     def unit_row(key: str) -> registry_rows.RowChange:
         return target.model_row(name, unit_key=key)
 
+    def close_source(destination: str) -> None:
+        _close_source(client, target, destination)
+
     source = add_unit.UnitCast(tab, pane, target.account, target.settings, unit_row, save_profile, launch, dry_run,
-                              path, saved, target.home)
+                              path, saved, target.home, target.terminal, close_source)
     with nullcontext() if dry_run else herdr.reboot_lock():
         return add_unit.main(arguments, source=source)
 
