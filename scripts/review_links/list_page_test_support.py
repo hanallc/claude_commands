@@ -2468,7 +2468,8 @@ window.fixtureRefreshList=async()=>{
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),
             "XDG_STATE_HOME": str(self.root / "xdg-state"),
-            "USER_ZONE": "America/New_York", "REVIEW_LINKS_ROOT": str(self.root / "reviews")})
+            "USER_ZONE": "America/New_York", "REVIEW_LINKS_ROOT": str(self.root / "reviews"),
+            "FOR_YOU_ACTIONS_DIR": str(self.root / "for-you-actions")})
         _ = cast(object, self.enterContext(patch.dict(os.environ, environment, clear=True)))
         _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
