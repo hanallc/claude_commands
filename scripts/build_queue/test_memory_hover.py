@@ -4005,20 +4005,25 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                 })()""", {"bill": day, "count": count}, walk=True)
                 self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
 
-    def test_aws_bill_shares_use_saved_charges_and_keep_the_history_estimate(self) -> None:
-        day, month = cast(list[str], self.page_expression("""(() => {
+    def test_aws_bill_total_is_the_row_sum_and_the_estimate_has_its_own_line(self) -> None:
+        low, day, month = cast(list[str], self.page_expression("""(() => {
           const bill = {state:"final", amount_usd:"12.00", categories:[{name:"Disks", detail:"charge",
             parts:[{name:"EBS:Disk", location:"us-east-1", amount_usd:"12.00"}]}]};
-          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"4.00"};
-          const days = [day, {...day, day:"2026-11-02", amount_usd:"12.00"}];
-          return [awsDayRuns(day, {groupBy:"bill", openGroups:new Set()}, bill),
+          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"12.18"};
+          const days = [day, {...day, day:"2026-11-02", amount_usd:"4.00"}];
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayRuns({...day, amount_usd:"4.00"}, view, bill), awsDayRuns(day, view, bill),
             awsPeriodDetail(awsPeriods("month", days)[0], {[day.day]:bill}, awsNewPeriodView())];
         })()""", {}, walk=True, history=True))
-        for table, total in ((day, "~$4.00"), (month, "~$16.00")):
+        for table, estimate in ((low, None), (day, "~$0.18"), (month, "~$4.18")):
             self.assertIn('Disks</button></td><td class="num">$12.00</td><td class="num">100.0%</td>', table)
-            self.assertIn(f'Total</td><td class="num">{total}</td>', table)
+            self.assertIn('Total</td><td class="num">$12.00</td><td class="num">100%</td>', table)
+            if estimate is None:
+                self.assertNotIn("Not in the AWS bill yet", table)
+            else:
+                self.assertIn(f'Not in the AWS bill yet, estimate</td><td class="num">{estimate}</td>', table)
 
-    def test_aws_bill_small_charges_keep_the_history_total(self) -> None:
+    def test_aws_bill_small_charges_add_up_to_the_total(self) -> None:
         result = self.page_expression("""(() => {
           const categories = ["Machines","Disks"].map(name => ({name, detail:"charge",
             parts:[{name, location:"here", amount_usd:"0.004"}]}));
@@ -4031,7 +4036,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         cents, html = cast(tuple[list[int], str], result)
         self.assertEqual(cents, [11, 11])
         self.assertEqual(html.count("$0.11"), 4)
-        self.assertIn('Total</td><td class="num">$0.28', html)
+        self.assertIn('Total</td><td class="num">$0.22', html)
+        self.assertNotIn("Not in the AWS bill yet", html)
         self.assertNotIn("adjustment", html)
 
     def test_aws_bill_unknown_charges_expand_separately(self) -> None:
@@ -4076,12 +4082,14 @@ document.querySelector('#result').textContent = JSON.stringify(results);
               awsPeriodDetail(awsPeriods(period, data.days)[0], data.bill_days, awsNewPeriodView()))];
         })()""", aws_cost_fixture(), walk=True, history=True))
         self.assertIn("Billed, not final", day)
-        self.assertIn('Total</td><td class="num">~$2.53', day)
+        self.assertIn('Total</td><td class="num">$2.53', day)
+        self.assertNotIn("Not in the AWS bill yet", day)
         self.assertNotIn("no amount", day)
         for detail, bars in ((week, 7), (month, 30), (year, 12)):
             self.assertEqual(detail.count('class="aws-bill-slot"'), bars)
             self.assertIn("Bill categories", detail)
-            self.assertIn('Total</td><td class="num">~$', detail)
+            self.assertIn('Total</td><td class="num">$5.59', detail)
+            self.assertIn('Not in the AWS bill yet, estimate</td><td class="num">~$', detail)
         self.assertIn("2026-11-17 · $2.53", week)
         self.assertIn("November 2026 · $5.59", year)
 

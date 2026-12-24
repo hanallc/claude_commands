@@ -4141,6 +4141,18 @@ document.getElementById("result").textContent =
         self.assertCountEqual([row["parts"][0]["name"] for row in rows], names)
         self.assertCountEqual([row.get("usage") for row in rows], names)
 
+    def test_aws_bill_categories_put_kms_requests_of_all_regions_in_one_row(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        bill, = write_aws_cost_fixture(self.root).read_bills()
+        charges = tuple(ledger.UsageTypeCost(name, Decimal(amount)) for name, amount in (
+            ("eu-north-1-KMS-Requests", ".02"), ("us-east-2-KMS-Requests", ".004"), ("USW2-KMS-Requests", ".006")))
+        row, = aws_bill_categories.category_day(replace(bill, usage_types=charges))["categories"]
+        self.assertEqual((row["name"], row["amount_usd"], row.get("usage")), ("KMS requests", "0.030", None))
+        self.assertEqual({part["location"]: part["name"] for part in row["parts"]},
+                         {region: "KMS-Requests" for region in ("eu-north-1", "us-east-2", "us-west-2")})
+
     def test_aws_bill_categories_match_history_before_and_after_the_cache_read(self) -> None:
         from scripts.build_queue import aws_bill_categories
         from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
