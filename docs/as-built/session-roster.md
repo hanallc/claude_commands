@@ -348,8 +348,7 @@ The log limits the target length, shows short excerpts at the first difference f
 The `SENT` line reports when the guard set the approved input for a changed call.
 If the model makes several calls, the `SENT` line gives the call count and reports one proxy forward.
 The relay saves the tool stream in `STATE/relay/<to>.jsonl` unless it uses the Mac fallback token.
-If another process holds the session folder name, the relay writes a `session_folder` record before the tool stream.
-This record contains the lock warning. The send command omits this warning from its output.
+The relay session has its own temporary folder, which is removed when the relay ends.
 `--timeout` defaults to 40 s for every transport.
 If `~/.config/claude/oauth-token.gpg` exists, the relay decrypts it for authentication.
 A cold GPG agent causes queueing with `gpg-agent is cold on <machine>: run github-warmup there`.

@@ -31,6 +31,20 @@ class SessionStartTempRootTests(unittest.TestCase):
                 self.assertEqual(result.stderr.splitlines(), [warning] if source == "startup" else [])
                 self.assertEqual(published.read_text(), f"export TMPDIR={root / 'former' / 'fixture'}\n")
 
+    def test_a_helper_session_gets_no_folder_and_no_warning(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        session_root = root / "session"
+        session_root.mkdir()
+        published = root / "exports"
+        with session_folder.helper_launch({**os.environ, "SESSION_TEMP_ROOT": str(session_root),
+                                           "CLAUDE_ENV_FILE": str(published)}) as environment:
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name("session-start-temp-root.py"))],
+                env=environment, input=json.dumps({"session_id": "helper", "cwd": str(root), "source": "startup"}),
+                capture_output=True, text=True, check=True)
+        self.assertEqual((result.stdout, result.stderr), ("", ""))
+        self.assertFalse(published.exists())
+        self.assertEqual(list(session_root.iterdir()), [])
+
     def test_clear_keeps_the_folder_of_the_running_claude_process(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         prepared_root = root / "session"

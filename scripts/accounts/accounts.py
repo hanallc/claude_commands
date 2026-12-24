@@ -1874,9 +1874,10 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
     previous_end = agent_accounts.login_end_from_iso(saved.get("login_ends_at"))
     timeout_seconds = account_config.whole("login_probe_timeout_seconds")
     try:
-        probe = subprocess.run([str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py"),
-            "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"), stdin=subprocess.DEVNULL,
-            timeout=timeout_seconds, capture_output=True)
+        with session_folder.helper_launch(os.environ) as environment:
+            probe = subprocess.run([str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py"),
+                "exec", "--probe", label, "-p", "hello"], cwd=account_config.text("login_probe_directory"), env=environment,
+                stdin=subprocess.DEVNULL, timeout=timeout_seconds, capture_output=True)
     except subprocess.TimeoutExpired:
         return LoginRenewalFailed(f"timed out after {timeout_seconds:g} s")
     except OSError:
@@ -2180,6 +2181,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 codex_settings = configured
         with ExitStack() as scope:
             if (tool == "claude" and not isinstance(source, BackgroundClaudeWorker)
+                    and session_folder.HELPER_ENV not in environment
                     and session_folder.claude_starts_session(arguments)):
                 launch = session_folder.claude_launch(arguments)
                 environment = scope.enter_context(session_folder.prepare_launch(
