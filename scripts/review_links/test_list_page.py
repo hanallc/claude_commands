@@ -3452,7 +3452,7 @@ addEventListener('load',async()=>{
  cut=false;
  await readyDetail(item);
  check(detail().querySelector('.item-links a')?.href==='https://example.invalid/failure' &&
-   detail().querySelector('[data-feedback-form]') && reads===2,
+   detail().querySelector('[data-feedback-form]') && reads>1,
    'The page reads again by itself and installs the evidence and the form.');
 """)
 

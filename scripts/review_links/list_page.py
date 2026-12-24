@@ -11134,13 +11134,16 @@ async function replaceOldDetail(key,view,old){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
    const detail=await readUntilLoaded(()=>requestListDetail(key,version),shown);
    if(!detail) return;
-   await waitForStudioPointerHold();
-   await typingPauseInDetail(shown);
-   while(shown() && inUse(shown())) await new Promise(resolve=>setTimeout(resolve,200));
+   const unchanged=detail.revision && detail.revision===old.dataset.oldDetail;
+   if(!unchanged){
+    await waitForStudioPointerHold();
+    await typingPauseInDetail(shown);
+    while(shown() && inUse(shown())) await new Promise(resolve=>setTimeout(resolve,200));
+   }
    const item=shown();
    if(!item) return;
    if(item.dataset.listCardVersion!==version || saveVersion!==listSaveVersion) continue;
-   if(detail.revision && detail.revision===old.dataset.oldDetail){
+   if(unchanged){
     delete old.dataset.oldDetail;
     view.retainLoadedDetail?.(version,detail.html);
     return;
