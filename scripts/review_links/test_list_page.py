@@ -3498,6 +3498,33 @@ addEventListener('load',async()=>{
             with self.subTest(copy="server"):
                 self.open_studio_review_fixture(origin)
                 self.studio_review_check(held + "await checkOldDetail('The second step.','The third step.');")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "The fourth step."}, source="morty")
+            with self.subTest(press="Ask"):
+                self.open_studio_review_fixture(origin)
+                self.studio_review_check(held + r"""
+ let posts=0;
+ const send=window.fetch;
+ window.fetch=(url,options)=>{if(options?.method==='POST' && url===location.pathname) posts++;return send(url,options);};
+ row(1).querySelector('.list-toggle').click();
+ await until(old);
+ const ask=recordDetails(row(1)).querySelector('[value="question"]'),shown=words();
+ shown.focus();shown.value='Which step is next?';
+ shown.dispatchEvent(new InputEvent('input',{bubbles:true,data:'?',inputType:'insertText'}));
+ release();
+ await new Promise(resolve=>setTimeout(resolve,300));
+ // The press starts while the page waits for the end of typing.
+ const pointer=type=>ask.dispatchEvent(new PointerEvent(type,{bubbles:true,isPrimary:true,button:0,pointerId:1}));
+ pointer('pointerdown');ask.focus();
+ const quiet=JSON.parse(document.querySelector('[data-page-status]').dataset.statusOptions).typingQuietSeconds*1000;
+ await new Promise(resolve=>setTimeout(resolve,quiet+500));
+ if(!ask.isConnected || !old()) throw new Error('The kept copy must stay while the button is down.');
+ pointer('pointerup');ask.click();
+ await until(()=>!old() && recordDetails(row(1)).textContent.includes('The fourth step.'));
+ await until(()=>recordDetails(row(1)).querySelector('[data-waiting-questions]'));
+ check(posts===1 && words().value==='' &&
+  recordDetails(row(1)).querySelector('[data-waiting-questions]').textContent.includes('Which step is next?'),
+  'The press in the kept copy saves the question one time and shows it.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:

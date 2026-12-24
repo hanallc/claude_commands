@@ -11136,9 +11136,12 @@ async function replaceOldDetail(key,view,old){
    if(!detail) return;
    const unchanged=detail.revision && detail.revision===old.dataset.oldDetail;
    if(!unchanged){
-    await waitForStudioPointerHold();
-    await typingPauseInDetail(shown);
-    while(shown() && inUse(shown())) await new Promise(resolve=>setTimeout(resolve,200));
+    // A press can start during one of these waits. Its button stays until the save ends.
+    do{
+     await waitForStudioPointerHold();
+     await typingPauseInDetail(shown);
+     while(shown() && inUse(shown())) await new Promise(resolve=>setTimeout(resolve,200));
+    }while(shown() && studioPointerHold);
    }
    const item=shown();
    if(!item) return;
