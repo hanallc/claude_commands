@@ -177,46 +177,87 @@ class SavedAnswerTests(ListPageFixture):
                 with self.subTest(kind=kind, refused=refused):
                     self.check_result(kind, place, refused=refused)
 
-    def check_result(self, kind: list_records.AskKind, place: str, *, refused: bool) -> None:
-        item, _ = self.ask("Publish the change", kind)
+    def test_a_dialog_shows_one_saved_answer_and_gets_its_buttons_back(self) -> None:
+        """The dialog copies the loaded details of the row, which already show the saved answer."""
+        report, _ = self.ask("Approve the report", list_records.AskKind.APPROVAL)
+        source = self.add("Read the plan")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (report.number,)}, source="morty")
+        ask = "document.querySelector('[data-list-linked-overlay] .list-ask[data-ask]')"
+        button = f"{ask}?.querySelector('[data-go-form] button')"
+        with self.lost_answers(report) as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            self.studio_review_check(f"""
+ (await openRow(row({report.number}))).querySelector('.list-ask [data-go-form] button').click();
+""")
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+
+            self.reload_studio()
+            self.studio_review_check(f"""
+ const detail=await openRow(row({report.number}));
+ await until(()=>detail.querySelector('[data-saved-text]'));
+ (await openRow(row({source.number}))).querySelector('[data-list-linked-card]').click();
+ check(recordDetails(row({report.number})).querySelectorAll('[data-saved-text]').length===1,'The closed row keeps its line.');
+ await until(()=>dialog.querySelector('[data-list-linked-overlay] .list-ask[data-saved-answer]'));
+ const lines=[...dialog.querySelectorAll('[data-saved-text]')].map(line=>line.textContent);
+ check(JSON.stringify(lines)===JSON.stringify([{json.dumps(self.waiting_text("Approved"))}]),'Show one line: '+lines);
+""")
+
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.assertEqual(self.studio_evaluate(f"""[document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]').length,
+                {ask}.querySelector('h3').textContent]"""), [0, "Needs your approval"])
+            _ = self.studio_evaluate("localStorage.removeItem('test-answers')")
+            self.studio_click(button)
+            self.studio_wait(f"!{ask} && !document.sendActive()")
+            self.assertFalse(any(saved.is_open for saved in list_records.load(MORTY.id, report.id).asks))
+
+    @contextmanager
+    def lost_answers(self, item: list_records.ListItem) -> Generator[str]:
+        """Start a page that can lose or refuse the answers of nate."""
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
               self.studio_review_server() as origin):
             browser = self.chrome()
             added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": LOSE_ANSWERS}, browser.session)
             try:
-                self.open_studio_review_fixture(origin, "#show=needs-me")
-                _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
-                button = json.dumps(place + " .stop-row:not([data-saved-answer]) .stop-controls button")
-                self.studio_wait(f"document.querySelector({button})?.getClientRects().length")
-                self.studio_click(f"document.querySelector({button})")
-                self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
-                # The page of the press takes the row away and shows no saved answer.
-                self.studio_wait(f"!document.querySelector({button})?.getClientRects().length")
-                self.assertEqual(self.shown()["saved"], [])
-
-                self.reload_studio()
-                self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
-                shown = self.shown()
-                self.assertEqual((shown["buttons"], shown["open"], shown["chip"]), ([], 0, "0"))
-
-                if refused:
-                    _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
-                    self.studio_wait(f"document.querySelector({button})?.getClientRects().length")
-                    self.assertEqual(self.shown()["saved"], [])
-                    return
-                _ = self.studio_evaluate(f"""(()=>{{
- window.testButtonShown=false;
- const look=()=>{{window.testButtonShown ||= Boolean(document.querySelector({button})?.getClientRects().length);requestAnimationFrame(look);}};
- look();localStorage.removeItem('test-answers');dispatchEvent(new Event('online'));
-}})()""")
-                self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
-                self.assertIs(self.studio_evaluate("window.testButtonShown"), False)
-                self.assertFalse(any(ask.is_open for ask in list_records.load(MORTY.id, item.id).asks))
+                yield origin
             finally:
                 _ = self.studio_evaluate("localStorage.clear()")
                 _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
                 if not list_records.load(MORTY.id, item.id).closed:
                     _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    def check_result(self, kind: list_records.AskKind, place: str, *, refused: bool) -> None:
+        item, _ = self.ask("Publish the change", kind)
+        with self.lost_answers(item) as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            button = json.dumps(place + " .stop-row:not([data-saved-answer]) .stop-controls button")
+            self.studio_wait(f"document.querySelector({button})?.getClientRects().length")
+            self.studio_click(f"document.querySelector({button})")
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            # The page of the press takes the row away and shows no saved answer.
+            self.studio_wait(f"!document.querySelector({button})?.getClientRects().length")
+            self.assertEqual(self.shown()["saved"], [])
+
+            self.reload_studio()
+            self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
+            shown = self.shown()
+            self.assertEqual((shown["buttons"], shown["open"], shown["chip"]), ([], 0, "0"))
+
+            if refused:
+                _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
+                self.studio_wait(f"document.querySelector({button})?.getClientRects().length")
+                self.assertEqual(self.shown()["saved"], [])
+                return
+            _ = self.studio_evaluate(f"""(()=>{{
+ window.testButtonShown=false;
+ const look=()=>{{window.testButtonShown ||= Boolean(document.querySelector({button})?.getClientRects().length);requestAnimationFrame(look);}};
+ look();localStorage.removeItem('test-answers');dispatchEvent(new Event('online'));
+}})()""")
+            self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+            self.assertIs(self.studio_evaluate("window.testButtonShown"), False)
+            self.assertFalse(any(ask.is_open for ask in list_records.load(MORTY.id, item.id).asks))
 
 
 if __name__ == "__main__":

@@ -10773,6 +10773,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const replaceDetails=answersChanged || sequenceChanged || proseChanged || ''', WorkPreview(r'''
    (incoming.querySelector('[data-plan-items]') && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion) ||
    '''), r'''asks(shown)!==asks(incoming);
+  if(!replaceDetails) markSavedAnswers([item]);
 ''', WorkPreview(r'''  if(!replaceDetails && snapshot.dataset.step!==item.dataset.step){
    if('step' in snapshot.dataset) item.dataset.step=snapshot.dataset.step;
    else delete item.dataset.step;
@@ -14352,6 +14353,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   void sendLostGoWords(currentCard);
  }
  void checkGoWords();
+ const readPresses=()=>waitingRows.read(response.headers?.get("''' + waiting_presses.HEADER + r'''"),requestStarted);
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
   if(!item) return;
@@ -14369,10 +14371,15 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    refreshQueuedWork(item,snapshot);
    return;
   }
+  // The rows show the change after the dialog closes.
+  if(readPresses()) refreshNeeded=true;
   restoreAnswerFailures([snapshot]);
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
-   if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
+   if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion){
+    markSavedAnswers([item]);
+    return;
+   }
    try{recordDetails(snapshot).innerHTML=await readListDetail(snapshot.dataset.key,snapshot.dataset.listCardVersion);}
    catch(_){return;}
    if(!overlayCurrent() || listEditorOpen(item)) return;
@@ -14387,7 +14394,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    !hasStudioQuestionUpdate(tableView.openItem,fresh && tableView.openItem &&
     rowIn(fresh,tableView.openItem.dataset.key)));
  if(held()) return newer;
- const readPresses=()=>waitingRows.read(response.headers?.get("''' + waiting_presses.HEADER + r'''"),requestStarted);
  if(unchanged){
   if(readPresses()){
    tableView.apply(false);
@@ -15118,6 +15124,8 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
   if(openDetails) detail.replaceChildren(...[...openDetails.childNodes].map(node=>node.cloneNode(true)));
   // Only the row keeps the words of its open add box.
   closeSequencePicker(detail);
+  // The dialog adds its own line for a saved answer.
+  for(const line of detail.querySelectorAll('[data-saved-text]')) line.remove();
   if(!detail.querySelector('[data-list-item-content]')){
    const cached=linkedListDetails.get(source);
    detail.innerHTML=cached && cached.version===source.dataset.listCardVersion ? cached.text : '';
