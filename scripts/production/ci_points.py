@@ -29,11 +29,15 @@ from scripts.production.merge_checkpoint import git, live_file_refusal, merged_c
 
 # These job names come from cargo-liner's CI workflow. The change filters
 # control only the jobs in CARGO_LINER_CONDITIONAL_JOBS.
-CARGO_LINER_REQUIRED_JOBS = frozenset({"Detect Changes", "Format Check", "Taplo Check", "Clippy", "Mend Check"})
+DETECT_CHANGES_JOB = "Detect Changes"
+CARGO_LINER_REQUIRED_JOBS = frozenset({DETECT_CHANGES_JOB, "Format Check", "Taplo Check", "Clippy", "Mend Check"})
 CARGO_LINER_CONDITIONAL_JOBS = frozenset({"Build Check", "Test Suite", "cargo-mend Build Check", "cargo-mend Test Suite",
                                          "Stable Without Bootstrap", "macOS cargo-tile", "Windows Build Check"})
 
 REQUIRED_CI_JOB = "Test Suite"
+
+# gh gives the year 0001 to a job that has not ended.
+RUN_TIME = re.compile(r"[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 class CiDue(NamedTuple):
@@ -52,6 +56,42 @@ class CiRun(NamedTuple):
     repo: str
     run_id: str
     tip: str
+
+
+class CiJob(NamedTuple):
+    name: str
+    status: str
+    conclusion: str
+    completed_at: str
+
+
+class CiView(NamedTuple):
+    run_id: str
+    head: str
+    event: str
+    workflow_id: int
+    status: str
+    conclusion: str
+    jobs: tuple[CiJob, ...]
+    jobs_fault: str
+
+
+class RedCheck(NamedTuple):
+    check: str
+    reason: str
+
+
+class NoOtherRun(NamedTuple):
+    reason: str
+
+
+class GreenRun(NamedTuple):
+    run_id: str
+    note: str
+
+
+class RedRun(NamedTuple):
+    reason: str
 
 
 class CiPushRemote(NamedTuple):
@@ -413,13 +453,171 @@ def ci_start(production: Production, state_dir: Path, no_ci: bool, cancel_prior:
     report("ci start", "ok", f"run {run.run_id} on {run.tip} ({run.repo})")
 
 
-def run_view(run: CiRun, checkout: Path) -> dict[str, object]:
-    output = required(command("ci collect", "gh", "run", "view", run.run_id, "--repo", run.repo,
-                              "--json", "headSha,status,conclusion,jobs", cwd=checkout), "ci collect")
+def text_field(fields: dict[str, object], key: str) -> str:
+    value = fields.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def run_view(run_id: str, repo: str, checkout: Path) -> CiView:
+    output = required(command("ci collect", "gh", "run", "view", run_id, "--repo", repo, "--json",
+                              "headSha,event,workflowDatabaseId,status,conclusion,jobs", cwd=checkout), "ci collect")
     raw = cast(object, json.loads(output))
     if not isinstance(raw, dict):
         raise PointFailure("ci collect", "invalid GitHub run result")
-    return cast(dict[str, object], raw)
+    view = cast(dict[str, object], raw)
+    head = text_field(view, "headSha")
+    workflow_id = view.get("workflowDatabaseId")
+    jobs: list[CiJob] = []
+    jobs_fault = ""
+    raw_jobs = view.get("jobs")
+    if isinstance(raw_jobs, list):
+        for item in cast(list[object], raw_jobs):
+            if not isinstance(item, dict):
+                jobs_fault = f"invalid job result on {head}"
+                break
+            job = cast(dict[str, object], item)
+            jobs.append(CiJob(text_field(job, "name"), text_field(job, "status"), text_field(job, "conclusion"),
+                              text_field(job, "completedAt")))
+    else:
+        jobs_fault = f"CI on {head} has no job results"
+    return CiView(run_id, head, text_field(view, "event"), workflow_id if isinstance(workflow_id, int) else 0,
+                  text_field(view, "status"), text_field(view, "conclusion"), tuple(jobs), jobs_fault)
+
+
+def recorded_view(run: CiRun, tip: str, checkout: Path) -> CiView:
+    view = run_view(run.run_id, run.repo, checkout)
+    if not view.head:
+        raise PointFailure("ci collect", f"rerun CI on {tip}: CI result names no head commit")
+    if view.head != run.tip or view.head != tip:
+        raise PointFailure("ci collect", f"rerun CI on {tip}: CI ran on {view.head}")
+    return view
+
+
+def red_check(view: CiView, cargo_liner: bool) -> RedCheck | None:
+    if view.status != "completed":
+        return RedCheck("CI", f"CI on {view.head} is unfinished")
+    if view.jobs_fault:
+        return RedCheck("CI", view.jobs_fault)
+    seen: set[str] = set()
+    for job in view.jobs:
+        may_skip = job.name in CARGO_LINER_CONDITIONAL_JOBS if cargo_liner else job.name != REQUIRED_CI_JOB
+        red = job.conclusion != "success" and not (job.conclusion == "skipped" and may_skip)
+        if cargo_liner:
+            red = red or not job.name or job.name in seen or job.status != "completed"
+        if red:
+            return RedCheck(job.name or "job", f"CI ran on {view.head} ({job.conclusion or 'unfinished'})")
+        seen.add(job.name)
+    if cargo_liner:
+        missing = (CARGO_LINER_REQUIRED_JOBS | CARGO_LINER_CONDITIONAL_JOBS) - seen
+        if missing:
+            return RedCheck("CI", f"missing jobs {', '.join(sorted(missing))}")
+        return None if view.conclusion == "success" else RedCheck("CI", f"CI on {view.head} did not succeed")
+    if REQUIRED_CI_JOB in seen and view.conclusion == "success":
+        return None
+    return RedCheck("CI" if REQUIRED_CI_JOB in seen else REQUIRED_CI_JOB,
+                    f"CI ran on {view.head} ({view.conclusion or 'unfinished'})")
+
+
+def double_names(view: CiView) -> set[str]:
+    names = [job.name for job in view.jobs]
+    return {name for name in names if names.count(name) > 1}
+
+
+def search_refusal(recorded: CiView, cargo_liner: bool) -> str:
+    """Say why no other run can replace the recorded run, or return an empty text."""
+    if recorded.jobs_fault or not recorded.jobs:
+        return f"run {recorded.run_id} has no job results to compare with another run"
+    failed = [f"{job.name} ({job.conclusion or 'no conclusion'})" for job in recorded.jobs
+              if job.conclusion not in ("success", "skipped", "cancelled")
+              and (job.conclusion or job.status == "completed")]
+    if failed:
+        return f"another run cannot replace failed jobs: {', '.join(failed)}"
+    if doubles := double_names(recorded):
+        return f"run {recorded.run_id} has a double job name: {', '.join(sorted(doubles))}"
+    detect = [job for job in recorded.jobs if job.name == DETECT_CHANGES_JOB]
+    if detect or cargo_liner:
+        if not any(job.status == "completed" and job.conclusion == "success" for job in detect):
+            return f"{DETECT_CHANGES_JOB} of run {recorded.run_id} is not green"
+    elif recorded.status != "completed":
+        return f"run {recorded.run_id} is unfinished and has no {DETECT_CHANGES_JOB} job"
+    return "" if recorded.workflow_id else f"run {recorded.run_id} names no workflow"
+
+
+def proven_skips(recorded: CiView) -> set[str]:
+    """Return the jobs that ended as skipped before the first cancelled job ended.
+
+    GitHub also skips a job when a job that it needs is cancelled. GitHub times
+    have whole seconds, so a skip in the same second proves nothing.
+    """
+    cancelled = [job.completed_at for job in recorded.jobs if job.conclusion == "cancelled"]
+    if not all(RUN_TIME.fullmatch(ended) for ended in cancelled):
+        return set()
+    return {job.name for job in recorded.jobs
+            if job.conclusion == "skipped" and RUN_TIME.fullmatch(job.completed_at)
+            and all(job.completed_at < ended for ended in cancelled)}
+
+
+def other_run_refusal(recorded: CiView, other: CiView, cargo_liner: bool) -> str:
+    """Say why the other run cannot replace the recorded run, or return an empty text."""
+    if other.head != recorded.head:
+        return f"ran on {other.head or 'no commit'}"
+    if other.event != "push":
+        return f"event is {other.event or 'unknown'}, not push"
+    if other.workflow_id != recorded.workflow_id:
+        return "is a run of another workflow"
+    if doubles := double_names(other):
+        return f"double job name {', '.join(sorted(doubles))}"
+    if red := red_check(other, cargo_liner):
+        return f"{red.check}: {red.reason}"
+    recorded_names = {job.name for job in recorded.jobs}
+    conclusions = {job.name: job.conclusion for job in other.jobs}
+    if DETECT_CHANGES_JOB in conclusions and DETECT_CHANGES_JOB not in recorded_names:
+        return f"run {recorded.run_id} has no {DETECT_CHANGES_JOB} job"
+    needed = (recorded_names | conclusions.keys()) - proven_skips(recorded)
+    unproven = [f"{name} ({conclusions.get(name, 'missing')})" for name in sorted(needed)
+                if conclusions.get(name) != "success"]
+    return f"no success for {', '.join(unproven)}" if unproven else ""
+
+
+def other_green_run(run: CiRun, recorded: CiView, cargo_liner: bool, checkout: Path) -> CiView | NoOtherRun:
+    if refusal := search_refusal(recorded, cargo_liner):
+        return NoOtherRun(refusal)
+    try:
+        run_ids = required(command("ci collect", "gh", "run", "list", "--repo", run.repo,
+                                   "--workflow", str(recorded.workflow_id), "--commit", run.tip,
+                                   "--event", "push", "--status", "success", "--limit", "100",
+                                   "--json", "databaseId", "--jq", ".[].databaseId", cwd=checkout),
+                           "ci collect").split()
+    except PointFailure as error:
+        return NoOtherRun(f"cannot list other runs: {error}")
+    refusals: list[str] = []
+    for run_id in run_ids:
+        if run_id == run.run_id:
+            continue
+        try:
+            other = run_view(run_id, run.repo, checkout)
+            refusal = other_run_refusal(recorded, other, cargo_liner)
+        except (PointFailure, ValueError) as error:
+            refusals.append(f"run {run_id}: cannot read the run: {error}")
+            continue
+        if not refusal:
+            return other
+        refusals.append(f"run {run_id}: {refusal}")
+    return NoOtherRun("; ".join(refusals) or "no other complete green push run exists")
+
+
+def collected_run(run: CiRun, recorded: CiView, cargo_liner: bool, checkout: Path) -> GreenRun | RedRun:
+    red = red_check(recorded, cargo_liner)
+    if red is None:
+        return GreenRun(run.run_id, "")
+    other = other_green_run(run, recorded, cargo_liner, checkout)
+    if isinstance(other, NoOtherRun):
+        return RedRun(f"rerun {red.check} on {run.tip}: {red.reason}; {other.reason}")
+    not_green = [f"{job.name} {job.conclusion or 'unfinished'}" for job in recorded.jobs
+                 if job.conclusion not in ("success", "skipped")]
+    return GreenRun(other.run_id, f"; accepted for run {run.run_id} ({', '.join(not_green) or f'{red.check}: {red.reason}'}): "
+                    + "a push run of the same workflow and commit with success for each job that "
+                    + f"run {run.run_id} did not skip")
 
 
 def ci_collect(production: Production, state_dir: Path, no_ci: bool) -> None:
@@ -438,55 +636,25 @@ def ci_collect(production: Production, state_dir: Path, no_ci: bool) -> None:
     run = read_run(state_dir)
     tip = branch_tip(production)
     count = len(merged_checkpoints(production))
-    _ = command("ci collect", "gh", "run", "watch", run.run_id, "--repo", run.repo,
-                "--exit-status", cwd=production.checkout)
-    view = run_view(run, production.checkout)
-    head = view.get("headSha")
-    if not isinstance(head, str) or not head:
-        raise PointFailure("ci collect", f"rerun CI on {tip}: CI result names no head commit")
-    ran_on = head
-    if ran_on != run.tip or ran_on != tip:
-        raise PointFailure("ci collect", f"rerun CI on {tip}: CI ran on {ran_on}")
-    if view.get("status") != "completed":
-        raise PointFailure("ci collect", f"rerun CI on {tip}: CI on {ran_on} is unfinished")
-    raw_jobs = view.get("jobs")
-    if not isinstance(raw_jobs, list):
-        raise PointFailure("ci collect", f"rerun CI on {tip}: CI on {ran_on} has no job results")
-    jobs = cast(list[object], raw_jobs)
-    seen: set[str] = set()
-    required_linux = False
-    for item in jobs:
-        if not isinstance(item, dict):
-            raise PointFailure("ci collect", f"rerun CI on {tip}: invalid job result on {ran_on}")
-        job = cast(dict[str, object], item)
-        name = job.get("name")
-        conclusion = job.get("conclusion")
-        if cargo_liner:
-            if (not isinstance(name, str) or name in seen or job.get("status") != "completed"
-                    or (conclusion != "success" and (conclusion != "skipped" or name not in CARGO_LINER_CONDITIONAL_JOBS))):
-                raise PointFailure("ci collect", f"rerun {name or 'job'} on {tip}: CI ran on {ran_on} ({conclusion or 'unfinished'})")
-            seen.add(name)
-            continue
-        if name == REQUIRED_CI_JOB:
-            required_linux = conclusion == "success"
-        if conclusion not in ("success", "skipped") or (name == REQUIRED_CI_JOB and not required_linux):
-            raise PointFailure("ci collect", f"rerun {name if isinstance(name, str) else 'job'} on {tip}: CI ran on {ran_on} ({conclusion or 'unfinished'})")
+    recorded = recorded_view(run, tip, production.checkout)
+    result = collected_run(run, recorded, cargo_liner, production.checkout)
+    settled = result.run_id != run.run_id if isinstance(result, GreenRun) else recorded.status == "completed"
+    if not settled:
+        _ = command("ci collect", "gh", "run", "watch", run.run_id, "--repo", run.repo,
+                    "--exit-status", cwd=production.checkout)
+        recorded = recorded_view(run, tip, production.checkout)
+        result = collected_run(run, recorded, cargo_liner, production.checkout)
+    if isinstance(result, RedRun):
+        raise PointFailure("ci collect", result.reason)
     if cargo_liner:
-        missing = (CARGO_LINER_REQUIRED_JOBS | CARGO_LINER_CONDITIONAL_JOBS) - seen
-        if missing:
-            raise PointFailure("ci collect", f"rerun CI on {tip}: missing jobs {', '.join(sorted(missing))}")
-        if view.get("conclusion") != "success":
-            raise PointFailure("ci collect", f"rerun CI on {tip}: CI on {ran_on} did not succeed")
         with merge_lock(production.checkout, production.name):
             current = branch_tip(production)
             if current != tip:
                 raise PointFailure("ci collect", f"rerun CI on {current}: integration moved during collection")
             write_json(state_dir / "ci_points.json", {"count": count, "tip": tip, "policy": "cargo-liner"})
-    elif not required_linux or view.get("conclusion") != "success":
-        raise PointFailure("ci collect", f"rerun {REQUIRED_CI_JOB if not required_linux else 'CI'} on {tip}: CI ran on {ran_on} ({view.get('conclusion') or 'unfinished'})")
     else:
         write_json(state_dir / "ci_points.json", {"count": count, "tip": tip})
-    report("ci collect", "ok", f"run {run.run_id} green on {tip}; {count} code merges recorded")
+    report("ci collect", "ok", f"run {result.run_id} green on {tip}; {count} code merges recorded{result.note}")
     print(f"--ci-green {tip}")
 
 

@@ -72,11 +72,12 @@ exec "$command" "$CI_POINTS_TEST_ORIGIN"
 GH_STUB = r'''#!/bin/bash
 set -euo pipefail
 state=${CI_POINTS_TEST_STATE:?}
-reply=$(jq -cn --slurpfile result "$state/ci-result.json" --args '
+reply=$(jq -cn --slurpfile result "$state/ci-result.json" --slurpfile others "$state/other-runs.json" --args '
     $ARGS.positional as $args | {name:"gh", args:$args},
     (if $args[0:2] == ["repo", "view"] then {nameWithOwner:"example/example"}
      elif $args[0:2] == ["run", "list"] then [$result[0] | {databaseId:123, headSha, status, conclusion}]
-     elif $args[0:2] == ["run", "view"] then $result[0]
+     elif $args[0:2] == ["run", "view"] then
+         (first($others[0][] | select((.databaseId | tostring) == $args[2])) // $result[0])
      elif $args[0:2] == ["run", "watch"] then {code:(if $result[0].conclusion == "success" then 0 else 1 end)}
      else {code:99} end)' -- "$@")
 printf '%s\n' "${reply%%$'\n'*}" >> "$state/calls.jsonl"
@@ -136,6 +137,19 @@ if [[ ${1:-} == run && ${2:-} == list && " $* " == *' --event workflow_dispatch 
                         ($workflow == "" or .workflow == $workflow)))' "${listings[@]}"
     exit 0
 fi
+if [[ ${1:-} == run && ${2:-} == list && " $* " == *' --status success '* ]]; then
+    [[ " $* " == *' --workflow 7 --commit '*' --event push --status success --limit 100 --json databaseId --jq .[].databaseId '* ]]
+    if [[ -f "$state/fail-search" ]]; then
+        printf 'Could not list runs\n' >&2
+        exit 9
+    fi
+    if [[ -f "$state/on-search" ]]; then
+        sh "$state/on-search"
+    fi
+    printf '123\n'
+    jq '.[].databaseId' "$state/other-runs.json"
+    exit 0
+fi
 if [[ ${1:-} == run && ${2:-} == list && " $* " == *' databaseId,createdAt '* ]]; then
     if [[ -f "$state/fail-handoff" ]]; then
         rm "$state/fail-handoff"
@@ -176,6 +190,38 @@ exit 0
 def workflow_source(events: object, job_name: str = "Test Suite") -> str:
     job = {"name": job_name, "runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
     return json.dumps({"on": events, "jobs": {"checks": job}}) + "\n"
+
+
+class CiJobResult(TypedDict):
+    name: str
+    status: str
+    conclusion: str
+    completedAt: str
+
+
+def ci_job(name: str, conclusion: str = "success", ended: str = "2026-12-24T16:30:00Z") -> CiJobResult:
+    """Return a job as gh shows it. An empty conclusion is an open job."""
+    return {"name": name, "status": "completed" if conclusion else "queued", "conclusion": conclusion,
+            "completedAt": ended if conclusion else "0001-01-01T00:00:00Z"}
+
+
+def replace_job(jobs: tuple[CiJobResult, ...], *changed: CiJobResult) -> tuple[CiJobResult, ...]:
+    names = {job["name"] for job in changed}
+    return (*(job for job in jobs if job["name"] not in names), *changed)
+
+
+def without_job(jobs: tuple[CiJobResult, ...], name: str) -> tuple[CiJobResult, ...]:
+    return tuple(job for job in jobs if job["name"] != name)
+
+
+CANCELLED_AT = "2026-12-24T16:43:29Z"
+GREEN_JOBS = (ci_job("Detect Changes"), ci_job("Test Suite"), ci_job("macOS"), ci_job("Docs", "skipped"))
+CANCELLED_JOBS = replace_job(GREEN_JOBS, ci_job("macOS", "cancelled", CANCELLED_AT))
+CARGO_GREEN_JOBS = tuple(
+    ci_job(name, "skipped" if name.startswith("cargo-mend") else "success")
+    for name in sorted(ci_points.CARGO_LINER_REQUIRED_JOBS | ci_points.CARGO_LINER_CONDITIONAL_JOBS)
+)
+CARGO_CANCELLED_JOBS = replace_job(CARGO_GREEN_JOBS, ci_job("macOS cargo-tile", "cancelled", CANCELLED_AT))
 
 
 class ValidationObservation(TypedDict):
@@ -315,6 +361,7 @@ class CiPointsTests(unittest.TestCase):
         }))
         self.write(self.stub_state / "dispatch-runs.json", "[]\n")
         self.write(self.stub_state / "dispatched-runs.json", "[]\n")
+        self.write(self.stub_state / "other-runs.json", "[]\n")
 
     def stub(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1319,14 +1366,13 @@ PY
                 self.assertNotIn("--ci-green", collected.stdout)
                 self.assertFalse((self.state / "ci_points.json").exists())
 
-    def test_collect_checks_required_jobs_on_the_production_tip(self) -> None:
+    def cargo_liner_state(self) -> Path:
+        """Move the production branch to a cargo-liner production and return its state directory."""
         from scripts.agents.remote import local_machine
         from scripts.production import showrunners, staff
         from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
-        tip = self.merge(1)
-        self.ci_result(tip)
-        _ = self.start_point()
+        tip = self.git("rev-parse", "production")
         _ = self.git("switch", "main")
         integration = self.root / "integration"
         _ = self.git("worktree", "add", str(integration), "production")
@@ -1340,6 +1386,13 @@ PY
             _ = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc(local_machine(), document))
         cargo_state = self.state / "cargo-liner"
         self.write(cargo_state / "ci_run.json", json.dumps({"repo": "example/cargo-liner", "run_id": "123", "tip": tip}))
+        return cargo_state
+
+    def test_collect_checks_required_jobs_on_the_production_tip(self) -> None:
+        tip = self.merge(1)
+        self.ci_result(tip)
+        _ = self.start_point()
+        cargo_state = self.cargo_liner_state()
         for production, conclusion, status, test_suite, skipped, expected in (
             ("example", "failure", "completed", "failure", "", "Test Suite"),
             ("example", "", "in_progress", "", "", "CI"),
@@ -1370,6 +1423,200 @@ PY
                     self.assertEqual(collected.stdout.splitlines()[-1], f"--ci-green {tip}")
                     self.assertNotEqual(self.git("rev-parse", "HEAD"), tip)
                     self.assertEqual(ci_points.ci_record(state), ci_points.CiRecord(0, tip, "cargo-liner"))
+
+    def collect_beside(self, recorded: tuple[CiJobResult, ...], other: tuple[CiJobResult, ...] = GREEN_JOBS, *,
+                       status: str = "completed", conclusion: str = "failure", cargo_liner: bool = False,
+                       other_status: str = "completed", other_conclusion: str = "success",
+                       **other_fields: object) -> subprocess.CompletedProcess[str]:
+        """Collect recorded run 123 while run 456 of the same commit exists."""
+        tip = self.git("rev-parse", "production")
+        if cargo_liner:
+            state = self.cargo_liner_state()
+        else:
+            state = self.state
+            self.write(state / "ci_run.json", json.dumps({"repo": PUSH_REPO, "run_id": "123", "tip": tip}))
+        run: dict[str, object] = {"headSha": tip, "event": "push", "workflowDatabaseId": 7}
+        self.write(self.stub_state / "ci-result.json", json.dumps({
+            **run, "databaseId": 123, "status": status, "conclusion": conclusion if status == "completed" else "",
+            "jobs": recorded}))
+        self.write(self.stub_state / "other-runs.json", json.dumps([{
+            **run, "databaseId": 456, "status": other_status, "conclusion": other_conclusion, "jobs": other,
+            **other_fields}]))
+        return self.run_ci("ci", "collect", "--state-dir", str(state),
+                           production="cargo-liner" if cargo_liner else "example")
+
+    def gh_steps(self) -> list[str]:
+        return [call[1] for call in self.calls("gh") if call[0] == "run"]
+
+    def assert_accepted(self, result: subprocess.CompletedProcess[str], *texts: str) -> None:
+        self.assert_step(result, "ci collect", True)
+        for text in ("run 456 green on", "accepted for run 123", *texts):
+            self.assertIn(text, result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1], f"--ci-green {self.git('rev-parse', 'production')}")
+
+    def assert_refused(self, result: subprocess.CompletedProcess[str], *texts: str) -> None:
+        self.assert_step(result, "ci collect", False)
+        for text in texts:
+            self.assertIn(text, result.stdout)
+        self.assertNotIn("--ci-green", result.stdout)
+        self.assertEqual(list(self.state.rglob("ci_points.json")), [])
+
+    def test_collect_accepts_another_run_after_a_cancelled_job(self) -> None:
+        self.assert_accepted(self.collect_beside(CANCELLED_JOBS), "(macOS cancelled)")
+        self.assertEqual(json.loads((self.state / "ci_points.json").read_text()),
+                         {"count": 0, "tip": self.git("rev-parse", "production")})
+        self.assertEqual(self.gh_steps(), ["view", "list", "view"])
+
+    def test_collect_accepts_another_run_while_the_recorded_run_is_open(self) -> None:
+        recorded = replace_job(GREEN_JOBS, ci_job("macOS", ""))
+        self.assert_accepted(self.collect_beside(recorded, status="queued"), "(macOS unfinished)")
+        self.assertNotIn("watch", self.gh_steps())
+
+    def test_collect_accepts_another_run_for_cargo_liner(self) -> None:
+        result = self.collect_beside(CARGO_CANCELLED_JOBS, CARGO_GREEN_JOBS, cargo_liner=True)
+        self.assert_accepted(result, "(macOS cargo-tile cancelled)")
+        self.assertEqual(json.loads((self.state / "cargo-liner/ci_points.json").read_text()),
+                         {"count": 0, "tip": self.git("rev-parse", "production"), "policy": "cargo-liner"})
+
+    def test_collect_without_detect_changes_waits_for_the_recorded_run(self) -> None:
+        hook = self.stub_state / "end-during-watch.py"
+        self.write(hook, textwrap.dedent('''\
+            import json, os
+            from pathlib import Path
+
+            path = Path(os.environ["CI_POINTS_TEST_STATE"]) / "ci-result.json"
+            result = json.loads(path.read_text())
+            result.update(status="completed", conclusion="failure")
+            result["jobs"][-1].update(status="completed", conclusion="cancelled", completedAt="2026-12-24T16:43:29Z")
+            path.write_text(json.dumps(result))
+            '''))
+        self.env["CI_POINTS_TEST_WATCH_HOOK"] = str(hook)
+        jobs = without_job(GREEN_JOBS, "Detect Changes")
+        result = self.collect_beside(replace_job(jobs, ci_job("macOS", "")), jobs, status="in_progress")
+        self.assert_accepted(result, "(macOS cancelled)")
+        self.assertEqual(self.gh_steps(), ["view", "watch", "view", "list", "view"])
+
+    def test_collect_makes_no_search_when_the_recorded_run_is_green(self) -> None:
+        result = self.collect_beside(GREEN_JOBS, conclusion="success")
+        self.assert_step(result, "ci collect", True)
+        tip = self.git("rev-parse", "production")
+        self.assertEqual(result.stdout.splitlines(), [
+            f"ci collect: ok — run 123 green on {tip}; 0 code merges recorded", f"--ci-green {tip}"])
+        self.assertEqual(self.gh_steps(), ["view", "watch", "view"])
+
+    def test_collect_refuses_a_failed_job_of_the_recorded_run_without_a_search(self) -> None:
+        recorded = replace_job(CANCELLED_JOBS, ci_job("Test Suite", "failure"))
+        self.assert_refused(self.collect_beside(recorded), "Test Suite (failure)")
+        self.assertNotIn("list", self.gh_steps())
+
+    def test_collect_refuses_a_timed_out_job_of_the_recorded_run_without_a_search(self) -> None:
+        recorded = replace_job(GREEN_JOBS, ci_job("macOS", "timed_out"))
+        self.assert_refused(self.collect_beside(recorded), "macOS (timed_out)")
+        self.assertNotIn("list", self.gh_steps())
+
+    def test_collect_refuses_when_detect_changes_is_not_green(self) -> None:
+        recorded = replace_job(CANCELLED_JOBS, ci_job("Detect Changes", "cancelled"))
+        self.assert_refused(self.collect_beside(recorded), "Detect Changes of run 123 is not green")
+
+    def test_collect_refuses_when_only_the_other_run_has_detect_changes(self) -> None:
+        recorded = without_job(CANCELLED_JOBS, "Detect Changes")
+        self.assert_refused(self.collect_beside(recorded), "run 456: run 123 has no Detect Changes job")
+
+    def test_collect_refuses_a_double_job_name_in_the_recorded_run(self) -> None:
+        self.assert_refused(self.collect_beside((*CANCELLED_JOBS, ci_job("Docs"))),
+                            "run 123 has a double job name: Docs")
+
+    def test_collect_refuses_a_job_that_only_the_other_run_skipped(self) -> None:
+        other = replace_job(GREEN_JOBS, ci_job("macOS", "skipped"))
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, other), "run 456: no success for macOS (skipped)")
+
+    def test_collect_refuses_a_skipped_job_that_the_recorded_run_does_not_list(self) -> None:
+        self.assert_refused(self.collect_beside(without_job(CANCELLED_JOBS, "Docs")),
+                            "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_a_job_that_the_other_run_does_not_list(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, without_job(GREEN_JOBS, "macOS")),
+                            "run 456: no success for macOS (missing)")
+
+    def test_collect_refuses_a_skip_after_a_cancelled_needed_job(self) -> None:
+        recorded = replace_job(CANCELLED_JOBS, ci_job("Docs", "skipped", "2026-12-24T16:43:30Z"))
+        self.assert_refused(self.collect_beside(recorded), "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_a_skip_in_the_second_of_a_cancelled_job(self) -> None:
+        recorded = replace_job(CANCELLED_JOBS, ci_job("Docs", "skipped", CANCELLED_AT))
+        self.assert_refused(self.collect_beside(recorded), "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_a_skip_without_an_end_time(self) -> None:
+        recorded = replace_job(CANCELLED_JOBS, ci_job("Docs", "skipped", "0001-01-01T00:00:00Z"))
+        self.assert_refused(self.collect_beside(recorded), "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_a_skip_when_a_cancelled_job_has_no_end_time(self) -> None:
+        recorded = replace_job(CANCELLED_JOBS, ci_job("macOS", "cancelled", ""))
+        self.assert_refused(self.collect_beside(recorded), "run 456: no success for Docs (skipped)")
+
+    def test_collect_refuses_another_run_on_a_different_commit(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, headSha="f" * 40), f"run 456: ran on {'f' * 40}")
+
+    def test_collect_refuses_another_run_that_is_not_a_push_run(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, event="workflow_dispatch"),
+                            "run 456: event is workflow_dispatch, not push")
+
+    def test_collect_refuses_a_run_of_another_workflow(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, workflowDatabaseId=8),
+                            "run 456: is a run of another workflow")
+
+    def test_collect_refuses_an_unfinished_other_run(self) -> None:
+        result = self.collect_beside(CANCELLED_JOBS, other_status="in_progress")
+        self.assert_refused(result, "run 456: CI: CI on", "is unfinished")
+
+    def test_collect_refuses_another_run_that_did_not_succeed(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, other_conclusion="failure"), "run 456: CI: CI ran on")
+
+    def test_collect_refuses_an_open_job_in_the_other_run(self) -> None:
+        other = replace_job(GREEN_JOBS, ci_job("macOS", ""))
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, other), "run 456: macOS: CI ran on", "(unfinished)")
+
+    def test_collect_refuses_a_failed_job_in_the_other_run(self) -> None:
+        other = replace_job(GREEN_JOBS, ci_job("Docs", "failure"))
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, other), "run 456: Docs: CI ran on", "(failure)")
+
+    def test_collect_refuses_a_cancelled_job_in_the_other_run(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, CANCELLED_JOBS), "run 456: macOS: CI ran on")
+
+    def test_collect_refuses_a_double_job_name_in_the_other_run(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, (*GREEN_JOBS, ci_job("macOS"))),
+                            "run 456: double job name macOS")
+
+    def test_collect_refuses_when_both_runs_have_no_test_suite(self) -> None:
+        result = self.collect_beside(without_job(CANCELLED_JOBS, "Test Suite"), without_job(GREEN_JOBS, "Test Suite"))
+        self.assert_refused(result, "run 456: Test Suite: CI ran on")
+
+    def test_collect_refuses_a_missing_cargo_liner_job_in_both_runs(self) -> None:
+        result = self.collect_beside(without_job(CARGO_CANCELLED_JOBS, "Clippy"),
+                                     without_job(CARGO_GREEN_JOBS, "Clippy"), cargo_liner=True)
+        self.assert_refused(result, "run 456: CI: missing jobs Clippy")
+
+    def test_collect_refuses_a_required_cargo_liner_job_that_both_runs_skipped(self) -> None:
+        skipped = ci_job("Clippy", "skipped")
+        result = self.collect_beside(replace_job(CARGO_CANCELLED_JOBS, skipped),
+                                     replace_job(CARGO_GREEN_JOBS, skipped), cargo_liner=True)
+        self.assert_refused(result, "run 456: Clippy: CI ran on")
+
+    def test_collect_refuses_when_no_other_green_run_exists(self) -> None:
+        self.write(self.stub_state / "on-search", 'echo "[]" > "$CI_POINTS_TEST_STATE/other-runs.json"\n')
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS), "rerun macOS on",
+                            "no other complete green push run exists")
+
+    def test_collect_keeps_the_recorded_reason_when_the_search_fails(self) -> None:
+        _ = (self.stub_state / "fail-search").touch()
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS), "rerun macOS on", "(cancelled)",
+                            "cannot list other runs: ", "Could not list runs")
+
+    def test_collect_refuses_another_run_when_the_integration_moves(self) -> None:
+        self.write(self.stub_state / "on-search", 'git update-ref refs/heads/production '
+                   + '"$(git commit-tree -p production -m moved "production^{tree}")"\n')
+        result = self.collect_beside(CARGO_CANCELLED_JOBS, CARGO_GREEN_JOBS, cargo_liner=True)
+        self.assert_refused(result, "integration moved during collection")
 
     def test_collected_verdict_promotes_main_only_while_tip_matches(self) -> None:
         tip = self.merge(1)
