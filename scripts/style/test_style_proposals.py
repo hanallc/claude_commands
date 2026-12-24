@@ -994,17 +994,20 @@ cat "$ANSWER"
             # The Mac has a closed note and no route file.
             _ = path.write_text(path.read_text().replace("status: open", "status: closed"))
             list_settings.write_routes(list_records.folder(keeper), {list_settings.Family.PROPOSALS: list_settings.Route.SOURCE})
-            with (mock.patch.object(staff, "snapshot", return_value=staff.snapshot()),
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "snapshot", return_value=staff.snapshot()),
                   mock.patch.object(staff, "is_owner", return_value=False),
                   mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                  # The ledger policy is not under test, and its tip read needs the Rust program.
+                  mock.patch.object(ledger, "withdraw_superseded", return_value=style_ledger.Withdrawal((), ())),
                   mock.patch.object(style_proposals, "_proposal_request", new=plan),
                   mock.patch.dict(os.environ, {"ZONE_SSH": str(fake), "ANSWER": str(answer), "OFFLINE": "no"})):
-                _ = self.withdraw(ledger)
+                self.assertEqual(style_proposals.run_withdrawal(writer, dry_run=False), ())
                 fields = supplied[0][str(path)]["fields"]
                 self.assertEqual((fields["status"], fields["unit"]), (["open"], [unit]))
                 os.environ["OFFLINE"] = "yes"
                 with self.assertRaisesRegex(OSError, "natedev does not answer .natedev unavailable."):
-                    _ = self.withdraw(ledger)
+                    _ = style_proposals.run_withdrawal(writer, dry_run=False)
 
     def test_long_actions_load_the_modules_of_the_moved_route_before_the_ledger(self) -> None:
         keeper = self.configure_list_keeper().id
