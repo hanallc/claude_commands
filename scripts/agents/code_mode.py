@@ -38,7 +38,9 @@ def _object(value: object) -> dict[str, object]:
 
 
 def transcript_mode(path: Path) -> staff.CodeMode | staff.NoCodeMode | TranscriptUnavailable:
-    """Read the last mode entry or use Claude's last tool. Start at the end, because the last entry decides."""
+    """Read the last mode entry or use Claude's last tool. Start at the end, because the last entry decides.
+
+    A conversation that left Code Mode keeps replMode true and adds left. Claude never puts it back in Code Mode."""
     last_tool = ""
     try:
         for line in transcript_lines_from_end(path):
@@ -49,7 +51,7 @@ def transcript_mode(path: Path) -> staff.CodeMode | staff.NoCodeMode | Transcrip
             except (ValueError, RecursionError):
                 continue
             if entry.get("type") == "repl-mode" and isinstance(enabled := entry.get("replMode"), bool):
-                return staff.CodeMode() if enabled else staff.NoCodeMode()
+                return staff.CodeMode() if enabled and entry.get("left") is not True else staff.NoCodeMode()
             if not last_tool and entry.get("type") == "assistant":
                 content = _object(entry.get("message")).get("content")
                 if isinstance(content, list):
