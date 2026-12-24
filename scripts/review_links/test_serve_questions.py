@@ -555,26 +555,29 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(send, "read_key_states", wraps=send.read_key_states) as reads,
               patch.object(send, "relay_body_received", wraps=send.relay_body_received) as scans,
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alerts,
-              patch.object(change_page, "send_to_staff") as transport):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as transport):
             send.STATE.mkdir(exist_ok=True)
             send.write_key_states(keys)
             for _ in range(0 if early else 2):
                 self.server.resend_list_words()
                 self.assertEqual((reads.call_count, scans.call_count), (1, 3))
-                self.assertEqual(alerts.call_count, 3)
-                self.assertTrue(all(path.exists() for path in files))
+                # The start notice holds no words of nate, so it alone waits for the former owner.
+                self.assertEqual(alerts.call_count, 1)
+                self.assertEqual([path.exists() for path in files], [False, False, True])
                 self.assertIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
-                self.assertFalse(go_ledger.read(self.root, go)["sent"][unit.id])
+                # The Tell words and the Go words go to the producer once.
+                self.assertEqual([call.args[0] for call in transport.call_args_list], [morty.id, morty.id])
+                self.assertTrue(go_ledger.read(self.root, go)["sent"][unit.id])
             _ = history.write_text("".join(lines))
             self.server.resend_list_words()
-            self.assertEqual(alerts.call_count, 0 if early else 3)
+            self.assertEqual(alerts.call_count, 0 if early else 1)
             self.assertFalse(any(path.exists() for path in files))
             self.assertNotIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
             self.assertTrue(go_ledger.read(self.root, go)["sent"][unit.id])
             notices = the_list.feedback_requests(list_records.load(morty.id, item.id))
             self.assertEqual(notices[request].state, "sent")
             self.assertNotIn(start, notices)
-            transport.assert_not_called()
+            self.assertEqual(transport.call_count, 0 if early else 2)
 
     def test_twenty_saved_notices_share_one_transcript_read_before_list_admission(self) -> None:
         from scripts.production import worker_admission

@@ -275,8 +275,6 @@ FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 OTHER_POST_PATHS = ATTACHMENT_PATHS | frozenset((
     kill_action.PATH, page_frame.PAGE_SAVE_REPORT_PATH, console_tune.PAGE_PATH, settings_page.PAGE_PATH, accounts_page.PAGE_PATH,
     alerts_page.PAGE_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH, go_ledger.GO_WORDS_PATH))
-# One request holds the Go words of all items that a browser keeps.
-GO_WORDS_MAX_BYTES = 2_000_000
 LIST_STOP_WAIT = "The server saved your action. It applies when the List is released."
 LEGACY_DELIVERED_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered.html"
 LEGACY_DELIVERED_ITEM_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered-item/"
@@ -6386,7 +6384,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= GO_WORDS_MAX_BYTES:
+            # One request holds the Go words of all items that a browser keeps.
+            if not 0 < length <= server.largest_save_bytes:
                 raise ValueError("invalid List Go words size")
             goes = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True).get("go-words", [])
             held = server.send_holds.active_bodies(go_ledger.GO_PATH)
