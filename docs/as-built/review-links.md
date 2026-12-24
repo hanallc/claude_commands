@@ -2341,7 +2341,11 @@ Select a List row to load and expand its detail below the summary.
 The Studio sends only summaries in the table HTML.
 The row expands with a loading line while the browser requests the detail.
 The row and the linked item overlay use the same single-item read.
-Close and open the row to retry a failed request.
+If a read fails or takes too long, the loading line stays, and the page asks again until the item opens or the user closes it.
+The page keeps the last 20 details that it read. It shows a kept detail at once and replaces it when the current detail arrives.
+The replacement keeps the focus and the unsent text.
+A 404 reply ends the read and shows “The item is unavailable.”
+A linked Review card that arrives incomplete follows the same rule: its loading line stays, and the page reads it again.
 The open row keeps its element and detail when a refresh has the same detail revision.
 A refresh requests detail for an open item when its card revision changes.
 Its focus, draft and text selection stay.
@@ -2410,6 +2414,14 @@ Studio builds the new list from the delta and the retained rows, then applies it
 The server sends the full page if the delta is unavailable or the request has no eligible ETag.
 Requests for a delivery still read the full response.
 Studio reads individual item details with the `detail=1` query.
+The server keeps the details of the last 32 opened items in `item_details.py` and `linked_review_reads.py`.
+With `copy=1`, the server sends a kept detail without a render, a Review build or a lock, and marks it with `X-Detail-Copy: 1`.
+The page then reads the current detail without `copy=1`. The `X-Detail-Revision` header tells it if the text is different.
+The server sends no kept detail that can miss a save of the user or a held Sequence unlink.
+Each sent detail has new form values, so saves from two devices never count as one save.
+A press on an old detail passes the same checks as a press on a current detail.
+If no kept detail is available, the read follows the `202` rule below.
+A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
 A read gets the kept page while these inputs stay the same.
 - Studio checks the stamps of the files and folders that the render reads.
   For the state root, Studio compares the names of owners with List folders. It ignores temporary files in the root.

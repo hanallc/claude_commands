@@ -5848,6 +5848,46 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, third title"}, source="nate")
         self.assertEqual(index.read_text(encoding="utf-8"), scanned, "the next save writes the index")
 
+    def test_a_page_reads_the_saved_index_and_the_new_keys_of_the_opened_item(self) -> None:
+        opened, other = self.add("Opened item"), self.add("Other item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        for item, key in ((opened, "runner/C11"), (other, "runner/C12")):
+            with patch.object(the_list, "_record_handoffs"):
+                _ = the_list.file_change_verdict_report(item.id, key, "Check the margin.", title=item.title)
+        row = list_records.ScannedListRow(MORTY.id, list_records.load(MORTY.id, opened.id))
+
+        def found(index: the_list.ReviewHandoffIndex) -> list[str]:
+            return [entry.item.id for entry in the_list.review_handoff_list_records(
+                {"runner/C11", "runner/C12"}, set(), ZoneInfo("UTC"), sources=[], on_read_error=Mock(),
+                on_read_success=Mock(), index=index)]
+
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("a page request read every List row")):
+            self.assertEqual(found(the_list.ReviewHandoffIndex.for_page(ZoneInfo("UTC"), (row,))), [opened.id])
+        self.assertEqual(found(the_list.ReviewHandoffIndex()), [opened.id, other.id])
+        self.assertEqual(found(the_list.ReviewHandoffIndex.for_page(ZoneInfo("UTC"))), [opened.id, other.id])
+
+    def test_a_save_does_not_wait_for_an_index_rebuild_and_keeps_its_row(self) -> None:
+        saved, unrecorded = self.add("Saved in the scan"), self.add("Unrecorded item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        with patch.object(the_list, "_record_handoffs"):
+            _ = the_list.file_change_verdict_report(unrecorded.id, "runner/C12", "Check the gap.", title=unrecorded.title)
+        scan = the_list._scanned_handoff_index  # pyright: ignore[reportPrivateUsage]
+
+        def save_after_scan(*, on_read_error: Callable[[Path, Exception], None],
+                            on_read_success: Callable[[Path], None] | None = None,
+                            zone: ZoneInfo | None = None) -> the_list.HandoffIndex:
+            index = scan(on_read_error=on_read_error, on_read_success=on_read_success, zone=zone)
+            with ThreadPoolExecutor(1) as other:
+                _ = other.submit(the_list.file_change_verdict_report, saved.id, "runner/C11", "Check the margin.",
+                                 title=saved.title).result(timeout=20)
+            return index
+
+        with patch.object(the_list, "_scanned_handoff_index", side_effect=save_after_scan) as scanned:
+            for _ in range(2):
+                self.assertEqual({row.item.id for row in the_list.handoff_list_records({"runner/C11", "runner/C12"})},
+                                 {saved.id, unrecorded.id})
+            scanned.assert_called_once()
+
     def test_one_unreadable_handoff_row_reports_one_read_error(self) -> None:
         held = self.add("Report item")
         _ = the_list.file_change_verdict_report(held.id, "runner/C11", "Check the margin.", title=held.title)

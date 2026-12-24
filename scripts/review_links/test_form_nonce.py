@@ -7,7 +7,7 @@ from typing import override
 from unittest.mock import patch
 
 from scripts.lib.fork_test_support import ForkChildren
-from scripts.review_links import form_nonce, reply_tokens
+from scripts.review_links import form_nonce, list_page, reply_tokens
 
 
 class FormNonceTests(unittest.TestCase):
@@ -36,6 +36,25 @@ class FormNonceTests(unittest.TestCase):
             value = children.start(show_value).result().stdout.strip()
         self.assertTrue(reply_tokens.valid_nonce(value))
         self.assertNotIn(value, form_nonce._ready)  # pyright: ignore[reportPrivateUsage]
+
+    def test_each_copy_of_a_page_gets_its_own_values_and_signatures(self) -> None:
+        with form_nonce.recording() as forms:
+            state = "a" * 64
+            request = form_nonce.take() + state + "~owner"
+            token = list_page.signed_token("secret", "keeper", "L1", request)
+            fixed = list_page.signed_token("secret", "keeper", "L1", "go:A1")
+            body = f'<input value="{request}"><input value="{token}"><input value="{fixed}">'.encode()
+        copies = [body, forms.renew(body), forms.renew(body)]
+        requests: set[str] = set()
+        for copy in copies:
+            shown, signature, go = copy.decode().split('"')[1::2]
+            self.assertTrue(shown.endswith(state + "~owner"))
+            self.assertEqual(signature, list_page.signed_token("secret", "keeper", "L1", shown))
+            self.assertEqual(go, fixed)
+            requests.add(shown)
+        self.assertEqual(len(requests), len(copies))
+        self.assertEqual(forms.without_values(body).decode(),
+                         f'<input value="{state}~owner"><input value=""><input value="{fixed}">')
 
 
 if __name__ == "__main__":
