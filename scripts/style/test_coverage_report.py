@@ -116,6 +116,7 @@ class CoverageReportTests(unittest.TestCase):
         _ = self.git("config", "user.name", "Coverage report tests")
         _ = self.git("config", "user.email", "coverage@example.invalid")
         _ = self.git("config", "commit.gpgsign", "false")
+        _ = self.git("config", "core.fsync", "none")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')
         for crate in ("alpha", "beta"):
             self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')

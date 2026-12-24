@@ -18,8 +18,9 @@ MEMORY_ROOT = Path("/dev/shm")
 def fast_fixture_storage() -> Generator[None]:
     """Put new temporary folders in memory and skip disk syncs.
 
-    A child program still syncs its files, but a sync in memory costs no time.
-    A machine without a memory root keeps the run's own folder. The next run removes the folder of a stopped run.
+    A child program still syncs its files. In memory, such a sync costs no time.
+    A machine without a memory root keeps the run's own folder on disk. There, a sync of a child program still waits.
+    The next run removes the folder of a stopped run.
     """
     with disk_syncs_skipped():
         if not MEMORY_ROOT.is_dir() or Path(tempfile.gettempdir()).resolve().is_relative_to(MEMORY_ROOT):
