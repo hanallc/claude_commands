@@ -32,12 +32,16 @@ class MoveReply(NamedTuple):
     status: int
     payload: dict[str, object]
 
-    def _member_reasons(self, state: MoveRunState, field_name: str = "reason") -> str:
+    def _member_reasons(self, state: MoveRunState, field_name: str = "reason") -> list[str]:
         """Give the reason of each member in this state. Several members need their names."""
         members = cast(list[dict[str, object]], self.payload.get("members", []))
         reasons = [(member.get("name"), member.get(field_name) or member["reason"]) for member in members
                    if member.get("state") == state and member.get("reason")]
-        return "; ".join(f"{name}: {reason}" if name and len(members) > 1 else str(reason) for name, reason in reasons)
+        return [f"{name}: {reason}" if name and len(members) > 1 else str(reason) for name, reason in reasons]
+
+    def _full_reason(self, state: MoveRunState) -> str:
+        reasons = self._member_reasons(state)
+        return "; ".join(reason.removesuffix(".") for reason in reasons) if len(reasons) > 1 else "".join(reasons)
 
     def failure(self) -> str:
         """Give the reason of a failed move. A pending move is no failure."""
@@ -45,17 +49,20 @@ class MoveReply(NamedTuple):
         if (self.status == 200 and any(member.get("operation_id") for member in members)
                 and all(member.get("state") != MoveRunState.FAILED for member in members)):
             return ""
-        return self._member_reasons(MoveRunState.FAILED) or self._reason()
+        return self._full_reason(MoveRunState.FAILED) or self._reason()
 
     def pending(self) -> str:
         """Give the reason of a move that some members still wait for."""
         if self.payload.get("state") != MoveRunState.PENDING:
             return ""
-        return self._member_reasons(MoveRunState.PENDING) or self._reason()
+        return self._full_reason(MoveRunState.PENDING) or self._reason()
 
     def short_reason(self, state: MoveRunState, reason: str) -> str:
-        """Give the text that the row shows for this reason."""
-        return row_reason(self._member_reasons(state, "short_reason") or reason)
+        """Give the text that the row shows for this reason. Several reasons give the number of sessions."""
+        reasons = self._member_reasons(state, "short_reason")
+        if len(reasons) > 1:
+            return f"{len(reasons)} sessions wait." if state == MoveRunState.PENDING else f"{len(reasons)} sessions."
+        return row_reason("".join(reasons) or reason)
 
     def _reason(self) -> str:
         return str(self.payload.get("reason") or "The move result is unavailable.")

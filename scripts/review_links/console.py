@@ -22,7 +22,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, pane_moves, refusals
-from scripts.accounts.pane_moves import ChangeStart as ChangeStart
+from scripts.accounts.pane_moves import ChangeStart
 from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
 from scripts.production import list_records, list_settings, record_store, staff, the_list, workflow

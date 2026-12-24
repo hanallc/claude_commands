@@ -3037,6 +3037,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
 
             refused = submit()
             self.assertEqual(refused.report.get("status"), "pending")
+            self.assertEqual([item.get("short_reason") for item in refused.report.get("members", [])], ["Fixture stop refused."])
             publish.assert_not_called()
             self.assertEqual(registry.read_bytes(), before)
 

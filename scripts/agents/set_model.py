@@ -1713,7 +1713,10 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         proof = _peer_results([row], command, tuple(SessionState),
                                               limit=remote.WhileLinkAlive(kind="while link alive"))[row.id]
                         if proof.state is not SessionState.CONFIRMED or proof.account != target.account:
-                            raise ValueError(proof.reason or "the destination native account is unproved")
+                            result["reason"] = proof.reason or "the destination native account is unproved"
+                            result["short_reason"] = result["reason"].removeprefix(f"{row.id}: ").removeprefix(
+                                f"{row.current_session}: ")
+                            continue
                         result["observed_account"], result["observed_profile"] = proof.account, profile
                         result["status"], result["reason"] = "confirmed", ""
                         progress[row.id] = result
@@ -2096,7 +2099,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                 if claim.request.operation in (operation.id, operation.previous):
                     pending = stop_resume.ProfileSwitchPending(
                         f"the member paused during the switch. To finish the move, run `agents resume {row.name}`.",
-                        "The session paused during the move. Resume it to finish.")
+                        "The session paused during the move.")
                 else:
                     refusal = stop_resume.OpenMoveRefused(row, claim.request)
                     pending = stop_resume.ProfileSwitchPending(str(refusal), refusal.short_reason)
