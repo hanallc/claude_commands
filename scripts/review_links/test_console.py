@@ -1269,6 +1269,46 @@ class ConsoleMenuTests(unittest.TestCase):
         self.assertNotEqual(console.menu_version((studio, renamed), console.UnavailablePage()), version)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_a_page_that_is_not_read_keeps_its_new_mark_until_an_answer_has_a_result(self) -> None:
+        setup = b"""<script>
+const nativeFetch=window.fetch.bind(window);
+let news={new:['builds'],not_read:['review']};
+window.fetch=async(url,options)=>String(url)==='/console/news' ? Response.json(news) : nativeFetch(url,options);
+</script>"""
+        # Each answer also changes the mark of another page, so the probe knows when the page used the answer.
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const marked=page=>!document.querySelector('[data-page="'+page+'"] .new-mark').hidden;
+ const until=async(test,label)=>{
+  const end=performance.now()+60000;
+  while(!test()){if(performance.now()>end) throw new Error(label);await new Promise(resolve=>setTimeout(resolve,20));}
+ };
+ const answer=value=>{news=value;dispatchEvent(new Event('focus'));};
+ try{
+  await until(()=>marked('builds'),'The first answer gave no mark.');
+  if(marked('review')) failures.push('A page that is not read got a mark.');
+  answer({new:['review']});
+  await until(()=>marked('review')&&!marked('builds'),'Review got no mark.');
+  answer({new:['builds'],not_read:['review']});
+  await until(()=>marked('builds'),'The incomplete answer had no effect.');
+  if(!marked('review')) failures.push('Review lost its mark while it was not read.');
+  answer({new:[]});
+  await until(()=>!marked('builds'),'The last answer had no effect.');
+  if(marked('review')) failures.push('Review kept its mark after an answer with no new items.');
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        pages = tuple(console.ConsolePage(identity, identity.capitalize(), icon, identity.capitalize(),
+                                          console.AvailablePage(f"/console/{identity}.html"))
+                      for identity, icon in (("studio", "clapperboard"), ("builds", "hammer"), ("review", "inbox")))
+        shell = console.render(pages, console.UnavailablePage())
+        shell = shell.replace(b"<head>", b"<head>" + setup, 1).replace(b"</body>", probe + b"</body>", 1)
+        self.assertEqual(window_probe_results({"/console/": shell, "/console/studio.html": b"<p>Studio</p>"},
+                                              "/console/?page=studio", "firefox"), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
     def test_a_new_menu_loads_after_words_and_sends_end_and_keeps_the_place(self) -> None:
         setup = b"""<script>
 const nativeFetch=window.fetch.bind(window);

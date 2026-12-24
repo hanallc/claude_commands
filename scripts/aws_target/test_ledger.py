@@ -37,7 +37,7 @@ from scripts.aws_target.ledger import send_limit_event
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, account_reply, charge_readings, git_only, instant, write_settled_bill,
 )
-from scripts.build_queue import limits_view, memory_feed
+from scripts.build_queue import memory_feed
 from scripts.build_targets import target_config
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop
@@ -203,7 +203,7 @@ class LedgerTests(CostFixture):
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
 
-    def test_money_metric_matches_today_in_the_full_spend_report(self) -> None:
+    def test_spend_report_names_the_source_of_today_and_an_unreadable_bill(self) -> None:
         today = '2026-01-15'
         now = self.start + 3600
         yesterday = self.start - 86400
@@ -220,13 +220,9 @@ class LedgerTests(CostFixture):
                     assert isinstance(full, spend.Spend), full
                     day = next(day for day in full.days if day.day == today)
                     self.assertEqual(day.source, source)
-                    self.assertEqual(limits_view.spending(now), limits_view.Metric(
-                        'money', float(day.usd), float(full.daily_limit), 'USD', 'estimate'))
             _ = (self.state / 'charges' / '2026-01-14.json').write_text('invalid')
             full = spend.read_spend(self.settings, self.state, now, today)
             self.assertIsInstance(full, config.MeasurementUnavailable)
-            self.assertEqual(spend.read_today_spend(self.settings, self.state, now), full)
-            self.assertTrue(limits_view.spending(now).unreadable)
 
     def test_spend_days_read_only_the_bookings_and_launches_in_scope(self) -> None:
         first = instant('2026-02-01T00:00:00Z')

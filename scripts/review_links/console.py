@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 from hashlib import sha256
 import hashlib
 import html
@@ -567,8 +567,13 @@ class NewsRequest:
         return cast(T, self.results[function])
 
 
+class PageNotRead(Enum):
+    """The page exists, but its items have no result yet."""
+    NO_RESULT = auto()
+
+
 # A page's items function names the items that wait on the page, such as its waiting changes.
-ItemsFunction = Callable[[NewsRequest], frozenset[str]]
+ItemsFunction = Callable[[NewsRequest], frozenset[str] | PageNotRead]
 
 
 @dataclass(frozen=True)
@@ -660,13 +665,13 @@ def resolve_items(key: str, reference: str) -> ItemsFunction:
     return cast(ItemsFunction, function)
 
 
-type NewsItemSets = Mapping[str, frozenset[str]]
+type NewsItemSets = Mapping[str, frozenset[str] | PageNotRead]
 
 
 def read_news_items(root: Path, pages: tuple[ConsolePage, ...]) -> NewsItemSets:
     """Collect the waiting item keys for each available page."""
     request = NewsRequest(root)
-    item_sets: dict[str, frozenset[str]] = {}
+    item_sets: dict[str, frozenset[str] | PageNotRead] = {}
     for page in pages:
         if page.items is None or not isinstance(page.destination, AvailablePage):
             continue
@@ -685,10 +690,22 @@ class NewsItemInterval:
     finished_at: float
     item_sets: NewsItemSets
 
+    @property
+    def not_read(self) -> tuple[str, ...]:
+        return tuple(identity for identity, items in self.item_sets.items() if isinstance(items, PageNotRead))
+
 
 @dataclass(frozen=True)
 class NewsItemsUnread:
     """No news request has collected item sets yet."""
+
+
+@dataclass(frozen=True)
+class NewsAnswer:
+    """Name the pages with new items and the pages that have no result yet."""
+
+    new: tuple[str, ...]
+    not_read: tuple[str, ...]
 
 
 class NewsItemCache:
@@ -701,13 +718,13 @@ class NewsItemCache:
         self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
-               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
+               read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> NewsAnswer:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
         def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
             view = record_store.list_view()
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages or self._view != view
+            if (isinstance(interval, NewsItemsUnread) or interval.not_read or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
                 interval = NewsItemInterval(pages, monotonic(), item_sets)
@@ -717,7 +734,7 @@ class NewsItemCache:
             self._view, self._interval = record_store.stable_list_read(collect)
             interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
-            return _record_news(self._root, pages, opened, interval.item_sets)
+            return NewsAnswer(_record_news(self._root, pages, opened, interval.item_sets), interval.not_read)
 
 
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
@@ -746,7 +763,7 @@ def _write_seen(folder: Path, seen: dict[str, frozenset[str]]) -> None:
         {page: sorted(keys) for page, keys in seen.items()}, indent=1) + "\n")
 
 
-def _unseen_items(seen: NewsItemSets, scope: str, items: frozenset[str]) -> frozenset[str]:
+def _unseen_items(seen: Mapping[str, frozenset[str]], scope: str, items: frozenset[str]) -> frozenset[str]:
     return items - seen.get(scope, frozenset())
 
 
@@ -828,6 +845,8 @@ def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
         for identity, items in item_sets.items():
+            if isinstance(items, PageNotRead):
+                continue
             # A page with no record starts from its current item keys.
             if identity == opened or identity not in updated:
                 updated[identity] = items
@@ -1594,7 +1613,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
         body: new URLSearchParams({open: opened})});
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const news = await response.json();
-      fresh = new Set(news.new);
+      // A page with no result yet keeps its mark.
+      fresh = new Set([...news.new, ...(news.not_read ?? []).filter(page => fresh.has(page))]);
       checkMenu(news.menu);
       unsaved = '';
     } catch (_) {
