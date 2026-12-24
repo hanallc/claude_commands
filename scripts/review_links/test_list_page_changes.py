@@ -21,11 +21,12 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    list_destination, list_records, change_review, delivery_state, delivery_store, investigation, list_exchange,
+    change_move, change_review, delivery_state, delivery_store, investigation, item_changes, list_destination,
+    list_exchange, list_records, list_settings, new_records,
     merge_records, record_store, repeat_rule, staff, the_list, update_registration, waiting_why, workflow,
 )
 from scripts.review_links import (
-    console_paths, list_question_delivery, console, image_store, list_draft, list_page, picture_links, serve,
+    console_paths, list_question_delivery, console, image_store, item_links, list_draft, list_page, picture_links, serve,
     settings_page, staff_names, studio_page, answer_sources, change_browser, change_page, images, new_item_dialog,
     page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions,
@@ -42,6 +43,316 @@ from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, 
 
 
 class ListPageTests(ListPageFixture):
+    def test_moved_studio_actions(self) -> None:
+        item, page, status = self.linked_change_records()
+        original = page.review_list.read_bytes()
+        browser = change_page.ReviewBrowser("studio")
+        members = staff.snapshot()
+        history = change_move.read("sdlc/C1", page.review_list, item, members)
+        details = history.changes[0].details
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        before = set(item_changes.index().items)
+        for number, outcome in enumerate(("question", "feedback", "validate", "works", "not works"), 1):
+            for native in (False, True):
+                with self.subTest(outcome=outcome, native=native):
+                    key = f"change/{OWNER.id}/{item.id}/abcd000{number}" if native else f"sdlc/C{number}"
+                    row = item_changes.save(page.review_list, item.id, f"Check the window {number}",
+                                            details.copy(), False, key=key)["#"]
+                    change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+                    self.assertIn(outcome, review_page.linked_change_actions(change))
+                    target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+                    card = review_page.linked_change_fields(change, target, browser)
+                    words = "Check the filters." if outcome != "works" else ""
+                    fields = {name: [value] for name, value in {**card, "outcome": outcome, "feedback": words}.items()}
+                    with (patch.object(change_page, "feature_review_id", return_value=""),
+                          patch.object(change_review, "end_row_scratch", return_value=[])):
+                        action = review_page.submit_linked_change(status.root, browser, fields, status)
+                        if isinstance(action.delivery, change_page.MessageDelivery):
+                            status.record(action.delivery)
+                    saved = list_records.load(MORTY.id, item.id)
+                    data = cast(new_records.ChangeDetails, saved.record_details[key])
+                    if outcome == "question":
+                        # The question belongs to the List item. The change stays open with all its actions.
+                        question, = list_question_delivery.work_questions(saved, key)
+                        self.assertEqual((question.words, question.answer), (words, None))
+                        self.assertIsInstance(status.slots(page, row).question, change_page.NoQuestion)
+                        self.assertEqual([pair for pair in saved.filed_exchanges if pair.source_key == key], [])
+                        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+                        self.assertCountEqual(review_page.linked_change_actions(change),
+                                              ("works", "not works", "validate", "feedback", "question"))
+                    elif outcome == "feedback":
+                        pair, = [pair for pair in saved.filed_exchanges if pair.source_key == key]
+                        self.assertEqual(pair.question, words)
+                        assert saved.conversation
+                        identity = list_exchange.exchange_message_id(pair)
+                        self.assertEqual([m.words for m in saved.conversation.messages
+                                          if m.id == identity or m.reply_to == identity],
+                                         [words])
+                        self.assertEqual(data.get("feedback_ids"), [pair.exchange_id.removeprefix("question:")])
+                    elif outcome == "validate":
+                        validation = data.get("validation")
+                        assert validation
+                        self.assertEqual(validation.get("feedback"), words)
+                        self.assertEqual(validation.get("state"), "sent")
+                        self.assertEqual(set(item_changes.index().items), before)
+                        reports = [report for report in list_records.item_reports(saved)
+                                   if report.evidence_key == key and report.kind is list_records.ReportKind.VALIDATION]
+                        self.assertEqual([report.words for report in reports], [words])
+                        slots = status.slots(page, row)
+                        self.assertTrue(slots.validation_requested)
+                        status.write_slots(page, row, replace(slots, validation=delivery_state.NoDelivery()))
+                        cleared = list_records.load(MORTY.id, item.id)
+                        history_details = cast(new_records.ChangeDetails, cleared.record_details[key])
+                        assert isinstance(action.delivery, change_page.MessageDelivery)
+                        self.assertEqual(history_details.get("validation"),
+                                         {**validation, "completed_validation": action.delivery.attempt})
+                        self.assertFalse(status.slots(page, row).validation_requested)
+                    else:
+                        verdict = change_review.current_verdict(item_changes.cells(saved, key))
+                        self.assertEqual(verdict.words, outcome + (": " + words if words else ""))
+                    self.assertEqual(page.review_list.read_bytes(), original)
+
+    def test_moved_feedback_sends_again_after_a_failed_send(self) -> None:
+        """The form that sends again has a new request. It finds the saved words and saves no second feedback."""
+        item, page, status = self.linked_change_records()
+        members = staff.snapshot()
+        key, words = "sdlc/C1", "Keep the filters."
+        change_move.save(MORTY.id, item.id, change_move.read(key, page.review_list, item, members), NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        browser = change_page.ReviewBrowser("studio")
+        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+        fields = {name: [value] for name, value in {**review_page.linked_change_fields(change, target, browser),
+                                                    "outcome": "feedback", "feedback": words}.items()}
+
+        def send(request: str, extra: dict[str, list[str]]) -> review_page.ReviewActionSave:
+            token = change_page.studio_request.set(request)
+            try:
+                return review_page.submit_linked_change(status.root, browser, fields | extra, status)
+            finally:
+                change_page.studio_request.reset(token)
+
+        first = send("a" * 32, {}).delivery
+        assert isinstance(first, change_page.MessageDelivery)
+        status.release_owned_claims((first.attempt,))
+        saved = list_records.load(MORTY.id, item.id)
+        again = send("b" * 32, {"feedback_retry": ["1"]}).delivery
+        assert isinstance(again, change_page.MessageDelivery)
+        self.assertEqual((again.attempt, again.message), (first.attempt, first.message))
+        self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+        status.record(again)
+        self.assertIsInstance(send("c" * 32, {"feedback_retry": ["1"]}).delivery, change_page.NoMessageDelivery)
+        fields["feedback"] = ["Other words."]
+        with self.assertRaisesRegex(question_record.AnswerRefused, "No saved Review words"):
+            _ = send("d" * 32, {"feedback_retry": ["1"]})
+
+    def test_moved_handoff_recovers_after_each_write(self) -> None:
+        item, page, status = self.linked_change_records()
+        members = staff.snapshot()
+        keys = ("sdlc/C1", "sdlc/C2")
+        for key in keys:
+            change_move.save(MORTY.id, item.id, change_move.read(key, page.review_list, item, members), NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        page = replace(page, rows=("C1", "C2"))
+        for render in (lambda: list_page.render(status.root, include_counts=False, status=status, review_records={}),
+                       lambda: list_page.render_review_updates(status.root, members, {})):
+            with patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as scans:
+                _ = render()
+                self.assertEqual(scans.call_count, 1)
+        before = list_records.load(MORTY.id, item.id)
+        for row in page.rows:
+            with (patch.object(change_page, "save_change_slots", side_effect=OSError("stop after file")),
+                  self.assertRaisesRegex(OSError, "stop after file")):
+                if row == "C1":
+                    _ = status.begin(page, row, "validation", "Try the filters.", recipients=(OWNER.id,))
+                else:
+                    _ = status.ask(page, row, "Which filter?", recipients=(OWNER.id,))
+        self.assertEqual(list_records.load(MORTY.id, item.id), before)
+        pending = status.path(page, "C1").read_bytes()
+        status = change_page.DeliveryStatus(status.root)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            change_page.recover_pending(status)
+            self.assertEqual(send.call_count, 2)
+            slots = status.slots(page, "C1")
+            self.assertIsInstance(slots.validation, change_page.ValidationRequested)
+            unlink = Path.unlink
+            delivery = status.path(page, "C1")
+
+            def interrupt(path: Path, missing_ok: bool = False) -> None:
+                if path == delivery:
+                    raise OSError("stop after item")
+                unlink(path, missing_ok=missing_ok)
+
+            with (patch.object(Path, "unlink", interrupt),
+                  self.assertRaisesRegex(OSError, "stop after item")):
+                status.write_slots(page, "C1", replace(slots, validation=delivery_state.NoDelivery(), waiting_why=""))
+            _ = status.path(page, "C1").write_bytes(pending)
+            question = status.slots(page, "C2").question
+            assert isinstance(question, change_page.OpenQuestion)
+            status.path(page, "C2").unlink()
+            status = change_page.DeliveryStatus(status.root)
+            self.assertEqual(status.slots(page, "C2").question, question)
+            with patch.object(change_review, "record_review_log", side_effect=OSError("stop after answer")):
+                self.assertTrue(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+            interrupted = list_records.load(MORTY.id, item.id)
+            self.assertNotIn("Answer: The first.", item_changes.cells(interrupted, keys[1])["Review log"])
+            status = change_page.DeliveryStatus(status.root)
+            self.assertFalse(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+            saved = list_records.load(MORTY.id, item.id)
+            events = review_events.decode(item_changes.cells(saved, keys[1])["Review log"])
+            self.assertEqual([event.words for event in events if event.words.startswith("Answer:")], ["Answer: The first."])
+            self.assertFalse(change_page.answer_item(keys[1], "The first.", question.question_id, status))
+            change_page.recover_pending(status)
+            self.assertFalse(status.slots(page, "C1").validation_requested)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+
+    def test_moved_verdict_ends_the_question_once(self) -> None:
+        item, page, status = self.linked_change_records()
+        key = "sdlc/C1"
+        row = "C1"
+        page = replace(page, rows=(row,))
+        change_move.save(MORTY.id, item.id, change_move.read(key, page.review_list, item, staff.snapshot()), NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        first = status.ask(page, row, "Which filter?", recipients=(OWNER.id,))
+        assert isinstance(first, change_page.QuestionDelivery)
+        self.assertTrue(status.answer_question(page, row, first.question_id, "The first."))
+        answered, = list_records.load(MORTY.id, item.id).filed_exchanges
+        with status.locked():
+            status.write_slots(page, row, replace(status.slots(page, row), question=change_page.NoQuestion()))
+        self.assertIsInstance(status.slots(page, row).question, change_page.NoQuestion)
+        second = status.ask(page, row, "Which window?", recipients=(OWNER.id,))
+        assert isinstance(second, change_page.QuestionDelivery)
+        with status.locked():
+            last = status.ask_locked(page, row, status.slots(page, row), "Which tab?", (OWNER.id,), "question",
+                                     question_id=uuid4().hex)
+        pairs = list_records.load(MORTY.id, item.id).filed_exchanges
+        self.assertEqual(pairs[0], answered)
+        self.assertEqual([(pair.exchange_id, pair.answer) for pair in pairs[1:]],
+                         [("question:" + second.question_id, list_exchange.QuestionWithoutAnswer.CLOSED),
+                          ("question:" + last.question_id, list_exchange.QuestionWithoutAnswer.OPEN)])
+        delivery = status.path(page, row)
+        pending = delivery.read_bytes()
+        reason = change_page.wait_supersession(change_page.answer_row(page, row), "works", status.slots(page, row))
+        cleanup = replace(change_review.PendingVerdictCleanup.for_row(status.root, page.review_list, row),
+                          verdict="works", superseded_wait=reason)
+        with patch.object(change_review, "end_row_scratch", return_value=[]):
+            result = change_review.save_verdict(page.review_list, row, "works", page.production,
+                                                cleanup=cleanup, superseded=reason)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        change_page.clear_saved_verdict_wait(status, cleanup)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(saved.filed_exchanges,
+                         (*pairs[:-1], replace(pairs[-1], answer=list_exchange.QuestionWithoutAnswer.CLOSED)))
+        status = change_page.DeliveryStatus(status.root)
+        self.assertIsInstance(status.slots(page, row).question, change_page.NoQuestion)
+        with patch.object(status, "write_slots", wraps=status.write_slots) as writes:
+            change_page.clear_saved_verdict_wait(status, cleanup)
+            writes.assert_not_called()
+        _ = delivery.write_bytes(pending)
+        self.assertIsInstance(status.slots(page, row).question, change_page.NoQuestion)
+        self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+
+    def test_moved_feedback_recovers_before_the_delivery_receipt(self) -> None:
+        item, page, status = self.linked_change_records()
+        members = staff.snapshot()
+        key = "sdlc/C1"
+        change_move.save(MORTY.id, item.id, change_move.read(key, page.review_list, item, members), NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        snapshot = review_page.build_snapshot(status.root)
+        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+        card = review_page.linked_change_fields(change, target, snapshot.browser)
+        fields = {name: [value] for name, value in {**card, "outcome": "feedback", "feedback": "Keep both."}.items()}
+        request = uuid4().hex
+        with (patch.object(status, "mark_review_saved", side_effect=OSError("stop before receipt")),
+              self.assertRaisesRegex(OSError, "stop before receipt")):
+            _ = review_page.submit_snapshot(status.root, snapshot, fields, status, request=request)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual([(pair.exchange_id, pair.question) for pair in saved.filed_exchanges],
+                         [("question:" + request, "Keep both.")])
+        status = change_page.DeliveryStatus(status.root)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            change_page.recover_pending(status)
+            repeated = review_page.submit_snapshot(status.root, snapshot, fields, status, request=request)
+            self.assertIsInstance(repeated.delivery, change_page.NoMessageDelivery)
+            with self.assertRaises(review_actions.ReviewActionChanged):
+                _ = review_page.submit_snapshot(status.root, snapshot, fields, status, request=uuid4().hex)
+            self.assertEqual(send.call_count, 1)
+        self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+
+    def test_moved_feedback_uses_the_item_kind_and_answer(self) -> None:
+        item, page, status = self.linked_change_records()
+        page = replace(page, rows=("C1",))
+        original = page.review_list.read_bytes()
+        key = "sdlc/C1"
+        history = change_move.read(key, page.review_list, item, staff.snapshot())
+        change_move.save(MORTY.id, item.id, history, NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        request = status.ask(page, "C1", "Keep both filters.", recipients=(OWNER.id,), kind="feedback")
+        assert isinstance(request, change_page.QuestionDelivery)
+        path = status.path(page, "C1")
+        transport = delivery_state.read_fields(path)
+        del cast(dict[str, object], transport["question"])["kind"]
+        _ = path.write_text(json.dumps(transport))
+        self.assertIsInstance(status.slots(page, "C1").question, change_page.OpenFeedback)
+        self.assertTrue(status.answer_question(page, "C1", request.question_id, "Both filters stay."))
+        _ = path.write_text(json.dumps(transport))
+        self.assertFalse(status.answer_question(page, "C1", request.question_id, "Both filters stay."))
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(cast(new_records.ChangeDetails, saved.record_details[key]).get("feedback_ids"), [request.question_id])
+        pair, = saved.filed_exchanges
+        assert isinstance(pair.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual(pair.answer.text, "Both filters stay.")
+        change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+        assert isinstance(change.source, review_items.ChangeSource)
+        self.assertIsInstance(change.source.slots.question, change_page.CompletedFeedback)
+        self.assertEqual(review_page.linked_change_answers(change.source, change.log), [])
+        self.assertEqual(page.review_list.read_bytes(), original)
+
+    def test_moved_reports_keep_the_change_key_and_validation_result(self) -> None:
+        item, page, status = self.linked_change_records()
+        original = page.review_list.read_bytes()
+        members = staff.snapshot()
+        history = change_move.read("sdlc/C1", page.review_list, item, members)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        key = f"change/{OWNER.id}/{item.id}/abcd1234"
+        _ = item_changes.save(page.review_list, item.id, "Keep both filters", history.changes[0].details, False, key=key)
+        browser = change_page.ReviewBrowser("studio")
+        prepared = change_browser.prepare(browser, status)
+        self.assertEqual([entry.key for entry in prepared.changes], [key])
+        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+        card = review_page.linked_change_fields(change, target, browser)
+        fields = {name: [value] for name, value in {**card, "outcome": "validate", "feedback": "Test both filters."}.items()}
+        action = review_page.submit_linked_change(status.root, browser, fields, status)
+        assert isinstance(action.delivery, change_page.MessageDelivery)
+        status.record(action.delivery)
+        outcome = change_review.save_verdict(page.review_list, key, "not works: Filters reset.", page.production,
+                                             validation_id=action.delivery.attempt)
+        self.assertIsInstance(outcome, change_review.VerdictSaved)
+        saved = list_records.load(MORTY.id, item.id)
+        changes = review_page.read_linked_changes(status.root, set(saved.reviews), members, zone=user_zone())
+        section = list_page.item_changes(list_page.ListRecord(MORTY.id, saved), changes)
+        self.assertEqual([entry.key for entry, _ in section.items], [key])
+        self.assertEqual(list_page.linked_validation_result(saved, changes[key]),
+                         "<section><h3>Validation result</h3><p>not works: Filters reset.</p></section>")
+        self.assertEqual(page.review_list.read_bytes(), original)
+
+    def test_moved_reports_from_one_request_link_to_their_own_items(self) -> None:
+        first, page, _ = self.linked_change_records()
+        second = self.add("Keep the color", list_records.ItemState.DELIVERED, owner=OTHER.id)
+        history = change_move.read("sdlc/C1", page.review_list, first, staff.snapshot())
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        rows: list[list_records.ScannedListRow] = []
+        for key, item in (("hana/A1", first), ("hana/D1", second)):
+            report = list_records.ListReport(list_records.ReportKind.CHANGE, key, item.title, "same-request")
+            saved = replace(list_records.with_report(item, report), reviews=(), record_details={key: history.changes[0].details})
+            rows.append(list_records.ScannedListRow(MORTY.id, saved))
+        targets = item_links.old_item_targets(rows)
+        self.assertEqual(targets["hana/A1"].item.id, first.id)
+        self.assertEqual(targets["hana/D1"].item.id, second.id)
+
     def register_picture_links(self, *titles: str) -> tuple[str, ...]:
         from scripts.review_links.test_review_submissions import PNG
 
