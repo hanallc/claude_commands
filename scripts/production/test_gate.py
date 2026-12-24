@@ -856,6 +856,13 @@ class GateModuleOwnerTests(unittest.TestCase):
             self.assertEqual(environment["SESSION_TEMP_ROOT"], str(root / "session"))
             self.assertFalse((root / "showrunner-state").exists())
 
+    def test_a_module_reads_the_settings_of_the_checkout_unless_the_caller_selects_a_folder(self) -> None:
+        checkout = str(Path(gate.__file__).resolve().parents[2] / "config")
+        for caller, folder in (({}, checkout), ({"CONF_DIR": "/fixture/config"}, "/fixture/config")):
+            with self.subTest(caller=caller), tempfile.TemporaryDirectory() as temporary:
+                environment = gate.test_module_environment(Path(temporary), {"PATH": os.defpath, **caller})
+                self.assertEqual(environment["CONF_DIR"], folder)
+
     def test_a_module_uses_its_own_run_folder_and_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary).resolve()
