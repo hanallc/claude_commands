@@ -554,6 +554,7 @@ class GateFolderGuardTests(unittest.TestCase):
 
     def _remove_finished_build_output(self) -> None:
         from scripts.lib import finished_output
+        from scripts.lib.removal_bwrap_test_support import proved_build_output
         from scripts.lint import sweep
         from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
@@ -579,6 +580,7 @@ class GateFolderGuardTests(unittest.TestCase):
                   mock.patch.object(sweep, "form_folder_use", return_value=""),
                   mock.patch.object(sweep, "record_target_deletes"),
                   mock.patch.object(removal_approval, "approval_fault", return_value=""),
+                  proved_build_output(),
                   mock.patch.object(finished_output, "record_sweep_removal", return_value=True)):
                 guard = removal_guard.read(build_top=build, names=names)
                 with guard.check(output) as checked:

@@ -182,10 +182,11 @@ class SweepArgumentTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires Linux removal kinds")
     def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
         _ = self.publish_full_report()
-        self.assertEqual(sweep.proof_state(removal_approval.RemovalKind.BUILD_OUTPUT), ("none", False))
+        self.assertEqual(sweep.proof_state(removal_approval.RemovalKind.BUILD_OUTPUT),
+                         (str(sweep.BUILD_OUTPUT_RULE.path()), False))
         with mock.patch.object(removal_approval, "write_record") as write:
             status, printed, errors = self.approve_kind("build-output")
         self.assertEqual(status, 1)
-        self.assertIn("proof record: none (missing)", printed)
+        self.assertIn("build-output-removal-proof.json (missing)", printed)
         self.assertIn("has no valid proof record", errors)
         write.assert_not_called()
