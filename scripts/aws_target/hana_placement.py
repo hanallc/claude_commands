@@ -28,6 +28,9 @@ class _PlacementAdapter(Protocol):
     def gpu_setup(self, transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
         ...
 
+    def open_setup(self, transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
+        ...
+
     def gpu_step(self, transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,
                  command: tuple[str, ...]) -> placement.AllowedHost | placement.FixedExclusion:
         ...
@@ -50,6 +53,11 @@ def read_execution_transport(target: SshTarget) -> ExecutionTransport:
 
 def gpu_setup(transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
     return _adapter().gpu_setup(transport)
+
+
+def open_setup(transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
+    """Read the setup that the target needs for the work of its open lanes."""
+    return _adapter().open_setup(transport)
 
 
 def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, kind: str,

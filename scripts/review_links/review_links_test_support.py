@@ -976,8 +976,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
               new_item_notice_log(self.root, morty.id) as log, redirect_stdout(output), redirect_stderr(errors)):
             arguments = [kind, unit.name, words, "--session", "another-session"]
             # A manual retry needs both a lost reply and an unreadable receipt.
+            saves = self.server.studio_cache.readers.saves
             with patch.object(review_submissions, "filed_list_submission", side_effect=OSError("Receipt unavailable.")):
                 code = new_item.main(arguments)
+            self.assertEqual(self.server.studio_cache.readers.saves, saves, "The command must name itself as an agent.")
             self.finish_new_item_posts()
             if fail_retry:
                 self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
@@ -1414,7 +1416,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         def on_mac(ssh: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(ssh[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            forwarded = shlex.split(ssh[4])[2:]
+            command = shlex.split(ssh[4])
+            forwarded = command[3:command.index(")")]
             self.assertEqual(forwarded[0], "answer-question")
             self.assertNotIn("--machine", forwarded)
             output = StringIO()
@@ -1422,7 +1425,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                   patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
-            return subprocess.CompletedProcess(ssh, status, output.getvalue(), "")
+            # SSH to the Mac ends with 0 for each command.
+            return subprocess.CompletedProcess(ssh, 0, output.getvalue() + f"\nrc={status}\n", "")
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(natedev / "review"),
                                     "SHOWRUNNER_STATE_DIR": str(natedev / "state")}),
@@ -2073,7 +2077,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 return
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        sent.assert_not_called()
+        # The first Ask had no receipt, so recovery sends it again one time with the same key.
+        sent.assert_called_once()
+        self.assertEqual((sent.call_args.args[0], sent.call_args.kwargs), (pending.call_args.args[0], pending.call_args.kwargs))
+        self.assertIn(first_words, cast(str, sent.call_args.args[2]))
+        self.assertIn("A newer question superseded this question.", cast(str, sent.call_args.args[2]))
+        self.assertEqual(cast(str, sent.call_args.args[2]).splitlines()[-1], cast(str, pending.call_args.args[2]).splitlines()[-1])
         command = cast(str, pending.call_args.args[2]).splitlines()[-1]
         arguments = shlex.split(command)[2:]
         answer = "Yes, it fits."
