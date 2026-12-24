@@ -216,6 +216,8 @@ class Questions:
     failed_rules: list[str]
     metadata: ReviewMetadata = ReviewMetadata()
     failures: tuple[RuleFailure, ...] = ()
+    # The questions with the draft words that each one quotes.
+    asked: tuple[ConsoleReviewQuestion, ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -296,6 +298,7 @@ class QuestionAwaitingFacts:
     questions: tuple[str, ...]
     failures: tuple[RuleFailure, ...] = ()
     model_unavailable: bool = field(default=False, kw_only=True)
+    asked: tuple[ConsoleReviewQuestion, ...] = field(default=(), compare=False, repr=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1666,7 +1669,7 @@ def combine_question_verdicts(draft: Draft, verdicts: Sequence[QuestionPartVerdi
         return Failed(draft, ["questions exceeds 3"], metadata, failures), line_review, kept.questions
     rules = list(dict.fromkeys(failure.rule for failure in failures))
     if questions:
-        return Questions(draft, questions, rules, metadata, failures), line_review, kept.questions
+        return Questions(draft, questions, rules, metadata, failures, kept.questions), line_review, kept.questions
     if failures:
         return Rewritten(draft, rules, metadata, failures), line_review, kept.questions
     return Approved(draft, metadata), line_review, kept.questions
@@ -1978,7 +1981,7 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
         result = QuestionAccepted(question)
     elif isinstance(outcome, Questions):
         result = QuestionAwaitingFacts(question, tuple(outcome.questions), outcome.failures,
-                                       model_unavailable=outcome.metadata.model_unavailable)
+                                       model_unavailable=outcome.metadata.model_unavailable, asked=outcome.asked)
     elif isinstance(outcome, Unreviewed):
         if console_kind and outcome.failures:
             result = QuestionReviewFailed(question, (outcome.why,), outcome.failures,

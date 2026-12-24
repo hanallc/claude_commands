@@ -437,7 +437,20 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main([*command, "--title", caption]), 0)
         self.assertEqual([record["title"] for record in images.records(self.root)], [caption])
 
-    def test_register_refuses_the_wrong_item_and_the_brief_before_model_review(self) -> None:
+    def test_a_title_limit_refusal_is_the_one_refusal(self) -> None:
+        """List 2237: the title limit refusal also gives the review, and the next title that keeps the limit is stored."""
+        refused = review.QuestionReviewFailed("", ("Name the card.",))
+        with patch.object(review, "review_question", return_value=refused) as reader:
+            with self.assertRaises(ValueError) as error:
+                _ = images.register(self.shot, "Cards " + "x" * 400, self.owner_id(), "Change sdlc/C9")
+            self.assertIn("Put the details in --look-for lines.", str(error.exception))
+            self.assertIn("Name the card.", str(error.exception))
+            self.assertEqual(images.records(self.root), [])
+            record = images.register(self.shot, "The cards show both labels", self.owner_id(), "Change sdlc/C9")
+            reader.assert_called_once()
+        self.assertEqual(images.records(self.root), [record])
+
+    def test_register_refuses_the_wrong_item_and_the_brief_with_the_model_review(self) -> None:
         title = "Item 585 (no control clears top priority): On main shows a dash"
         with (patch.object(review, "review_question") as reader,
               patch.object(review, "rewrite_console_text") as rewrite,
@@ -446,7 +459,7 @@ class ImagesTests(ImagesFixture):
                                 review_brief={"changes": "A whole-item change has no merge."})
         for word in ("Item 585", "On main", "whole-item", "merge", "what Nate does and sees on the screen"):
             self.assertIn(word, str(error.exception))
-        reader.assert_not_called()
+        reader.assert_called_once()
         rewrite.assert_not_called()
         self.assertEqual(images.records(self.root), [])
 
