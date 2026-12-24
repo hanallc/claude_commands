@@ -7356,7 +7356,7 @@ window.fetch=async(path,options)=>{
  const dialog=document.querySelector('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
  const shown=node=>node.getClientRects().length>0;
  const note=()=>field('[data-move-task-note]'), hint=()=>field('[data-move-hint]').textContent;
- const line='gomez/impl has no task now. Save keeps the change, and its next task starts with it.';
+ const line='gomez/impl has no task now. Save makes the change, and its next task starts with it.';
  const open=async(id,entry='change')=>{
   document.querySelector('[data-profile-member='+id+'] [data-move-profile-entry='+entry+']').click();await flush();
  };
