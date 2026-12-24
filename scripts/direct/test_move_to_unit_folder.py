@@ -148,6 +148,39 @@ class MoveToUnitFolderTests(AssignLauncherFixture):
         self.assertGreater(steps, 8)
         self.assert_moved()
 
+    def test_a_second_work_folder_never_takes_the_name_of_a_file_in_the_first_one(self) -> None:
+        (self.phase("l2899") / "b").mkdir()
+        _ = (self.phase("l2899") / "b" / "evidence.json").write_text("{}\n")
+        code, output = self.move()
+        self.assertEqual(code, 0, output)
+        first = self.root / "fixture" / "L2899"
+        self.assertEqual((first / "b" / "evidence.json").read_text(), "{}\n")
+        unit = first.parent / session_folder.UNIT
+        self.assertEqual(phase_paths.phase_directory(unit, "l2899b"), first / "l2899b")
+        self.assertEqual((first / "l2899b" / "note.md").read_text(), "l2899b")
+
+    def test_a_stopped_move_with_a_used_name_continues_with_a_free_name(self) -> None:
+        # The report unit stopped here: the first folder moved, and it has a folder with the name of the second work.
+        def stop(source: Path, target: Path) -> None:
+            _ = source.rename(target)
+            if target.name == "L2899":
+                raise Stopped
+
+        with mock.patch.object(move_to_unit_folder, "_rename", stop), self.assertRaises(Stopped):
+            _ = self.move()
+        first = self.root / "fixture" / "L2899"
+        for name in ("b", "b-2"):
+            (first / name).mkdir()
+            _ = (first / name / "evidence.json").write_text(name)
+        code, output = self.move()
+        self.assertEqual(code, 0, output)
+        unit = first.parent / session_folder.UNIT
+        self.assertEqual([(first / name / "evidence.json").read_text() for name in ("b", "b-2")], ["b", "b-2"])
+        self.assertEqual(phase_paths.phase_directory(unit, "l2899b"), first / "b-3")
+        self.assertEqual((first / "b-3" / "note.md").read_text(), "l2899b")
+        self.assertEqual(self.owner().run, staff.OpenRun(unit))
+        self.assertEqual(self.move(), (0, f"fixture already uses {unit}\n"))
+
     def test_work_in_progress_refuses_and_names_each_worker_and_ticket(self) -> None:
         state = read_object(self.old / unit_runs.STATE_FILE)
         phase = recorder_state.open_phases(state)[0]

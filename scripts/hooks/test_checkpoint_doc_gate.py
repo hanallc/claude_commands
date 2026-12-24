@@ -17,12 +17,13 @@ import tempfile
 from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 HOOK = Path(__file__).with_name("pre-tool-use-checkpoint-doc-gate.py")
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="checkpoint-doc-gate-bytecode-")
 CHECKPOINT = 'git commit -m "checkpoint(efficiency): phase 1"'
 DOC_COMMAND = "~/.claude/scripts/direct/verify.sh doc"
@@ -74,8 +75,9 @@ class CheckpointDocGateTests(unittest.TestCase):
             name: value for name, value in os.environ.items()
             if not name.startswith("GIT_")
         }
-        # The gate turns bytecode writes off; the hook starts write to the module folder.
-        self.environment.update({"HOME": str(home), "PYTHONPYCACHEPREFIX": BYTECODE.name, "PYTHONDONTWRITEBYTECODE": "",
+        # The gate turns bytecode writes off; the hook starts read its compiled files or write to the module folder.
+        self.environment.update({"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "",
+                                 **child_bytecode_environment(Path(BYTECODE.name)),
                                  "CONF_DIR": str(config),
                                  "XDG_STATE_HOME": str(self.root / "xdg-state"),
                                  "TMPDIR": tempfile.mkdtemp(dir=self.root),

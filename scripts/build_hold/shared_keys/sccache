@@ -1,0 +1,11 @@
+#!/bin/sh
+# Start sccache without the variables that name one build folder, one route or one session.
+# sccache puts each CARGO_ variable into its key, so with them two worktrees never share a compiled crate.
+# No crate reads them at compile time. Name each variable: a build script can set its own CARGO_ variable for rustc.
+# The file name is sccache because the cc crate uses only a wrapper with a name that it knows.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR \
+    CARGO_TERM_PROGRESS_WHEN CARGO_TERM_PROGRESS_WIDTH CARGO_FOLDER_CHECKED CARGO_OUTPUT_LOCK_FD \
+    CARGO_BERTH_SESSION_ID CARGO_BERTH_RUN CARGO_BERTH_BYPASS
+# A test can start Cargo with a PATH that has no sccache. The compile then runs without the cache.
+command -v sccache >/dev/null || exec "$@"
+exec sccache "$@"
