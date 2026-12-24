@@ -33,6 +33,7 @@ POLL_SECONDS = 0.5
 SHELL_ENDED = "RELAUNCH_ENDED"
 SHELL_ENVIRONMENT = "RELAUNCH_SHELL_ENVIRONMENT"
 SHELL_STDERR = "RELAUNCH_STDERR"
+SHELL_FILES = "RELAUNCH_FILES"
 # Bash changes these names of its environment.
 SHELL_NAMES = ("SHLVL", "_", "PWD", "OLDPWD", "SHELLOPTS", "BASHOPTS", "IFS")
 
@@ -174,6 +175,7 @@ def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str
 
 def _restore_environment() -> None:
     """Give this process the environment from before the waiting shell."""
+    _ = os.environ.pop(SHELL_FILES, None)
     saved = os.environ.pop(SHELL_ENVIRONMENT, "")
     if not saved:
         return
@@ -188,7 +190,8 @@ def _wait_in_shell(argv: list[str]) -> Never:
     os.set_inheritable(errors, True)
     saved = {name: os.environ[name] for name in SHELL_NAMES if name in os.environ}
     os.execvpe("bash", ["bash", WAIT_OPTION, str(WAIT_SCRIPT), sys.executable, str(RELAUNCH_SCRIPT), "run", "--", *argv],
-               {**os.environ, SHELL_ENVIRONMENT: json.dumps(saved), SHELL_STDERR: str(errors)})
+               {**os.environ, SHELL_ENVIRONMENT: json.dumps(saved), SHELL_STDERR: str(errors),
+                SHELL_FILES: str(request_path(os.getpid()).with_suffix(""))})
 
 
 def start(argv: list[str]) -> Never:
@@ -249,6 +252,7 @@ def _after_child(code: int) -> int:
 
 
 def main(arguments: list[str]) -> int:
+    # Only the waiting shell uses "start".
     if len(arguments) < 3 or arguments[0] not in ("run", "start") or arguments[1] != "--":
         print("usage: relaunch.py run -- <argv...>", file=sys.stderr)
         return 2

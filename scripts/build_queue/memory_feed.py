@@ -4356,7 +4356,7 @@ class ToolProcessReader:
         return self.commands[pid]
 
     def verify_shell(self, pid: int) -> bool:
-        command = self.command(pid)
+        command = tuple(relaunch_command(self.command(pid)))
         if not command:
             return False
         program = Path(command[0]).name.lstrip("-")

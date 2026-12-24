@@ -437,7 +437,8 @@ The supervisor needs a restart request; an exited child alone does not cause a r
 While Claude runs, the supervisor is the Bash of `scripts/lib/relaunch_wait.sh` with the pid of `relaunch.py run`.
 Python replaces itself with that Bash, which starts Claude as its direct child and waits.
 Its memory stays below `wait_memory_limit_kb` in `config/waits.conf`.
-When Claude ends, Bash replaces itself with `relaunch.py run`, which reads the restart request.
+When Claude ends with a restart request or a hold, Bash replaces itself with `relaunch.py run`, which reads it.
+Without them, Bash ends with the exit code of Claude.
 Claude gets the environment and the signal state of a start without this Bash.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
 A failed unit stay observation names the unit by its full staff name.

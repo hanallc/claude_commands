@@ -303,7 +303,7 @@ class RelaunchTests(ShutdownTestCase):
         with (patch.dict(os.environ, {"HOME": str(self.root),
                   "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep",
                   "SESSION_TEMP_ROOT": str(session_root)}, clear=True),
-              patch.object(os, "closerange"), patch.object(os, "execvpe", side_effect=SystemExit) as launch):
+              patch.object(os, "set_inheritable"), patch.object(os, "execvpe", side_effect=SystemExit) as launch):
             with self.assertRaises(SystemExit):
                 relaunch.start(["claude", "--resume", "conversation-id"])
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)

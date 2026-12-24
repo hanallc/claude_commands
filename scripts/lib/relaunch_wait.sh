@@ -6,7 +6,9 @@
 # Usage: bash -p relaunch_wait.sh PYTHON RELAUNCH run -- ARGUMENT...
 #   -p  ignore BASH_ENV and exported functions. The child still gets both.
 #   RELAUNCH_STDERR  the descriptor of the standard error of the terminal.
-# At the end, this shell replaces itself with PYTHON RELAUNCH run -- ARGUMENT... and gives
+#   RELAUNCH_FILES   the path of the request and of the hold of this process, without .json and .hold.
+# With no request and no hold, this shell ends with the exit status of the child.
+# Otherwise it replaces itself with PYTHON RELAUNCH run -- ARGUMENT... and gives
 # RELAUNCH_ENDED="<pid>:<exit status of the child>".
 
 # Bash reads a file in parts. One function keeps a change of this file away from a wait that runs.
@@ -22,6 +24,7 @@ relaunch_wait() {
     trap : INT
     "$python" "$relaunch" start -- "$@" 2>&"$RELAUNCH_STDERR"
     status=$?
+    [ -e "$RELAUNCH_FILES.json" ] || [ -e "$RELAUNCH_FILES.hold" ] || exit "$status"
     export RELAUNCH_ENDED="$$:$status"
     exec 2>&"$RELAUNCH_STDERR"
     exec "$python" "$relaunch" run -- "$@"
