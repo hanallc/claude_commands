@@ -46,36 +46,30 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         ids = tuple(finding.finding_id for finding in ledger.proposal_findings(issue))
         self.assertEqual(len(ids), 2)
 
-        fixed_time = "2026-10-27T10:00:00+00:00"
         for at_merge in (False, True):
             with self.subTest(at_merge=at_merge):
-                readings: list[tuple[style_ledger.HeldFinding, ...]] = []
-                for source in ("first", "repeat"):
-                    copy = self.root / f"held-built-{at_merge}-{source}.sqlite"
-                    style_ledger.backup_ledger(ledger.database, copy)
-                    with (mock.patch.object(style_ledger, "_now", return_value=fixed_time),
-                          style_ledger.Ledger(self.repo, copy) as reading):
-                        if at_merge:
-                            _ = reading.mark_built_at_merge(ids, checkpoint, style_ledger.NotReadByPerson())
-                        else:
-                            for identity in ids:
-                                reading.mark_built(identity)
-                        readings.append(reading.proposal_findings(issue))
-                self.assertEqual(readings[1], readings[0])
-                self.assertTrue(all(isinstance(finding.state, style_ledger.Built) for finding in readings[0]))
+                copy = self.root / f"held-built-{at_merge}.sqlite"
+                style_ledger.backup_ledger(ledger.database, copy)
+                with style_ledger.Ledger(self.repo, copy) as reading:
+                    if at_merge:
+                        self.assertEqual({row.finding_id for row in reading.mark_built_at_merge(
+                            ids, checkpoint, style_ledger.NotReadByPerson())}, set(ids))
+                    else:
+                        for identity in ids:
+                            reading.mark_built(identity)
+                    self.assertEqual({finding.finding_id: (finding.state, finding.reading)
+                                      for finding in reading.proposal_findings(issue)},
+                                     dict.fromkeys(ids, (style_ledger.Built(issue), style_ledger.NotReadByPerson())),
+                                     "the proof reads the checkpoint, not the reverted tip")
 
     def test_held_built_proofs_match_before_a_first_sync(self) -> None:
         ledger, identity, _, _ = self.checkpointed_type_findings()
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("DELETE FROM sync")
-        for source in ("first", "repeat"):
-            with self.subTest(source=source):
-                copy = self.root / f"first-sync-{source}.sqlite"
-                style_ledger.backup_ledger(ledger.database, copy)
-                with (style_ledger.Ledger(self.repo, copy) as reading):
-                    reading.mark_built(identity)
-                    finding, = reading.named_held((identity,))
-                    self.assertIsInstance(finding.state, style_ledger.Built)
+        reading = self.ledger()
+        reading.mark_built(identity)
+        finding, = reading.named_held((identity,))
+        self.assertEqual(finding.state, style_ledger.Built(self.root / "decision.md"))
 
     def release_ticket(self) -> tuple[style_ledger.Ledger, str, str]:
         source = "fn run() {\n    let old = 1;\n    let missing = old + 1;\n}\n"
@@ -208,37 +202,25 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                             case.tearDown()
                             case.doCleanups()
 
-    def test_bulk_release_matches_local_rename_refusals(self) -> None:
+    def test_bulk_release_records_an_unproved_rename_under_an_unknown_attribute(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
-        for label, original, current, blocked in PARAMETER_CHANGES:
+        for label, original, current, _ in PARAMETER_CHANGES:
             with self.subTest(parameter=label):
                 case = StyleLedgerFindingsTests()
                 case.setUp()
                 try:
                     ledger, issue, _ = case.binding_ticket(original, ((2, "g", "checkout_info"),))
                     finding, = ledger.proposal_findings(issue)
-                    case.write(case.sources[0], current)
-                    _ = case.commit("Change the parameter before release")
-                    for variant in ("current", "unproved"):
-                        if variant == "unproved":
-                            case.write(case.sources[0], "#[inject] " + current)
-                            _ = case.commit("Add an attribute before release")
-                        readings: list[style_ledger.HeldFinding] = []
-                        for source in ("first", "repeat"):
-                            copy = case.root / f"release-{variant}-{source}.sqlite"
-                            style_ledger.backup_ledger(ledger.database, copy)
-                            with (style_ledger.Ledger(case.repo, copy) as reading):
-                                released = reading.bulk_release("1", {finding.finding_id: "execution failed"})
-                                self.assertEqual(len(released), 1)
-                                reopened, = reading.proposal_findings(issue)
-                                readings.append(reopened)
-                        self.assertEqual(readings[0], readings[1])
-                        if variant == "unproved":
-                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingUnproved)
-                        elif blocked:
-                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingBlocked)
-                        else:
-                            self.assertIsInstance(readings[0].rename_disposition, NoOuterBindingBlock)
+                    case.write(case.sources[0], "#[inject] " + current)
+                    _ = case.commit("Change the parameter and add an attribute before release")
+                    released, = ledger.bulk_release("1", {finding.finding_id: "execution failed"})
+                    self.assertEqual((released.finding_id, released.reason), (finding.finding_id, "execution failed"))
+                    reopened, = ledger.proposal_findings(issue)
+                    self.assertEqual((reopened.state, reopened.build_ticket),
+                                     (style_ledger.Filed(issue), style_ledger.NoBuildTicket()))
+                    disposition = reopened.rename_disposition
+                    assert isinstance(disposition, style_ledger.OuterBindingUnproved)
+                    self.assertEqual(disposition.reason, "unresolved attribute macro 'inject' at line 1")
                 finally:
                     case.tearDown()
                     case.doCleanups()

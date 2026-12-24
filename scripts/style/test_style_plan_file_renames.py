@@ -26,21 +26,23 @@ from scripts.style.test_approved_renames import LOCALS_IN_OTHER_FUNCTIONS, OTHER
 
 @final
 class StylePlanTests(StylePlanFixture):
-    def compare_rename_gate(self, ticket: str, code: int) -> None:
+    APPROVED: tuple[int, str] = (0, "approved proposal\n")
+
+    def assert_rename_gate(self, ticket: str, expected: tuple[int, str]) -> None:
         files = {path: path.read_bytes() for path in self.repo.rglob("*.rs")}
-        expected = self.reference_gate(ticket)
-        self.assertEqual(expected[0], code, expected)
-        for _ in range(2):
-            self.assertEqual(self.reference_gate(ticket), expected)
-            self.assertEqual({path: path.read_bytes() for path in self.repo.rglob("*.rs")}, files)
+        self.assertEqual(self.reference_gate(ticket), expected)
+        self.assertEqual(self.reference_gate(ticket), expected, "a repeated gate gives the same answer")
+        self.assertEqual({path: path.read_bytes() for path in self.repo.rglob("*.rs")}, files,
+                         "the gate changes no source file")
 
     def test_module_rename_plan_matches(self) -> None:
         ticket = self.file_rename_ticket()
         self.renamed_ledger()
-        self.compare_rename_gate(ticket, 0)
+        self.assert_rename_gate(ticket, self.APPROVED)
         handle = self.repo / "crates/alpha/src/ledger/handle.rs"
         _ = handle.write_text(handle.read_text().replace("pub fn take(", "pub fn changed("))
-        self.compare_rename_gate(ticket, 1)
+        self.assert_rename_gate(ticket, (1, "review: files outside approved findings: crates/alpha/src/ledger/handle.rs "
+                                         + "(change is not an approved rename reference)\n"))
 
     def test_new_local_names_that_other_functions_use_match(self) -> None:
         """Only a proved local of another function can already hold the new local name."""
@@ -70,42 +72,48 @@ class StylePlanTests(StylePlanFixture):
     def test_item_rename_in_a_renamed_file_matches(self) -> None:
         ticket = self.file_rename_ticket(pairs=(("lock::LockError", "lock::LockFailure"),))
         self.renamed_ledger(error="LockFailure")
-        self.compare_rename_gate(ticket, 1)
+        item, = (finding for finding in self.ledger().proposal_findings(self.root / "file-rename-approval.md")
+                 if finding.before == "lock::LockError")
+        self.assert_rename_gate(ticket, (1, f"review: {item.finding_id}: lock::LockError -> lock::LockFailure "
+                                         + "not applied in crates/alpha/src/ledger/lock.rs\n"))
         renamed = self.repo / "crates/alpha/src/ledger/mutation_lock.rs"
         _ = renamed.write_text(renamed.read_text().replace("LockError", "LockFailure"))
-        self.compare_rename_gate(ticket, 0)
+        self.assert_rename_gate(ticket, self.APPROVED)
         _ = renamed.write_text(renamed.read_text() + "pub struct Other;\n")
-        self.compare_rename_gate(ticket, 1)
+        self.assert_rename_gate(ticket, (1, f"review: renamed files with other changes: {self.RENAMED_REFUSAL}\n"))
 
     def test_binding_batch_matches_after_partial_edit(self) -> None:
         source = "fn f() {\n    let old = input;\n    let second = old;\n    consume(second);\n}\n"
-        ticket, _ = self.approved_binding_ticket(source, ((2, "old", "fresh"), (3, "second", "next")), save_base=True)
+        ticket, ids = self.approved_binding_ticket(source, ((2, "old", "fresh"), (3, "second", "next")), save_base=True)
         partial = source.replace("old", "fresh")
         self.write(self.sources[0], partial)
-        self.compare_rename_gate(ticket, 1)
+        self.assert_rename_gate(ticket, (1, f"review: {ids[1]}: second -> next not applied in {self.sources[0]}\n"))
         self.write(self.sources[0], partial.replace("second", "next"))
-        self.compare_rename_gate(ticket, 0)
+        self.assert_rename_gate(ticket, self.APPROVED)
 
     def test_binding_batch_matches_for_outer_binding(self) -> None:
         source = "fn f(fresh: usize) {\n    let old = input;\n    consume(old);\n}\n"
-        ticket, _ = self.approved_binding_ticket(source, ((2, "old", "fresh"),), save_base=True)
+        ticket, (identity,) = self.approved_binding_ticket(source, ((2, "old", "fresh"),), save_base=True)
         self.write(self.sources[0], source.replace("old", "fresh"))
-        self.compare_rename_gate(ticket, 1)
+        self.assert_rename_gate(ticket, (1, f"review: {identity}: rename blocked by outer binding 'fresh' at line 1 "
+                                         + f"in {self.sources[0]}\n"))
 
     def test_rename_sites_and_refusals_match(self) -> None:
         path = self.sources[0]
         moves = (approved_renames.FileRename("crates/alpha/src/old.rs", "crates/alpha/src/new.rs"),
                  approved_renames.FileRename("crates/alpha/src/new.rs", "crates/alpha/src/final_name.rs"))
         pair = approved_renames.ApprovedRename((), "Service", "run", "execute")
-        for before in ("// crate::old::run\nmod old; mod new; fn f() { old::run(); }",
-                       "struct Service; impl Service { fn run() {} } use Service::{run};",
-                       '#[cfg_attr(feature = "a", path = "old.rs")] mod old;',
-                       "mod old; /* truncated"):
+        modules = "mod new ; mod final_name ; fn f ( ) { new :: run ( ) ; }".split()
+        service = "struct Service ; impl Service { fn execute ( ) { } } use Service :: { execute } ;".split()
+        for before, expected in (
+                ("// crate::old::run\nmod old; mod new; fn f() { old::run(); }",
+                 style_plan.RenamedText(tuple(modules), (("// crate::new::run",), *((),) * len(modules)), True)),
+                ("struct Service; impl Service { fn run() {} } use Service::{run};",
+                 style_plan.RenamedText(tuple(service), ((),) * (len(service) + 1), False)),
+                ('#[cfg_attr(feature = "a", path = "old.rs")] mod old;', style_plan.UncertainModulePath()),
+                ("mod old; /* truncated", style_plan.NoRenamedText())):
             with self.subTest(before=before):
-                def plan() -> object:
-                    return style_plan.renamed_text(self.repo, path, before, moves, (pair,), declarations=(pair,))
-
-                self.assertEqual(plan(), plan())
+                self.assertEqual(style_plan.renamed_text(self.repo, path, before, moves, (pair,), declarations=(pair,)), expected)
 
     def test_approved_proposal_precedes_coverage_and_restart_rebuild_keeps_authorization(self) -> None:
         rule = self.rule("read")

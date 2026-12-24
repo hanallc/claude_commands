@@ -126,56 +126,54 @@ def measure_stored_filing(root: Path) -> int:
 
 @final
 class StyleProposalsTests(unittest.TestCase):
-    def _compare_follow(self, database: Path, issues: tuple[Path, ...], *, interrupt: bool = False) -> str:
+    def _preview_and_follow(self, database: Path, issues: tuple[Path, ...], *, interrupt: bool = False) -> str:
+        """Return the preview. A full run prints the same text, and a run after an interrupted one finds no work."""
         initial = {path: path.read_bytes() for path in (database, *issues)}
-        results: list[tuple[str, dict[Path, bytes]]] = []
-        for _ in range(2):
-            if results:
-                for path, content in initial.items():
-                    _ = path.write_bytes(content)
-            # The fixture shifts numeric settings. The installed reader uses protocol 1.
-            with mock.patch.object(style_config, "reader_protocol", return_value=1):
-                code, preview = self.follow("--dry-run")
-                self.assertEqual(code, 0, preview)
-                self.assertEqual({path: path.read_bytes() for path in initial}, initial)
-                if interrupt:
-                    refresh = style_proposals.DecisionWriter.refresh
+        # The fixture shifts numeric settings. The installed reader uses protocol 1.
+        with mock.patch.object(style_config, "reader_protocol", return_value=1):
+            code, preview = self.follow("--dry-run")
+            self.assertEqual(code, 0, preview)
+            self.assertEqual({path: path.read_bytes() for path in initial}, initial, "a preview writes nothing")
+            if interrupt:
+                refresh = style_proposals.DecisionWriter.refresh
 
-                    def stop(writer: style_proposals.DecisionWriter, issue: Issue) -> None:
-                        refresh(writer, issue)
-                        raise KeyboardInterrupt
+                def stop(writer: style_proposals.DecisionWriter, issue: Issue) -> None:
+                    refresh(writer, issue)
+                    raise KeyboardInterrupt
 
-                    with mock.patch.object(style_proposals.DecisionWriter, "refresh", stop), self.assertRaises(KeyboardInterrupt):
-                        _ = self.follow()
-                    self.assertEqual(sum(path.read_bytes() != initial[path] for path in issues), 1)
-                code, output = self.follow()
-                self.assertEqual(code, 0, output)
-                if not interrupt:
-                    self.assertEqual(output, preview)
-                results.append((preview, {path: path.read_bytes() for path in issues}))
-        self.assertEqual(results[0], results[1])
-        return results[0][0]
+                with mock.patch.object(style_proposals.DecisionWriter, "refresh", stop), self.assertRaises(KeyboardInterrupt):
+                    _ = self.follow()
+                self.assertEqual(sum(path.read_bytes() != initial[path] for path in issues), 1)
+            self.assertEqual(self.follow(), (0, "totals: follow 0, built 0, withdraw 0, left 0, kept 0, close 0\n"
+                                             if interrupt else preview))
+        return preview
 
     def test_ticket_migration_refusals_match(self) -> None:
         with self.ledger() as ledger:
             finding = self.hold(ledger)
             old = self.legacy_issue(ledger, "old", finding)
             other = self.legacy_issue(ledger, "other", self.hold(ledger, line=2))
+            decision = self.proposals / style_proposals.batch_name(
+                style_proposals.decision_key(finding, style_proposals.workspace_directories(ledger)))
+            closed = f"close {old}: merged into {decision.name}"
             original = other.read_text()
-            for case, identity in (("unknown findings", "ffffffffffffffff"), ("kept", finding.finding_id),
-                                   ("live build ticket", finding.finding_id)):
+            for case, identity, expected in (
+                    ("unknown findings", "ffffffffffffffff", [
+                        f"refused {other}: unknown findings", f"create {decision}", f"move 1 findings to {decision}", closed,
+                        "totals: create 1, move 1, close 1, off-rule 0"]),
+                    ("kept", finding.finding_id, [
+                        f"kept {finding.finding_id}: filed, not filed to {other}", f"create {decision}",
+                        f"move 2 findings to {decision}", closed, f"close {other}: merged into {decision.name}",
+                        "totals: create 1, move 2, close 2, off-rule 0"]),
+                    ("live build ticket", finding.finding_id, [
+                        f"refused {old}: live build ticket 1 (queued)", f"refused {other}: live build ticket",
+                        "totals: create 0, move 0, close 0, off-rule 0"])):
                 if case == "live build ticket":
                     ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "alpha", [finding.path],
                                       [self.rename], proposal=str(old), finding_ids=(finding.finding_id,))
                 _ = other.write_text(original.replace("style_findings: [", f"style_findings: [{identity}, "))
-                expected = self.migration_lines(ledger, dry_run=True)
-                self.assertEqual(self.migration_lines(ledger, dry_run=True), expected)
-                if case == "kept":
-                    self.assertIn(f"kept {identity}: filed, not filed to {other}", expected)
-                else:
-                    self.assertIn(f"refused {other}: {case}", expected)
-                if case == "live build ticket":
-                    self.assertIn(f"refused {old}: live build ticket 1 (queued)", expected)
+                with self.subTest(case=case):
+                    self.assertEqual(self.migration_lines(ledger, dry_run=True), expected)
 
     def test_ticket_duplicate_tie_matches(self) -> None:
         with self.ledger() as ledger:
@@ -186,13 +184,15 @@ class StyleProposalsTests(unittest.TestCase):
             lower = replace(qualified, line=3, finding_id="0000000000000000", rule=qualified.rule + "#uncovered")
             ledger.waive_held(bare.finding_id, style_ledger.WaiveByPerson("nate"))
             waived = replace(next(row for row in ledger.held_findings(style_ledger.AllHeldFindings()) if row.finding_id == bare.finding_id), finding_id="ffffffffffffffff")
-            for _ in range(2):
-                self.assertEqual(style_proposals.bare_duplicates((bare, waived), (qualified, lower)),
-                                 {bare.finding_id: lower.finding_id})
+            self.assertEqual(style_proposals.bare_duplicates((bare, waived), (qualified, lower)),
+                             {bare.finding_id: lower.finding_id})
 
     def test_ticket_migration_resume_matches(self) -> None:
         with self.ledger() as ledger:
-            old = self.legacy_issue(ledger, "old", self.hold(ledger))
+            finding = self.hold(ledger)
+            old = self.legacy_issue(ledger, "old", finding)
+            decision = self.proposals / style_proposals.batch_name(
+                style_proposals.decision_key(finding, style_proposals.workspace_directories(ledger)))
             original = style_proposals.proposal_command
 
             def interrupt(*args: str) -> None:
@@ -203,7 +203,9 @@ class StyleProposalsTests(unittest.TestCase):
             with (mock.patch.object(style_proposals, "proposal_command", side_effect=interrupt),
                   self.assertRaisesRegex(OSError, "before close")):
                 _ = self.migration_lines(ledger, dry_run=False)
-            expected = self.migration_lines(ledger, dry_run=True)
+            expected = [f"move 0 findings to {decision}", f"close {old}: merged into {decision.name}",
+                        "totals: create 0, move 0, close 1, off-rule 0"]
+            self.assertEqual(self.migration_lines(ledger, dry_run=True), expected)
             self.assertEqual(self.migration_lines(ledger, dry_run=False), expected)
             self.assertEqual(frontmatter(old)["status"], ["closed"])
 
@@ -212,8 +214,11 @@ class StyleProposalsTests(unittest.TestCase):
             old, _, missing = self.closed_old_issue(ledger)
             with redirect_stdout(io.StringIO()) as output:
                 _ = style_proposals.reopen(ledger, old, "parent", dry_run=True)
-            self.assertIn(f"filed again {missing.finding_id}", output.getvalue())
-            self.assertEqual(self.reopen_output(ledger, old), output.getvalue())
+            decision = self.proposals / style_proposals.batch_name(
+                style_proposals.decision_key(missing, style_proposals.workspace_directories(ledger)))
+            expected = self.filed_again_line(decision, missing) + "\n"
+            self.assertEqual(output.getvalue(), expected)
+            self.assertEqual(self.reopen_output(ledger, old), expected)
 
     def test_ticket_migration_and_duplicates_match(self) -> None:
         with self.ledger() as ledger:
@@ -222,20 +227,16 @@ class StyleProposalsTests(unittest.TestCase):
             moved = self.hold(ledger, line=4, before="Kind::Size", after="Kind::Length")
             old = self.legacy_issue(ledger, "old", duplicate, moved)
             before = self.written(ledger)
-
-            def preview() -> str:
-                with redirect_stdout(io.StringIO()) as out:
-                    style_proposals.migrate(ledger, self.proposals, "parent", dry_run=True)
-                    self.assertEqual(style_proposals.drop_duplicates(ledger, dry_run=True), ())
-                    return out.getvalue()
-
-            expected = preview()
-            for item in (bare, duplicate):
-                self.assertIn(f"drop {item.finding_id} in {decision}: duplicate of {qualified.finding_id}", expected)
-            self.assertIn(f"close {old}: merged into {decision.name}", expected)
-            self.assertIn("totals: create 0, move 1, close 1", expected)
-            self.assertEqual(preview(), expected)
-            self.assertEqual(self.written(ledger), before)
+            with redirect_stdout(io.StringIO()) as preview:
+                style_proposals.migrate(ledger, self.proposals, "parent", dry_run=True)
+                self.assertEqual(style_proposals.drop_duplicates(ledger, dry_run=True), ())
+            self.assertEqual(preview.getvalue(),
+                             f"move 1 findings to {decision}\n"
+                             + f"drop {duplicate.finding_id} in {decision}: duplicate of {qualified.finding_id}\n"
+                             + f"close {old}: merged into {decision.name}\ntotals: create 0, move 1, close 1, off-rule 0\n"
+                             + f"drop {bare.finding_id} in {decision}: duplicate of {qualified.finding_id}\n"
+                             + "totals: drop 1, skipped 0\n")
+            self.assertEqual(self.written(ledger), before, "a preview writes nothing")
             with redirect_stdout(io.StringIO()):
                 style_proposals.migrate(ledger, self.proposals, "parent")
                 self.assertEqual(style_proposals.drop_duplicates(ledger, dry_run=False), ())
@@ -248,7 +249,9 @@ class StyleProposalsTests(unittest.TestCase):
             finding, issue = self.renamed_parent(ledger)
             self.approve(issue)
             _ = self.commit_tip(ledger, {"alpha/src/a.rs": PARENT.replace("Parent", "Renamed")})
-        self.assertIn(f"built {finding.finding_id}", self._compare_follow(ledger.database, (issue,)))
+        self.assertEqual(self._preview_and_follow(ledger.database, (issue,)),
+                         f"built {finding.finding_id} {self.rename} alpha/src/a.rs:1: struct Parent renamed to Renamed "
+                         + "in alpha/src/a.rs:1\ntotals: follow 0, built 1, withdraw 0, left 0, kept 0, close 0\n")
         with self.ledger() as current:
             self.assertEqual(current.proposal_findings(issue)[0].state, style_ledger.Built(issue))
 
@@ -262,22 +265,29 @@ class StyleProposalsTests(unittest.TestCase):
             issue = self.approved_decision(ledger, finding)
             tip = self.commit_tip(ledger, {path: None, parent: PARENT})
         with mock.patch.object(style_proposals, "_withdrawal_plan", wraps=cast(object, getattr(style_proposals, "_withdrawal_plan"))) as plan:
-            output = self._compare_follow(ledger.database, (issue,))
+            output = self._preview_and_follow(ledger.database, (issue,))
             pending = {finding.finding_id: {"issue": str(issue), "reason": {"kind": "declaration_gone", "value": tip}}}
-            self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending)] * 4)
-        self.assertIn(f"close {issue}:", output)
+            self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending)] * 2, "one plan for the preview and one for the run")
+        identity, gone = finding.finding_id, f"declaration gone at {tip[:7]}"
+        self.assertEqual(output, f"withdraw {identity} {self.rename} {path}:1: {path} {gone}\n"
+                         + f"close {issue}: nothing left to build: withdrawn: {identity} ({gone})\n"
+                         + "totals: follow 0, built 0, withdraw 1, left 0, kept 0, close 1\n")
         self.assertEqual(frontmatter(issue)["status"], ["closed"])
 
     def test_ticket_interrupted_refresh_matches(self) -> None:
         other = PARENT.replace("Parent", "Other")
         with self.ledger() as ledger:
             _ = self.commit_tip(ledger, {"alpha/src/a.rs": PARENT, "beta/src/a.rs": other})
-            _ = self.judge(ledger, (("alpha/src/a.rs", 2, "old: u32,"), ("beta/src/a.rs", 2, "old: u32,")))
+            first, second = self.judge(ledger, (("alpha/src/a.rs", 2, "old: u32,"), ("beta/src/a.rs", 2, "old: u32,")))
             issues = self.file(ledger)
             _ = self.commit_tip(ledger, {"alpha/src/a.rs": "pub fn other() {}\n", "alpha/src/b.rs": PARENT,
                                           "beta/src/a.rs": "pub fn other() {}\n", "beta/src/b.rs": other})
         self.assertEqual(len(issues), 2)
-        self.assertIn("totals: follow 2", self._compare_follow(ledger.database, issues, interrupt=True))
+        *moves, totals = self._preview_and_follow(ledger.database, issues, interrupt=True).splitlines()
+        self.assertCountEqual(moves, [
+            f"follow {first.finding_id} {self.rename} alpha/src/a.rs:2 -> alpha/src/b.rs:2: struct Parent",
+            f"follow {second.finding_id} {self.rename} beta/src/a.rs:2 -> beta/src/b.rs:2: struct Other"])
+        self.assertEqual(totals, "totals: follow 2, built 0, withdraw 0, left 0, kept 0, close 0")
         for issue in issues:
             self.assertIn("/src/b.rs:2", issue.read_text())
 
@@ -286,28 +296,26 @@ class StyleProposalsTests(unittest.TestCase):
             first, second = self.hold(ledger), self.hold(ledger, line=2)
             issue = self.approved_decision(ledger, first, second)
             self.built_before_the_check(ledger, first)
-            for _ in range(2):
+            for reading in ("the first check", "a repeat, which reads the saved result"):
                 with mock.patch.object(style_proposals, "close_finished_decision") as close:
                     style_proposals.complete(ledger)
-                    close.assert_not_called()
-                    self.assertEqual(frontmatter(issue)["status"], ["open"])
+                    self.assertEqual((close.call_count, frontmatter(issue)["status"]), (0, ["open"]),
+                                     f"{reading} keeps the decision open")
 
     def test_ticket_person_verdicts_match(self) -> None:
         with self.ledger() as ledger:
             issue, applied, missing = self.built_decision(ledger, "alpha")
-            readings = (style_proposals.PersonRead("reviewer", (), (applied.finding_id,)),
-                        style_proposals.PersonRead("reviewer", (missing.finding_id,), ()),
-                        style_proposals.CHECK_ONLY, style_proposals.PersonRead("reviewer", (), ()))
-            for reading in readings:
-                replies: list[str] = []
-                for _ in range(2):
-                    with redirect_stdout(io.StringIO()) as output:
-                        _ = style_proposals.reopen(ledger, issue, "parent", reading=reading, dry_run=True)
-                        replies.append(output.getvalue())
-                self.assertIn(f"filed again {missing.finding_id}", replies[0])
-                self.assertEqual(replies[0], replies[1])
-                self.assertEqual("by reviewer" in replies[0], isinstance(reading, style_proposals.PersonRead)
-                                 and bool(reading.applied or reading.not_applied))
+            checked = self.filed_again_line(issue, missing) + "\n"
+            read = "in alpha/src/lib.rs by reviewer: a person read the code\n"
+            for reading, expected in (
+                    (style_proposals.PersonRead("reviewer", (), (applied.finding_id,)),
+                     checked + f"applied {applied.finding_id} in {issue}: Kind::Value -> Kind::Count {read}"),
+                    (style_proposals.PersonRead("reviewer", (missing.finding_id,), ()),
+                     f"filed again {missing.finding_id} in {issue}: Kind::Size -> Kind::Length {read}"),
+                    (style_proposals.CHECK_ONLY, checked), (style_proposals.PersonRead("reviewer", (), ()), checked)):
+                with self.subTest(reading=reading), redirect_stdout(io.StringIO()) as output:
+                    _ = style_proposals.reopen(ledger, issue, "parent", reading=reading, dry_run=True)
+                    self.assertEqual(output.getvalue(), expected)
 
     def test_ticket_owned_decisions_match_in_date_order(self) -> None:
         with self.ledger() as ledger:
@@ -316,21 +324,19 @@ class StyleProposalsTests(unittest.TestCase):
             items = [Issue(self.proposals / name, dict(fields, style_rule=[rule], date_created=[day]))
                      for name, rule, day in (("a.md", self.rename, "2026-02-01"), ("b.md", self.structure, "2026-01-01"),
                                              ("c.md", self.rename, "2026-01-02"))]
-            for _ in range(2):
-                with (mock.patch.object(style_proposals, "_open_store_issues", return_value=items),
-                      mock.patch.object(style_proposals, "owned_decision_rules", return_value=frozenset({self.rename}))):
-                    self.assertEqual(style_proposals.approved_decisions(self.proposals, "names"), (items[2], items[0]))
+            with (mock.patch.object(style_proposals, "_open_store_issues", return_value=items),
+                  mock.patch.object(style_proposals, "owned_decision_rules", return_value=frozenset({self.rename}))):
+                self.assertEqual(style_proposals.approved_decisions(self.proposals, "names"), (items[2], items[0]))
 
     def test_ticket_missing_candidate_staff_matches(self) -> None:
         with self.ledger() as ledger:
             ticket = self.assign_ticket(ledger, "candidate")
             for line in (1, 2):
                 ledger.record_candidate(ticket, "alpha/src/lib.rs", line, "Consider a new rule")
-            for _ in range(2):
-                with (redirect_stdout(io.StringIO()) as output,
-                      mock.patch.object(ledger, "unit_name", side_effect=style_ledger.LedgerError("missing staff record"))):
-                    style_proposals.candidates(ledger)
-                    self.assertEqual(output.getvalue(), f"Consider a new rule\nanomaly: ticket {ticket}: missing staff record\n")
+            with (redirect_stdout(io.StringIO()) as output,
+                  mock.patch.object(ledger, "unit_name", side_effect=style_ledger.LedgerError("missing staff record"))):
+                style_proposals.candidates(ledger)
+            self.assertEqual(output.getvalue(), f"Consider a new rule\nanomaly: ticket {ticket}: missing staff record\n")
 
     def test_ticket_candidate_groups_and_approved_decisions_match(self) -> None:
         with self.ledger() as ledger:
@@ -341,35 +347,24 @@ class StyleProposalsTests(unittest.TestCase):
             ledger.record_candidate(ticket, "alpha/src/lib.rs", 2, "Consider a new rule")
             ledger.record_candidate(ticket, "beta/src/lib.rs", 3, "Consider a new rule")
             ledger.record_candidate(ticket, "beta/src/lib.rs", 4, "Another rule")
-
-            def read() -> tuple[str, tuple[Path, ...]]:
-                with redirect_stdout(io.StringIO()) as output:
-                    style_proposals.candidates(ledger)
-                    return output.getvalue(), tuple(item.path for item in style_proposals.approved_decisions(self.proposals, "names"))
-
-            expected = read()
-            self.assertEqual(expected[0].count("Consider a new rule"), 1)
-            self.assertTrue(expected[0].startswith("Another rule"))
-            self.assertEqual(expected[1], (issue,))
-            self.assertEqual(read(), expected)
+            with redirect_stdout(io.StringIO()) as output:
+                style_proposals.candidates(ledger)
+            self.assertEqual(output.getvalue(), f"Another rule\n  beta/src/lib.rs:4 — {ticket} (candidate)\n"
+                             + f"Consider a new rule\n  alpha/src/lib.rs:2 — {ticket} (candidate)\n"
+                             + f"  beta/src/lib.rs:3 — {ticket} (candidate)\n")
+            self.assertEqual([item.path for item in style_proposals.approved_decisions(self.proposals, "names")], [issue])
 
     def test_ticket_reopen_and_completion_match_for_a_missing_rename(self) -> None:
         with self.ledger() as ledger:
             issue, _, missing = self.built_decision(ledger, "alpha")
             before = self.written(ledger)
-
-            def read() -> tuple[str, int]:
-                with (mock.patch.object(style_proposals, "close_finished_decision", return_value=False) as close,
-                      redirect_stdout(io.StringIO()) as output):
-                    _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
-                    style_proposals.complete(ledger)
-                    close.assert_called_once_with(ledger, issue)
-                    return output.getvalue(), close.call_count
-
-            expected = read()
-            self.assertEqual(expected, (self.filed_again_line(issue, missing) + "\n", 1))
-            self.assertEqual(read(), expected)
-            self.assertEqual(self.written(ledger), before)
+            with (mock.patch.object(style_proposals, "close_finished_decision", return_value=False) as close,
+                  redirect_stdout(io.StringIO()) as output):
+                _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
+                style_proposals.complete(ledger)
+            close.assert_called_once_with(ledger, issue)
+            self.assertEqual(output.getvalue(), self.filed_again_line(issue, missing) + "\n")
+            self.assertEqual(self.written(ledger), before, "a dry run writes nothing")
 
     def test_ticket_follow_matches_preview_and_refreshes_the_moved_issue(self) -> None:
         with self.ledger() as ledger:
@@ -382,18 +377,19 @@ class StyleProposalsTests(unittest.TestCase):
                     result = style_proposals.run_follow(writer, (moved,), dry_run=dry_run)
                     return output.getvalue(), style_proposals.follow_totals(result)
 
-            expected = run(dry_run=True)
-            self.assertIn("alpha/src/b.rs", expected[0])
+            expected = (f"follow {moved.finding_id} {self.rename} alpha/src/a.rs:2 -> alpha/src/b.rs:4: struct Parent\n",
+                        "totals: follow 1, built 0, withdraw 0, left 0, kept 0, close 0")
             self.assertEqual(run(dry_run=True), expected)
-            self.assertEqual(issue.read_bytes(), before)
+            self.assertEqual(issue.read_bytes(), before, "a preview writes nothing")
             self.assertEqual(run(dry_run=False), expected)
             self.assertNotEqual(issue.read_bytes(), before)
 
     def test_withdrawal_previews_match_and_rust_closes_the_same_decision(self) -> None:
         with self.ledger() as ledger:
-            _ = self.hold(ledger)
+            finding = self.hold(ledger)
             issue, = self.file(ledger)
-            _ = self.newer_verdict(ledger, self.newer_rule_text(), "exception")
+            blob = self.newer_rule_text()
+            _ = self.newer_verdict(ledger, blob, "exception")
             writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
 
             def run(*, dry_run: bool) -> str:
@@ -402,10 +398,12 @@ class StyleProposalsTests(unittest.TestCase):
                     return output.getvalue()
 
             before = self.written(ledger)
-            expected = run(dry_run=True)
-            self.assertIn("totals: withdraw 1, kept 0, close 1", expected)
+            identity, changed = finding.finding_id, f"rule body changed to {blob[:8]}"
+            expected = (f"withdraw {identity} {self.rename} alpha/src/lib.rs:1: {changed}\n"
+                        + f"close {issue}: nothing left to build: withdrawn: {identity} ({changed})\n"
+                        + "totals: withdraw 1, kept 0, close 1\n")
             self.assertEqual(run(dry_run=True), expected)
-            self.assertEqual(self.written(ledger), before)
+            self.assertEqual(self.written(ledger), before, "a preview writes nothing")
             self.assertEqual(run(dry_run=False), expected)
             self.assertEqual(frontmatter(issue)["status"], ["closed"])
 
@@ -418,30 +416,23 @@ class StyleProposalsTests(unittest.TestCase):
                 "names": unit_plans.AllCrates(), "types": unit_plans.PilotCrates(frozenset({"alpha"}))}
             cells = tuple(style_ledger.Cell("types", item.path, item.path.split("/")[0], "C", "types", "stale")
                           for item in (filed, pending))
-
-            def read() -> tuple[style_proposals.RankedWork, dict[str, style_proposals.RankWait], str]:
-                with redirect_stdout(io.StringIO()) as output:
-                    work = style_proposals.ranked_work(ledger, cells, scopes)
-                    style_proposals.sites(ledger, issue)
-                    print(style_proposals.proposed_ranking("rename", 4, "2"))
-                    return work, work.waits("names"), output.getvalue()
-
-            expected = read()
-            self.assertEqual(set(expected[1]), {filed.path})
-            self.assertIn(pending.path, expected[0].families)
-            self.assertIn(filed.finding_id, expected[2])
-            self.assertEqual(read(), expected)
+            work = style_proposals.ranked_work(ledger, cells, scopes)
+            self.assertEqual(dict(work.families), {filed.path: {"names", "types"}, pending.path: {"names"}},
+                             "the stale types cell counts only in the pilot crate of its unit")
+            self.assertEqual(work.waits("names"), {filed.path: style_proposals.RankWait("names", filed.path, "types")})
+            with redirect_stdout(io.StringIO()) as output:
+                style_proposals.sites(ledger, issue)
+                print(style_proposals.proposed_ranking("rename", 4, "2"))
+            self.assertEqual(output.getvalue(), f"{filed.finding_id} filed alpha/src/lib.rs:1\nBefore: Kind::Value\n"
+                             + "After: Kind::Count\ngoal 2 · alignment ⭐⭐ · impact ⭐ · urgency ⭐ · effort ⭐⭐\n")
 
     def test_destinations_and_filing_match_on_the_same_tip(self) -> None:
         with self.ledger() as ledger:
             moved, _, tip = self.moved_parent(ledger)
             ready = self.hold(ledger, record=False)
             follow = style_proposals.FollowRun(style_ledger.DeclarationReading(tip, ()), (), ())
-            def read() -> tuple[dict[str, str], tuple[Path, ...]]:
-                with (mock.patch.object(style_proposals, "run_follow", return_value=follow),
-                      mock.patch.object(style_proposals, "run_withdrawal", return_value=()),
-                      mock.patch.object(style_proposals, "file_decision", side_effect=record)):
-                    return style_proposals.MovedSites(ledger, tip).destinations((moved,)), self.file(ledger)
+            decision = self.proposals / style_proposals.batch_name(
+                style_proposals.decision_key(ready, style_proposals.workspace_directories(ledger)))
 
             def record(writer: style_proposals.DecisionWriter, key: style_proposals.DecisionKey,
                        items: tuple[style_ledger.HeldFinding, ...]) -> style_proposals.DecisionFiling:
@@ -449,10 +440,12 @@ class StyleProposalsTests(unittest.TestCase):
                 return style_proposals.DecisionFiling(writer.proposals / style_proposals.batch_name(key),
                                                       style_proposals.JoinOpenDecision())
 
-            expected = read()
-            self.assertEqual(expected[0], {moved.finding_id: "alpha/src/b.rs"})
-            self.assertEqual(len(expected[1]), 1)
-            self.assertEqual(read(), expected)
+            with (mock.patch.object(style_proposals, "run_follow", return_value=follow),
+                  mock.patch.object(style_proposals, "run_withdrawal", return_value=()),
+                  mock.patch.object(style_proposals, "file_decision", side_effect=record)):
+                self.assertEqual(style_proposals.MovedSites(ledger, tip).destinations((moved,)),
+                                 {moved.finding_id: "alpha/src/b.rs"})
+                self.assertEqual(self.file(ledger), (decision,))
 
     def test_filing_sites_match_on_one_snapshot(self) -> None:
         with self.ledger() as ledger:
@@ -467,20 +460,19 @@ class StyleProposalsTests(unittest.TestCase):
             findings = ledger.named_held(ids)
             revision = ledger.selection_revision()
 
-        def read() -> dict[str, style_ledger.SiteEvidence]:
-            with self.ledger() as reader:
-                sites = reader.finding_sites(findings, tip)
-                for finding in findings:
-                    self.assertEqual(reader.finding_site(finding, tip), sites[finding.finding_id])
-                self.assertEqual(reader.named_held(ids), findings)
-                self.assertEqual(reader.selection_revision(), revision)
-                return sites
-
-        expected = read()
-        self.assertIsInstance(expected[moved.finding_id], style_ledger.UnchangedSite)
-        self.assertIsInstance(expected[gone.finding_id], style_ledger.NeedsJudgment)
-        self.assertIsInstance(expected[legacy.finding_id], style_ledger.FilingEligibleWithoutHistory)
-        self.assertEqual(read(), expected)
+        with self.ledger() as reader:
+            sites = reader.finding_sites(findings, tip)
+            for finding in findings:
+                self.assertEqual(reader.finding_site(finding, tip), sites[finding.finding_id],
+                                 "one finding and a batch give the same site")
+            self.assertEqual(reader.named_held(ids), findings)
+            self.assertEqual(reader.selection_revision(), revision)
+        site = sites[moved.finding_id]
+        assert isinstance(site, style_ledger.UnchangedSite)
+        self.assertEqual((site.path, site.line), ("alpha/src/b.rs", 4))
+        self.assertEqual(sites[gone.finding_id],
+                         style_ledger.NeedsJudgment("no source site after proved declaration removal"))
+        self.assertEqual(sites[legacy.finding_id], style_ledger.FilingEligibleWithoutHistory("alpha/src/lib.rs", 1))
 
     def test_filing_sites_check_the_rust_snapshot_before_reuse(self) -> None:
         with self.ledger() as ledger:
@@ -512,7 +504,7 @@ class StyleProposalsTests(unittest.TestCase):
             _ = self.commit_tip(ledger, {disappearing: source, "alpha/src/unchanged.rs": source})
             gone, = self.judge(ledger, ((disappearing, 1, source.strip()),),
                                kind="restructure", before="old layout", after="new layout")
-            _ = self.commit_tip(ledger, {disappearing: None})
+            tip = self.commit_tip(ledger, {disappearing: None})
             before = self.written(ledger)
         def follow(*options: str) -> tuple[int, str]:
             with (redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
@@ -521,29 +513,19 @@ class StyleProposalsTests(unittest.TestCase):
             return code, output.getvalue()
 
         expected = follow("--dry-run")
-        self.assertEqual(follow("--dry-run"), expected)
-        self.assertIn(f"follow {moved.finding_id}", expected[1])
-        self.assertIn(f"withdraw {gone.finding_id}", expected[1])
+        *moves, totals = expected[1].splitlines()
+        followed, withdrawn = sorted(moves)
+        self.assertEqual(followed, f"follow {moved.finding_id} {self.rename} alpha/src/a.rs:2 -> alpha/src/b.rs:4: struct Parent")
+        self.assertTrue(withdrawn.startswith(f"withdraw {gone.finding_id} {self.rename} {disappearing}:1: "
+                                             + f"fn omitted declaration gone at {tip[:7]}"), withdrawn)
+        self.assertEqual(totals, "totals: follow 1, built 0, withdraw 1, left 0, kept 0, close 0")
         with self.ledger() as ledger:
-            self.assertEqual(self.written(ledger), before)
+            self.assertEqual(self.written(ledger), before, "a preview writes nothing")
         self.assertEqual(follow(), expected)
         with self.ledger() as ledger:
             rows = {finding.finding_id: finding for finding in ledger.named_held((moved.finding_id, gone.finding_id))}
             self.assertEqual(rows[moved.finding_id].path, "alpha/src/b.rs")
             self.assertIsInstance(rows[gone.finding_id].state, style_ledger.Withdrawn)
-
-    def test_reopen_applied_proofs_match_on_one_snapshot(self) -> None:
-        with self.ledger() as ledger:
-            issue, _, missing = self.built_decision(ledger, "alpha")
-            before = self.written(ledger)
-        replies: list[str] = []
-        for _ in range(2):
-            with (self.ledger() as ledger, redirect_stdout(io.StringIO()) as out):
-                _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
-                replies.append(out.getvalue())
-                self.assertEqual(self.written(ledger), before)
-        self.assertEqual(replies[1], replies[0])
-        self.assertIn(f"filed again {missing.finding_id}", replies[0])
 
     root: Path = Path()
     repo: Path = Path()
