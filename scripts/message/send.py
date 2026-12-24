@@ -13,6 +13,9 @@ every message follows are /message (~/.claude/commands/message.md).
   send.py ack KEY       later sends with KEY are skipped
   send.py reopen KEY    forget KEY, including its review failure and repeat window
   send.py pending [NAME]  print and clear what is kept for this session, or for NAME's
+  send.py received NAME HH:MM
+                          print again a message that this session read, by its sender
+                          and its Sent time
   send.py drain-sockets   deliver recent stuck socket replies; archive files at least 24 h old
   send.py deliver-kept STAFF_ID
                           send the messages kept after a busy conversation lock;
@@ -17061,6 +17064,65 @@ def transcript_peer(text: str, owner: str) -> Message | None:
                    delivery_id=tag, kept_batch_text=bool(receipt and not delivery))
 
 
+GROUP_ENTRY = re.compile(r"^(?=\d+\. [^\n]*\n   Sent: )", re.MULTILINE)
+
+
+def received_messages(session: str, sender: str, at: str) -> list[str]:
+    """Find each message that the session read from this sender at this Sent time. A group gives only its entry.
+
+    The Sent time has no date. The first line of each result gives the time of the transcript line.
+    """
+    name = re.compile(rf"(?<![\w-]){re.escape(sender)}(?![\w-])", re.IGNORECASE)
+    sent = re.compile(rf"^\s*Sent: {re.escape(at)}\b", re.MULTILINE)
+    found: dict[str, str] = {}
+    for source in unread_sources(session):
+        for line in transcripts.transcript_lines(source):
+            if b"cross-session-message" not in line or f"Sent: {at}".encode() not in line:
+                continue
+            match transcripts.transcript_fields(line):
+                case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": object() as content},
+                      "timestamp": str() as read_at}:
+                    pass
+                case {"type": "user", "message": {"content": object() as content}, "timestamp": str() as read_at}:
+                    pass
+                case _:
+                    continue
+            texts = ([content] if isinstance(content, str) else
+                     [as_str(as_dict(block).get("text")) for block in as_list(content)])
+            for text in texts:
+                envelope = transcript_relay_envelope(text)
+                if not envelope:
+                    continue
+                body = envelope[1].strip()
+                entries = GROUP_ENTRY.split(body)[1:]
+                if not entries:
+                    header = PEER_HEADER.match(body)
+                    entries = [body] if header and name.search(header[3] or "") else []
+                else:
+                    entries = [entry.strip() for entry in entries if name.search(entry.partition("\n")[0])]
+                for entry in filter(sent.search, entries):
+                    _ = found.setdefault(entry, shown_time(datetime.fromisoformat(read_at), labeled=True))
+    return [f"Read: {read_at}\n{entry}" for entry, read_at in found.items()]
+
+
+def print_received(sender: str, at: str) -> int:
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if not session:
+        usage_error("received runs inside a Claude session")
+    if not re.fullmatch(r"\d\d:\d\d", at):
+        usage_error("usage: send.py received NAME HH:MM")
+    try:
+        messages = received_messages(session, sender, at)
+    except (OSError, ValueError) as error:
+        print(f"send.py: received: {error}", file=sys.stderr)
+        return EXIT["failed"]
+    if not messages:
+        print(f"This session read no message from {sender} with the Sent time {at}.")
+        return EXIT["failed"]
+    print("\n\n---\n\n".join(messages))
+    return 0
+
+
 class MissingPreviousTranscript(FileNotFoundError):
     """The search covered every Claude account."""
 
@@ -18088,8 +18150,10 @@ def main(argv: list[str]) -> int:
                 _ = pending(named[0] if named else None, emit=True)
             except ValueError as error:
                 usage_error(str(error))
-        case ["ack" | "reopen" | "pending" | "clear-check" | "drain-sockets", *_]:
-            usage_error(f"usage: send.py {argv[0]}" + {"pending": " [NAME]", "clear-check": "",
+        case ["received", sender, at]:
+            return print_received(sender, at)
+        case ["ack" | "reopen" | "pending" | "received" | "clear-check" | "drain-sockets", *_]:
+            usage_error(f"usage: send.py {argv[0]}" + {"pending": " [NAME]", "received": " NAME HH:MM", "clear-check": "",
                          "drain-sockets": ""}.get(argv[0], " KEY"))
         case _:
             options = parse(argv)

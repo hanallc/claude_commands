@@ -6,7 +6,7 @@ import hashlib
 import gzip
 import threading
 import logging
-from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 import json
 import re
@@ -14,7 +14,7 @@ import secrets
 import time
 from datetime import datetime
 from enum import Enum
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from functools import cache, cached_property, partial
 from importlib import import_module
 from itertools import chain
@@ -32,7 +32,7 @@ from scripts.production import list_records
 from scripts.lib import conf
 from scripts.for_you.action import ActionStore, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_review, change_routing, investigation, proposal_issue, proposals_table
+from scripts.production import change_review, change_routing, item_changes, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
@@ -247,6 +247,9 @@ class ReviewIndexEntry(TypedDict):
     answerFollowup: NotRequired[bool]
 
 
+MOVED_CHANGE_REVISION = "moved-"
+
+
 def record_revision(item: ReviewItem, assets: Mapping[str, str],
                     members: staff.StaffSnapshot | staff_names.NameReading = staff_names.NameReading.CURRENT, *,
                     question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
@@ -280,7 +283,10 @@ def record_revision(item: ReviewItem, assets: Mapping[str, str],
         record = item
     retained = (record, assets.get(item.key, ''), assets.get('image:'+item.key, ''),
                 assets.get('submission:'+item.key, ''))
-    return hashlib.sha256(repr(retained).encode()).hexdigest()[:16]
+    revision = hashlib.sha256(repr(retained).encode()).hexdigest()[:16]
+    if isinstance(source, review_items.ChangeSource) and item_changes.moved():
+        return MOVED_CHANGE_REVISION + revision
+    return revision
 
 
 def change_revision_matches(item: ReviewItem, revision: str, revise: Callable[[ReviewItem], str]) -> bool:
@@ -378,6 +384,7 @@ class SnapshotListHandoffs:
     keys: answer_sources.ReviewHandoffKeys
     rows: dict[str, answer_sources.ReviewHandoffRows]
     investigation_history: review_items.LinkedInvestigationHistory
+    changes: item_changes.ShownChanges
 
 
 class NoSnapshotListHandoffs(Enum):
@@ -1735,8 +1742,13 @@ def build_snapshot(root: Path, *, prepared: PreparedReviewQuestions | review_ite
             return assemble_snapshot(root, fresh)
 
 
+@item_changes.session
 def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSnapshot:
     sources, zone, actions, read_at = prepared.sources, prepared.zone, prepared.actions, prepared.read_at
+    if item_changes.moved():
+        # One index of the List serves this build. A write after these stamps starts the next build.
+        track_list_folders(sources)
+        item_changes.drop_index()
     folder = root / change_page.CONSOLE_FOLDER
     token,initial = change_browser.browser_manifest(folder)
     members = actions.members
@@ -1759,7 +1771,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     handoff_index = the_list.ReviewHandoffIndex(zone)
     handoff_rows = keys.read(sources, zone, handoff_index)
     items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
-    handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history)
+    handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history, item_changes.shown_changes())
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     for item in items:
@@ -1857,7 +1869,10 @@ def only_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileStamp]
     if not moved or snapshot.partial or isinstance(snapshot.list_handoffs, NoSnapshotListHandoffs):
         return False
     root, index = record_store.list_root(), the_list.handoff_index_path()
-    return all(list_handoff_path(path, root, index) or (path == root and index in moved) for path in moved)
+    if not all(list_handoff_path(path, root, index) or (path == root and index in moved) for path in moved):
+        return False
+    # The items hold the changes. The short refresh does not read the change cards again.
+    return snapshot.list_handoffs.changes == item_changes.shown_changes()
 
 
 @record_store.shared_record_folders()
@@ -3273,13 +3288,21 @@ def studio_question_receivers(target: review_actions.StudioQuestionTarget,
     return dict.fromkeys(('answer', 'question', 'later'), receiver)
 
 
+@item_changes.session
 def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo,
                         sources: ReviewSourceStamps | None = None) -> Mapping[str, ReviewItem]:
     return {item.key: item for item in read_linked_change_candidates(
         root, frozenset(keys), members, zone=zone, sources=sources)}
 
 
+@item_changes.session
 def linked_change_paths(keys: frozenset[str]) -> dict[Path, set[str]]:
+    if keys and item_changes.moved():
+        paths: dict[Path, set[str]] = {}
+        for key in keys:
+            if path := item_changes.path_for(change_review.lists_directory(), key):
+                paths.setdefault(path, set()).add(key)
+        return paths
     selected: dict[str, set[str]] = {}
     for key in keys:
         if match := re.fullmatch(r'([^/\\]+)/C[1-9][0-9]*', key):
@@ -3316,6 +3339,13 @@ class NoMatchingVerdictAction(Enum):
 def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatchingVerdictAction:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
+    if item_changes.moved():
+        kind = change_review.current_verdict(source.row).kind
+        if kind is change_review.ChangeVerdictKind.WORKS:
+            return page_frame.VerdictAction.WORKS
+        if kind is change_review.ChangeVerdictKind.NOT_WORKS:
+            return page_frame.VerdictAction.NOT_FIXED
+        return NoMatchingVerdictAction.ABSENT
     words = change_review.linked_verdict_words(source.row)
     if change_review.lands(words):
         return page_frame.VerdictAction.WORKS
@@ -3336,12 +3366,37 @@ def unread_linked_change_answers(item: ReviewItem) -> Iterator[review_events.Rev
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     log = review_items.dated_review_log(source.row.get('Review log', ''), user_zone())
+    read = read_change_answers(source) if source.row.get('Verdict') and item_changes.moved() else frozenset[tuple[str, datetime]]()
     yield from (answer for answer in linked_change_answers(source, log)
-                if question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
+                if (answer.words.removeprefix('Answer: '), answer.time) not in read
+                and question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
+
+
+def read_change_answers(source: review_items.ChangeSource) -> frozenset[tuple[str, datetime]]:
+    """Give the answers that the List item keeps as read. A change can get a verdict with no read event.
+
+    The time separates a later answer with equal words.
+    """
+    key = item_changes.row_key(source.path, source.row['#'])
+    index = item_changes.index()
+    if key not in index.holders:
+        return frozenset()
+    return frozenset((pair.answer.text, pair.answer.time) for pair in index.items[index.holders[key]].item.filed_exchanges
+                     if pair.source_key == key and isinstance(pair.answer, list_exchange.ExchangeAnswer)
+                     and pair.answer.read is list_exchange.AnswerRead.READ and isinstance(pair.answer.time, datetime))
 
 
 def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
     return max(unread_linked_change_answers(item), key=lambda event: event.time, default=None)
+
+
+def change_feedback_ids(source: review_items.ChangeSource) -> set[str]:
+    key = item_changes.row_key(source.path, source.row['#'])
+    index = item_changes.index()
+    if key not in index.holders:
+        return set()
+    saved = index.items[index.holders[key]].item
+    return set(cast(list[str], saved.record_details[key].get('feedback_ids', [])))
 
 
 def linked_change_answers(source: review_items.ChangeSource,
@@ -3349,16 +3404,20 @@ def linked_change_answers(source: review_items.ChangeSource,
     question = source.slots.question
     feedback_reply = (change_page.logged_linked_reply(log, question)
                       if isinstance(question, change_page.CompletedFeedback) else None)
-    feedback_ids = {event.feedback_request_id for event in log
-                    if event.feedback_request_id and event.words.casefold().startswith('feedback: ')}
+    moved = item_changes.moved()
+    if moved:
+        feedback_ids = change_feedback_ids(source)
+    else:
+        feedback_ids = {event.feedback_request_id for event in log
+                        if event.feedback_request_id and event.words.casefold().startswith('feedback: ')}
     answers: list[review_events.ReviewLog] = []
     in_feedback = False
     for event in log:
         words = event.words.casefold()
-        if event.who == 'nate' and words.startswith('question: '):
+        if not moved and event.who == 'nate' and words.startswith('question: '):
             in_feedback = False
         # Feedback with a delivery key from Changes does not ask for a reply.
-        elif (event.who == 'nate' and words.startswith('feedback: ')
+        elif (not moved and event.who == 'nate' and words.startswith('feedback: ')
               and not event.feedback_request_id.startswith(change_page.REVIEW_DELIVERY_KEY_PREFIX)):
             in_feedback = True
         if event.words.startswith('Answer: ') and event != feedback_reply:
@@ -3415,9 +3474,11 @@ def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange) -
     if isinstance(validation, change_page.DeliveryIntent):
         validation = change_page.ValidationRequested(validation.attempt, validation.feedback)
     item = replace(item, source=replace(source, slots=replace(slots, question=question, validation=validation)))
-    return hashlib.sha256(repr((record_revision(item, {}), target)).encode()).hexdigest()[:16]
+    revision = hashlib.sha256(repr((record_revision(item, {}), target)).encode()).hexdigest()[:16]
+    return MOVED_CHANGE_REVISION + revision if item_changes.moved() else revision
 
 
+@item_changes.session
 def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, inputs: ReviewBodyInputs) -> str:
     question = source.slots.question
     feedback = question if isinstance(question, change_page.CompletedFeedback) else None
@@ -3430,7 +3491,11 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     legacy_questions: dict[str, int] = {}
     preceding_questions: dict[review_events.ReviewLog, int] = {}
     preceding = None
+    feedback_ids: set[str] = change_feedback_ids(source) if item_changes.moved() else set()
     for entry in log:
+        if entry.feedback_request_id in feedback_ids:
+            preceding = None
+            continue
         if entry.words.casefold().startswith('question: '):
             text = entry.words[len('question: '):]
             identity = entry.feedback_request_id.removeprefix(change_page.RETAINED_QUESTION_PREFIX)
@@ -3884,6 +3949,66 @@ def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrows
     return ReviewActionSave(delivery, answer, words_saved=bool(words.strip()))
 
 
+def saved_change_feedback(status: change_page.DeliveryStatus, key: str, words: str,
+                          revision: str) -> review_actions.ActionFeedbackResult | None:
+    """Find the saved feedback of a form that sends again. The form has a new request; the change log has the first one."""
+    index = item_changes.index()
+    if key not in index.holders:
+        return None
+    log = review_events.decode(item_changes.cells(index.items[index.holders[key]].item, key).get('Review log', ''))
+    requests = [event.feedback_request_id for event in reversed(log)
+                if event.who == 'nate' and event.words.split() == ('feedback: ' + words).split()]
+    confirmed: review_actions.ActionFeedbackResult | None = None
+    # A save from before the move has no request, only its form.
+    for request in (*filter(None, requests), ''):
+        token = change_page.studio_request.set(request)
+        try:
+            saved = review_actions.retry_action_feedback(status, key, 'feedback', words, revision, '')
+        finally:
+            change_page.studio_request.reset(token)
+        if isinstance(saved, review_actions.NoActionFeedbackReceipt):
+            continue
+        if isinstance(saved[0], change_page.MessageDelivery):
+            return saved
+        confirmed = confirmed or saved
+    return confirmed
+
+
+@contextmanager
+def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.StaffSnapshot) -> Generator[ReviewItem]:
+    """Check a form from before the move against its old row. The item must still hold only what the move wrote."""
+    if not review_items.moved_change(item.key) or revision.startswith(MOVED_CHANGE_REVISION):
+        yield item
+        return
+    # change_move imports list_page, which imports this module.
+    holds_only_the_move = cast(Callable[[list_records.ListItem, str, Path, staff.StaffSnapshot], bool],
+                               import_module("scripts.production.change_move").holds_only_the_move)
+
+    index = item_changes.index()
+    if item.key not in index.holders:
+        raise review_items.ReviewRecordMissing('This item is no longer on the list.')
+    holder = index.items[index.holders[item.key]].item
+
+    def old_row() -> ReviewItem:
+        # The item now holds the change, so a check of the List would hide the old row.
+        old = review_items.read_current(root, item, members, include_filed=True)
+        if not holds_only_the_move(holder, item.key, review_items.source_path(old), members):
+            raise list_records.ListError(f'{item.key}: the item holds more than the move wrote.')
+        return old
+
+    with item_changes.stored_rows():
+        try:
+            try:
+                old = old_row()
+            except list_records.ListError:
+                # The first check of a press holds no lock, so a write can end during the read.
+                old = old_row()
+        except (review_items.ReviewRecordMissing, list_records.ListError) as error:
+            raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED) from error
+        yield old
+
+
+@item_changes.session
 def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields: dict[str, list[str]],
                          status: change_page.DeliveryStatus) -> ReviewActionSave:
     key, address, outcome, words = (fields[name][0] for name in ('row', 'studio_item', 'outcome', 'feedback'))
@@ -3897,18 +4022,19 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
     def validate() -> ReviewItem:
         current_members = staff.snapshot()
         item = review_items.read_current(root, retained, current_members, include_filed=True)
-        current_target = review_actions.read_linked_change_target(address, item)
-        if not change_revision_matches(item, revision, lambda form: linked_change_revision(form, current_target)):
-            raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
-        if outcome not in linked_change_actions(item):
-            raise question_record.AnswerRefused('Choose an action on this change.')
-        if outcome == 'not works':
-            review_actions.require_linked_fault_target(current_target)
-        if 'receiver' in fields:
-            receivers = linked_change_receivers(item, current_members, current_target)
-            receiver = change_browser.action_receiver(receivers, outcome, words)
-            if fields['receiver'][0] != change_browser.receiver_field(receiver):
-                raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
+        with opened_change(root, item, revision, current_members) as shown:
+            current_target = review_actions.read_linked_change_target(address, shown)
+            if not change_revision_matches(shown, revision, lambda form: linked_change_revision(form, current_target)):
+                raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
+            if outcome not in linked_change_actions(shown):
+                raise question_record.AnswerRefused('Choose an action on this change.')
+            if outcome == 'not works':
+                review_actions.require_linked_fault_target(current_target)
+            if 'receiver' in fields:
+                receivers = linked_change_receivers(shown, current_members, current_target)
+                receiver = change_browser.action_receiver(receivers, outcome, words)
+                if fields['receiver'][0] != change_browser.receiver_field(receiver):
+                    raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
         return item
 
     if outcome == 'feedback':
@@ -3916,6 +4042,8 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         if not isinstance(retry, review_actions.NoActionFeedbackReceipt):
             return ReviewActionSave(*retry, words_saved=True)
     if 'feedback_retry' in fields:
+        if item_changes.moved() and (saved := saved_change_feedback(status, key, words, revision)) is not None:
+            return ReviewActionSave(*saved, words_saved=True)
         raise question_record.AnswerRefused('No saved Review words were found.')
     item = validate()
     if outcome == 'feedback':
@@ -3938,6 +4066,17 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                     status: change_page.DeliveryStatus, *,
                     reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED,
                     selected: ReviewItem | None = None, request: str = "") -> ReviewActionSave:
+    scoped = request if request and review_items.moved_change(fields["row"][0]) else ""
+    token = change_page.studio_request.set(scoped)
+    try:
+        return save_snapshot_action(root, snapshot, fields, status, reserve_response_delivery, selected, request)
+    finally:
+        change_page.studio_request.reset(token)
+
+
+def save_snapshot_action(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
+                         status: change_page.DeliveryStatus, reserve_response_delivery: ReserveResponseDelivery,
+                         selected: ReviewItem | None, request: str) -> ReviewActionSave:
     key, token, outcome, words = (fields[field][0] for field in ('row', 'token', 'outcome', 'feedback'))
     if not secrets.compare_digest(token, change_browser.row_token(snapshot.browser, key)):
         raise question_record.AnswerRefused('row or page token does not match this page')
@@ -4016,7 +4155,8 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     def validate() -> ReviewItem:
         members = staff.snapshot()
         current = review_items.read_current(root, retained, members)
-        _ = validate_revision(current, members)
+        with opened_change(root, current, revision, members) as shown:
+            _ = validate_revision(shown, members)
         return current
 
     if (isinstance(retained.source, review_items.QuestionSource) and retained.type == ReviewType.QUESTION
@@ -4092,8 +4232,11 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
 
     members = staff.snapshot()
     item = review_items.read_current(root, retained, members)
-    studio_target = validate_revision(item, members)
-    if outcome == 'read' and can_acknowledge_answer(item):
+    with opened_change(root, item, revision, members) as shown:
+        studio_target = validate_revision(shown, members)
+        # The item keeps the answer of a moved change as filed. The old card shows it as unread.
+        acknowledge = outcome == 'read' and can_acknowledge_answer(shown)
+    if acknowledge:
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
         return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
