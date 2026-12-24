@@ -1101,6 +1101,24 @@ class StudioPageCacheTests(unittest.TestCase):
                                  "Studio render 2 of 'show=answered': N s, CPU N s (read)",
                                  "Studio render 3 of the start query: N s, CPU N s (save)"])
 
+    def test_each_page_load_writes_one_report_line_with_the_cause_of_its_wait(self) -> None:
+        case = self.fixture()
+        lines: list[str] = []
+        case.cache.report = lines.append
+        with periods(60):
+            _ = case.cache.load("")
+            _ = case.cache.load("")
+            _ = case.cache.read("")
+            with case.cache.saving():
+                write(case.record, "second")
+            _ = case.cache.load("")
+        self.assertEqual([re.sub(r"\d+\.\d\d s", "N s", line) for line in lines],
+                         ["Studio render 1 of the start query: N s, CPU N s (load)",
+                          "Studio load of the start query: N s (no kept page)",
+                          "Studio load of the start query: N s (kept page)",
+                          "Studio render 2 of the start query: N s, CPU N s (load)",
+                          "Studio load of the start query: N s (save)"])
+
     def test_the_worker_drops_a_query_after_the_warm_period_but_keeps_the_start_query(self) -> None:
         case = self.fixture()
         with periods(60, warm_minutes=0):

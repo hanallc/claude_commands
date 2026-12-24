@@ -835,6 +835,11 @@ class _QuerySlot:
 # The query of the Studio page that opens without filters.
 START_QUERY = ""
 
+
+def _shown_query(query: str) -> str:
+    return repr(query) if query else "the start query"
+
+
 # A slot lives studio_cache_warm_minutes after its last read.
 # Real use on Dec 2 (03:22-11:30, test queries x= left out) peaked at 2 queries in a 5-minute window,
 # with the start query. 8 keeps that peak with room, and caps a change at 8 renders (about 3 s CPU).
@@ -934,6 +939,7 @@ class StudioPageCache:
     warm_start: bool = True
     defer_comparison: Callable[[], bool] = field(default=lambda: False, kw_only=True)
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
+    # It also writes one line for each page load: its query, seconds and the cause of a wait (List 765).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     normalize_query: Callable[[str], str] = field(default=str, kw_only=True)
     _recent_times: deque[float] = field(default_factory=page_frame.recent_render_times, init=False)
@@ -1024,6 +1030,7 @@ class StudioPageCache:
         The load waits when there is no kept page or when the kept page can miss a save.
         It then takes the first page whose render started after the last save.
         """
+        opened = time.monotonic()
         self.readers.read_studio()
         query = self.normalize_query(query)
         with self._lock:
@@ -1032,10 +1039,18 @@ class StudioPageCache:
             started = self.readers.saved_at if self._saves == 0 else time.monotonic()
             kept = slot.page
         inputs = self.inputs()
-        if kept is None or kept.rendered_at <= started or not kept.shows_saves(inputs):
-            page = self._page(query, slot, "read", started=started)
+        if kept is None:
+            cause = "no kept page"
+        elif kept.rendered_at <= started:
+            cause = "save"
+        else:
+            cause = "kept page" if kept.shows_saves(inputs) else "view change"
+        if kept is None or cause != "kept page":
+            page = self._page(query, slot, "load", started=started)
             assert isinstance(page, StudioPage)
             kept, inputs = page, self.inputs()
+        if self.report is not None:
+            self.report(f"Studio load of {_shown_query(query)}: {time.monotonic() - opened:.2f} s ({cause})")
         if kept.matches(inputs, record_store.file_stamp) and time.monotonic() <= self.clock_deadline(kept, clock_seconds()):
             return kept
         # The browser refreshes this page at once. That read renders the new version.
@@ -1269,9 +1284,8 @@ class StudioPageCache:
                 with self._lock:
                     self._renders += 1
                     count = self._renders
-                shown = repr(query) if query else "the start query"
                 seconds = page.render_seconds
-                self.report(f"Studio render {count} of {shown}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
+                self.report(f"Studio render {count} of {_shown_query(query)}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
         except BaseException as error:
             with self._lock:
                 slot.rendering = None

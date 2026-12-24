@@ -38,7 +38,7 @@ from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_size_trial, ledge
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_records as records, admission_wire
-from scripts.build_queue import execution_identity, kill_action, placement, queue_view
+from scripts.build_queue import ci_runs, execution_identity, kill_action, placement, queue_view
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
@@ -114,6 +114,7 @@ read_ci_targets = kill_action.live_ci_targets
 
 CI_STARTED = 1_700_000_100.0
 CI_RUN = records.GitHubRun("fixture/repo", 7, 2)
+NO_JOBS = ci_runs.RunnerJobs()
 
 
 def github_run(status: str, conclusion: str | None = None) -> ci.GhRun:
@@ -3396,16 +3397,41 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         step = replace(self.gate_step(local), pid=40, run=local, started_at=CI_STARTED, ci_runner="hana-linux-2",
                        github_run=CI_RUN)
         build = queue_view.MacBuild(213, "/fixture", CI_STARTED, "cargo build", ci_runner="hana-macos", github_run=CI_RUN)
-        self.assertEqual(kill_action.ci_candidate(step), kill_action.CiRunCandidate(
+        self.assertEqual(kill_action.ci_candidate(step, NO_JOBS), kill_action.CiRunCandidate(
             40, "", CI_RUN, "hana-linux-2", "natedev", CI_STARTED))
-        self.assertEqual(kill_action.mac_ci_candidate(build), kill_action.CiRunCandidate(
+        self.assertEqual(kill_action.mac_ci_candidate(build, NO_JOBS), kill_action.CiRunCandidate(
             213, "", CI_RUN, "hana-macos", "mac", CI_STARTED))
-        for refused in (replace(step, ci_runner=""), replace(step, github_run=records.GITHUB_RUN_NOT_RECORDED),
-                        replace(step, started_at=0.0), replace(step, pid=records.PidNotRecorded())):
-            self.assertIsInstance(kill_action.ci_candidate(refused), kill_action.NoKillCandidate)
-        for other in (replace(build, ci_runner=""), replace(build, github_run=records.GITHUB_RUN_NOT_RECORDED),
-                      replace(build, started_at=0.0)):
-            self.assertIsInstance(kill_action.mac_ci_candidate(other), kill_action.NoKillCandidate)
+        for refused in (replace(step, ci_runner=""), replace(step, started_at=0.0),
+                        replace(step, pid=records.PidNotRecorded())):
+            self.assertIsInstance(kill_action.ci_candidate(refused, NO_JOBS), kill_action.NoKillCandidate)
+        for other in (replace(build, ci_runner=""), replace(build, started_at=0.0)):
+            self.assertIsInstance(kill_action.mac_ci_candidate(other, NO_JOBS), kill_action.NoKillCandidate)
+
+    def test_a_ci_row_without_a_recorded_run_gets_the_run_of_its_running_job(self) -> None:
+        # List 1010: the pinned copy on natedev sends a runner and no run. The Mac row of the user hana-ci has neither.
+        local = LiveBuildRun(40, "123", CI_STARTED)
+        step = replace(self.gate_step(local), pid=40, run=local, started_at=CI_STARTED, ci_runner="hana-linux-2")
+        build = queue_view.MacBuild(213, "", CI_STARTED, "cargo build", gate_label=queue_view.MacGateLabel.CI)
+        mac_run = replace(CI_RUN, run_id=8)
+        jobs = ci_runs.RunnerJobs(CI_STARTED + 5, (
+            ci_runs.RunnerJob(CI_RUN, "hana-linux-2", "natedev", CI_STARTED - 10),
+            ci_runs.RunnerJob(mac_run, "hana-macos", "mac", CI_STARTED - 10)))
+        self.assertEqual(kill_action.ci_candidate(step, jobs), kill_action.CiRunCandidate(
+            40, "", CI_RUN, "hana-linux-2", "natedev", CI_STARTED))
+        self.assertEqual(kill_action.mac_ci_candidate(build, jobs), kill_action.CiRunCandidate(
+            213, "", mac_run, "hana-macos", "mac", CI_STARTED))
+        self.assertIsInstance(kill_action.ci_candidate(step, NO_JOBS), kill_action.CiRunMissing)
+        self.assertIsInstance(kill_action.mac_ci_candidate(build, NO_JOBS), kill_action.CiRunMissing)
+        reading = reservation_reading()
+        (entry,) = reading.explanation.running
+        view = replace(reading, explanation=replace(reading.explanation, running=(replace(entry, step=step),)))
+        with (patch.object(store, "host_name", return_value="natedev"),
+              patch.object(admission_client, "view", return_value=view),
+              patch.object(ci_runs, "saved_answer", return_value=jobs),
+              patch.object(ci, "gh_get", side_effect=AssertionError("the offer asked GitHub")),
+              patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(time.time(), (build,)))):
+            offered = read_ci_targets(kill_action.LiveReads())
+        self.assertEqual({target.candidate.github_run for target in offered.values()}, {CI_RUN, mac_run})
 
     def test_the_rows_of_one_github_run_share_one_kill(self) -> None:
         local = LiveBuildRun(40, "123", CI_STARTED)
@@ -3423,7 +3449,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             (target,) = read_ci_targets(kill_action.LiveReads()).values()
         self.assertEqual(target.recipient, "")
         actions = kill_action.KillActions(self.root)
-        first = kill_action.ci_candidate(step)
+        first = kill_action.ci_candidate(step, NO_JOBS)
         assert isinstance(first, kill_action.CiRunCandidate)
         for row in (first, replace(first, row_pid=41)):
             self.assertEqual(row.reference, target.candidate.reference)

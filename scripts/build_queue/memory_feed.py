@@ -69,7 +69,7 @@ from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import aws_bill_categories
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, kill_action, queue_view
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, ci_runs, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
@@ -5638,6 +5638,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_sampled_at: float | None = None,
             step_cpu: StepCpuReadings | None = None,
             merge_archive: MergeArchive | None = None,
+            ci_jobs_refresh: ci_runs.RunnerJobsRefresh | None = None,
             limit_source: Callable[[admission_records.QueueRead], limits_view.Background] | None = None,
             mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None) -> MemoryPage:
     started = time.perf_counter()
@@ -5696,6 +5697,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         start = process_starts.get(step.pid, "") if isinstance(step.pid, int) else ""
         return step_job(step.step, step.pid, PROC, start_time=start)
 
+    runner_jobs = ci_runs.saved_answer()
     processes: dict[int, gate.ProcessIdentity] | None = None
     land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive(), members)
 
@@ -5737,7 +5739,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         """The Kill of the merge test or of the GitHub run that owns the row."""
         if reference := merge_kill_reference(*step_process(step)):
             return reference
-        run = kill_action.ci_candidate(step)
+        run = kill_action.ci_candidate(step, runner_jobs)
         return run.reference if isinstance(run, kill_action.CiRunCandidate) else ""
 
     def running_kill_reference(run: kill_action.KillCandidate, step: admission_records.RunningStep) -> str:
@@ -6352,6 +6354,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             wait_row["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
+    if ci_jobs_refresh is not None:
+        ci_rows = [kill_action.ci_candidate(step, runner_jobs) for step in parsed.view.running]
+        if not mac_status:
+            ci_rows.extend(kill_action.mac_ci_candidate(build, runner_jobs) for build in mac_reading.builds)
+        if any(isinstance(row, kill_action.CiRunMissing) for row in ci_rows):
+            ci_jobs_refresh.update(time.monotonic())
     if mac_status:
         name = QueueRowName.fixed(QueueKind.MAC)
         work_rows.append({"kind": "mac-unavailable", "key": "mac-unavailable", **queue_row_labels(name, name), "unit": "—",
@@ -6386,7 +6394,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
-            ci_run = kill_action.mac_ci_candidate(build)
+            ci_run = kill_action.mac_ci_candidate(build, runner_jobs)
             if isinstance(ci_run, kill_action.CiRunCandidate):
                 mac_row["kill_ref"] = ci_run.reference
             elif (placed is not None and not kill_action.mac_ci(build)
@@ -6735,6 +6743,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     outside_cpu = OutsideCpuReadings()
     step_cpu = StepCpuReadings()
     merge_archive = MergeArchive()
+    ci_jobs_refresh = ci_runs.RunnerJobsRefresh()
     publish_page(configuration)
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
@@ -6859,6 +6868,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 staff_source=feed_names.read, program_memory=program_memory, ci_history=ci_history,
                 outside_cpu=outside_cpu, outside_sampled_at=now,
                 step_cpu=step_cpu, merge_archive=merge_archive,
+                ci_jobs_refresh=None if args.once else ci_jobs_refresh,
                 limit_source=limit_source, mac_source=mac_source)
             last_good = payload
         except (OSError, ValueError, KeyError, RuntimeError) as error:

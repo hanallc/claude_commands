@@ -6498,7 +6498,7 @@ document.body.append(result);
  form.elements.words.value='Close the duplicate.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  readback=(key,request)=>{
-  check(key===row.dataset.key && request===EXPECTED_REQUEST,'Readback asks for the second Remove receipt.');
+  check(key===row.dataset.key && request.startsWith(EXPECTED_REQUEST+'.'),'Readback asks for the second Remove receipt.');
   return SAVED_STATE;
  };
  submit('remove');losePost();await flush();

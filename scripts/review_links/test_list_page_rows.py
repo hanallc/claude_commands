@@ -2901,7 +2901,7 @@ window.fetch=async(_path,options={})=>{
  const tell=submit('tell',current);
  check(holds.length===2 && holds[0]===null && holds[1]==='1',
   'With Undo off, Mark read sends directly and Tell requests a hold.');
- check(tell.id===signed.request.value && tell.id.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
+ check(tell.id.startsWith(signed.request.value+'.') && signed.request.value.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
   'Tell uses the request and token for dwight.');
  finishPost({unread:'false'});await flush();
  check(current.querySelector('[data-send-status]').textContent==='',
