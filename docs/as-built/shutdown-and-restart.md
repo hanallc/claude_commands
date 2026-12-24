@@ -402,6 +402,8 @@ The unit starts its opening prompt after the move deadline scope ends.
 The native identity check and the first submission share `opening_prompt_seconds`.
 An earlier deadline in the member thread shortens this window.
 If Herdr reports `not_sent` or `unknown`, the move sends the message once through `_deliver_move_prompt`.
+The move looks for a first answer while it delivers the resume message.
+If another message makes the session answer first, the move counts the unit at once. The resume message still follows, and the row records its result.
 After submission, the move allows up to `opening_prompt_seconds` for a real answer or the start of compaction.
 The move deadline can shorten this wait.
 The move checks the destination session's compaction marker and transcript immediately and then once each second.
@@ -1576,6 +1578,7 @@ The record holds only rows that a restart starts:
 - A director row marked `code_mode` converts on its first `agents restart` or `agents resume` if its saved conversation uses ordinary tools. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally. An unavailable transcript prevents the takeover. The `accounts.py exec` command and terminal relaunch use plain resume.
   A marked director on Codex needs no takeover and keeps its conversation.
   The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
+- The SessionStart hook saves the mode of each Claude session in its launch record: `1` with Code Mode, `0` without it. A resume or a move reads the transcript for the mode only when the record has no value. The value `0` never reaches the Claude process. In a pane that restores its conversation, the mode that the start selects replaces the saved mode.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
