@@ -127,7 +127,7 @@ class ItemWrites(ListPageFixture):
 
     def test_index_reads_the_copy_during_a_list_stop(self) -> None:
         path = records.item_store(MORTY.id).path(self.identity)
-        root = record_store.state_root()
+        root = self.root / "state"
         text, words = path.read_text(), self.words()
         with TemporaryDirectory() as folder:
             copy = Path(shutil.copytree(root, Path(folder) / "copy"))
